@@ -487,7 +487,6 @@ Torii integration
 
 Pipeline metrics
 - pipeline_stage_ms: Histogram of per-stage durations with label `stage` in {"access","overlays","dag","schedule","apply","layers_prep","layers_exec","layers_merge"}.
-- pipeline_dag_vertices, pipeline_dag_edges, pipeline_conflict_rate_bps: Latest validated block DAG shape and conflict rate in basis points.
 - pipeline_access_set_source_total{source=manifest_hints|entrypoint_hints|prepass_merge|conservative_fallback}: Cumulative access-set derivation counts by source.
 - pipeline_overlay_count, pipeline_overlay_instructions, pipeline_overlay_bytes: Overlay stats for latest block.
 - pipeline_peak_layer_width, pipeline_layer_avg_width, pipeline_layer_median_width: Layer width summary.
@@ -556,6 +555,21 @@ and the `sumeragi_tx_queue_saturated` flags (aggregate, `_by_count`, `_by_bytes`
 `_by_age`). Correlate them with instance progress and P2P transport pressure.
 Signed availability and quorum validity are protocol checks, not metric verdicts.
 
+Global work measures the global chain's load (`sumeragi_lanes.md` §0, §8). Every
+global validator executes every merged transaction, so lanes add no execution
+capacity and the lane count is not a capacity measure. The telemetry actor reads
+the series from committed blocks only, once per block:
+
+| Series | Meaning |
+| --- | --- |
+| `sumeragi_global_work_inputs_total{lane}` | Inputs executed by committed global blocks, by the lane that carried them (`0`: the blocks' own). |
+| `sumeragi_global_work_merged_frames_total{lane}` | Lane blocks merged, stale and no-effect frames included. |
+| `sumeragi_global_work_block_inputs` | Inputs executed by the latest committed global block. |
+| `sumeragi_global_work_input_slots` | Input slots of one global block at the committed height: the per-block execution ceiling. |
+
+`sumeragi_global_work_block_inputs / sumeragi_global_work_input_slots` near 1 means the
+global chain is saturated by inputs; more lanes do not relieve it.
+
 Example PromQL
 - P50/P90 stage latency (ms):
   - histogram_quantile(0.5, sum(rate(pipeline_stage_ms_bucket[5m])) by (le,stage))
@@ -570,6 +584,8 @@ Example PromQL
 - Commit latency P95 by instance:
   `histogram_quantile(0.95, sum by (le,lane) (rate(sumeragi_commit_latency_ms_bucket[5m])))`
 - Driver drops: `sum by (lane,queue) (rate(sumeragi_dropped_total[5m]))`
+- Global inputs per second by carrying lane:
+  `sum by (lane) (rate(sumeragi_global_work_inputs_total[5m]))`
 
 Alert expressions and their expected pending/firing behavior are maintained in
 `dashboards/alerts/sumeragi_rules.yml` and its promtool test, alongside the

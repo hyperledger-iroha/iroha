@@ -12,11 +12,12 @@ Every call below is a `CompiledVerifiedTcProgram.Call` whose `Reads` is proved, 
   TC's soundness (`den`, `tc_sound`), not from a `finite` premise about the model.
 * `maxTc`: the same certificate at `view = u64::MAX`, which the compiled `verify_tc_inner`
   also accepts (`maxTc_ok`).
-* `safe`: `maxTc` at Core view 5. The call learns `rawQc` and does not advance; `NoRaise`
-  holds, the step keeps the invariant and is a `VStep`.
-* `raising`: `maxTc` at Core view 0. The call stores the lock at view 3 above the view;
-  `NoRaise` and the invariant fail, and the compiled `sign_timeout` of `on_tick` the model
-  permits next signs `Timeout(0, hq = 3)`, which no signer record allows. -/
+* `dropped`: `maxTc` at Core view 0. The call is dropped whole (spec §6.7 rule 1): no
+  `high_tc`, no lock step, no forward, no advance. It reads no lock input, so the lock of
+  `rawQc` at view 3, which the handler stored above view 0 before the drop rule (and after
+  which the model permitted a `sign_timeout(0)` with `hq = 3` that no signer record allows,
+  `TcOverflow.s4_violation`), is not reachable from it; the step keeps the invariant and is
+  a `VStep` with neither `finite` nor `NoRaise` assumed. -/
 namespace Sumeragi.TcOverflowWitness
 
 open CompiledSigningProgram CompiledSigningTraceProgram CompiledSigningTrace
@@ -108,93 +109,52 @@ theorem maxTc_ok : CompiledTcVerifierProgram.verifyTcInner v0 backend multi tmo 
 /-- The model's TC view `u64::MAX`. -/
 def tMax : View := ⟨2 ^ 64 - 1, by decide⟩
 
-/-! ## The overflow branch, lock not above the view -/
+/-! ## The overflow branch: the call is dropped whole -/
 
-/-- `on_verified_tc(maxTc, false)` at view 5. -/
-def safe : Call := ⟨maxTc, false, none, 5, false, true, true⟩
+/-- `on_verified_tc(maxTc, false)` at view 0, not awaiting, no stored TC. -/
+def dropped : Call := ⟨maxTc, false, none, 0, false, true, true⟩
 
-theorem safe_effects : effects safe = [.storeTc, .onQc rawQc] := rfl
+/-- **No effect**: no `high_tc` write, no `on_qc`, no forward, no advance. -/
+theorem dropped_effects : effects dropped = [] := rfl
 
-theorem safe_reads : Reads safe tMax (some lock) := ⟨rfl, ⟨obs, by rw [onQcOf_effects]; rfl⟩⟩
+theorem dropped_highTc : CompiledVerifiedTcProgram.highTcAfter dropped = none := rfl
 
-theorem safe_link : TcLink maxTc tMax (some lock) := CompiledVerifiedTc.link safe_reads
+theorem dropped_reads : Reads dropped tMax none := ⟨rfl, ⟨obs, rfl⟩⟩
 
-def safeStart : VState := ⟨freshSig none, 5⟩
+/-- **The call reads no lock input**: in particular not `lock`, the input of `rawQc` whose
+store puts the lock at view 3 above view 0. -/
+theorem dropped_no_lock : ¬ Reads dropped tMax (some lock) := fun r => by
+  cases CompiledVerifiedTc.lock_overflow r max_view
 
-theorem safe_noRaise : NoRaise safeStart (some lock) := by
-  intro i hi _
-  cases hi
-  decide
+def droppedStart : VState := ⟨freshSig none, 0⟩
 
-/-- **The safe overflow call is the overflow step**, with no advance and no send. -/
-theorem safe_step :
-    Step safeStart (some lock) (tcSegs (some lock) tMax safeStart.view false)
-        ⟨tcSig (some lock) tMax safeStart.view false safeStart.sig, tcView tMax safeStart.view false⟩ ∧
-      advanceOf (effects safe) = none ∧ Effect.send ∉ effects safe :=
-  TcOverflow.compiled_overflow safe_reads max_view safeStart false (fun _ h => by cases h; rfl)
+/-- The call is the overflow step with no lock step, and neither advances nor sends. -/
+theorem dropped_step :
+    Step droppedStart none (tcSegs none tMax droppedStart.view false)
+        ⟨tcSig none tMax droppedStart.view false droppedStart.sig, tcView tMax droppedStart.view false⟩ ∧
+      advanceOf (effects dropped) = none ∧ Effect.send ∉ effects dropped :=
+  TcOverflow.compiled_overflow dropped_reads max_view droppedStart false (fun _ h => by cases h)
 
-theorem safe_inv :
-    Inv ⟨tcSig (some lock) tMax safeStart.view false safeStart.sig, tcView tMax safeStart.view false⟩ :=
-  (safe_step.1.inv_iff (fun _ h => by cases h)).mpr safe_noRaise
+/-- It changes nothing: no event, the same lock, the same view. -/
+theorem dropped_state :
+    tcSegs none tMax droppedStart.view false = [] ∧
+      tcSig none tMax droppedStart.view false droppedStart.sig = droppedStart.sig ∧
+      tcView tMax droppedStart.view false = droppedStart.view :=
+  ⟨by rw [TcOverflow.tcSegs_overflow rfl]; rfl, by rw [TcOverflow.tcSig_overflow rfl]; rfl,
+    TcOverflow.tcView_overflow rfl _ _⟩
 
-/-- It keeps the view and acquires the lock at view 3. -/
-theorem safe_state :
-    tcView tMax safeStart.view false = 5 ∧
-      (tcSig (some lock) tMax safeStart.view false safeStart.sig).high = some lock.candidate := by
-  refine ⟨TcOverflow.tcView_overflow rfl _ _, ?_⟩
-  rw [TcOverflow.tcSig_overflow rfl]
-  show lockHigh lock = some lock.candidate
-  simp [lockHigh, lock_store]
+theorem dropped_noRaise : NoRaise droppedStart none :=
+  TcOverflow.compiled_noRaise dropped_reads max_view droppedStart
 
-theorem safe_vstep :
-    VStep safeStart (tcSegs (some lock) tMax safeStart.view false)
-      ⟨tcSig (some lock) tMax safeStart.view false safeStart.sig, tcView tMax safeStart.view false⟩ :=
-  safe_step.1.vstep safe_noRaise
+theorem dropped_inv :
+    Inv ⟨tcSig none tMax droppedStart.view false droppedStart.sig, tcView tMax droppedStart.view false⟩ :=
+  (dropped_step.1.inv_iff (fun _ h => by cases h)).mpr dropped_noRaise
 
-/-! ## The overflow branch, lock above the view -/
-
-/-- `on_verified_tc(maxTc, false)` at view 0. -/
-def raising : Call := ⟨maxTc, false, none, 0, false, true, true⟩
-
-theorem raising_reads : Reads raising tMax (some lock) := ⟨rfl, ⟨obs, by rw [onQcOf_effects]; rfl⟩⟩
-
-theorem raising_link : TcLink maxTc tMax (some lock) := CompiledVerifiedTc.link raising_reads
-
-def raisingStart : VState := ⟨freshSig none, 0⟩
-
-/-- The state after the call: the lock at view 3, the view still 0. -/
-def raisingAfter : VState :=
-  ⟨tcSig (some lock) tMax raisingStart.view false raisingStart.sig, tcView tMax raisingStart.view false⟩
-
-theorem raising_step :
-    Step raisingStart (some lock) (tcSegs (some lock) tMax raisingStart.view false) raisingAfter ∧
-      advanceOf (effects raising) = none ∧ Effect.send ∉ effects raising :=
-  TcOverflow.compiled_overflow raising_reads max_view raisingStart false (fun _ h => by cases h; rfl)
-
-theorem raising_not_noRaise : ¬ NoRaise raisingStart (some lock) := by
-  intro safe
-  have := safe lock rfl lock_store
-  exact absurd this (by decide)
-
-theorem raising_breaks : ¬ Inv raisingAfter :=
-  fun inv => raising_not_noRaise ((raising_step.1.inv_iff (fun _ h => by cases h)).mp inv)
-
-/-- The `sign_timeout(view)` call of `on_tick` after the raising call: no record, no fence. -/
-def tick : TimeoutInput :=
-  ⟨0, none, none, none, ⟨false, some lock.candidate⟩, ⟨false, some lock.candidate⟩, true, true⟩
-
-/-- **The signing-rule violation from a compiled, verifier-accepted TC.** After the raising
-call the model permits the compiled `sign_timeout(0)` of `on_tick`, whose event is
-`Timeout(0, hq = 3)`, and no signer record allows that event. -/
-theorem raising_signs :
-    (∃ s'', VStep raisingAfter [(timeoutSegEvent tick (siteArg .onTick raisingAfter.view 0),
-        releasedOf (timeoutRun tick (siteArg .onTick raisingAfter.view 0)))] s'') ∧
-      timeoutSegEvent tick (siteArg .onTick raisingAfter.view 0) = .timeout 0 (some 3) ∧
-      ∀ r : Signer.Record, ¬ Signer.Allowed r (.timeout 0 (some 3)) := by
-  refine ⟨⟨_, VStep.timeout raisingAfter .onTick 0 tick none false rfl rfl rfl rfl rfl
-      (fun r hr => by cases hr)⟩, by decide, ?_⟩
-  intro r allowed
-  have := allowed.2.2
-  simp [Signer.rank] at this
+/-- **The dropped call's step**, from the program alone: neither `finite` nor `NoRaise` is
+assumed (`TcOverflow.compiled_overflow_vstep`). -/
+theorem dropped_vstep :
+    VStep droppedStart (tcSegs none tMax droppedStart.view false)
+      ⟨tcSig none tMax droppedStart.view false droppedStart.sig, tcView tMax droppedStart.view false⟩ :=
+  TcOverflow.compiled_overflow_vstep droppedStart false dropped_reads max_view (fun _ h => by cases h)
 
 end Sumeragi.TcOverflowWitness

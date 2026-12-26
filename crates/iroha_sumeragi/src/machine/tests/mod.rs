@@ -9,6 +9,7 @@ mod control;
 mod epochs;
 mod fuzz;
 mod handlers;
+mod idle_demotion;
 mod lean_trace;
 mod liveness;
 mod recovery;
@@ -272,6 +273,7 @@ impl H {
             Box::new(self.v.crypto.clone()),
             self.budget.clone(),
             self.now,
+            &[],
         )
         .expect("valid test configuration");
         self.core = core;
@@ -923,7 +925,7 @@ impl H {
             .filter(|t| t.high_pqc.is_some())
             .max_by(|a, b| a.hq().cmp(&b.hq()).then(b.signer.cmp(&a.signer)))
             .and_then(|t| t.high_pqc.clone());
-        let sigs: Vec<Signature> = timeouts.iter().map(|t| t.sig).collect();
+        let sigs: Vec<Signature> = timeouts.iter().map(|t| t.sig.clone()).collect();
         TimeoutCert {
             epoch: self.config(self.height()).epoch.id,
             instance: I,
@@ -1168,6 +1170,7 @@ fn placeholder_core(
         Box::new(v.crypto.clone()),
         iroha_allocation::AllocationBudget::new(1 << 30),
         0,
+        &[],
     )
     .expect("valid test configuration")
     .0

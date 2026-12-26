@@ -2139,6 +2139,7 @@ mod tests {
         fs,
         io::{self, Write as _},
         net::TcpListener,
+        sync::mpsc,
         thread,
     };
     use tempfile::tempdir;
@@ -2229,32 +2230,47 @@ private_key = "{}"
         RegistrySigningClientV1::load_with_publication_config(Some(path))
             .expect("load signer with typed publication config")
     }
-    fn serve_archive_page_once(
-        page: &MusubiArchiveLocationPageV1,
-    ) -> (Url, thread::JoinHandle<Vec<u8>>) {
+    // A finalized query can follow durable fixture setup and a native custody census.
+    // Keep accepting until the caller finishes. Dropping the handle also releases the
+    // listener if a test unwinds before it sends the request.
+    pub(super) struct QueryServer {
+        active: mpsc::Sender<()>,
+        worker: thread::JoinHandle<Option<Vec<u8>>>,
+    }
+    impl QueryServer {
+        pub(super) fn join(self) -> Option<Vec<u8>> {
+            drop(self.active);
+            self.worker.join().expect("finalized query worker")
+        }
+    }
+    #[test]
+    fn finalized_query_server_reports_missing_request_on_join() {
+        let (_, server) = serve_json_once("200 OK", Vec::new());
+        assert!(server.join().is_none());
+    }
+    fn serve_archive_page_once(page: &MusubiArchiveLocationPageV1) -> (Url, QueryServer) {
         let response = {
             let _guard = ChainDiscriminantGuard::enter(369);
             norito::json::to_vec(page).expect("encode archive page")
         };
         serve_json_once("200 OK", response)
     }
-    pub(super) fn serve_json_once(
-        status: &'static str,
-        response: Vec<u8>,
-    ) -> (Url, thread::JoinHandle<Vec<u8>>) {
+    pub(super) fn serve_json_once(status: &'static str, response: Vec<u8>) -> (Url, QueryServer) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().expect("loopback address");
-        let server = thread::spawn(move || {
-            let end = std::time::Instant::now() + Duration::from_secs(3);
+        let (active, caller) = mpsc::channel();
+        let worker = thread::spawn(move || {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock
-                            && std::time::Instant::now() < end =>
-                    {
-                        thread::sleep(Duration::from_millis(2))
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if !matches!(
+                            caller.recv_timeout(Duration::from_millis(2)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            return None;
+                        }
                     }
                     Err(error) => panic!("one finalized query: {error}"),
                 }
@@ -2309,11 +2325,11 @@ private_key = "{}"
             )
             .expect("write response headers");
             stream.write_all(&response).expect("write response body");
-            request_body
+            Some(request_body)
         });
         (
             format!("http://{address}/").parse().expect("loopback URL"),
-            server,
+            QueryServer { active, worker },
         )
     }
     fn rebase_commitment() -> MusubiArchiveCommitmentV1 {
@@ -2428,17 +2444,15 @@ private_key = "{}"
             issued_at_ms: 1_000,
             expires_at_ms: 2_000,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-                public_key: broker_key.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    broker_key.private_key(),
-                    receipt_payload.signing_hash(),
-                )
-                .expect("receipt signature"),
-            }],
-            payload: receipt_payload,
-        };
+        let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+            public_key: broker_key.public_key().clone(),
+            signature: SignatureOf::try_from_hash(
+                broker_key.private_key(),
+                receipt_payload.signing_hash(),
+            )
+            .expect("receipt signature"),
+        }];
+        let receipt = MusubiSeedIngressReceiptV1::new(receipt_payload, approvals, None);
         let archive = MusubiArchiveRecordV1 {
             archive_id: commitment.archive_id(),
             commitment: commitment.clone(),
@@ -2508,17 +2522,19 @@ private_key = "{}"
                     version: MUSUBI_REGISTRY_VERSION_V1,
                     binding: provider_binding,
                 };
-                MusubiProviderBundleVerificationAttestationV1 {
-                    approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-                        public_key: provider_key.public_key().clone(),
-                        signature: SignatureOf::try_from_hash(
-                            provider_key.private_key(),
-                            provider_payload.signing_hash(),
-                        )
-                        .expect("provider signature"),
-                    }],
-                    payload: provider_payload,
-                }
+                let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+                    public_key: provider_key.public_key().clone(),
+                    signature: SignatureOf::try_from_hash(
+                        provider_key.private_key(),
+                        provider_payload.signing_hash(),
+                    )
+                    .expect("provider signature"),
+                }];
+                MusubiProviderBundleVerificationAttestationV1::new(
+                    provider_payload,
+                    approvals,
+                    None,
+                )
             })
             .collect::<Vec<_>>();
         let coordination_request = MusubiStorageCoordinationRequestV1 {
@@ -2628,7 +2644,7 @@ private_key = "{}"
         .set_digest
     }
 
-    fn serve_rebase_fixture_page(fixture: &mut RebaseFixture) -> thread::JoinHandle<Vec<u8>> {
+    fn serve_rebase_fixture_page(fixture: &mut RebaseFixture) -> QueryServer {
         fixture
             .page
             .validate()
@@ -2673,6 +2689,10 @@ private_key = "{}"
     ) -> SignedTransaction {
         let signer = KeyPair::try_from_seed(vec![signer_seed; 32], Algorithm::Ed25519)
             .expect("provider checkpoint signer");
+        // The publication authority is the account of the 0x51 fixture key
+        // (`write_client_config`); a different `signer_seed` signs outside it.
+        let publisher = KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519)
+            .expect("publication authority key");
         let mut builder = TransactionBuilder::new(
             request.network_id(),
             request.publisher.clone(),
@@ -2682,14 +2702,18 @@ private_key = "{}"
         builder.set_creation_time(Duration::from_millis(1_000));
         let signature = Signature::try_new(signer.private_key(), &builder.payload_hash_bytes())
             .expect("sign provider checkpoint transaction payload");
-        builder.build_with_signature(signature)
+        builder
+            .try_build_with_signature(signature, publisher.public_key())
+            .expect("the publication authority is the account of its fixture key")
     }
     #[test]
     fn provider_attestation_checkpoint_decode_limits_admit_maximum_approval_set() {
         let fixture = rebase_fixture();
         let operation_id = fixture.request.operation_id();
         let expected_location_revision = fixture.page.archive.location_revision;
-        let mut attestation = coordinator_provider_attestations(&fixture)[0].clone();
+        let mut payload = coordinator_provider_attestations(&fixture)[0]
+            .payload
+            .clone();
         let mut signers = (0..MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1)
             .map(|index| {
                 let seed = u8::try_from(index)
@@ -2710,24 +2734,33 @@ private_key = "{}"
             .collect::<Vec<_>>();
         let threshold = u16::try_from(MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1)
             .expect("approval maximum fits u16");
-        let completion_signer = iroha_data_model::account::AccountId::new_multisig(
-            MultisigPolicy::new(threshold, members).expect("maximum approval-set policy"),
-        );
-        attestation.payload.binding.completed_by = completion_signer.clone();
-        attestation
-            .payload
-            .binding
-            .completion_authority
-            .completion_signer = completion_signer;
-        let signing_hash = attestation.payload.signing_hash();
-        attestation.approvals = signers
+        let policy = MultisigPolicy::new(threshold, members).expect("maximum approval-set policy");
+        let completion_signer = iroha_data_model::account::AccountId::new_multisig(policy.clone());
+        payload.binding.completed_by = completion_signer.clone();
+        payload.binding.completion_authority.completion_signer = completion_signer;
+        let signing_hash = payload.signing_hash();
+        let approvals = signers
             .iter()
             .map(|signer| MusubiProviderBundleVerificationApprovalV1 {
                 public_key: signer.public_key().clone(),
                 signature: SignatureOf::try_from_hash(signer.private_key(), signing_hash)
                     .expect("maximum approval-set signature"),
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let missing_policy = MusubiProviderBundleVerificationAttestationV1::new(
+            payload.clone(),
+            approvals.clone(),
+            None,
+        );
+        assert_eq!(
+            missing_policy
+                .verify(&payload.binding)
+                .expect_err("approval keys alone do not establish the signer's policy")
+                .reason(),
+            "Musubi approval policy does not bind the account"
+        );
+        let attestation =
+            MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, Some(policy));
         attestation
             .verify(&attestation.payload.binding)
             .expect("maximum approval-set attestation");
@@ -4118,17 +4151,15 @@ private_key = "{}"
             delegate: signing.authority().clone(),
             expires_at_height: 10_000,
         };
-        let delegation = MusubiNamespaceDelegationV1 {
-            approvals: vec![MusubiNamespaceDelegationApprovalV1 {
-                public_key: owner_key_pair.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    owner_key_pair.private_key(),
-                    payload.signing_hash(),
-                )
-                .expect("sign delegation"),
-            }],
-            payload,
-        };
+        let approvals = vec![MusubiNamespaceDelegationApprovalV1 {
+            public_key: owner_key_pair.public_key().clone(),
+            signature: SignatureOf::try_from_hash(
+                owner_key_pair.private_key(),
+                payload.signing_hash(),
+            )
+            .expect("sign delegation"),
+        }];
+        let delegation = MusubiNamespaceDelegationV1::new(payload, approvals, None);
         fs::write(
             &delegation_path,
             norito::encode_canonical(&delegation).expect("encode delegation"),

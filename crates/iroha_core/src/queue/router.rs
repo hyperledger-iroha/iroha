@@ -6,6 +6,7 @@
 //! instead of collapsing metrics to the primary lane.
 use iroha_data_model::NetworkId;
 use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
+mod deployment_route;
 mod settlement_atomic;
 mod settlement_pair;
 
@@ -39,8 +40,9 @@ use iroha_data_model::{
             SetMusubiRegistryPolicyV1, SetMusubiReleaseYankV1,
         },
         private_settlement::{
-            AbortAtomicPrivateSettlementV1, ActivatePrivateSettlementPoolV1,
-            FinalizeAtomicPrivateSettlementV1, RegisterAtomicPrivateSettlementPrepareV1,
+            AbortAtomicPrivateSettlementV1, ActivatePaddedPrivateSettlementPoolV1,
+            ActivatePrivateSettlementPoolV1, FinalizeAtomicPrivateSettlementV1,
+            RegisterAtomicPrivateSettlementPrepareV1, RotatePaddedPrivateSettlementPoolPolicyV1,
         },
         settlement::{
             DvpIsi, FundFxCorridorEscrow, FxCorridorPolicy, FxCorridorPolicyRegistry, PvpIsi,
@@ -840,6 +842,17 @@ fn evaluate_policy_plan_with_catalog_and_world_at_opt<W: WorldReadOnly>(
     let matched_rule = first_matching_rule(&policy.rules, |rule| {
         rule_matches_with_world(rule, tx, dataspace_catalog, world, ledger_time_ms)
     })?;
+    if let Some(target) = direct_global_transfer_target(tx, world, ledger_time_ms) {
+        return resolve_policy_routing_plan(
+            policy,
+            matched_rule,
+            target,
+            lane_catalog,
+            dataspace_catalog,
+            Some(tx),
+            autoscale_range,
+        );
+    }
     if let Some(plan) = native_amx_fx_routing_plan_with_world(
         tx,
         matched_rule,
@@ -885,6 +898,18 @@ fn evaluate_policy_plan_with_catalog_and_world_at_opt<W: WorldReadOnly>(
         world,
         ledger_time_ms,
     )?;
+    // Only refine the selected generic matcher. Earlier explicit rules, including
+    // governance, retain precedence and the immutable policy remains untouched.
+    let scoped_rule = deployment_route::refine(
+        matched_rule,
+        &target,
+        lane_catalog,
+        dataspace_catalog,
+        tx,
+        world,
+        ledger_time_ms,
+    )?;
+    let matched_rule = scoped_rule.as_ref().or(matched_rule);
     apply_authority_dataspace_target(
         &mut target,
         authority_dataspace_target_with_world(Some(world), tx, ledger_time_ms)?,
@@ -907,7 +932,7 @@ fn dataspace_scoped_permission_routing_decision(
     state_view: Option<&StateView<'_>>,
 ) -> Result<Option<RoutingDecision>, RoutingResolveError> {
     let mut target_dataspace: Option<DataSpaceId> = None;
-    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx);
+    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx)?;
     let Some(executable) = transaction_executable(tx) else {
         return Ok(None);
     };
@@ -994,7 +1019,7 @@ fn dataspace_scoped_permission_routing_decision_with_world<W: WorldReadOnly>(
     ledger_time_ms: Option<u64>,
 ) -> Result<Option<RoutingDecision>, RoutingResolveError> {
     let mut target_dataspace: Option<DataSpaceId> = None;
-    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx);
+    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx)?;
     let Some(executable) = transaction_executable(tx) else {
         return Ok(None);
     };
@@ -1086,7 +1111,7 @@ fn scoped_permission_plan_from_target(
 ) -> Result<RoutingPlan, RoutingResolveError> {
     add_smart_contract_deploy_policy_participant(&mut target, matched_rule);
     reject_cross_dataspace_plan(
-        amx_policy_rejects_cross_dataspace(tx),
+        amx_policy_rejects_cross_dataspace(tx)?,
         target.coordinator_route,
         target.participants.iter().copied(),
     )?;
@@ -1230,7 +1255,7 @@ fn native_amx_fx_routing_plan_with_world<W: WorldReadOnly>(
         participant_dataspaces.dedup();
     }
     reject_cross_dataspace_plan(
-        amx_policy_rejects_cross_dataspace(tx),
+        amx_policy_rejects_cross_dataspace(tx)?,
         true,
         participant_dataspaces.iter().copied(),
     )?;
@@ -1470,6 +1495,12 @@ struct AssetBalanceDefinitionRouteTarget {
     /// Home dataspace that confines every balance of the definition, from the shared home owner.
     confined_home: Option<DataSpaceId>,
 }
+impl AssetBalanceDefinitionRouteTarget {
+    fn requires_universal_coordinator(self, explicit: Option<DataSpaceId>) -> bool {
+        self.balance_scope_policy == Some(AssetBalancePolicy::Global)
+            || explicit == Some(DataSpaceId::UNIVERSAL)
+    }
+}
 fn merge_instruction_dataspace_targets<I>(targets: I) -> Option<DataSpaceId>
 where
     I: IntoIterator<Item = Option<DataSpaceId>>,
@@ -1644,9 +1675,7 @@ fn asset_balance_operation_concrete_dataspaces(
             ),
         });
     }
-    if asset_definition_target.balance_scope_policy == Some(AssetBalancePolicy::Global)
-        || explicit_asset_target == Some(DataSpaceId::UNIVERSAL)
-    {
+    if asset_definition_target.requires_universal_coordinator(explicit_asset_target) {
         return Ok(BTreeSet::from([DataSpaceId::UNIVERSAL]));
     }
     let effective_definition_target = if explicit_asset_target.is_some()
@@ -1689,6 +1718,87 @@ fn asset_balance_operation_dataspace_target(
         .into_iter()
         .map(Some),
     ))
+}
+
+/// A single typed global transfer has exactly one concrete scope and no private
+/// participants. The same source is also the authority, so no account placement
+/// can override that coordinator. This projection holds only for this World read.
+///
+/// Keep all potentially fallible reads on the full path. In particular, SNS can
+/// defer even when its result would not affect the global balance route. A
+/// persisted scope directory never enters SNS, and without a directory an
+/// account with neither a label nor bound aliases has no SNS lookup to perform.
+/// UAID membership and directory qualification cannot defer.
+fn direct_global_transfer_target(
+    tx: &dyn TransactionRoutingView,
+    world: &impl WorldReadOnly,
+    ledger_time_ms: Option<u64>,
+) -> Option<TransactionDataspaceTarget> {
+    let Executable::Instructions(instructions) = tx.executable()? else {
+        return None;
+    };
+    let [only] = instructions.as_ref() else {
+        return None;
+    };
+    let TransferBox::Asset(transfer) = only.as_any().downcast_ref::<TransferBox>()? else {
+        return None;
+    };
+    if !norito::core::unmetered_encode_root()
+        || norito::core::effective_decode_flags().is_some()
+        || tx.authority_opt() != Some(&transfer.source.account)
+        || tx
+            .metadata()
+            .is_some_and(|metadata| metadata.get(AMX_POLICY_METADATA_KEY).is_some())
+    {
+        return None;
+    }
+    let global = global_balance_route_if_present(world, &transfer.source.definition)?;
+    if ledger_time_ms.is_some() {
+        for id in [&transfer.source.account, &transfer.destination] {
+            if world.account_scope_directory().get(id).is_none()
+                && world.accounts().get(id).is_some_and(|account| {
+                    account.as_ref().label().is_some()
+                        || world.account_aliases_by_account().get(id).is_some()
+                })
+            {
+                return None;
+            }
+        }
+    }
+    Some(TransactionDataspaceTarget {
+        dataspace_id: global.dataspace_id,
+        coordinator_route: true,
+        has_universal_target: true,
+        participants: BTreeSet::new(),
+    })
+}
+
+/// Resolve one balance transfer's concrete scopes and coordinator from the same reads.
+/// Both account reads precede confinement and global placement. Even a global transfer
+/// must propagate a local refusal while resolving the source or destination.
+fn transfer_targets_with_world<W: WorldReadOnly>(
+    source: &iroha_data_model::asset::AssetId,
+    destination: &AccountId,
+    catalog: Option<&DataSpaceCatalog>,
+    world: &W,
+    ledger_time_ms: Option<u64>,
+) -> Result<(BTreeSet<DataSpaceId>, bool), RoutingResolveError> {
+    let definition = asset_balance_definition_route_target_with_world(
+        &source.definition,
+        catalog,
+        world,
+        ledger_time_ms,
+    )?;
+    let explicit = asset_id_explicit_dataspace_target(source);
+    let targets = asset_balance_operation_concrete_dataspaces(
+        definition,
+        explicit,
+        [
+            account_dataspace_target(Some(world), &source.account, ledger_time_ms)?,
+            account_dataspace_target(Some(world), destination, ledger_time_ms)?,
+        ],
+    )?;
+    Ok((targets, definition.requires_universal_coordinator(explicit)))
 }
 
 fn transfer_batch_targets(
@@ -2069,6 +2179,12 @@ fn instruction_settlement_dataspace_target_with_stack(
     if let Some(activation) = any.downcast_ref::<ActivatePrivateSettlementPoolV1>() {
         return Ok(Some(activation.route.dataspace_id));
     }
+    if let Some(padded) = any.downcast_ref::<ActivatePaddedPrivateSettlementPoolV1>() {
+        return Ok(Some(padded.activation.route.dataspace_id));
+    }
+    if let Some(padded) = any.downcast_ref::<RotatePaddedPrivateSettlementPoolPolicyV1>() {
+        return Ok(Some(padded.rotation.route.dataspace_id));
+    }
     if any
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
         .is_some()
@@ -2078,6 +2194,7 @@ fn instruction_settlement_dataspace_target_with_stack(
         || any
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .is_some()
+        || crate::private_swap::carrier::is_private_swap_carrier_instruction_v1(any)
     {
         return Ok(Some(DataSpaceId::UNIVERSAL));
     }
@@ -2285,6 +2402,12 @@ fn instruction_settlement_dataspace_target_with_world_and_stack<W: WorldReadOnly
     if let Some(activation) = any.downcast_ref::<ActivatePrivateSettlementPoolV1>() {
         return Ok(Some(activation.route.dataspace_id));
     }
+    if let Some(padded) = any.downcast_ref::<ActivatePaddedPrivateSettlementPoolV1>() {
+        return Ok(Some(padded.activation.route.dataspace_id));
+    }
+    if let Some(padded) = any.downcast_ref::<RotatePaddedPrivateSettlementPoolPolicyV1>() {
+        return Ok(Some(padded.rotation.route.dataspace_id));
+    }
     if any
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
         .is_some()
@@ -2294,6 +2417,7 @@ fn instruction_settlement_dataspace_target_with_world_and_stack<W: WorldReadOnly
         || any
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .is_some()
+        || crate::private_swap::carrier::is_private_swap_carrier_instruction_v1(any)
     {
         return Ok(Some(DataSpaceId::UNIVERSAL));
     }
@@ -2491,15 +2615,19 @@ fn transaction_contains_fx_corridor_settlement<'a>(
 fn transaction_executable(tx: &dyn TransactionRoutingView) -> Option<&Executable> {
     tx.executable()
 }
-fn amx_policy_rejects_cross_dataspace(tx: &dyn TransactionRoutingView) -> bool {
-    tx.metadata()
-        .and_then(|metadata| metadata.get(AMX_POLICY_METADATA_KEY))
-        .and_then(|raw| raw.try_into_any_norito::<String>().ok())
-        .is_some_and(|policy| {
+fn amx_policy_rejects_cross_dataspace(
+    tx: &dyn TransactionRoutingView,
+) -> Result<bool, ExecutionDeferred> {
+    let value = tx
+        .metadata()
+        .and_then(|metadata| metadata.get(AMX_POLICY_METADATA_KEY));
+    Ok(
+        crate::execution_attempt::metadata_hint::<String>(value)?.is_some_and(|policy| {
             policy
                 .trim()
                 .eq_ignore_ascii_case(AMX_POLICY_REJECT_CROSS_DATASPACE)
-        })
+        }),
+    )
 }
 #[derive(Clone, Copy)]
 enum NativeDataspaceConflict {
@@ -2761,6 +2889,31 @@ fn merge_top_level_instruction_dataspace_target_with_world<W: WorldReadOnly>(
         instruction,
         top_level_instruction_index,
     )?;
+    // A direct transfer's collapsed target is the fold of its concrete scopes.
+    // The ordered merge uses those scopes whenever nonempty, and an empty fold
+    // is None. Keep the individual reads under caller-owned codec accounting.
+    if same_transaction_approve_target.is_none()
+        && let Some(TransferBox::Asset(transfer)) =
+            instruction.as_any().downcast_ref::<TransferBox>()
+        && !norito::core::decode_limits_active()
+        && !norito::core::encode_work_accounting_active()
+    {
+        let (targets, coordinator) = transfer_targets_with_world(
+            &transfer.source,
+            &transfer.destination,
+            dataspace_catalog,
+            world,
+            ledger_time_ms,
+        )?;
+        merge_transaction_concrete_or_collapsed_dataspaces(
+            target,
+            Some(targets),
+            None,
+            reject_cross_dataspace,
+        )?;
+        target.coordinator_route |= coordinator;
+        return Ok(());
+    }
     let instruction_target = match same_transaction_approve_target {
         Some(proposal) => proposal.dataspace_id,
         None => instruction_transaction_dataspace_target_with_world_and_fx_overlay(
@@ -2813,7 +2966,7 @@ fn transaction_dataspace_routing_target_info(
         return Ok(TransactionDataspaceTarget::default());
     };
     let mut target = TransactionDataspaceTarget::default();
-    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx);
+    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx)?;
     let instruction_refs = executable_instruction_refs(executable);
     let same_transaction_multisig_proposals = same_transaction_multisig_proposal_targets(
         tx.network_id(),
@@ -2899,7 +3052,7 @@ fn transaction_dataspace_routing_target_info_with_world<W: WorldReadOnly>(
     };
     let mut target = TransactionDataspaceTarget::default();
     let mut fx_overlay = FxCorridorRoutingOverlay::for_network(tx.network_id());
-    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx);
+    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx)?;
     let instruction_refs = executable_instruction_refs(executable);
     let same_transaction_multisig_proposals =
         same_transaction_multisig_proposal_targets_with_world(
@@ -3023,6 +3176,12 @@ pub fn native_execution_target<W: WorldReadOnly>(
         return Ok(NativeExecutionTarget {
             dataspace: contract_address_dataspace_target(&call.contract_address),
             global: false,
+        });
+    }
+    if let Some(target) = direct_global_transfer_target(tx, world, Some(ledger_time_ms)) {
+        return Ok(NativeExecutionTarget {
+            dataspace: target.dataspace_id,
+            global: target.coordinator_route,
         });
     }
     let mut target = transaction_dataspace_routing_target_info_with_world(
@@ -3326,7 +3485,7 @@ fn reconcile_native_amx_participants_with_world<W: WorldReadOnly>(
         target.coordinator_route = true;
     }
     reject_cross_dataspace_plan(
-        amx_policy_rejects_cross_dataspace(tx),
+        amx_policy_rejects_cross_dataspace(tx)?,
         target.coordinator_route,
         target.participants.iter().copied(),
     )?;
@@ -5582,19 +5741,14 @@ fn deferred_instruction_concrete_dataspace_targets_with_world_and_stack<W: World
         return Ok(Some(dataspaces));
     }
     if let Some(TransferBox::Asset(transfer)) = any.downcast_ref::<TransferBox>() {
-        return Ok(Some(asset_balance_operation_concrete_dataspaces(
-            asset_balance_definition_route_target_with_world(
-                &transfer.source.definition,
-                dataspace_catalog,
-                world,
-                ledger_time_ms,
-            )?,
-            asset_id_explicit_dataspace_target(&transfer.source),
-            [
-                account_dataspace_target(Some(world), &transfer.source.account, ledger_time_ms)?,
-                account_dataspace_target(Some(world), &transfer.destination, ledger_time_ms)?,
-            ],
-        )?));
+        let (targets, _) = transfer_targets_with_world(
+            &transfer.source,
+            &transfer.destination,
+            dataspace_catalog,
+            world,
+            ledger_time_ms,
+        )?;
+        return Ok(Some(targets));
     }
     if let Some(MintBox::Asset(mint)) = any.downcast_ref::<MintBox>() {
         return Ok(Some(asset_balance_operation_concrete_dataspaces(
@@ -6558,6 +6712,7 @@ fn instruction_transaction_target_requires_universal_coordinator(
         || any
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .is_some()
+        || crate::private_swap::carrier::is_private_swap_carrier_instruction_v1(any)
     {
         return Ok(true);
     }
@@ -6728,6 +6883,7 @@ fn instruction_transaction_target_requires_universal_coordinator_with_world<W: W
         || any
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .is_some()
+        || crate::private_swap::carrier::is_private_swap_carrier_instruction_v1(any)
     {
         return Ok(true);
     }
@@ -6810,9 +6966,8 @@ fn instruction_transaction_target_requires_universal_coordinator_with_world<W: W
             world,
             ledger_time_ms,
         )?;
-        return Ok(asset_id_explicit_dataspace_target(&transfer.source)
-            == Some(DataSpaceId::UNIVERSAL)
-            || definition_target.balance_scope_policy == Some(AssetBalancePolicy::Global));
+        return Ok(definition_target
+            .requires_universal_coordinator(asset_id_explicit_dataspace_target(&transfer.source)));
     }
     if let Some(mint) = any.downcast_ref::<MintBox>()
         && let MintBox::Asset(mint) = mint
@@ -7094,11 +7249,16 @@ fn account_dataspace_target<W: WorldReadOnly>(
         return Ok(None);
     };
     // A persisted directory remains authoritative; SNS fallback cannot narrow it.
-    if world.account_scope_directory().get(account_id).is_some() {
-        let Ok(hierarchy) = world.account_scope_hierarchy(account_id) else {
+    if let Some(entry) = world.account_scope_directory().get(account_id) {
+        // Qualification preserves every key and can fail only while resolving
+        // a domain. Check even the last domain before choosing a route. With
+        // only root scopes the ordered directory already is the projection.
+        if entry.iter().any(|(_, domains)| !domains.is_empty())
+            && entry.hierarchy(world.dataspace_catalog()).is_err()
+        {
             return Ok(None);
-        };
-        let mut dataspaces = hierarchy.keys();
+        }
+        let mut dataspaces = entry.iter().map(|(id, _)| id);
         let Some(&dataspace_id) = dataspaces.next() else {
             return Ok(None);
         };
@@ -7420,10 +7580,24 @@ fn trigger_executable_transaction_target_needs_state(executable: &Executable) ->
     }
 }
 fn instruction_transaction_dataspace_target_needs_state(instruction: &dyn Instruction) -> bool {
+    // Every transfer needs the live definition or ownership scope, including
+    // transfers whose signed balance scope happens to be universal.
+    let any = instruction.as_any();
+    if let Some(transfer) = any.downcast_ref::<TransferBox>() {
+        return match transfer {
+            TransferBox::Domain(_)
+            | TransferBox::AssetDefinition(_)
+            | TransferBox::Asset(_)
+            | TransferBox::Nft(_) => true,
+        };
+    }
+    // An eligible deployment requires the root selection and committed owner.
+    if deployment_route::requires_world(instruction) {
+        return true;
+    }
     if fee_sponsor_enrollment_program(instruction).is_some() {
         return true;
     }
-    let any = instruction.as_any();
     if any.is::<iroha_data_model::isi::retail_daily_limit::RetailMonetaryMovementV1>() {
         return true;
     }
@@ -7545,14 +7719,6 @@ fn instruction_transaction_dataspace_target_needs_state(instruction: &dyn Instru
                 | RemoveKeyValueBox::AssetDefinition(_)
                 | RemoveKeyValueBox::Nft(_)
         );
-    }
-    if let Some(transfer) = any.downcast_ref::<TransferBox>() {
-        return match transfer {
-            TransferBox::Domain(_)
-            | TransferBox::AssetDefinition(_)
-            | TransferBox::Asset(_)
-            | TransferBox::Nft(_) => true,
-        };
     }
     if let Some(mint) = any.downcast_ref::<MintBox>() {
         return matches!(mint, MintBox::Asset(_));
@@ -8928,7 +9094,9 @@ fn resolve_policy_routing_plan(
 ) -> Result<RoutingPlan, RoutingResolveError> {
     add_smart_contract_deploy_policy_participant(&mut target, matched_rule);
     reject_cross_dataspace_plan(
-        tx.is_some_and(amx_policy_rejects_cross_dataspace),
+        tx.map(amx_policy_rejects_cross_dataspace)
+            .transpose()?
+            .unwrap_or(false),
         target.coordinator_route,
         target.participants.iter().copied(),
     )?;
@@ -9215,8 +9383,13 @@ fn rule_matches_with_world<W: WorldReadOnly>(
         dataspace_catalog,
         world,
         ledger_time_ms,
+        None,
     )
 }
+/// One successfully parsed account pattern. Only the original parser can populate it.
+#[derive(Default)]
+pub(crate) struct AccountLiteral<'a>(Option<(&'a str, AccountId)>);
+
 /// Whether `tx` satisfies every present matcher: its authority matches `account` (an account
 /// id, an encoded account id or an alias resolved in `world`) and one of its instructions
 /// matches `instruction`.
@@ -9224,13 +9397,14 @@ fn rule_matches_with_world<W: WorldReadOnly>(
 /// placement; an explicit instruction matcher still applies.
 ///
 /// Local refusal retains the original reader reason; it is not a completed mismatch.
-pub fn matchers_match_with_world<W: WorldReadOnly>(
-    account: Option<&str>,
+pub(crate) fn matchers_match_with_world<'a, W: WorldReadOnly>(
+    account: Option<&'a str>,
     instruction: Option<&str>,
     tx: &dyn TransactionRoutingView,
     dataspace_catalog: &DataSpaceCatalog,
     world: &W,
     ledger_time_ms: Option<u64>,
+    literal: Option<&mut AccountLiteral<'a>>,
 ) -> Result<bool, ExecutionDeferred> {
     if !account_placement_applies_to_body(account, instruction, tx)? {
         return Ok(false);
@@ -9239,12 +9413,13 @@ pub fn matchers_match_with_world<W: WorldReadOnly>(
         let Some(authority) = tx.authority_opt() else {
             return Ok(false);
         };
-        if !account_matches_with_world(
+        if !account_matches_in_scan(
             account,
             authority,
             dataspace_catalog,
             world,
             ledger_time_ms,
+            literal,
         )? {
             return Ok(false);
         }
@@ -9296,17 +9471,44 @@ fn account_matches_literal_or_encoded(
     pattern: &str,
     authority: &AccountId,
 ) -> Result<bool, ExecutionDeferred> {
+    match_account_literal(pattern, authority, None)
+}
+
+fn match_account_literal<'a>(
+    pattern: &'a str,
+    authority: &AccountId,
+    slot: Option<&mut AccountLiteral<'a>>,
+) -> Result<bool, ExecutionDeferred> {
     use iroha_data_model::account::address::AccountAddress;
-    match AccountAddress::parse_encoded(pattern, None).and_then(|address| address.to_account_id()) {
-        Ok(parsed) => Ok(parsed == *authority),
-        Err(error) if error.is_decode_resource_limit() => {
-            #[cfg(all(test, sumeragi_core_mutation = "HC40"))]
-            return Ok(false);
-            #[cfg(not(all(test, sumeragi_core_mutation = "HC40")))]
-            Err(ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into())
-        }
-        Err(_) => Ok(false),
+    // Only a successful, unmetered parse is a pure function of the literal.
+    // Always compare the current authority. A nested codec budget must see
+    // its own scratch reservation even after a previous successful parse.
+    let slot = slot.filter(|_| norito::core::unmetered_encode_root());
+    if let Some(AccountLiteral(Some((previous, parsed)))) = slot.as_deref()
+        && *previous == pattern
+    {
+        return Ok(parsed == authority);
     }
+    match AccountAddress::parse_encoded(pattern, None).and_then(|address| address.to_account_id()) {
+        Ok(parsed) => {
+            let matches = parsed == *authority;
+            if let Some(slot) = slot {
+                slot.0 = Some((pattern, parsed));
+            }
+            Ok(matches)
+        }
+        Err(error) => account_pattern_refusal(error),
+    }
+}
+/// Only a completed parse refusal rules out a match. A missing key parser or
+/// local decode refusal leaves the account pattern undecided.
+pub(crate) fn account_pattern_refusal(
+    error: iroha_data_model::account::address::AccountAddressError,
+) -> Result<bool, ExecutionDeferred> {
+    if cfg!(all(test, sumeragi_core_mutation = "HC40")) && error.is_decode_resource_limit() {
+        return Ok(false);
+    }
+    crate::execution_attempt::account_address_refusal(error).map_or(Ok(false), Err)
 }
 fn account_matches(
     pattern: &str,
@@ -9337,11 +9539,29 @@ fn account_matches_with_world<W: WorldReadOnly>(
     world: &W,
     ledger_time_ms: Option<u64>,
 ) -> Result<bool, ExecutionDeferred> {
+    account_matches_in_scan(
+        pattern,
+        authority,
+        dataspace_catalog,
+        world,
+        ledger_time_ms,
+        None,
+    )
+}
+
+fn account_matches_in_scan<'a, W: WorldReadOnly>(
+    pattern: &'a str,
+    authority: &AccountId,
+    dataspace_catalog: &DataSpaceCatalog,
+    world: &W,
+    ledger_time_ms: Option<u64>,
+    literal: Option<&mut AccountLiteral<'a>>,
+) -> Result<bool, ExecutionDeferred> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return Ok(false);
     }
-    if account_matches_literal_or_encoded(pattern, authority)? {
+    if match_account_literal(pattern, authority, literal)? {
         return Ok(true);
     }
     if let Some(scope) = pattern.strip_prefix("*@") {
@@ -10276,7 +10496,7 @@ mod sccp_routing_tests {
         let samples = SampleInstructions::all();
         assert_eq!(
             samples.len(),
-            11,
+            13,
             "the complete current SCCP instruction surface"
         );
         for (index, instruction) in samples.iter().enumerate() {
@@ -10687,24 +10907,20 @@ mod tests {
         let instruction = InstructionBox::from(FinalizeAtomicPrivateSettlementV1::new(
             PrivateSettlementCommitBundleV1 {
                 version: AtomicPrivateSettlementV1::VERSION,
-                manifest: AtomicPrivateSettlementV1 {
-                    version: AtomicPrivateSettlementV1::VERSION,
-                    network_id: super::super::queue_test_network_id(),
-                    bundle_id: Hash::new(b"router-private-settlement-bundle"),
-                    authority_context_height: 10,
-                    expiry_height: 20,
+                manifest: AtomicPrivateSettlementV1::new(
+                    AtomicPrivateSettlementV1::VERSION,
+                    super::super::queue_test_network_id(),
+                    Hash::new(b"router-private-settlement-bundle"),
+                    10,
+                    20,
                     sponsor,
-                    public_fee_intent: iroha_data_model::transaction::FeePaymentIntent::authority(
-                        Vec::new(),
-                        None,
-                    ),
-                    fee_intent_digest: Hash::new(b"router-private-settlement-fee"),
-                    reimbursement_terms_commitment: Hash::new(
-                        b"router-private-settlement-reimbursement",
-                    ),
-                    reimbursement_leg_ordinal: 0,
-                    legs: Vec::new(),
-                },
+                    None,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                    Hash::new(b"router-private-settlement-fee"),
+                    Hash::new(b"router-private-settlement-reimbursement"),
+                    0,
+                    Vec::new(),
+                ),
                 authority_catalog:
                     iroha_data_model::nexus::PrivateSettlementAuthorityCatalogV1::default(),
                 legs: Vec::new(),
@@ -10738,26 +10954,20 @@ mod tests {
         let instruction = InstructionBox::from(RegisterAtomicPrivateSettlementPrepareV1::new(
             PrivateSettlementPrepareBarrierV1 {
                 version: AtomicPrivateSettlementV1::VERSION,
-                manifest: AtomicPrivateSettlementV1 {
-                    version: AtomicPrivateSettlementV1::VERSION,
-                    network_id: super::super::queue_test_network_id(),
-                    bundle_id: Hash::new(b"router-private-settlement-prepare-registration"),
-                    authority_context_height: 10,
-                    expiry_height: 20,
+                manifest: AtomicPrivateSettlementV1::new(
+                    AtomicPrivateSettlementV1::VERSION,
+                    super::super::queue_test_network_id(),
+                    Hash::new(b"router-private-settlement-prepare-registration"),
+                    10,
+                    20,
                     sponsor,
-                    public_fee_intent: iroha_data_model::transaction::FeePaymentIntent::authority(
-                        Vec::new(),
-                        None,
-                    ),
-                    fee_intent_digest: Hash::new(
-                        b"router-private-settlement-prepare-registration-fee",
-                    ),
-                    reimbursement_terms_commitment: Hash::new(
-                        b"router-private-settlement-prepare-registration-reimbursement",
-                    ),
-                    reimbursement_leg_ordinal: 0,
-                    legs: Vec::new(),
-                },
+                    None,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                    Hash::new(b"router-private-settlement-prepare-registration-fee"),
+                    Hash::new(b"router-private-settlement-prepare-registration-reimbursement"),
+                    0,
+                    Vec::new(),
+                ),
                 authority_catalog:
                     iroha_data_model::nexus::PrivateSettlementAuthorityCatalogV1::default(),
                 deltas: Vec::new(),
@@ -10793,24 +11003,20 @@ mod tests {
     fn private_settlement_abort_routes_to_universal_without_state_lookup() {
         let (sponsor, _) = gen_account_in("settlement-abort");
         let instruction = InstructionBox::from(AbortAtomicPrivateSettlementV1::new(
-            AtomicPrivateSettlementV1 {
-                version: AtomicPrivateSettlementV1::VERSION,
-                network_id: super::super::queue_test_network_id(),
-                bundle_id: Hash::new(b"router-private-settlement-abort"),
-                authority_context_height: 10,
-                expiry_height: 20,
+            AtomicPrivateSettlementV1::new(
+                AtomicPrivateSettlementV1::VERSION,
+                super::super::queue_test_network_id(),
+                Hash::new(b"router-private-settlement-abort"),
+                10,
+                20,
                 sponsor,
-                public_fee_intent: iroha_data_model::transaction::FeePaymentIntent::authority(
-                    Vec::new(),
-                    None,
-                ),
-                fee_intent_digest: Hash::new(b"router-private-settlement-abort-fee"),
-                reimbursement_terms_commitment: Hash::new(
-                    b"router-private-settlement-abort-reimbursement",
-                ),
-                reimbursement_leg_ordinal: 0,
-                legs: Vec::new(),
-            },
+                None,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                Hash::new(b"router-private-settlement-abort-fee"),
+                Hash::new(b"router-private-settlement-abort-reimbursement"),
+                0,
+                Vec::new(),
+            ),
             PrivateSettlementAbortReasonV1::ParticipantRejected,
         ));
 
@@ -10990,15 +11196,15 @@ mod tests {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            max_cycles: 1_000,
+            max_cycles: 0,
             abi_version: 1,
         };
-        let mut bytecode = crate::ivm_test_support::baseline_header(meta.clone());
+        let mut bytecode = meta.clone().encode();
         bytecode.extend_from_slice(b"LTLB");
         bytecode.extend_from_slice(&0u32.to_le_bytes());
         bytecode.extend_from_slice(&0u32.to_le_bytes());
         bytecode.extend_from_slice(&0u32.to_le_bytes());
-        bytecode.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        bytecode.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         iroha_data_model::transaction::Executable::IvmProved(
             iroha_data_model::transaction::IvmProved {
                 bytecode: iroha_data_model::transaction::IvmBytecode::from_compiled(bytecode),
@@ -11917,6 +12123,32 @@ mod tests {
                 "future-created elastic lanes must not appear in default-route plans"
             );
         }
+    }
+    #[test]
+    fn amx_policy_metadata_refusal_is_not_an_absent_policy() {
+        let (authority, signer) = gen_account_in("wonderland");
+        let build = |value| {
+            let mut metadata = Metadata::default();
+            metadata.insert(AMX_POLICY_METADATA_KEY.parse().unwrap(), value);
+            sample_transaction_with_metadata(
+                &authority,
+                signer.private_key(),
+                vec![role_registration_instruction(&authority, "metadata")],
+                metadata,
+            )
+        };
+        let tx = build(iroha_primitives::json::Json::new(
+            AMX_POLICY_REJECT_CROSS_DATASPACE,
+        ));
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal =
+            norito::with_decode_limits_scope(budget, || amx_policy_rejects_cross_dataspace(&tx));
+        assert!(refusal.unwrap_err().decode_refusal().is_some());
+        assert!(amx_policy_rejects_cross_dataspace(&tx).unwrap());
+        assert!(
+            !amx_policy_rejects_cross_dataspace(&build(iroha_primitives::json::Json::new(false)))
+                .unwrap()
+        );
     }
     #[test]
     fn default_route_sharding_rejects_retired_drain_metadata() {
@@ -15292,7 +15524,7 @@ mod tests {
             DomainId::try_new("unrelated", "universal").expect("id seed"),
             "kina".parse().expect("name"),
         );
-        let catalog = dataspace_catalog(&[(dataspace, "bpng"), (DataSpaceId::new(12), "other")]);
+        let catalog = dataspace_catalog(&[(dataspace, "bank"), (DataSpaceId::new(12), "other")]);
         let lanes = catalog_with_lane_dataspaces(&[
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
             (LaneId::new(2), dataspace),
@@ -15365,7 +15597,7 @@ mod tests {
                 .dataspace_id,
                 Some(expected_balance)
             );
-            assert!(asset_definition_scope_matches("bpng", &id, Some(&view)));
+            assert!(asset_definition_scope_matches("bank", &id, Some(&view)));
             assert!(!asset_definition_scope_matches("other", &id, Some(&view)));
         }
     }

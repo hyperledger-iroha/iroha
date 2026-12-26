@@ -15,7 +15,7 @@ TEST_VENV_OVERRIDE="${PRIVACY_PYTHON_SDK_TEST_VENV:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REQUIREMENTS_LOCKFILE="${ROOT_DIR}/python/iroha_python/requirements-ci.lock"
 CHECKOUT_NATIVE_DIR="${ROOT_DIR}/python"
-ABI33_CHECKER="${ROOT_DIR}/scripts/check_native_sdk_artifact.py"
+ABI_CHECKER="${ROOT_DIR}/scripts/check_native_sdk_artifact.py"
 WHEEL_PATH=""
 WHEEL_SEAL=""
 SDK_WHEEL_PATH=""
@@ -391,40 +391,6 @@ print(resolved)
 PY
 }
 
-remove_locked_setuptools_startup_shim() {
-  # The hash-locked setuptools wheel includes a .pth that registers distutils.
-  # Remove that exact installed member before starting the private interpreter.
-  "${PYTHON_BIN}" -I -S - "${VENV_DIR}" <<'PY'
-import hashlib
-import os
-import stat
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-path = root / "lib/python3.12/site-packages/distutils-precedence.pth"
-if not os.path.lexists(path):
-    raise SystemExit(0)
-if path.resolve(strict=True) != path:
-    raise SystemExit("error: setuptools startup shim path must be canonical")
-
-flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-with os.fdopen(os.open(path, flags), "rb") as source:
-    info = os.fstat(source.fileno())
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 151:
-        raise SystemExit("error: setuptools startup shim must be the locked regular file")
-    digest = hashlib.sha256(source.read(info.st_size + 1)).hexdigest()
-    if digest != "2638ce9e2500e572a5e0de7faed6661eb569d1b696fcba07b0dd223da5f5d224":
-        raise SystemExit("error: setuptools startup shim differs from the locked wheel")
-    final = path.lstat()
-    if (final.st_dev, final.st_ino, final.st_size, final.st_ctime_ns) != (
-        info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
-    ):
-        raise SystemExit("error: setuptools startup shim changed during validation")
-path.unlink()
-PY
-}
-
 assert_no_python_startup_injection() {
   "${PYTHON_BIN}" -I - "${VENV_DIR}" <<'PY'
 import sys
@@ -450,6 +416,40 @@ for path in canonical_root.rglob("*"):
             "error: privacy Python SDK venv contains forbidden Python startup "
             f"injection: {path.relative_to(canonical_root)}"
         )
+PY
+}
+
+# setuptools installs one startup file that replaces the standard library's
+# distutils. Python 3.12 has no distutils, and setuptools works without the file.
+# Remove it only with its exact known content; anything else stays in place for
+# assert_no_python_startup_injection to refuse.
+remove_setuptools_startup_file() {
+  "${PYTHON_BIN}" -I - "${VENV_DIR}" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+KNOWN = (
+    b"import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
+    b"enabled = os.environ.get(var, 'local') == 'local'; "
+    b"enabled and __import__('_distutils_hack').add_shim(); \n"
+)
+path = (
+    Path(sys.argv[1]) / "lib/python3.12/site-packages/distutils-precedence.pth"
+)
+try:
+    metadata = os.stat(path, follow_symlinks=False)
+except FileNotFoundError:
+    raise SystemExit(0)
+if (
+    stat.S_ISREG(metadata.st_mode)
+    and metadata.st_nlink == 1
+    and metadata.st_size == len(KNOWN)
+    and path.resolve(strict=True) == path
+    and path.read_bytes() == KNOWN
+):
+    path.unlink()
 PY
 }
 
@@ -489,7 +489,7 @@ PY
 
 assert_expected_venv_distributions() {
   local include_sdk="$1"
-  "${VENV_DIR}/bin/python" -I - \
+  "${PYTHON_BIN}" -I - \
     "${VENV_DIR}" \
     "${REQUIREMENTS_LOCKFILE}" \
     "${BOOTSTRAP_VENV_DISTRIBUTIONS}" \
@@ -499,8 +499,6 @@ import json
 import re
 import sys
 from pathlib import Path
-
-from packaging.requirements import Requirement
 
 root = Path(sys.argv[1]).resolve(strict=True)
 requirements = Path(sys.argv[2]).read_text(encoding="utf-8")
@@ -512,17 +510,30 @@ def canonical(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+# Use the isolated host interpreter. The fresh venv comes from this interpreter,
+# and its installed packages must not participate in validating their own set.
+# Match the complete pip-compile entry, including any continued hash options.
+pin = re.compile(
+    r'([A-Za-z0-9_.-]+)==[A-Za-z0-9_.!+-]+'
+    r'(?:\s*;\s*sys_platform\s*==\s*"(win32)")?'
+    r'(?:\s+--hash=sha256:[0-9a-f]{64})*'
+)
 locked = set()
-for line in requirements.splitlines():
-    if re.match(r"^[A-Za-z0-9_.-]+==", line):
-        requirement = Requirement(line.rstrip().removesuffix("\\").rstrip())
-        if requirement.marker is None or requirement.marker.evaluate():
-            locked.add(canonical(requirement.name))
+for line in requirements.replace("\\\n", " ").splitlines():
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    match = pin.fullmatch(line)
+    if not match:
+        raise SystemExit("error: unsupported requirement or environment marker in requirements lock")
+    name, platform = match.groups()
+    if platform is None or platform == sys.platform:
+        locked.add(canonical(name))
 if not locked:
     raise SystemExit("error: requirements lock contains no pinned distributions")
 expected = baseline | locked
 if include_sdk:
-    expected.update(("iroha-native", "iroha-norito", "iroha-python", "iroha-torii-client"))
+    expected.update(("iroha-native", "iroha-python"))
 
 site_roots = sorted(
     path.resolve(strict=True)
@@ -1074,7 +1085,7 @@ PIP_CONFIG_FILE=/dev/null \
   --only-binary=:all: \
   --force-reinstall \
   -r "${REQUIREMENTS_LOCKFILE}"
-remove_locked_setuptools_startup_shim
+remove_setuptools_startup_file
 assert_no_python_startup_injection
 if [[ "${TEST_MODE}" == "0" ]]; then
   assert_expected_venv_distributions 0
@@ -1130,16 +1141,16 @@ if [[ -z "${SOURCE_BEFORE_PIN}" ]]; then
 fi
 
 cd "${ROOT_DIR}/python/iroha_native"
-"${VENV_DIR}/bin/maturin" build \
+"${VENV_DIR}/bin/python" -I -m maturin build \
   --release \
   --locked \
   --offline \
   --jobs 1 \
   --target-dir "${PRIVATE_CARGO_TARGET_DIR}" \
   --out "${PRIVATE_WHEEL_DIR}"
-if ! printf '%s\n' metadata tree rustc | cmp -s - "${PRIVATE_CARGO_AUDIT_PATH}"; then
+if ! printf '%s\n' metadata rustc | cmp -s - "${PRIVATE_CARGO_AUDIT_PATH}"; then
   echo \
-    "error: maturin must use the authenticated Cargo wrapper exactly for metadata, tree, then rustc" \
+    "error: maturin must use the authenticated Cargo wrapper exactly for metadata then rustc" \
     >&2
   exit 1
 fi
@@ -1182,9 +1193,7 @@ PIP_CONFIG_FILE=/dev/null \
   --no-compile \
   --no-deps \
   --no-index \
-  --no-build-isolation \
   --force-reinstall \
-  "${ROOT_DIR}/python/norito_py" "${ROOT_DIR}/python/iroha_torii_client" \
   "${WHEEL_PATH}" "${SDK_WHEEL_PATH}"
 assert_no_python_startup_injection
 if [[ "${TEST_MODE}" == "0" ]]; then
@@ -1202,17 +1211,17 @@ case "${INSTALLED_NATIVE_PATH}" in
 esac
 assert_privacy_sdk_inputs_unchanged
 
-NATIVE_ABI33_MANIFEST="${PRIVATE_CARGO_WRAPPER_DIR}/python-native-abi33.json"
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" record \
+NATIVE_ABI_MANIFEST="${PRIVATE_CARGO_WRAPPER_DIR}/python-native-abi.json"
+"${VENV_DIR}/bin/python" -I -S "${ABI_CHECKER}" record \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python" \
   --sdk python \
   --target "${AUTHENTICATED_RUST_HOST_TRIPLE}-py312"
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" verify \
+"${VENV_DIR}/bin/python" -I -S "${ABI_CHECKER}" verify \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python"
 assert_privacy_sdk_inputs_unchanged
@@ -1239,9 +1248,9 @@ PYTEST_STATUS=0
   "${ROOT_DIR}/scripts/tests/check_privacy_python_witness_boundary_test.py" || PYTEST_STATUS=$?
 assert_privacy_sdk_inputs_unchanged
 
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" verify \
+"${VENV_DIR}/bin/python" -I -S "${ABI_CHECKER}" verify \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python"
 assert_privacy_sdk_inputs_unchanged
@@ -1256,7 +1265,7 @@ if [[ -n "${EVIDENCE_OUTPUT}" ]]; then
     --native "${INSTALLED_NATIVE_PATH}" \
     --native-wheel "${WHEEL_PATH}" --native-wheel-seal "${WHEEL_SEAL}" \
     --sdk-wheel "${SDK_WHEEL_PATH}" --sdk-wheel-seal "${SDK_WHEEL_SEAL}" \
-    --manifest "${NATIVE_ABI33_MANIFEST}" --source-pin "${SOURCE_BEFORE_PIN}" \
+    --manifest "${NATIVE_ABI_MANIFEST}" --source-pin "${SOURCE_BEFORE_PIN}" \
     --tests "${NATIVE_TEST_XML}" --test-exit "${PYTEST_STATUS}" \
     --cargo-audit "${PRIVATE_CARGO_AUDIT_PATH}"
 fi

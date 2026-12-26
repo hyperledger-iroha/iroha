@@ -119,7 +119,7 @@ shipping a Native built from this source. Success ends with
 and exits non-zero.
 
 Run focused component tests with
-`cargo iroha-fast -- test -p iroha_core_zk --features dev-tools --bin kagemusha_wallet_artifacts`.
+`scripts/cargo_fast.sh -- test -p iroha_core_zk --features dev-tools --bin kagemusha_wallet_artifacts`.
 Full integration additionally needs the current four-validator registration,
 issuer and funding flow in [integration_tests](../../../../../integration_tests/README.md).
 

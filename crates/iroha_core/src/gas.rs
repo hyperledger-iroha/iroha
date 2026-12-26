@@ -7,7 +7,15 @@
 //!
 //! Goals
 //! - Deterministic across peers and hardware.
-//! - Independent of WSV contents (only instruction payloads are considered).
+//! - Independent of WSV contents (only instruction payloads are considered),
+//!   with one named exception outside the per-instruction schedule: the
+//!   controller record a transaction writes for its single-key authority at the
+//!   start of execution, which depends on whether the authority has a record
+//!   (`specs/account_id_commitment.md` section 7.1, write 3), and the records
+//!   `AddSignatory`, `RemoveSignatory`, `SetAccountQuorum` and
+//!   `FinalizeAccountRecovery` compute from State (write 4, open item 21).
+//!   Both are transaction-level executor charges priced by
+//!   `account_controller_record_gas`.
 //! - Conservative but simple to reason about.
 //!
 //! Non-goals
@@ -17,7 +25,8 @@ use crate::zk::VerificationRefusal;
 use crate::zk::verification_attempt::{codec_attempt, completed_result};
 use iroha_config::parameters::actual::ConfidentialGas as ActualConfidentialGas;
 use iroha_data_model::{
-    isi as dm_isi, isi::InstructionBox, proof::ProofAttachment, zk::OpenVerifyEnvelope,
+    account::AccountController, isi as dm_isi, isi::InstructionBox, proof::ProofAttachment,
+    zk::OpenVerifyEnvelope,
 };
 use norito::{codec::Encode as _, decode_canonical};
 use std::borrow::Borrow;
@@ -73,6 +82,15 @@ const BASE_KAIGI_RELAY_REGISTER: u64 = BASE_REGISTER
         * PER_KAIGI_RELAY_REGISTRY_ENTRY_SCAN;
 const BASE_KAIGI_RELAY_UNREGISTER: u64 = BASE_UNREGISTER;
 const BASE_KAIGI_RELAY_HEALTH: u64 = 180;
+/// Loading, checking and replacing the header of a typed Kaigi call, one roster page of at most
+/// 256 members and the few seat rows of one member.
+const KAIGI_SESSION_ESCROW: u64 = 4 * 1024;
+/// Removing one seat row of a closed typed Kaigi call.
+const PER_KAIGI_SEAT_REMOVAL: u64 = 32;
+/// One pass over the retained rekey history to find the present account of a member or host.
+const KAIGI_LINEAGE_ESCROW: u64 = 4 * 1024;
+/// Checking the Ed25519 signature of one usage voucher.
+const KAIGI_VOUCHER_SIGNATURE: u64 = 2_000;
 const BASE_KAIGI_JOIN_ZK: u64 = 1_520;
 const BASE_KAIGI_LEAVE_ZK: u64 = 1_520;
 const BASE_KAIGI_USAGE_ZK: u64 = 1_180;
@@ -96,6 +114,12 @@ const PARLIAMENT_RELEASE_VERIFY: u64 = 250_000;
 const PARLIAMENT_AGGREGATE_OPEN: u64 = 250_000;
 /// Cost per canonical public record inspected from committed lifecycle state.
 const PER_PARLIAMENT_CACHED_RECORD: u64 = 500;
+// Provisional Stock replay weights. Keep state-dependent work deterministic
+// and charge for both sets of signatures when a frontier is published.
+// Funding remains disabled until the measured validator schedule is qualified.
+const STOCK_SLOT_TICK: u64 = 10;
+const STOCK_SIGNATURE: u64 = 40_000;
+const STOCK_MAX_SLOT_TICKS: u64 = iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8;
 /// Default gas charged for a single confidential proof verification before any other factors.
 pub const DEFAULT_ZK_GAS_BASE_VERIFY: u64 = 250_000;
 /// Default gas multiplier per public input exposed by a confidential proof.
@@ -128,6 +152,12 @@ const PER_BYTE_SCCP: u64 = 1;
 const PER_BYTE_JSON: u64 = 1; // charge per JSON byte
 const PER_BYTE_PIN_MANIFEST: u64 = 1;
 const PER_BYTE_SEALED_COMMITMENT: u64 = 1;
+/// Base gas of one controller record write (`world.account_controllers`,
+/// `specs/account_id_commitment.md` section 7.1): the key-value write `BASE_SET_KV`.
+pub(crate) const BASE_ACCOUNT_CONTROLLER_RECORD: u64 = 64;
+/// Gas per byte of the canonical controller one record write stores, the rate of
+/// `PER_BYTE_JSON` and `PER_BYTE_SEALED_COMMITMENT`.
+pub(crate) const PER_BYTE_ACCOUNT_CONTROLLER_RECORD: u64 = 1;
 const PER_BYTE_KAIGI_RELAY_DESCRIPTOR: u64 = 1;
 const PER_KAIGI_RELAY_HOP: u64 = 16;
 /// Verification gas schedule of the protocol default ZK validity policy.
@@ -178,6 +208,15 @@ pub(crate) fn publish_confidential_gas_gauges(schedule: &ActualConfidentialGas) 
     }
     #[cfg(not(feature = "telemetry"))]
     let _ = schedule;
+}
+/// Gas of one controller record write: [`BASE_ACCOUNT_CONTROLLER_RECORD`] plus
+/// [`PER_BYTE_ACCOUNT_CONTROLLER_RECORD`] per byte of `controller`'s canonical Norito
+/// encoding (`specs/account_id_commitment.md` section 7.1, writes 2 to 4).
+#[must_use]
+pub(crate) fn account_controller_record_gas(controller: &AccountController) -> u64 {
+    let encoded_len = u64::try_from(controller.encode().len()).unwrap_or(u64::MAX);
+    BASE_ACCOUNT_CONTROLLER_RECORD
+        .saturating_add(PER_BYTE_ACCOUNT_CONTROLLER_RECORD.saturating_mul(encoded_len))
 }
 /// Deterministic cost for storing a sealed transaction commitment.
 #[must_use]
@@ -230,13 +269,34 @@ fn gas_for_proof_attachment(
     gas = gas.saturating_add(zk_gas.per_commitment.saturating_mul(commitments_u64));
     Ok(gas)
 }
-fn gas_for_kaigi_proof_verification(
-    proof: &[u8],
-    public_inputs: u64,
-    nullifiers: u64,
-    commitments: u64,
-    zk_gas: &ActualConfidentialGas,
-) -> u64 {
+/// Quote the same proof work for the instruction total and its confidential subtotal.
+/// Each V1 relation has one fixed-width instance column. Count newly recorded
+/// commitments and nullifiers only, even when a proof also opens a stored commitment.
+fn gas_for_kaigi_proof_verification(instr: &InstructionBox, zk_gas: &ActualConfidentialGas) -> u64 {
+    use kaigi_zk::{
+        authorization_v1::KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1 as AUTH_ROWS,
+        usage_v1::KAIGI_USAGE_INSTANCE_ROWS_V1 as USAGE_ROWS,
+    };
+
+    let any = instr.as_any();
+    let (proof, rows, nullifiers, commitments) =
+        if let Some(create) = any.downcast_ref::<dm_isi::kaigi::CreateKaigi>() {
+            (create.proof.as_deref(), AUTH_ROWS, 1, 1)
+        } else if let Some(join) = any.downcast_ref::<dm_isi::kaigi::JoinKaigi>() {
+            (join.proof.as_deref(), AUTH_ROWS, 1, 1)
+        } else if let Some(leave) = any.downcast_ref::<dm_isi::kaigi::LeaveKaigi>() {
+            (leave.proof.as_deref(), AUTH_ROWS, 1, 0)
+        } else if let Some(end) = any.downcast_ref::<dm_isi::kaigi::EndKaigi>() {
+            (end.proof.as_deref(), AUTH_ROWS, 1, 0)
+        } else if let Some(usage) = any.downcast_ref::<dm_isi::kaigi::RecordKaigiUsage>() {
+            (usage.proof.as_deref(), USAGE_ROWS, 0, 1)
+        } else {
+            return 0;
+        };
+    let Some(proof) = proof else {
+        return 0;
+    };
+    let public_inputs = u64::try_from(rows).unwrap_or(u64::MAX);
     let proof_bytes = u64::try_from(proof.len()).unwrap_or(u64::MAX);
     zk_gas
         .proof_base
@@ -365,6 +425,21 @@ fn sccp_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
     if any.is::<sccp::AcceptSccpPausePanelSeatV1>() || any.is::<sccp::EndorseSccpFastPauseV1>() {
         return Some(BASE_SCCP);
     }
+    if any.is::<sccp::FundSccpReconciliationV1>() {
+        return Some(BASE_SCCP.saturating_add(BASE_TRANSFER));
+    }
+    if let Some(rotation) = any.downcast_ref::<sccp::ProveSccpRotationV1>() {
+        let witness_bytes = if rotation.anchor.is_some() {
+            14 * 32
+        } else {
+            0
+        };
+        return Some(
+            BASE_SCCP
+                .saturating_add(sccp_proof_gas(rotation.proof.len()))
+                .saturating_add(sccp_byte_gas(221 + 32 + witness_bytes, PER_BYTE_SCCP, 1)),
+        );
+    }
     if let Some(record) = any.downcast_ref::<sccp::RecordSccpMessage>() {
         return Some(
             BASE_SCCP
@@ -471,6 +546,12 @@ fn meter_instruction_without_proof_attachment(
     // Unclassified instructions use the fixed first-release base cost.
     let any = instr.as_any();
     // Native game charges reserve bounded record traversal and crypto before execution.
+    if any.is::<dm_isi::game::SettleStockSessionV1>() {
+        // The compact certificate selects up to 64,800 slot-ticks from the migrated row.
+        return DEFAULT_ZK_GAS_BASE_VERIFY
+            + STOCK_MAX_SLOT_TICKS * STOCK_SLOT_TICK
+            + 8 * STOCK_SIGNATURE;
+    }
     if let Some(proof) = any.downcast_ref::<dm_isi::game::SettleGameSessionV1>() {
         return 250_000_u64
             .saturating_add((proof.proof.proof_bytes.len() as u64).saturating_mul(5));
@@ -484,6 +565,23 @@ fn meter_instruction_without_proof_attachment(
     }
     if let Some(checkpoint) = any.downcast_ref::<dm_isi::game::CommitGameCheckpointV1>() {
         return 40_000_u64.saturating_add((checkpoint.encode().len() as u64).saturating_mul(5));
+    }
+    if let Some(checkpoint) = any.downcast_ref::<dm_isi::game::CommitStockCheckpointV1>() {
+        let bytes = checkpoint.encode().len() as u64;
+        let replay = checkpoint.checkpoint.replay.len() as u64;
+        if replay != 0 {
+            let signatures = checkpoint.checkpoint.signatures.len().saturating_add(
+                checkpoint
+                    .frontier
+                    .as_ref()
+                    .map_or(0, |f| f.signatures.len()),
+            ) as u64;
+            return 40_000_u64
+                .saturating_add(bytes)
+                .saturating_add(replay.saturating_mul(STOCK_SLOT_TICK))
+                .saturating_add(signatures.saturating_mul(STOCK_SIGNATURE));
+        }
+        return 40_000_u64.saturating_add(bytes.saturating_mul(5));
     }
     if let Some(session) = any.downcast_ref::<dm_isi::game::OpenGameSessionV1>() {
         let seats = u64::from(session.manifest.max_participants.min(32));
@@ -512,9 +610,15 @@ fn meter_instruction_without_proof_attachment(
     if let Some(reg) = any.downcast_ref::<dm_isi::register::RegisterBox>() {
         return match reg {
             dm_isi::register::RegisterBox::Peer(_) => BASE_REGISTER + 20,
-            dm_isi::register::RegisterBox::Account(_) => {
-                BASE_REGISTER.saturating_add(KAIGI_RECORD_READ_ESCROW)
-            }
+            // Write 2: the controller the registration reveals, from its payload.
+            dm_isi::register::RegisterBox::Account(register) => BASE_REGISTER
+                .saturating_add(KAIGI_RECORD_READ_ESCROW)
+                .saturating_add(
+                    register
+                        .object
+                        .controller()
+                        .map_or(0, account_controller_record_gas),
+                ),
             dm_isi::register::RegisterBox::Domain(register) => {
                 let allowlist_bytes = register
                     .object
@@ -613,13 +717,18 @@ fn meter_instruction_without_proof_attachment(
     // Account controller and primary-alias lifecycle instructions can validate one retained,
     // indexed Kaigi metadata value before rejecting a rekey or relay-home move. Reserve that
     // bounded read even when a particular execution does not need it; metering must remain
-    // independent of world state.
+    // independent of world state. `ReplaceAccountController` carries its new controller, so
+    // its record write (write 4) is instruction gas; the other rekeys compute the controller
+    // from State and pay its record write as a transaction-level charge (open item 21).
+    if let Some(replace) = any.downcast_ref::<dm_isi::account_recovery::ReplaceAccountController>()
+    {
+        return BASE_CUSTOM
+            .saturating_add(KAIGI_RECORD_READ_ESCROW)
+            .saturating_add(account_controller_record_gas(&replace.new_controller));
+    }
     if any.downcast_ref::<dm_isi::AddSignatory>().is_some()
         || any.downcast_ref::<dm_isi::RemoveSignatory>().is_some()
         || any.downcast_ref::<dm_isi::SetAccountQuorum>().is_some()
-        || any
-            .downcast_ref::<dm_isi::account_recovery::ReplaceAccountController>()
-            .is_some()
         || any
             .downcast_ref::<dm_isi::account_recovery::FinalizeAccountRecovery>()
             .is_some()
@@ -630,34 +739,25 @@ fn meter_instruction_without_proof_attachment(
         return BASE_CUSTOM.saturating_add(KAIGI_RECORD_READ_ESCROW);
     }
     if let Some(create) = any.downcast_ref::<dm_isi::kaigi::CreateKaigi>() {
-        let proof_gas = create.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 6, 1, 1, zk_gas)
-        });
         let relay_gas = create
             .call
             .relay_manifest
             .as_ref()
             .map_or(0, kaigi_relay_manifest_gas);
         return BASE_KAIGI_CREATE
-            .saturating_add(proof_gas)
+            .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas))
             .saturating_add(relay_gas)
             .saturating_add(kaigi_create_record_gas(create));
     }
-    // Private roster transitions remain fail-closed in production and do not dispatch a verifier;
-    // retain their calibrated payload bases while sourcing the byte price from governance.
     if let Some(join) = any.downcast_ref::<dm_isi::kaigi::JoinKaigi>() {
         let is_privacy = join.commitment.is_some()
             || join.nullifier.is_some()
             || join.roster_root.is_some()
             || join.proof.is_some();
         if is_privacy {
-            let proof_bytes = join
-                .proof
-                .as_ref()
-                .map_or(0, |proof| u64::try_from(proof.len()).unwrap_or(u64::MAX));
             return BASE_KAIGI_JOIN_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(zk_gas.per_proof_byte.saturating_mul(proof_bytes));
+                .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas));
         }
         return BASE_KAIGI_JOIN.saturating_add(KAIGI_RECORD_MUTATION_ESCROW);
     }
@@ -667,33 +767,23 @@ fn meter_instruction_without_proof_attachment(
             || leave.roster_root.is_some()
             || leave.proof.is_some();
         if is_privacy {
-            let proof_bytes = leave
-                .proof
-                .as_ref()
-                .map_or(0, |proof| u64::try_from(proof.len()).unwrap_or(u64::MAX));
             return BASE_KAIGI_LEAVE_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(zk_gas.per_proof_byte.saturating_mul(proof_bytes));
+                .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas));
         }
         return BASE_KAIGI_LEAVE.saturating_add(KAIGI_RECORD_MUTATION_ESCROW);
     }
-    if let Some(end) = any.downcast_ref::<dm_isi::kaigi::EndKaigi>() {
-        let proof_gas = end.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 6, 1, 0, zk_gas)
-        });
+    if any.is::<dm_isi::kaigi::EndKaigi>() {
         return BASE_KAIGI_END
             .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-            .saturating_add(proof_gas);
+            .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas));
     }
     if let Some(usage) = any.downcast_ref::<dm_isi::kaigi::RecordKaigiUsage>() {
         let is_privacy = usage.usage_commitment.is_some() || usage.proof.is_some();
         if is_privacy {
-            let proof_gas = usage.proof.as_deref().map_or(0, |proof| {
-                gas_for_kaigi_proof_verification(proof, 1, 0, 1, zk_gas)
-            });
             return BASE_KAIGI_USAGE_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(proof_gas);
+                .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas));
         }
         return BASE_KAIGI_USAGE.saturating_add(KAIGI_RECORD_MUTATION_ESCROW);
     }
@@ -726,6 +816,30 @@ fn meter_instruction_without_proof_attachment(
         return BASE_KAIGI_RELAY_HEALTH
             .saturating_add(KAIGI_RELAY_STATE_READ_ESCROW)
             .saturating_add(PER_BYTE_JSON.saturating_mul(notes_bytes));
+    }
+    if any.is::<dm_isi::kaigi_session::PruneKaigiV1>() {
+        return KAIGI_SESSION_ESCROW.saturating_add(
+            PER_KAIGI_SEAT_REMOVAL
+                .saturating_mul(iroha_data_model::kaigi::session::KAIGI_PRUNE_SEATS_V1 as u64),
+        );
+    }
+    if any.is::<dm_isi::kaigi_session::SetKaigiMediaKeyV1>()
+        || any.is::<dm_isi::kaigi_session::SetKaigiTariffV1>()
+    {
+        return KAIGI_SESSION_ESCROW.saturating_add(KAIGI_LINEAGE_ESCROW);
+    }
+    if any.is::<dm_isi::kaigi_session::FundKaigiUsageV1>()
+        || any.is::<dm_isi::kaigi_session::RefundKaigiUsageV1>()
+    {
+        return BASE_TRANSFER
+            .saturating_add(KAIGI_SESSION_ESCROW)
+            .saturating_add(KAIGI_LINEAGE_ESCROW);
+    }
+    if any.is::<dm_isi::kaigi_session::ClaimKaigiUsageV1>() {
+        return BASE_TRANSFER
+            .saturating_add(KAIGI_SESSION_ESCROW)
+            .saturating_add(KAIGI_LINEAGE_ESCROW)
+            .saturating_add(KAIGI_VOUCHER_SIGNATURE);
     }
     if any
         .downcast_ref::<dm_isi::smart_contract_code::RegisterSmartContractCode>()
@@ -763,6 +877,12 @@ fn meter_instruction_without_proof_attachment(
         iroha_data_model::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1,
     >() {
         return parliament_encoded_input_gas(transition.encode().len());
+    }
+    // A citizen referendum stores its title and question, so it pays for its encoded bytes.
+    if let Some(create) =
+        any.downcast_ref::<dm_isi::citizen_referendum::CreateCitizenReferendumV1>()
+    {
+        return parliament_encoded_input_gas(create.encode().len());
     }
     if let Some(gas) = sccp_instruction_gas(any) {
         return gas;
@@ -828,21 +948,6 @@ fn confidential_gas_cost_without_proof_attachment(
     zk_gas: &ActualConfidentialGas,
 ) -> u64 {
     let any = instr.as_any();
-    if let Some(create) = any.downcast_ref::<dm_isi::kaigi::CreateKaigi>() {
-        return create.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 6, 1, 1, zk_gas)
-        });
-    }
-    if let Some(end) = any.downcast_ref::<dm_isi::kaigi::EndKaigi>() {
-        return end.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 6, 1, 0, zk_gas)
-        });
-    }
-    if let Some(usage) = any.downcast_ref::<dm_isi::kaigi::RecordKaigiUsage>() {
-        return usage.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 1, 0, 1, zk_gas)
-        });
-    }
     if let Some(transition) =
         any.downcast_ref::<dm_isi::governance::SubmitParliamentLifecycleTransitionV1>()
     {
@@ -856,7 +961,7 @@ fn confidential_gas_cost_without_proof_attachment(
     {
         return gas_for_fastpq_axt_proof(&allocation.proof_blob, zk_gas);
     }
-    0
+    gas_for_kaigi_proof_verification(instr, zk_gas)
 }
 /// Return the saturating confidential-gas total for an instruction sequence.
 ///
@@ -880,6 +985,156 @@ where
 mod tests {
     use super::*;
     use iroha_model_base::domain::DomainId;
+
+    #[test]
+    fn stock_maximum_checkpoint_frontier_and_settlement_fit_shipped_gas() {
+        use iroha_crypto::{Algorithm, Hash, HashOf, Signature};
+        use iroha_data_model::{
+            NetworkId,
+            block::BlockHeader,
+            execution_proofs::{ExecutionProofEnvelopeV1, ExecutionPublicInputsV1},
+            game::{
+                GameCheckpointV1, GameCommitmentSetV1, GameOutcomeV1, GameSlotSignatureV1,
+                SignedStockCheckpointV1, stock_replay_profile_id_v1,
+            },
+            isi::game::{CommitStockCheckpointV1, SettleGameSessionV1},
+        };
+        let id = Hash::new(b"stock gas fixture");
+        let signatures: Vec<_> = (0..8)
+            .map(|slot| GameSlotSignatureV1 {
+                slot,
+                signature: Signature::from_bytes(&vec![
+                    1;
+                    Algorithm::MlDsa.signature_payload_len()
+                ]),
+            })
+            .collect();
+        let checkpoint = GameCheckpointV1 {
+            session_id: id,
+            epoch: 0,
+            tick: 8094,
+            transcript_root: id,
+            state_root: id,
+            terminal: false,
+        };
+        let frontier = GameCommitmentSetV1 {
+            session_id: id,
+            epoch: 0,
+            start_tick: checkpoint.tick,
+            parent_transcript_root: id,
+            commitments: vec![id; 8],
+            signatures: signatures.clone(),
+        };
+        let signed = SignedStockCheckpointV1 {
+            checkpoint,
+            signatures,
+            replay: vec![0; checkpoint.tick as usize * 8],
+        };
+        let publication: InstructionBox =
+            CommitStockCheckpointV1::new(id, signed, Some(frontier)).into();
+        let proposal = ExecutionProofEnvelopeV1 {
+            version: 1,
+            profile_id: stock_replay_profile_id_v1(),
+            proof_bytes: vec![0; 52],
+            statement: ExecutionPublicInputsV1 {
+                network_id: NetworkId::from_genesis_hash(
+                    HashOf::<BlockHeader>::from_untyped_unchecked(id),
+                ),
+                session_id: id,
+                manifest_hash: id,
+                roster_hash: id,
+                dispute_root: id,
+                transcript_root: id,
+                outcome_hash: id,
+            },
+        };
+        let outcome = GameOutcomeV1 {
+            terminal_tick: 8100,
+            winner_slots: vec![0],
+            result: vec![],
+        };
+        let original: InstructionBox =
+            SettleGameSessionV1::new(id, proposal.clone(), outcome.clone()).into();
+        assert_eq!(
+            meter_instruction(&original, &DEFAULT_ZK_GAS).unwrap(),
+            250_000 + 52 * 5
+        );
+        let settlement: InstructionBox =
+            dm_isi::game::SettleStockSessionV1::new(id, proposal, outcome).into();
+        let publish = meter_instruction(&publication, &DEFAULT_ZK_GAS).unwrap();
+        let settle = meter_instruction(&settlement, &DEFAULT_ZK_GAS).unwrap();
+        assert!(publish >= 16 * STOCK_SIGNATURE + 8094 * 8 * STOCK_SLOT_TICK);
+        assert_eq!(settle, 1_218_000);
+        assert!(
+            publish < 1_680_000 && settle < 1_680_000,
+            "{publish}, {settle}"
+        );
+    }
+
+    #[test]
+    fn account_controller_record_gas_is_base_plus_canonical_bytes() {
+        let key = iroha_crypto::KeyPair::random().public_key().clone();
+        let controller = AccountController::single(key);
+        let len = u64::try_from(controller.encode().len()).expect("length fits");
+        assert_eq!(BASE_ACCOUNT_CONTROLLER_RECORD, BASE_SET_KV);
+        assert_eq!(
+            account_controller_record_gas(&controller),
+            BASE_ACCOUNT_CONTROLLER_RECORD + PER_BYTE_ACCOUNT_CONTROLLER_RECORD * len
+        );
+    }
+
+    #[test]
+    fn register_account_meters_the_revealed_controller_record() {
+        let key = iroha_crypto::KeyPair::random().public_key().clone();
+        let controller = AccountController::single(key);
+        let bare = iroha_data_model::account::NewAccount::new(
+            controller
+                .account_id()
+                .expect("a single key has its commitment"),
+        );
+        let revealed = bare.clone().with_controller(Some(controller.clone()));
+        let bare_gas = meter_instruction(
+            &dm_isi::register::Register::account(bare).into(),
+            &DEFAULT_ZK_GAS,
+        )
+        .expect("meter bare registration");
+        let revealed_gas = meter_instruction(
+            &dm_isi::register::Register::account(revealed).into(),
+            &DEFAULT_ZK_GAS,
+        )
+        .expect("meter revealing registration");
+        assert_eq!(bare_gas, BASE_REGISTER + KAIGI_RECORD_READ_ESCROW);
+        assert_eq!(
+            revealed_gas,
+            bare_gas + account_controller_record_gas(&controller)
+        );
+    }
+
+    #[test]
+    fn replace_account_controller_meters_its_payload_record_and_signatory_rekeys_do_not() {
+        let old = iroha_crypto::KeyPair::random().public_key().clone();
+        let new = iroha_crypto::KeyPair::random().public_key().clone();
+        let account = iroha_data_model::account::AccountId::new(old.clone());
+        let controller = AccountController::single(new.clone());
+        let replace: InstructionBox = dm_isi::account_recovery::ReplaceAccountController {
+            account: account.clone(),
+            new_controller: controller.clone(),
+        }
+        .into();
+        assert_eq!(
+            meter_instruction(&replace, &DEFAULT_ZK_GAS).expect("meter replace"),
+            BASE_CUSTOM + KAIGI_RECORD_READ_ESCROW + account_controller_record_gas(&controller)
+        );
+        let add: InstructionBox = dm_isi::AddSignatory {
+            account,
+            signatory: new,
+        }
+        .into();
+        assert_eq!(
+            meter_instruction(&add, &DEFAULT_ZK_GAS).expect("meter add signatory"),
+            BASE_CUSTOM + KAIGI_RECORD_READ_ESCROW
+        );
+    }
 
     #[test]
     fn two_schedules_meter_independently_in_one_process() {
@@ -1372,6 +1627,30 @@ mod tests {
         }
     }
     #[test]
+    fn a_citizen_referendum_pays_for_every_byte_it_stores() {
+        let gas = |question: String| {
+            let create = dm_isi::citizen_referendum::CreateCitizenReferendumV1 {
+                referendum_id: "park-hours".to_owned(),
+                title: "Park hours".to_owned(),
+                question,
+                details_digest: None,
+                start_height: 10,
+                end_height: 20,
+            };
+            let expected = parliament_encoded_input_gas(create.encode().len());
+            let instruction = InstructionBox::from(create);
+            assert_eq!(
+                meter_instruction(&instruction, &DEFAULT_ZK_GAS)
+                    .expect("gas attempt must complete in this fixture"),
+                expected
+            );
+            expected
+        };
+        let short = gas("Open the park at six?".to_owned());
+        assert!(short > BASE_CUSTOM);
+        assert!(gas("x".repeat(2_000)) > short);
+    }
+    #[test]
     fn anonymous_credential_registration_pays_for_its_bytes_and_proof() {
         use iroha_data_model::governance::{
             anonymous_ballot::{
@@ -1655,18 +1934,18 @@ mod tests {
         let proof_len = u64::try_from(proof.len()).expect("fixture proof length fits u64");
         let expected_create_proof_gas = schedule
             .proof_base
-            .saturating_add(schedule.per_public_input.saturating_mul(6))
+            .saturating_add(schedule.per_public_input.saturating_mul(25))
             .saturating_add(schedule.per_nullifier)
             .saturating_add(schedule.per_commitment)
             .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len));
         let expected_end_proof_gas = schedule
             .proof_base
-            .saturating_add(schedule.per_public_input.saturating_mul(6))
+            .saturating_add(schedule.per_public_input.saturating_mul(25))
             .saturating_add(schedule.per_nullifier)
             .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len));
         let expected_usage_proof_gas = schedule
             .proof_base
-            .saturating_add(schedule.per_public_input)
+            .saturating_add(schedule.per_public_input.saturating_mul(21))
             .saturating_add(schedule.per_commitment)
             .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len));
 
@@ -1726,7 +2005,12 @@ mod tests {
             meter_instruction(&join, &schedule).expect("gas attempt must complete in this fixture"),
             BASE_KAIGI_JOIN_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len))
+                .saturating_add(expected_create_proof_gas)
+        );
+        assert_eq!(
+            confidential_gas_cost(&join, &schedule)
+                .expect("gas attempt must complete in this fixture"),
+            expected_create_proof_gas
         );
 
         let leave: InstructionBox = LeaveKaigi {
@@ -1743,7 +2027,12 @@ mod tests {
                 .expect("gas attempt must complete in this fixture"),
             BASE_KAIGI_LEAVE_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len))
+                .saturating_add(expected_end_proof_gas)
+        );
+        assert_eq!(
+            confidential_gas_cost(&leave, &schedule)
+                .expect("gas attempt must complete in this fixture"),
+            expected_end_proof_gas
         );
 
         let end: InstructionBox = EndKaigi {
@@ -1786,6 +2075,12 @@ mod tests {
             confidential_gas_cost(&usage, &schedule)
                 .expect("gas attempt must complete in this fixture"),
             expected_usage_proof_gas
+        );
+
+        assert_eq!(
+            sum_confidential_gas_costs([&create, &join, &leave, &end, &usage], &schedule)
+                .expect("batch gas quote"),
+            2 * expected_create_proof_gas + 2 * expected_end_proof_gas + expected_usage_proof_gas
         );
 
         let proofless_create: InstructionBox = CreateKaigi {
@@ -2026,6 +2321,12 @@ mod tests {
                 .expect("gas attempt must complete in this fixture"),
             BASE_KAIGI_USAGE + KAIGI_RECORD_MUTATION_ESCROW
         );
+        for instruction in [&short_create, &join, &leave, &end, &usage] {
+            assert_eq!(
+                confidential_gas_cost(instruction, &DEFAULT_ZK_GAS).expect("proofless quote"),
+                0
+            );
+        }
         let manifest: InstructionBox = SetKaigiRelayManifest {
             call_id: call_id.clone(),
             relay_manifest: None,
@@ -2223,12 +2524,8 @@ mod tests {
         use iroha_model_base::topology::DataSpaceId;
 
         let account = sample_account();
-        let replacement = sample_account();
-        let replacement_signatory = replacement
-            .controller()
-            .single_signatory()
-            .expect("sample account has a single signatory")
-            .clone();
+        let replacement_signatory = gen_account_in("wonderland").1.public_key().clone();
+        let replacement = AccountController::single(replacement_signatory.clone());
         let expected = BASE_CUSTOM.saturating_add(KAIGI_RECORD_READ_ESCROW);
         let controller_changes = [
             InstructionBox::from(dm_isi::AddSignatory::new(
@@ -2243,10 +2540,6 @@ mod tests {
                 account.clone(),
                 NonZeroU16::new(1).expect("nonzero quorum"),
             )),
-            InstructionBox::from(ReplaceAccountController {
-                account: account.clone(),
-                new_controller: replacement.controller().clone(),
-            }),
             InstructionBox::from(FinalizeAccountRecovery {
                 request_generation: std::num::NonZeroU64::MIN,
                 alias: AccountAlias::domainless(
@@ -2267,6 +2560,18 @@ mod tests {
                 expected
             );
         }
+        // `ReplaceAccountController` carries its new controller, so its record write is
+        // instruction gas on top of the same base (write 4, open item 21).
+        let replace: InstructionBox = ReplaceAccountController {
+            account: account.clone(),
+            new_controller: replacement.clone(),
+        }
+        .into();
+        assert_eq!(
+            meter_instruction(&replace, &DEFAULT_ZK_GAS)
+                .expect("gas attempt must complete in this fixture"),
+            expected.saturating_add(account_controller_record_gas(&replacement))
+        );
 
         let unregister_account: InstructionBox = Unregister::account(account).into();
         assert_eq!(
@@ -2447,7 +2752,7 @@ mod tests {
         }
         assert_eq!(
             I::all().len(),
-            11,
+            13,
             "the complete current SCCP instruction surface"
         );
         assert_eq!(gas(I::initialize().into()), BASE_SCCP);

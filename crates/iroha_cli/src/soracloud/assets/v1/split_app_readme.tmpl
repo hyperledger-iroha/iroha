@@ -88,11 +88,41 @@ CID gateway URL template for the frontend.
 
 ## Publish + deploy the mixed app
 
+Before publication, prepare the exact release with `iroha soracloud app preseed`.
+Use the same retention epoch and publisher throughout. Collect a signed
+`service preseed-host` receipt from every planned validator.
+
+The preseed output names the guest image artifact and prints the two
+`[soracloud_runtime.inrou]` keys that every planned host must set before its
+daemon starts. The artifact digest covers the publisher account and the retention
+epoch as well as the image files. To prepare an upgrade, pass `--torii-url` to the
+preseed command. The plan then keeps the deployed guest image, so hosts need no new
+settings, and it checks that the hosts can run every replica.
+
+The publishing scripts check `IROHA_CONFIG`, `IROHA_FEE_PAYER`, `TORII_URL` and
+`SORAFS_RETENTION_EPOCH` before they build anything. `IROHA_CONFIG` is the
+absolute path of the client configuration that signs the release. To charge a
+sponsor program, set `IROHA_FEE_PAYER=sponsor` with `IROHA_FEE_PROGRAM` and
+`IROHA_FEE_PROGRAM_REVISION`. The selected payer covers every SoraFS pin and the
+release transaction. If Torii requires an API token, set `API_TOKEN_FILE` to an
+owner-only file. The scripts never put the token on a command line.
+
+The example assumes three hosts and a new output file in an owner-only directory.
+
 ```bash
-SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080 ./release.sh
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --sorafs-retention-epoch 2000000000 --dry-run
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --sorafs-retention-epoch 2000000000
+export IROHA_CONFIG="$HOME/private/client.toml" IROHA_FEE_PAYER=authority
+export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+./release.sh \
+  --inrou-host-receipt "$HOME/private/host-1.json" \
+  --inrou-host-receipt "$HOME/private/host-2.json" \
+  --inrou-host-receipt "$HOME/private/host-3.json" \
+  --receipt-out "$HOME/private/release.json"
+iroha --config "$IROHA_CONFIG" soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
 ```
+
+If readiness is pending, rerun only `soracloud wait` with the same account,
+network and receipt. This checks committed runtime health. Verify the public
+route separately if the initial release did not reach its live check.
 
 Choose a future Unix-second SoraFS retention boundary for the release and
 reuse that exact value on every retry. It is part of each manifest identity.
@@ -104,8 +134,7 @@ and then runs `iroha soracloud app doctor`.
 `release.sh` executes `iroha soracloud app release`, whose single V1 path runs
 the build and doctor checks before publication and submission. It then requires
 authoritative status reconciliation plus a real live 2xx health response. The
-CLI performs the publication without manual pin or SSH-only steps; no build
-bypass or direct app deploy exists.
+CLI checks the exact preseed evidence before publication.
 
 Each service entry in the app manifest carries a `bundle_file`, so the sync
 step refreshes both `container.bundle_hash` and the referenced service
@@ -117,10 +146,29 @@ Direct `iroha soracloud app release` responses keep the root
 child service entry per app service, and the top-level mixed `routes` split
 that `app plan` reports.
 
+## Upgrade the deployed app
+
+Give the app and every service a new version, build, and prepare fresh
+qualifications for the new revisions. Then upgrade every service in one
+transaction:
+
+```bash
+iroha --config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER" soracloud app upgrade \
+  --manifest ./app_manifest.json \
+  --sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH" --torii-url "$TORII_URL" \
+  --inrou-host-receipt "$HOME/private/upgrade-host-1.json" \
+  --inrou-host-receipt "$HOME/private/upgrade-host-2.json" \
+  --inrou-host-receipt "$HOME/private/upgrade-host-3.json" \
+  --receipt-out "$HOME/private/upgrade.json"
+```
+
+`app upgrade` runs the same build, doctor, publication and verification steps as
+`app release`. `soracloud wait` accepts its receipt.
+
 ## Inspect deployed status
 
 ```bash
-iroha soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
+iroha --config "$IROHA_CONFIG" soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
 ```
 
 `app status` keeps one entry per child service manifest and reports the child

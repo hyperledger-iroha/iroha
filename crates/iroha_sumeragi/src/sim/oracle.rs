@@ -237,10 +237,13 @@ pub fn leader_turns_bound(
 }
 
 /// Build a committed chain of `len` transaction blocks at view 0 using one exact quorum
-/// from `signers` at each height (F17), selected in canonical committee order.
+/// from `signers` whose keys are in `certifiers` at each height (F17), selected in canonical
+/// committee order. Only members that hold the history certify it: a key whose node never
+/// took part would carry signatures its safety record does not cover (SR46, §12.5).
 pub fn build_chain(
     inst: &Inst,
     signers: &[SimSigner],
+    certifiers: &[PublicKey],
     len: u64,
     crypto: &dyn Crypto,
 ) -> Vec<(AvailableBody, Qc)> {
@@ -303,6 +306,7 @@ pub fn build_chain(
         let mut sigs = Vec::new();
         let members: BTreeMap<_, _> = signers
             .iter()
+            .filter(|signer| certifiers.contains(signer.public_key()))
             .filter_map(|signer| {
                 committee
                     .index_of(signer.public_key())
@@ -536,21 +540,31 @@ impl World {
             ));
         }
         // Durable bodies remain available for delayed certificates until their height
-        // applies. Model the production store's finite 1 GiB capacity; local memory
-        // remains independently bounded above. A view count is not a custody proof.
-        let limit = 1_u64 << 30;
+        // applies. The production store has one finite capacity per instance (§7.4, 1 GiB
+        // unless the committed maximum block needs more): the bound is on the total of all
+        // unapplied heights, never per height. Local memory remains independently bounded
+        // above. A view count is not a custody proof.
+        let m = self.replicas[r].machine;
+        let limit = self.machines[m]
+            .profile
+            .body_capacity
+            .unwrap_or(1_u64 << 30);
         let applied = self.replicas[r].applied.0;
-        let mut per_height: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut total = 0_u64;
         for block in self.replicas[r].bodies.values() {
-            *per_height.entry(block.header().height).or_default() +=
-                u64::try_from(block.payload().as_slice().len()).unwrap_or(u64::MAX);
+            let h = block.header().height;
+            if h <= applied {
+                return self.fail(format!(
+                    "O-MEM: replica {r} body store holds a body at applied height {h} (applied {applied})"
+                ));
+            }
+            total = total.saturating_add(
+                u64::try_from(block.payload().as_slice().len()).unwrap_or(u64::MAX),
+            );
         }
-        if let Some((h, bytes)) = per_height
-            .iter()
-            .find(|(h, bytes)| **h <= applied || **bytes > limit)
-        {
+        if total > limit {
             return self.fail(format!(
-                "O-MEM: replica {r} body store holds {bytes} payload bytes at height {h} (applied {applied}, limit {limit})"
+                "O-MEM: replica {r} body store holds {total} payload bytes of unapplied heights (applied {applied}, limit {limit})"
             ));
         }
         // O-MEM of the queues of a host that owns its scheduling (§13.5).
@@ -987,7 +1001,44 @@ impl World {
 
     /// A (re)start: contiguity restarts at the store tip, O-LIVE window restarts.
     pub fn oracle_on_start(&mut self, r: usize) {
-        let tip = u64::try_from(self.replicas[r].store.len()).unwrap_or(0);
+        // Inspect the result of restore before any queued input or later restart
+        // can mask a missed halt or a commit of the rejected parent.
+        let replica = &self.replicas[r];
+        if let Some((machine, instance, expected)) = self.checks.required_halt
+            && (replica.machine, replica.inst) == (machine, instance)
+            && self.machines[machine].crashes > 0
+            && !cfg!(sumeragi_mutation = "MS32g")
+        {
+            let retained = replica.applied.0;
+            let actual = replica.host.core().map(|core| {
+                let status = core.status();
+                (status.halted, status.committed_height)
+            });
+            if actual != Some((Some(expected), retained)) {
+                return self.fail(format!(
+                    "O-HALT: expected {expected:?} at tip {retained} on restart of machine {machine} instance {instance}, got {actual:?}"
+                ));
+            }
+        }
+        // An intact record can finish anchored without ever probing. Check R2
+        // before the first reply can reach this instance.
+        let target = (replica.machine, replica.inst);
+        if self.checks.required_reanchor.contains(&target)
+            && self.machines[replica.machine].crashes == 1
+            && !cfg!(sumeragi_mutation = "MS31g")
+        {
+            let actual = replica.host.core().map(|core| {
+                let status = core.status();
+                (status.halted, status.unanchored)
+            });
+            if actual != Some((None, true)) {
+                return self.fail(format!(
+                    "F24: expected an unanchored restart for machine {} instance {}, got {actual:?}",
+                    replica.machine, replica.inst
+                ));
+            }
+        }
+        let tip = u64::try_from(replica.store.len()).unwrap_or(0);
         let obs = &mut self.oracle.reps[r];
         obs.emitted = tip;
         obs.committed = obs.committed.min(tip).max(tip);
@@ -1343,8 +1394,8 @@ impl World {
                 self.own_in_proposal(r, proposal, &mut own);
             }
             Evidence::VoteEquivocation(a, b) => {
-                self.own_in_msg(r, &WireMessage::Vote(*a), &mut own);
-                self.own_in_msg(r, &WireMessage::Vote(*b), &mut own);
+                self.own_in_msg(r, &WireMessage::Vote(a.clone()), &mut own);
+                self.own_in_msg(r, &WireMessage::Vote(b.clone()), &mut own);
             }
             Evidence::TimeoutEquivocation(a, b) => {
                 self.own_in_msg(r, &WireMessage::Timeout(a.clone()), &mut own);
@@ -1496,9 +1547,39 @@ impl World {
         })
     }
 
-    /// End-of-run checks: progress, P1 p99, P2/P4 frequencies, P5, O-TXP, O-CQ, O-MEM of the
-    /// body stores.
+    /// End-of-run checks: O-HALT, progress, P1 p99, P2/P4 frequencies, P5, O-TXP, O-CQ
+    /// and O-MEM of the body stores.
     pub fn finish(&mut self) {
+        // Check the targeted replica independently of the live group. A missed
+        // injection or restart must not pass just because the other members commit.
+        if let Some((machine, instance, expected)) = self.checks.required_halt {
+            let actual = self
+                .replica_of(machine, instance)
+                .filter(|_| self.machines[machine].crashes > 0)
+                .and_then(|r| self.replicas[r].host.core())
+                .and_then(|core| core.status().halted);
+            if actual != Some(expected) {
+                return self.fail(format!(
+                    "O-HALT: expected {expected:?} on machine {machine} instance {instance}, got {actual:?}"
+                ));
+            }
+        }
+        // Progress checks skip stopped replicas. A surviving quorum alone
+        // cannot demonstrate recovery of any of the lost records.
+        if !cfg!(sumeragi_mutation = "MS31h") {
+            for &(machine, instance) in &self.checks.required_reanchor {
+                let recovered = self
+                    .replica_of(machine, instance)
+                    .filter(|&r| self.machines[machine].crashes > 0 && self.honest_running(r))
+                    .and_then(|r| self.replicas[r].host.core())
+                    .is_some_and(|core| !core.status().unanchored);
+                if !recovered {
+                    return self.fail(format!(
+                        "F24: expected a live anchored replica on machine {machine} instance {instance}"
+                    ));
+                }
+            }
+        }
         self.amx_finish();
         let honest = self.honest();
         for &r in &honest {

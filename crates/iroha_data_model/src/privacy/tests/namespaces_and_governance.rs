@@ -307,16 +307,16 @@ fn orchard_compatibility_bootstrap_archive_is_frozen() {
             .expect("restore historical bootstrap"),
         bootstrap,
     );
-    // Captured from the unmodified 89b71821 profile before adding another protocol.
+    // Pin the first-release archive with the 50-byte reserve account commitment.
     assert_eq!(
         bytes,
         hex!(
-            "4e525430000073973a50a3dbd979dc3064e1dc594b1500980000000000000058
-             4ab234704348e6022120d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2
+            "4e525430000073973a50a3dbd979dc3064e1dc594b1500830000000000000013
+             17bf0c5f94e0ea022120d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2
              d2d2d2d2d2d2d2d2d2d2200109017601b601f701060104014601e50192011801
-             830101015d01570158017e04000000004f000000004a21000000000000000100
-             01b40174010b01a401e001f701e00157016f011101e80114019d01bb01b20152
-             019c01210122011301db01670198013101fb015d011b0122011e01840155012d"
+             830101015d01570158017e04000000003a32000000000000000401f875cb41ac
+             6b316398a2460a081564db47b399626a171b8915cb7969151ec39763ae9bbbc4
+             a9aba6079838be1541cfcc"
         ),
         "the original bootstrap frame, field order and bytes are immutable",
     );
@@ -325,7 +325,7 @@ fn orchard_compatibility_bootstrap_archive_is_frozen() {
             .digest()
             .expect("historical bootstrap digest")
             .as_bytes(),
-        &hex!("471fc66ebcc537faca42ff95be27c750d3430ddad62bd829880875bbc0d29216"),
+        &hex!("e9b2a77e620273ab85ebc9597a6a5e9d9cde6bd2fbad4ee1ce8032fa45886097"),
     );
 }
 #[test]

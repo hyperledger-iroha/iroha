@@ -36,7 +36,7 @@ network and dataspace deployment and recovery so the client matches the worker a
 The CLI package requires no Mochi desktop;
 `cargo xtask mochi-bundle` remains the separate desktop application packager.
 
-Kagami always includes the BLS validator tooling required by Sumeragi.
+Kagami supports BLS-normal and ML-DSA-65 validator identities for fixed and NPoS committees.
 Optional crypto features come from `iroha_crypto`:
 
 - `--features gost` enables the TC26 GOST R 34.10-2012 parameter sets
@@ -89,7 +89,10 @@ binaries that created them.
 The default network starts four validators and funds a developer account.
 Local storage and package-registry services are explicit:
 `kagami localnet up registry --with-storage`. This creates and selects a separate
-network; an existing network always retains its original profile.
+network. An existing network always retains its original profile. `localnet up`
+allows 120 seconds for a standard network and 600 seconds for a storage network,
+including a restart without `--with-storage`. Use `--timeout` to select a budget
+of 1 to 600 seconds. Startup returns as soon as readiness is verified.
 
 For contracts declaring `hajimari`/`始まり`, the deployment result includes the
 canonical hook name and parameter types. Deployment does not invoke that hook;
@@ -159,15 +162,19 @@ kagami network create --out-dir ./network \
 iroha3d --config node/config.toml --sumeragi-assert-fresh-key
 ```
 
-`node init` writes the validator (BLS), SoraNet transport and streaming keys to
+`node init` writes the validator, SoraNet transport and streaming keys to
 `node/secrets/` in the layout `iroha3d` reads through `data_dir`, and a starter
 `node/config.toml` that names only this node's key and listeners and includes
 `network.toml` with `extends`. It prints `validator: PUBLIC_KEY@HOST:PORT=POP_HEX` for
 `network create`, and never replaces existing keys or config.
 
-`network create` checks that the roster is an exact `3f + 1` committee of BLS-normal keys
-with valid proofs of possession at distinct addresses, then signs genesis with a fresh
-genesis key. `network.toml` holds the chain, roster, `[genesis]` and every
+For ML-DSA-65, pass `--validator-algorithm ml-dsa` to `node init` on **every**
+validator host. The default is `bls_normal`. For Stock, keep the default
+permissioned mode. The `network create` command infers the suite from the public
+roster, generates independent genesis and operator keys using ML-DSA-65 for
+an ML-DSA roster, verifies each proof
+of possession, checks for an exact `3f + 1` committee of distinct keys at distinct
+addresses, and signs genesis with a fresh genesis key. `network.toml` holds the chain, roster, `[genesis]` and every
 consensus-bound section the genesis was signed with; with `genesis.signed.nrt` and
 `genesis.expected_hash` it is all a node needs to start. Copy the generated
 `nexus-amx-context.v1.bin` alongside them so `--check-config` can name exact fields
@@ -189,6 +196,34 @@ Direct disposable localnet, permissioned by default:
 kagami localnet generate --peers 4 --out-dir ./localnet
 ```
 
+To generate four native ML-DSA-65 validators for a fixed Global committee, run
+
+```bash
+kagami localnet generate --validator-algorithm ml-dsa --out-dir ./localnet-ml-dsa
+```
+
+Check `validator_algorithm: ml-dsa` in the summary. Start the generated nodes with
+`bash ./localnet-ml-dsa/start.sh`. Docker Compose requires BLS-normal validators.
+The option selects all validator keys and proofs of possession in the signed
+genesis roster. The bundle also generates independent ML-DSA-65 keys for the
+genesis authority and funded client. HTTP operator, transport and streaming
+identities use Ed25519. The chain's consensus key registration policy admits both
+native suites. Registering a key cannot change the fixed committee. Narrowing
+`sumeragi.keys.allowed_algorithms` locally causes the daemon to reject the
+configuration after replay. Stock clients still require a separately provisioned
+finality policy, execution and witness quorums, and an evidence service.
+
+For NPoS testing, both `localnet generate` and `network create` accept an
+ML-DSA roster with `--consensus-mode npos`. This selects ML-DSA for validator
+votes and ceremony messages. Epoch selection still uses the threshold BLS
+beacon. Commission that beacon before the first scheduled pulse.
+For 22 through 31 ML-DSA seats, `localnet generate` increases the signed
+transaction and decompression limits to fit the larger ceremony. The
+block size, availability limits and non-transaction reserve stay fixed.
+Existing networks keep their own committed limits. Strict Stock
+rejects this consensus mode at policy installation. The public profile
+requirements remain in [Kagami profiles](../../specs/kagami_profiles.md).
+
 Direct NPoS localnet:
 
 ```bash
@@ -207,19 +242,21 @@ public chain identity:
 kagami sora-network generate --profile nexus --peers 4 --out-dir ./nexus
 ```
 
-Docker Compose from one authoritative prepared bundle:
+For Docker Compose v2 on Linux, run these commands from the repository root.
+The helper uses the image's own Kagami to prepare four validators in a new,
+private directory. Substitute a local candidate tag to test your own build.
 
 ```bash
-kagami localnet generate \
-  --peers 4 \
-  --out-dir ./localnet
-kagami docker \
-  --peers 4 \
-  --config-dir ./localnet \
-  --image hyperledger/iroha:dev \
-  --out-file docker-compose.yml
-docker compose -f docker-compose.yml up
+docker pull hyperledger/iroha:dev
+bash scripts/check_docker_compose.sh --prepare "$HOME/iroha-compose" hyperledger/iroha:dev
+cd "$HOME/iroha-compose"
+docker compose up --no-build --pull never --wait --wait-timeout 180
 ```
+
+Run `docker compose down` in the same directory to stop the validators. Reuse
+the project for restarts. Its `localnet/` directory contains the keys and
+consensus history. See [Compose preparation](docs/swarm.md#prepare-a-localnet)
+for the underlying commands and file ownership requirements.
 
 `localnet generate` uses operating-system-random keys by default and refuses a non-empty
 output directory. Pass `--seed` only for reproducible development fixtures.
@@ -230,6 +267,7 @@ New signing keys default to ML-DSA-65. Select the algorithm explicitly for strea
 kagami keys --out-dir ./account-custody
 kagami keys --algorithm ed25519 --out-dir ./streaming-custody
 kagami keys --algorithm bls_normal --pop --out-dir ./validator-custody
+kagami keys --algorithm ml-dsa --pop --out-dir ./ml-dsa-validator-custody
 ```
 
 `--out-dir` is required and must name a fresh directory. The generator atomically
@@ -285,11 +323,11 @@ into the output directory.
 
 `kagami network create`
 - Takes one `--validator` per genesis validator and refuses anything but an exact
-  `3f + 1` committee of distinct BLS-normal keys with valid proofs of possession at
+  `3f + 1` committee of distinct keys from one suite with valid proofs of possession at
   distinct, dialable addresses, before creating any output
 - Composes genesis with the localnet genesis helpers, signs it with a fresh genesis key,
   and binds it to the shared `network.toml` (chain, `trusted_peers`, `trusted_peers_pop`,
-  `[genesis]`, `[nexus]`), which it validates as a node reads it
+  `[genesis]`, `[sumeragi.keys]`, `[nexus]`), which it validates as a node reads it
 - Writes `genesis.signed.nrt`, `genesis.expected_hash`, `genesis.public_key`,
   `nexus-amx-context.v1.bin`,
   `genesis.json` and an operator `client.toml` into a fresh owner-only directory; the
@@ -336,25 +374,35 @@ into the output directory.
   logs and runtime state. Localnet start scripts retain pidfiles.
 - Generated startup scripts launch each validator from its own node data
   directory (`nodes/peerN`) so relative default stores remain isolated across
-  peers and restarts, and assert fresh validator keys only while
-  `nodes/peerN/state/kura-sumeragi-records` does not exist yet.
+  peers and restarts. They assert a fresh validator key only by consuming the
+  empty one-shot token `nodes/peerN/state/sumeragi-first-boot` that generation
+  writes, before the node's safety records or installation log exist. Missing
+  history alone never asserts freshness: a start without history and without
+  a token refuses and names the two choices, re-anchoring the same key through
+  the one-shot `nodes/peerN/state/sumeragi-reanchor` marker or rotating it.
 - Defaults to `permissioned` unless a perf preset requires `npos`
 
 `kagami sora-network generate`
 - Bare-metal Sora network generator: `--profile nexus` enforces
   public-dataspace rules, `--profile dataspace` selects dataspace defaults, and
   every Sora network runs `npos`
+- For a disposable Nexus network whose client verifies Ed25519 faucet
+  envelopes, run `kagami sora-network generate --profile nexus --ed25519-faucet
+  --out-dir ./local-nexus`. The funded ledger client signs faucet claims, so
+  both use the same Ed25519 identity. Other identities keep their default
+  algorithms. Public chain identities and data space presets reject this flag.
 - The public Taira chain identity (`--chain-id
   fc56984b-2be7-431d-840e-21514d1883f0`) selects the Taira layout. Taira start
   scripts emit only exact mode-`0600` process records and reject legacy
   pidfiles; `kagami sora-network validate-beacon-launch` validates one isolated
   post-DKG Taira peer launch for them
-- `--profile dataspace --private-dataspace bpng` generates the isolated BPNG
-  physical dataspace `8648377547929788715` on local lane `5`, its
-  four-validator restricted manifest, and paid `bpng` and `mibank.bpng`
-  namespaces in genesis before signing. The preset assigns no public Taira
-  allocation. BPNG application contracts, fee sponsorship and application
-  service provisioning remain separate unfinished work.
+- For a fresh Taira rehearsal, `--peers 4 --taira-max-validators 7` signs a
+  seven-seat global election ceiling while generating four founding validators.
+  The ceiling defaults to four and accepts 4, 7, 10, …, 31. Three additional
+  operators must still register, bond XOR and complete committee preparation.
+  The existing committee must certify activation before the new seats vote.
+  The flag applies only at genesis. Never regenerate an occupied network to
+  change its election ceiling.
 - Names its files like `kagami localnet generate` (`peerN.toml` beside the
   signed genesis artifacts), so `kagami docker` accepts either. Its validator
   configs are flat: they keep inline identities and explicit state paths
@@ -381,10 +429,10 @@ into the output directory.
   Keys reach the node as the layout's owner-only files and are never copied or
   rendered inline; state and safety records stay beside them in
   `nodes/peerN/state/`. The container daemon UID must own those files. The
-  launcher runs from `/var/lib/iroha` and, like `start.sh`, asserts fresh
-  validator keys only while `state/kura-sumeragi-records` does not exist; this
-  developer-network rule makes Kagami refuse a `data_dir` bundle with a public
-  chain identity. It also refuses a `data_dir` config that sets an inline key,
+  launcher runs from `/var/lib/iroha` and, like `start.sh`, asserts a fresh
+  validator key only by consuming the bundle's `state/sumeragi-first-boot`
+  token before any history exists, and otherwise refuses an empty history.
+  Kagami refuses a `data_dir` bundle with a public chain identity. It also refuses a `data_dir` config that sets an inline key,
   a key file or a state path outside its node data directory.
 - Byte-exact public policy assets are interned by digest as base64 Compose
   configs and decoded into `/config/runtime` before `iroha3d` starts. For flat
@@ -411,15 +459,14 @@ into the output directory.
 
 ## Iroha 3 Profiles
 
-- Run `cargo xtask kagami-profiles --xor-allocations-dir <ALLOCATIONS_DIR>` to emit operator-owned bundles for
-  `iroha3-dev` and `iroha3-nexus` under
-  `defaults/kagami/<profile>/`
-- Each generated bundle includes:
-  - `genesis.json`
-  - `verify.txt`
-  - `config.toml`
-  - `docker-compose.yml`
-  - `README.md`
+- Run `cargo xtask kagami-profiles --profile iroha3-dev --xor-allocations-dir <DIR> --genesis-creation-time-ms <MILLISECONDS> --out <PRIVATE_OUTPUT_DIR>`
+  with a nonzero creation time and an output directory outside the checkout.
+  For `iroha3-nexus`, change the profile and add
+  `--nexus-xor-asset-definition-id <BASE58>`. Supply a matching
+  `<profile>.json` in the allocations directory.
+- Each profile directory contains `genesis.json`, `genesis.signed.nrt`,
+  `genesis.public_key`, `genesis.expected_hash`, the `peerN.toml` validator
+  configs, `verify.txt`, `docker-compose.yml` and `README.md`.
 - Checked-in `genesis.template.json` files deliberately omit their consensus
   fingerprint and NPoS XOR pin and cannot be validated, signed, or used by a
   node. Materialize one explicitly with `kagami genesis materialize
@@ -441,6 +488,15 @@ See [specs/kagami_profiles.md](../../specs/kagami_profiles.md) for
 the profile-specific defaults.
 
 ## Validator PoP and Genesis Signing
+
+For an independently held ML-DSA-65 key and native proof of possession, run
+
+```bash
+target/debug/kagami keys --algorithm ml-dsa --pop --out-dir ./validator-ml
+```
+
+Use `node init --validator-algorithm ml-dsa` when the host also needs its
+transport and streaming identities and a starter configuration.
 
 Generate BLS validator keys and PoPs:
 
@@ -512,7 +568,7 @@ is appended and the private genesis is staged and signed. Existing transactions
 remain intact; duplicate participant registration and outputs that alias either
 source are rejected. Managed private preparation acquires and retains the selected
 parent's original G1/H2 under its authenticated release; reopening uses the same
-complete capsule and signed generation. Durable validator relaying remains open. `--config` uses the node configuration
+complete capsule and signed generation. `--config` uses the node configuration
 loader, including compiled profiles and the generated `data_dir` layout; its
 claimed genesis identity must still pass runtime validation.
 
@@ -529,7 +585,9 @@ original is terminal and never re-signed after a grant. Authorizing a distinct n
 attempt needs a separate owner/API that is not implemented here. Only the certified successful result is
 registration evidence; status alone is insufficient. Ordinary `kagami localnet up
 NAME` restarts the retained generation. Signing material stays runtime-only.
-This action does not implement Prepared/Decision relaying or qualify full H2.
+Configure the daemon's [native AMX relay](../../specs/native_amx_relay.md)
+separately for funded delivery in both directions and Global expiry.
+Registration alone does not qualify full H2.
 
 The one-line `genesis.expected_hash` output is the deployment trust root. It
 carries the exact signed header hash as one canonical checked NetworkId literal.

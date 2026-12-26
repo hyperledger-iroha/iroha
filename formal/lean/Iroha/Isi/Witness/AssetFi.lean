@@ -21,6 +21,16 @@ def fiWorld : World Fi.State := ⟨ledger0, emptyAuthz, fiBase⟩
 
 theorem fi_set_succeeds : (setFi alice fiElig).succeeds fiWorld = true := by decide +kernel
 
+/-- Bob is an enabled FI and the slash sink of definition 10. He can be disabled only while enrollment
+does not govern the asset; a malformed enrollment row refuses as well. -/
+theorem fi_custody_stays :
+    let set := fun (on : Bool) (e : Row Enrollment) => (setFi alice ⟨def1, bob, 2, on⟩).succeeds
+      {fiWorld with fam := {fiBase with
+        fi := fun k => if k = (def1, bob) then some ⟨8, some fiElig⟩ else none
+        enrollment := fun _ => e, staking := ⟨some ⟨def1, alice, bob⟩, none, []⟩}}
+    set false (some ⟨8, some ⟨def1, 5⟩⟩) = false ∧ set true (some ⟨8, some ⟨def1, 5⟩⟩) = true ∧
+    set false none = true ∧ set false (some ⟨8, none⟩) = false := by decide +kernel
+
 /-- Bob's eligibility row exists, so he can attest. -/
 def attWorld : World Fi.State :=
   {fiWorld with fam := {fiBase with fi := fun k => if k = (def1, bob) then some ⟨8, some fiElig⟩ else none}}

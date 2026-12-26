@@ -40,13 +40,13 @@ legal/export guidance in `specs/crypto/sm_compliance_brief.md`.
    Use `--snippet-out -` (and optionally `--json-out -`) to stream the outputs to stdout when you just need to inspect them.
    If you prefer to drive the lower-level CLI commands manually, the equivalent flow is:
    ```bash
-   cargo run -p iroha_cli --features sm -- \
-     crypto sm2 keygen \
+   cargo run -p iroha_cli --bin iroha -- \
+     tools crypto sm2 keygen \
      --distid CN12345678901234 \
      --output sm2-key.json
 
-   cargo run -p iroha_cli --features sm -- \
-     crypto sm2 export \
+   cargo run -p iroha_cli --bin iroha -- \
+     tools crypto sm2 export \
      --private-key-hex "$(jq -r .private_key_hex sm2-key.json)" \
      --distid CN12345678901234 \
      --snippet-output client-sm2.toml \
@@ -97,7 +97,7 @@ sm2_distid_default = "1234567812345678"
   - `status.md` notes compliance filing status + OpenSSL provenance.
   - `specs/crypto/sm_program.md` / `sm_compliance_brief.md` / this checklist updated within the last release window.
   - `defaults/genesis` or the environment-specific manifest shows `crypto.allowed_signing = ["ed25519","sm2"]` and `crypto.default_hash = "sm3-256"` (or the verify-only variant without `sm2` if still in stage one).
-  - `scripts/sm_openssl_smoke.sh` + `scripts/sm_interop_matrix.sh` logs attached to the rollout ticket.
+  - `scripts/sm_openssl_smoke.sh` + `scripts/sm_interop_matrix.sh` logs attached to the rollout ticket, both with exit code 0. For `sm_openssl_smoke.sh` this proves that the OpenSSL backend matched the Rust implementation for SM3, SM4-GCM and SM4-CCM on that machine; it exits 2 when any of them was skipped, for example because the provider lacks SM4-GCM or SM4-CCM. It does not compare SM2, which always uses the Rust implementation. For `sm_interop_matrix.sh` it proves that at least one tool was compared for SM2 and for SM3; the last line of its log names every comparison.
   - Telemetry dashboard (`iroha_sm_*`) reviewed for steady-state behaviour.
 - **Signing pilot readiness (SM-RR2).** Additional gates:
   - Audit report for RustCrypto SM stack closed or RFC for compensating controls signed by Security.

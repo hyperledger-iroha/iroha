@@ -29,6 +29,7 @@ import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder
 
 class TransactionSubmissionCompatibilityTest {
     @Test
@@ -64,7 +65,7 @@ class TransactionSubmissionCompatibilityTest {
 
     @Test
     fun `data model drift fails before transaction post`() {
-        val executor = CompatibilityExecutor(listOf(capabilities(dataModelVersion = 5)))
+        val executor = CompatibilityExecutor(listOf(capabilities(dataModelVersion = 6)))
 
         val error = assertFailsWith<CompletionException> {
             transport(executor)
@@ -73,8 +74,8 @@ class TransactionSubmissionCompatibilityTest {
         }
 
         val mismatch = assertIs<ToriiDataModelMismatchException>(error.cause)
-        assertEquals(4, mismatch.expected)
-        assertEquals(5, mismatch.actual)
+        assertEquals(5, mismatch.expected)
+        assertEquals(6, mismatch.actual)
         assertEquals(listOf("GET /v1/node/capabilities"), executor.requests)
     }
 
@@ -248,6 +249,42 @@ class TransactionSubmissionCompatibilityTest {
     }
 
     @Test
+    fun `failure observers preserve entrypoint dispatch errors and staged transactions`() {
+        val staged = SignedTransaction(
+            byteArrayOf(34), ByteArray(64) { 2 }, TestEd25519Keys.witness(3), "staged",
+        )
+        for (status in listOf(null, 422)) {
+            val cause = IOException("reset")
+            val executor = SubmissionFailureExecutor(cause, synchronous = false, dispatchPost = true)
+            val queue = MemoryPendingQueue().apply { enqueue(staged) }
+            val observerError = IOException("telemetry unavailable")
+            val config = ClientConfig.builder()
+                .setBaseUri(URI.create("https://torii.example"))
+                .setPendingQueue(queue)
+                .addObserver(object : ClientObserver {
+                    override fun onFailure(request: TransportRequest, error: Throwable) {
+                        throw observerError
+                    }
+                })
+                .build()
+            HttpClientTransport(executor, config).use { client ->
+                val future = client.submitTransactionEntrypoint(byteArrayOf(1, 2, 3))
+                if (status == null) {
+                    executor.postResult.completeExceptionally(cause)
+                } else {
+                    executor.postResult.complete(TransportResponse.builder().setStatusCode(status).build())
+                }
+                val error = checkNotNull(assertFailsWith<CompletionException> { future.join() }.cause)
+                if (status == null) assertSame(cause, error)
+                else assertEquals(status, assertIs<ToriiApiException>(error).status)
+                assertSame(observerError, error.suppressed.single())
+                assertOnePostAttempt(executor, "/v1/pipeline/transaction-entrypoints", dispatched = true)
+                assertSame(staged, queue.drain().single())
+            }
+        }
+    }
+
+    @Test
     fun `cancelled transport future remains ambiguous after one signed dispatch`() {
         val transaction = sampleTransaction(33)
         val executor = SubmissionFailureExecutor(
@@ -270,8 +307,7 @@ class TransactionSubmissionCompatibilityTest {
     @Test
     fun `other transaction ingress forms retain ordinary transport failure contracts`() {
         for (synchronous in listOf(true, false)) {
-            for ((index, ingress) in transactionIngressForms(sampleTransaction(34)).withIndex()) {
-                if (index == 0) continue
+            for ((index, ingress) in encodedIngressForms().withIndex()) {
                 val (postPath, submit) = ingress
                 for (failure in listOf(IOException("connection reset"), CancellationException("transport cancelled"))) {
                     val executor = SubmissionFailureExecutor(failure, synchronous, dispatchPost = true)
@@ -282,12 +318,12 @@ class TransactionSubmissionCompatibilityTest {
                     }
 
                     val error = assertFailsWith<CompletionException> { future.join() }
-                    if (index == 2) {
+                    if (index == 1) {
                         assertSame(failure, error.cause)
                     } else {
                         val context = assertIs<RuntimeException>(error.cause)
                         assertEquals(
-                            if (index == 1) "transaction JSON submit request failed"
+                            if (index == 0) "transaction JSON submit request failed"
                             else "transaction entrypoint JSON submit request failed",
                             context.message,
                         )
@@ -357,10 +393,138 @@ class TransactionSubmissionCompatibilityTest {
         }
     }
 
+    @Test
+    fun cancelDuringProbeStopsDispatchAndReleasesActiveGet() {
+        for ((_, submit) in encodedIngressForms()) {
+            val executor = PausedExecutor()
+            transport(executor).use { client ->
+                val future = submit(client)
+                assertTrue(future.cancel(false))
+                assertTrue(executor.probe.isCancelled)
+                executor.acceptProbe()
+                assertEquals(listOf("GET"), executor.methods)
+            }
+        }
+    }
+
+    @Test
+    fun cancelDuringPostObserverPreventsDispatch() {
+        for ((_, submit) in encodedIngressForms()) {
+            val executor = PausedExecutor()
+            lateinit var result: CompletableFuture<ClientResponse>
+            val config = ClientConfig.builder()
+                .setBaseUri(URI.create("https://torii.example"))
+                .addObserver(object : ClientObserver {
+                    override fun onRequest(request: TransportRequest) {
+                        if (request.method == "POST") result.cancel(false)
+                    }
+                }).build()
+            HttpClientTransport(executor, config).use { client ->
+                result = submit(client)
+                executor.acceptProbe()
+                assertTrue(result.isCancelled)
+                assertEquals(listOf("GET"), executor.methods)
+            }
+        }
+    }
+
+    @Test
+    fun cancelAfterDispatchReleasesActivePostWithoutReplay() {
+        for ((_, submit) in encodedIngressForms()) {
+            val executor = PausedExecutor()
+            transport(executor, retryPolicy = retryThreeTimes()).use { client ->
+                val result = submit(client)
+                executor.acceptProbe()
+                assertEquals(listOf("GET", "POST"), executor.methods)
+                assertTrue(result.cancel(false))
+                assertTrue(executor.post.isCancelled)
+                assertFalse(executor.post.complete(TransportResponse.builder().setStatusCode(202).build()))
+                assertEquals(listOf("GET", "POST"), executor.methods)
+            }
+        }
+    }
+
+    @Test
+    fun refuseContradictoryCompatibilityResponsesBeforeDispatch() {
+        val replies = listOf(
+            probeResponse().setNetworkProvenance(URI.create("https://torii.example/v1/node/capabilities"), true),
+            probeResponse().setNetworkProvenance(URI.create("https://torii.example/other"), false),
+            probeResponse().addHeader("x-iroha-reject-code", "not_ready"),
+        )
+        for (reply in replies) {
+            val executor = PausedExecutor()
+            transport(executor).use { client ->
+                val result = client.submitTransactionJson("""{"version":1}""".toByteArray())
+                executor.probe.complete(reply.build())
+                assertEquals(listOf("GET"), executor.methods)
+                assertIs<ToriiTransactionCompatibilityProbeException>(
+                    assertFailsWith<CompletionException> { result.join() }.cause,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun cancelWhileExecutorAdmitsPostReleasesDispatch() {
+        for ((_, submit) in encodedIngressForms()) {
+            val executor = PausedExecutor()
+            transport(executor).use { client ->
+                val result = submit(client)
+                executor.onPost = { result.cancel(false) }
+                executor.acceptProbe()
+                assertTrue(result.isCancelled)
+                assertTrue(executor.post.isCancelled)
+                assertEquals(listOf("GET", "POST"), executor.methods)
+            }
+        }
+    }
+
+    @Test
+    fun refuseContradictorySubmissionAcknowledgementsWithoutRedispatch() {
+        val wrongDestination = URI.create("https://torii.example/other")
+        val replies = listOf(
+            TransportResponse.builder().setStatusCode(202).setNetworkProvenance(wrongDestination, true).build(),
+            TransportResponse.builder().setStatusCode(202).setNetworkProvenance(wrongDestination, false).build(),
+            TransportResponse.builder().setStatusCode(202).addHeader("x-iroha-reject-code", "queue_full").build(),
+        )
+        for ((_, submit) in encodedIngressForms()) {
+            for (reply in replies) {
+                val executor = PausedExecutor()
+                transport(executor, retryPolicy = retryThreeTimes()).use { client ->
+                    val result = submit(client)
+                    executor.acceptProbe()
+                    executor.post.complete(reply)
+                    assertIs<IllegalStateException>(assertFailsWith<CompletionException> { result.join() }.cause)
+                    assertEquals(listOf("GET", "POST"), executor.methods)
+                }
+            }
+        }
+    }
+
+    private class PausedExecutor : HttpTransportExecutor {
+        val methods = mutableListOf<String>()
+        val probe = CompletableFuture<TransportResponse>()
+        val post = CompletableFuture<TransportResponse>()
+
+        var onPost: () -> Unit = {}
+
+        override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+            methods.add(request.method)
+            if (request.method == "GET") return probe
+            onPost()
+            return post
+        }
+
+        fun acceptProbe() = probe.complete(probeResponse().build())
+    }
+
     private fun transactionIngressForms(
         transaction: SignedTransaction,
     ): List<Pair<String, (HttpClientTransport) -> CompletableFuture<ClientResponse>>> = listOf(
-        "/v1/pipeline/transactions" to { client -> client.submitTransaction(transaction) },
+        "/v1/pipeline/transactions" to { client: HttpClientTransport -> client.submitTransaction(transaction) },
+    ) + encodedIngressForms()
+
+    private fun encodedIngressForms(): List<Pair<String, (HttpClientTransport) -> CompletableFuture<ClientResponse>>> = listOf(
         "/v1/pipeline/transactions" to { client ->
             client.submitTransactionJson("""{"version":1}""".toByteArray(StandardCharsets.UTF_8))
         },
@@ -426,7 +590,7 @@ class TransactionSubmissionCompatibilityTest {
         return SignedTransaction(
             codec.encodeTransaction(payload),
             ByteArray(64) { (seed + 1).toByte() },
-            TestEd25519Keys.publicKey(seed + 2),
+            TestEd25519Keys.witness(0x37),
             codec.schemaName(),
         )
     }
@@ -457,12 +621,15 @@ class TransactionSubmissionCompatibilityTest {
             if (postResponses.isNotEmpty()) {
                 lastPostStatus = postResponses.removeFirst()
             }
-            return CompletableFuture.completedFuture(
-                TransportResponse.builder()
-                    .setStatusCode(lastPostStatus)
-                    .setBody(byteArrayOf())
-                    .build(),
-            )
+            val response = TransportResponse.builder().setStatusCode(lastPostStatus)
+            if (lastPostStatus == 202 && request.uri.path.endsWith("/v1/pipeline/transactions") &&
+                request.headers["Content-Type"]?.singleOrNull() == "application/x-norito"
+            ) {
+                val hash = SignedTransactionHasher.hashHex(SignedTransactionEncoder.decodeVersioned(request.body))
+                response.addHeader("x-iroha-entrypoint-hash", hash)
+                response.addHeader("x-iroha-signed-transaction-hash", hash)
+            }
+            return CompletableFuture.completedFuture(response.build())
         }
     }
 
@@ -531,6 +698,10 @@ class TransactionSubmissionCompatibilityTest {
     }
 
     private companion object {
+        fun probeResponse() = TransportResponse.builder()
+            .setStatusCode(200)
+            .setBody(capabilities().toByteArray(StandardCharsets.UTF_8))
+
         fun capabilities(
             dataModelVersion: Int = ToriiTransactionCompatibility.EXPECTED_DATA_MODEL_VERSION,
             schemaHash: String =

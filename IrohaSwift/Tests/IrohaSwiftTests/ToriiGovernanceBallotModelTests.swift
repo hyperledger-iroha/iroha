@@ -138,13 +138,13 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
         }
     }
 
-    func testSubmitGovernancePlainBallotRequiresCanonicalLosslessQuantity() throws {
+    func testDraftGovernancePlainBallotRequiresCanonicalLosslessQuantity() throws {
         let canonical = "18446744073709551616.25"
         let request = ToriiGovernancePlainBallotRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             networkId: TestNetworkIds.canonical,
             referendumId: "ref-1",
-            owner: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            owner: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             amount: canonical,
             durationBlocks: 5,
             direction: .aye
@@ -273,7 +273,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
         }
 
         await XCTAssertThrowsErrorAsync(
-            try await makeClient().submitGovernanceZkBallotV1(
+            try await makeClient().draftGovernanceZkBallotV1(
                 request,
                 canonicalAuth: governanceAuth(accountId: owner)
             )
@@ -313,7 +313,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
             direction: .aye
         )
         await XCTAssertThrowsErrorAsync(
-            try await makeClient().submitGovernancePlainBallot(
+            try await makeClient().draftGovernancePlainBallot(
                 foreign,
                 canonicalAuth: governanceAuth(accountId: owner)
             )
@@ -334,7 +334,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
             direction: .aye
         )
         await XCTAssertThrowsErrorAsync(
-            try await makeClient().submitGovernancePlainBallot(
+            try await makeClient().draftGovernancePlainBallot(
                 canonical,
                 canonicalAuth: canonicalReadAuth
             )
@@ -373,7 +373,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
             direction: .aye
         )
         await XCTAssertThrowsErrorAsync(
-            try await makeClient().submitGovernancePlainBallot(
+            try await makeClient().draftGovernancePlainBallot(
                 request,
                 canonicalAuth: governanceAuth(accountId: owner)
             )
@@ -414,7 +414,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
                 envelopeB64: "AQIDBA=="
             )
             await XCTAssertThrowsErrorAsync(
-                try await makeClient().submitGovernanceZkBallotV1(
+                try await makeClient().draftGovernanceZkBallotV1(
                     envelope,
                     canonicalAuth: governanceAuth(accountId: owner)
                 )
@@ -435,7 +435,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
                 )
             )
             await XCTAssertThrowsErrorAsync(
-                try await makeClient().submitGovernanceZkBallotProofV1(
+                try await makeClient().draftGovernanceZkBallotProofV1(
                     proof,
                     canonicalAuth: governanceAuth(accountId: owner)
                 )
@@ -449,7 +449,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
         }
     }
 
-    func testSubmitGovernanceZkBallotV1EncodesFlatTypedEnvelope() throws {
+    func testDraftGovernanceZkBallotV1EncodesFlatTypedEnvelope() throws {
         let expectation = expectation(description: "zk ballot v1")
         let owner = try canonicalOwnerLiteral()
         GovernanceBallotStubURLProtocol.handler = { request in
@@ -491,7 +491,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
                 nullifier: "blake2b32:\(String(repeating: "22", count: 32))"
             )
         )
-        makeClient().submitGovernanceZkBallotV1(
+        makeClient().draftGovernanceZkBallotV1(
             request,
             canonicalAuth: governanceAuth(accountId: owner)
         ) { result in
@@ -503,7 +503,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
         waitForExpectations(timeout: 1)
     }
 
-    func testSubmitGovernanceZkBallotProofV1EncodesTypedNestedProof() throws {
+    func testDraftGovernanceZkBallotProofV1EncodesTypedNestedProof() throws {
         let expectation = expectation(description: "zk ballot proof v1")
         let owner = try canonicalOwnerLiteral()
         GovernanceBallotStubURLProtocol.handler = { request in
@@ -543,7 +543,7 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
                 )
             )
         )
-        makeClient().submitGovernanceZkBallotProofV1(
+        makeClient().draftGovernanceZkBallotProofV1(
             request,
             canonicalAuth: governanceAuth(accountId: owner)
         ) { result in

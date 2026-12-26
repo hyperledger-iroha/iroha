@@ -45,10 +45,10 @@ class ToriiKagemushaWalletLedgerSelectionV1(
     }
 
     companion object {
-        /** Complete direct finality original: one certificate, one output row, paths and framing. */
-        const val FINALITY_MAXIMUM_BYTES = 1_327_104
-        /** One epoch boundary certificate. */
-        const val EPOCH_MAXIMUM_BYTES = 262_144
+        /** One Sumeragi epoch boundary certificate for a Load or ledger attempt. */
+        const val EPOCH_MAXIMUM_BYTES = 1024 * 1024
+        /** One certificate, one bootstrap output row, paths and framing. */
+        const val FINALITY_MAXIMUM_BYTES = EPOCH_MAXIMUM_BYTES + 1024 * 1024 + 16 * 1024
     }
 }
 

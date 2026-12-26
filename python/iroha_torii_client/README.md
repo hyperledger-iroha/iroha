@@ -46,6 +46,13 @@ accepts the same kind of decoder as `decode_error_envelope`, a
 reports `code`, `error_message` and `details` on its submission errors; they
 never change whether an outcome counts as definitive.
 
+The one-shot sender requires the complete HTTP 202 receipt to arrive before
+the transport deadline. If supplied, a single `Content-Length` must match
+the receipt bytes. Expiry before dispatch raises
+`TransactionSubmissionNotDispatchedError`. An expired or inconsistent response
+after dispatch raises `AmbiguousTransactionSubmissionError`. Reconcile its
+`hash_hex` before taking further action.
+
 Collections: `domains`, `accounts`, `asset_definitions`, `nfts`, `rwas`,
 `transactions`, `repo_agreements`, `subscription_plans`, `subscriptions`,
 `contract_activity`, `contract_events`, `accounts.assets(id)`,
@@ -193,7 +200,9 @@ operational-health surface; its queue and historical lane telemetry must not be
 treated as consensus-authoritative state.
 
 Typed public pipeline metadata keeps every lifecycle kind and both exact read
-scopes visible. `PipelineTransactionStatusResponse.is_authoritatively_applied`
+scopes visible. `block_height` must be a positive unsigned 64-bit integer when
+present. State-resolved `Applied` responses require this height.
+`PipelineTransactionStatusResponse.is_authoritatively_applied`
 is the sole finality-success helper: it is true only for `Applied` with
 `scope == "global"` and `resolved_from == "state"`. `Committed`, local results,
 and queue/cache observations are not successful finality.
@@ -205,6 +214,13 @@ the same exact spelling, as do contract entrypoint hashes.
 The shared Torii mock returns missing pipeline status as an HTTP 404 JSON
 `ErrorEnvelope` bound to the requested hash and scope. Omitted scope means
 `global`; explicit `local` and `global` lookups retain their exact scope.
+
+The mock generates synthetic hashes and leaves signed transaction bytes
+unparsed. For an SDK submission test, first POST `{"hash":"<lowercase hex>"}`
+to `/__mock__/pipeline/config` using the locally computed transaction hash.
+This sets the identity for the next submission only. The default success
+scenario advances through `Queued`, `Approved` and `Committed` to state-resolved
+`Applied`. The mock receipt signature is synthetic.
 
 ## Caller-trusted unsigned drafts
 
@@ -226,6 +242,7 @@ contract_auth = ToriiCanonicalRequestAuth(
     network_id=local_signing_context.network_id,
     account_id=authority,
     signer=sign_request_locally,  # Runtime-owned signer: bytes -> signature bytes.
+    public_key=signer_public_key,  # Required: the signer's canonical key bytes.
 )
 
 draft = client.prepare_contract_call(
@@ -286,9 +303,9 @@ relay = operator_client.get_kaigi_relay(relays.items[0].relay_id) if relays.item
 health = operator_client.get_kaigi_relays_health()
 ```
 
-The preflight DTO parses exactly the fields Torii serves, rejects any other
-field, exposes both current IVM cycle limits and validates every fee account
-field as an exact canonical I105 account id. Alias-shaped `name@domain` values
+The preflight DTO parses exactly the fields Torii serves, including the IVM
+ZK trace ceiling. All integer fields must fit the unsigned 64-bit wire range.
+Every fee account must be an exact canonical I105 account id. Alias-shaped `name@domain` values
 are rejected instead of interpreted as account identity.
 
 `preflight.sumeragi` carries only `block_cadence_ms`, the signed-genesis target
@@ -332,6 +349,7 @@ auth = ToriiCanonicalRequestAuth(
     network_id=os.environ["IROHA_NETWORK_ID"],
     account_id=authority,
     signer=wallet.sign,
+    public_key=wallet.public_key,  # Canonical key bytes, sent in X-Iroha-Public-Key.
 )
 meta = client.upload_attachment(
     b"{}", content_type="application/json", canonical_auth=auth
@@ -340,6 +358,11 @@ items = client.list_attachments(canonical_auth=auth)
 payload, content_type = client.get_attachment(meta["id"], canonical_auth=auth)
 client.delete_attachment(meta["id"], canonical_auth=auth)
 ```
+
+The optional `public_key` is the signer's canonical public-key bytes without an
+algorithm tag; requests then also send it in `X-Iroha-Public-Key`, outside the
+signed message. Torii treats the header as optional until the account-ID
+cutover, after which single-key requests must carry it.
 
 Use a fresh nonce per call (the default). A human chain label, foreign genesis
 hash, unsigned call, redirect replay, or missing canonical auth is rejected.
@@ -396,13 +419,28 @@ auth = ToriiCanonicalRequestAuth(
     network_id=os.environ["IROHA_NETWORK_ID"],
     account_id=authority,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 program = client.get_fee_sponsor_program(
     f"{sponsor_account}/wallet_payments",
     canonical_auth=auth,
 )
-quote = client.quote_fees(unsigned_payload, canonical_auth=auth)
+# The witness the signed transaction will carry; the fee basis counts its bytes.
+witness = {"kind": "Single", "payload": wallet_public_key_multihash}
+quote = client.quote_fees(unsigned_payload, canonical_auth=auth, authority_witness=witness)
 ```
+
+`authority_witness` is required: the witness the signed transaction will carry,
+in its JSON form (`{"kind": "Single", "payload": "<key multihash>"}` or
+`{"kind": "Multisig", "payload": {"version": 1, "threshold": ..., "members":
+[{"public_key": ..., "weight": ...}]}}`). The client checks the witness structure. Torii
+requires it to bind the draft authority, even when a separate off-chain key
+authenticates the request.
+
+Both fee endpoints require HTTPS. The client rejects redirects, a reported
+response URL that differs from the prepared request URL, and an HTTP 200
+carrying `x-iroha-reject-code`. Quote validation uses the authority and fee
+selection sent to Torii even if a signing callback edits the caller's draft.
 
 For sponsorship, `unsigned_payload["fee_payment"]` must name the exact program
 and non-zero immutable revision. Verify that `quote["intent"]` preserves the
@@ -451,15 +489,54 @@ proof reads require the exact validator operator identity; capsule reads and
 approval submission require the exact governed auditor identity. Bundle status
 and receipt reads are public and expose only the protocol allowlist.
 
+Committee and retained proof responses carry `proof` as a standard padded
+Base64 string. The client enforces the 8 MiB decoded proof limit and the
+32 MiB response limit, and passes the original JSON to native verification.
+
+For a retained leg, prepare a `RETAINED_PROOF` request with the final manifest
+and its complete availability certificate, or a `RETAINED_CAPSULE` request
+that also includes the current audit policy. Point the client at the committee
+endpoint holding the share. Call `private_settlement_retained_proof_v1` with
+`validator_signing_context` or `private_settlement_retained_capsule_v1` with
+`auditor_signing_context`. Each signs the exact request bytes and requires
+the native verifier to bind the response to those bytes, the network, and
+the requested payload digest before returning it.
+
 Prepared requests are operation-bound and retained in erasable buffers. Their
 representations and all transport errors redact bodies. Restricted responses
 remain opaque, bounded, strict UTF-8 JSON; unexpected fields, identifier
 substitution, redirects, compressed responses, and noncanonical hash literals
-fail closed. The network must still have the governed feature activated and
-the audited proof profile available. This SDK surface is not evidence that a
+fail closed. New admissions require the governed feature and proof profile.
+Signed custody remains readable through its retention height after admissions close. This SDK surface is not evidence that a
 deployment has passed the independent audit or production qualification gates.
 
 ## SORA Parliament V1
+
+For anonymous Parliament, use
+`client.draft_anonymous_parliament_instruction_v1(kind, instruction, expected_frame=frame, canonical_auth=auth)`
+with `attempts`, `transitions` or `credentials`. Send only the public instruction
+JSON. The wire ID and compact Norito bytes must match the wallet's independently
+derived instruction (for enrollment, `registration.nrt`). Runtime upgrades use
+their own signed creator. Keep voter secrets local and submit a wallet-produced
+ballot only with `AnonymousBallotClientV1`. The choice and tally are public.
+Signerless submission does not conceal the network origin.
+
+`AnonymousBallotWalletV1(absolute_private_seat_directory, network=network_id)`
+requires the matching `iroha-native` wheel. Give `start_registration` the
+authenticated `account`, `body` Norito frame and lowercase `assignment` hex.
+Its job's `finish()` returns `instruction` and `expected_frame` for the
+`credentials` draft. The native wallet keeps the credential in that directory.
+For voting, call `disclosure(seal=authenticated_seal, board=whole_board)` and
+display the entire text. After explicit voter approval, pass the same frames,
+`choice` (`aye`, `nay` or `abstain`) and the unchanged `acknowledgement` to
+`start_ballot`. Only the returned job's published envelope goes to
+`submit_anonymous_ballot`. Neither wallet operation initiates HTTP.
+
+Call `finish()` once off the UI thread. It releases the GIL while waiting.
+`cancel()` returns true when publication is suppressed. Call `finish()` to wait
+for cleanup and receive the cancellation error. An in-flight proof may finish
+and a durable choice can remain locked. The candidate grants no production
+authority or network-origin protection.
 
 The account-authenticated Parliament surface is available through strict V1
 methods for readiness, attempt drafting and reading, and lifecycle transition
@@ -538,6 +615,6 @@ and derives the expected network from its local signing context.
 
 Account identity construction, canonical parsing, and controller checks require the
 separate `iroha-native` wheel (`pip install iroha-torii-client[native]`). These
-operations use its ABI-33 Rust owner for all eleven curves and full weighted
+operations use its ABI-34 Rust owner for all eleven curves and full weighted
 multisig policies. Missing native validation is an explicit error; anonymous HTTP
 transport can operate without loading the native package.

@@ -1,8 +1,10 @@
 """Exercise the reducer-to-driver source bindings on the production files and isolated mutations."""
 
+import ast
 import hashlib
 import importlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -40,15 +42,80 @@ def test_live_driver_correspondence(gate, live, lean):
     gate.match_rust_tokens(rules, lean, ROOT)
 
 
+def repeated_keys(source):
+    """Name each key that a dict display gives twice; Python keeps only the last value."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Dict):
+            keys = [ast.unparse(key) for key in node.keys if key is not None]
+            found += [key for index, key in enumerate(keys) if key in keys[:index]]
+    return found
+
+
+def test_no_check_table_loses_an_entry_to_a_repeated_key(gate):
+    assert repeated_keys("T = {'a': 1, 'b': 2, 'a': 3}") == ["'a'"]
+    for path in sorted((ROOT / "scripts/formal").glob("*.py")):
+        assert repeated_keys(path.read_text(encoding="utf-8")) == [], path.name
+    # The Kura tables are merged into the literals of the script with update().
+    source = (ROOT / "scripts/formal/sumeragi_driver_refinement.py").read_text(encoding="utf-8")
+    literal = {
+        node.targets[0].id: len(node.value.keys)
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+    }
+    for table in ("RULES", "WIRING", "BINDING_TOKENS"):
+        merged = [getattr(module, table) for module in (gate.kura_append, gate.kura_disk)]
+        assert len(getattr(gate, "_" + table)) == literal["_" + table] + sum(map(len, merged)), table
+
+
+def test_the_proof_guide_names_existing_rendered_rules():
+    """Each rule that the guide calls rendered in part is a rule of the named script's Lean tool."""
+    guide = (ROOT / "formal/lean/README.md").read_text(encoding="utf-8")
+    table = guide.split("| Script | Rules rendered in part |", 1)[1].split("\n\n", 1)[0]
+    rows = re.findall(r"^\| `(\w+\.py)` \| (.+) \|$", table, re.M)
+    assert [script for script, _ in rows] == [
+        f"sumeragi_{name}_refinement.py" for name in ("driver", "signing", "timeout")
+    ]
+    modules = "".join(path.read_text(encoding="utf-8") for path in (ROOT / "formal/lean/Sumeragi").glob("*.lean"))
+    for script, names in rows:
+        (tool,) = set(re.findall(r"tools/(\w+\.lean)", (ROOT / "scripts/formal" / script).read_text(encoding="utf-8")))
+        text = (ROOT / "formal/lean/tools" / tool).read_text(encoding="utf-8")
+        if tool == "SumeragiDriver.lean":
+            text += modules
+        rules = re.findall(r"`(\w+)`", names)
+        assert rules == sorted(set(rules), key=str.lower)
+        assert [rule for rule in rules if f'("{rule}",' not in text] == []
+
+
 @pytest.mark.parametrize(("key", "original", "changed"), [
     ("executorResultMismatch", "live.result != qc.result", "false"),
     ("executorEncodeParts", "if slot.is_some()", "if false"),
     ("executorCertRefused", "*parts = Some(original);", "*parts = None;"),
-    ("executorPending", "self.qc == *qc", "true"),
+    ("executorPreparePending", "pending.telemetry_origin == origin", "true"),
+    ("executorPreparePending", "pending.matches(self.live.as_ref(), block, qc)", "true"),
+    ("executorPublicationHashes", "self.valid.as_ref().network_input_hashes()", "substitute.network_input_hashes()"),
+    ("executorAcquireJournal", "hashes.is_none()", "true"),
+    ("executorAcquireJournal", "preparation::buffer_refusal(&error)", "other_refusal()"),
+    ("executorPending", "original == qc", "true"),
+    ("executorPending", "PublicationPhase::Published", "PublicationPhase::Prepared"),
+    ("executorPending", "&self.event_block, &staged.executed", "&staged.executed, &staged.executed"),
+    ("executorCommitInner", "pending.matches(self.live.as_ref(), block, qc)", "true"),
     ("executorCommitInner", "live.result != qc.result", "false"),
     ("executorCommitInner", "!certificate.admitted_to(&self.state.ivm_execution_budget())", "false"),
+    ("executorCommitInner", "live.publication_queue.clone_from(&self.queue);",
+     "live.publication_queue = None;"),
     ("executorFinish", "view.latest_block_hash() != Some(pending.state_hash)", "false"),
+    ("executorFinish", "let Some(queue) = &pending.queue", "let Some(queue) = &self.queue"),
+    ("executorFinish", "remove_committed_hashes_with_state(\n"
+     "                pending.hashes.as_slice().iter().copied(),\n                self.state,",
+     "remove_committed_hashes(pending.hashes.as_slice().iter().copied(), None,"),
     ("kuraWrite", "original_qc != *qc", "false"),
+    ("kuraIndexWitness", "std::ptr::eq(self.block.as_ref(), indexed)", "true"),
+    ("kuraIndexWitness", "self.prepared.for_block(self.block).is_some()", "true"),
+    ("kuraIndexWitness", "norito::core::unmetered_encode_root()", "true"),
+    ("kuraIndexValidation", "block.validate_execution_result_structure().is_ok()", "true"),
+    ("kuraIndexValidation", "block.validate_output_merkle_cache().is_ok()", "true"),
+    ("kuraWitnessedFrame", "overlay.verify_valid_execution_witness(valid, witness)?", "unchecked_identity(valid)"),
     ("kuraCompareProposal", "compare.position == compare.expected.len()", "true"),
     ("kuraValidateExecuted", "validate_with(block, root_scope, || None)", "validate_with(block, root_scope, || Some(wrong_identity()))"),
     ("kuraValidateIdentity", "result.execution.transaction_input_commitment != input_commitment()", "false"),
@@ -115,6 +182,9 @@ def test_live_driver_correspondence(gate, live, lean):
     ("feedbackCollect", "self.core.handle(self.now, event)", "self.core.handle(self.now, Event::Tick)"),
     ("feedbackHandle", "self.core.handle(now, event)", "self.core.handle(now, Event::Tick)"),
     ("feedbackLoop", "kernel.handle(now, event)", "drop(event)"),
+    ("feedbackLoop", "let first_output = kernel.out.len();", "let first_output = 0;"),
+    ("feedbackLoop", "commit_contradiction(&kernel, first_output)", "commit_contradiction(&kernel, kernel.out.len())"),
+    ("feedbackLoop", "return Err(Worker::Loop);", "continue;"),
     ("feedbackHalted", "self.halted.is_some()", "self.halted.is_none()"),
     ("feedbackServeOnly", "msg.instance() == &self.instance", "true"),
     ("feedbackRecovery", "!cfg!", "cfg!"),
@@ -244,10 +314,14 @@ def test_live_driver_correspondence(gate, live, lean):
     ("recordSnapshot", "record.lock.clone_from", "record.timeout = None; record.lock.clone_from"),
     ("prepareArm", "vote.result == result", "true"),
     ("prepareArm", "if admission.result() != result", "if false"),
-    ("prepareArm", "self.safety.as_mut()?.prepare_signature = Some(signature);", "self.safety.as_mut()?.prepare_signature = None;"),
+    ("prepareArm", "self.safety.as_mut()?.prepare_signature = Some(signature.clone());", "self.safety.as_mut()?.prepare_signature = None;"),
     ("prepareSigner", "admission.check(request)?;", "let _ = admission;"),
     ("admissionCheck", "self.0.check(request)", "Ok(())"),
-    ("verifyPrepareSignature", "&self.key,", "&another_key,"),
+    ("verifyPrepareSignature", "first.view >= last.view", "first.view > last.view"),
+    ("verifyPrepareSignature", "!self.verifies_prepare(crypto, *first, signature)", "false"),
+    ("verifyPrepareSignature", "self.verifies_prepare(crypto, vote, signature)", "true"),
+    ("verifyPrepareVote", "&self.key,", "&another_key,"),
+    ("verifyPrepareVote", "&vote.result,", "&vote.block_hash,"),
     ("buildTimeout", "high_pqc.as_ref().map(|qc| qc.view)", "None"),
     ("restoreTimeoutFence", "record.timeout_view()", "None"),
     ("rebuildTimeout", "t.view, t.high_pqc", "t.view, self.high_pqc.clone()"),
@@ -271,6 +345,39 @@ def test_live_driver_correspondence(gate, live, lean):
     ("routeRecord", "superseded(old, seq)", "superseded(seq, old)"),
     ("routeHeld", "if let Some(effect) = self.barrier.admit(gated)", "if let Some(effect) = Some(gated)"),
     ("completeAck", "self.barrier.release(durable)", "self.barrier.release(seq)"),
+    ("completeAck", "acknowledge_dispatched_prepare(seq, durable)", "acknowledge_dispatched_prepare(seq, seq)"),
+    ("replayThreshold", "n.saturating_sub(1) / 3", "n / 3"),
+    ("replayQuorum", "n - fault_threshold(n)", "n"),
+    ("replaySlots", "q.saturating_mul(2)", "q"),
+    ("replayBound", "3 * 2 * n + prepare_replay_slots(n)", "3 * 2 * n"),
+    ("replayFootprint", "self.votes.len() + self.prepare_replay.votes.len()", "self.votes.len()"),
+    ("replayRecover", "self.tip.height != parent", "false"),
+    ("replayRecover", "Some(self.height) != parent.checked_add(1)", "false"),
+    ("replayRecover", "[first, last]", "[last, first]"),
+    ("replayRetain", "self.prepare_replay.votes.first()", "self.prepare_replay.votes.last()"),
+    ("replayRetain", "first.view >= last.view", "first.view > last.view"),
+    ("replayWrite", "self.core.retain_first_prepare(record);", ""),
+    ("replayStored", "record.lock.is_some()", "false"),
+    ("replayStored", "hash == prepared.block_hash && len != 0", "true"),
+    ("replayStored", "self.verifier(&self.cfg).verify_vote(&vote).ok()?;", ""),
+    ("replayAck", "durable == seq", "durable >= seq"),
+    ("replayAck", "*id == seq", "true"),
+    ("replayDispatch", "&vote.sig == record.prepare_signature.as_ref()?", "true"),
+    ("replayAccept", "!= Some(&vote)", "== Some(&vote)"),
+    ("replayAccept", "v.view >= vote.view", "v.view > vote.view"),
+    ("replayAccept", "votes.retain(|v| v.view == first_view);", "votes.truncate(1);"),
+    ("replayRetire", "self.high_pqc.is_some()", "false"),
+    ("replayRequest", "!self.prepare_replay.votes.is_empty()", "true"),
+    ("replayIntake", "collector.clone().count() >= self.cfg.committee.q()", "votes.len() >= self.cfg.committee.q()"),
+    ("replayIntake", "prior.signer == vote.signer", "false"),
+    ("replayIntake", "self.verifier(&self.cfg).verify_vote(vote).is_err()", "false"),
+    ("replayBroadcast", ".chain(relay)", ""),
+    ("replayBroadcast", "pool.iter().filter(|v| v.view == candidate.view).count() == q", "pool.len() == q"),
+    ("replayBroadcast", "votes.extend(collector);", "votes.extend(pool);"),
+    ("replayBroadcast", "self.verifier(&self.cfg).verify_qc(&qc).is_err()", "false"),
+    ("replayRound", "self.receive_prepare_replay(&round);", ""),
+    ("replayRefusal", "self.core.request_prepare_replay();", ""),
+    ("replayWrite", "_ => None,", "_ => self.dispatched_prepare,"),
     ("completeFailure", "self.persist.failed(seq, write, now)", "self.persist.failed(seq, write, 0)"),
     ("installHighQC", "view > q.view", "view >= q.view"),
     ("localKey", "&k.pk == key", "&k.pk != key"),
@@ -284,6 +391,9 @@ def test_live_driver_correspondence(gate, live, lean):
     ("fileOrder", "file.write_all(tail)?", "file.write_all(head)?"),
     ("fileOrder", "iroha_fs::sync_file_before_rename(&file)?", "let _ = iroha_fs::sync_file_before_rename(&file)"),
     ("fileOrder", "sync_dir(faults, dir)", "Ok(())"),
+    ("windowsFileOrder", "file.write_all(tail)?", "file.write_all(head)?"),
+    ("windowsFileOrder", "rename_handle(&file, &destination, mode)?;", ""),
+    ("windowsFileOrder", "self.sync()?;", ""),
 ])
 def test_changed_decision_rejected(gate, live, lean, key, original, changed):
     rules, _ = live
@@ -343,7 +453,25 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("appliedParentContext", "self.tip.height == self.applied", "self.tip.height >= self.applied"),
     ("wantedBodyHash", "block.source().instance() != self.instance", "false"),
     ("restartReplayRange", ".verify_replayed_state_commitment()", ".ignore_replayed_state_commitment()"),
+    ("restartGenesis", "state.kura().has_taira_archive()", "false"),
+    ("executorInstance", "authenticated_root(view)", "other_root(view)"),
+    ("executorRoot", "match taira_context(view)?", "match None"),
+    ("executorTaira", "parent.result() != pins.archived_result", "false"),
+    ("executorTaira", "tip.result().0 != pins.current_result", "false"),
+    ("executorTaira", "anchor.record.height != cut.height", "false"),
+    ("executorTaira", "kura.get_durable_block_hash(index) != Some(hash)", "false"),
+    ("executorArchiveWire", "Hash::new(bytes.as_slice()) != audited", "false"),
+    ("restartArchivedSuffix", "last_archived < restored", "last_archived <= restored"),
+    ("restartArchivedSuffix", "height < stored", "height <= stored"),
+    ("restartArchivedSuffix", "self.fastpq_target.is_none()", "true"),
+    ("restartArchivedSuffix", 'self.lanes == copied_root.join("lanes")', "true"),
+    ("restartReplayState", "!kura.is_temporary_staging()", "false"),
     ("restartReplayState", ".authenticate_restored_keyed_state()", ".ignore_restored_keyed_state()"),
+    ("restartReplayState", "!kura.is_temporary_staging()", "false"),
+    ("restartReplayState", "&& isolated_source.is_none()", "&& true"),
+    ("restartArchivedSuffix", 'self.lanes == copied_root.join("lanes")', "true"),
+    ("restartArchivedSuffix", "last_archived < restored", "last_archived <= restored"),
+    ("restartArchivedSuffix", "height < stored", "height <= stored"),
     ("restartReplayRetire", "if original != qc", "if false"),
     ("routeCacheReset", "self.set.clear();", "self.set.reserve(1);"),
     ("routeCachedTC", "self.cert_cache.insert(qc_digest);", "drop(qc_digest);"),
@@ -359,22 +487,85 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("handleCore", "self.on_tick()", "self.finish_call()"),
     ("handle", "self.route(actions);", "self.route(actions.into_iter().rev().collect());"),
     ("startNode", "FileRecordStore::open(&config.records_dir", "FileRecordStore::open(&config.installation_log"),
+    ("startNode", "guard_signing_key(&node_gate, &records, &key, &driver)?;", ""),
+    ("laneCreation", "height.saturating_add(2)", "height.saturating_add(1)"),
+    ("spawnLanes", "Self::new(inputs)?", "Self::new(unchecked)?"),
+    ("laneBoot", "applied.max(record.height)", "record.height"),
+    ("laneBoot", "record.instance == inputs.global_instance", "true"),
+    ("laneBoot", "RecordState::Absent => None", "RecordState::Absent => Some(0)"),
+    ("laneReconcile", "record.active_from > applied", "false"),
+    ("laneEligible", "record.incarnation == key.1", "true"),
+    ("prepareLane", "self.boot_height", "Some(0)"),
+    ("laneProvenance", "active_from > height", "active_from >= height"),
+    ("laneProvenance", "Some(false)", "Some(true)"),
+    ("installRecords", "generated || assert_fresh", "true"),
+    ("installUnderLock", "let _installation = store.installation();", ""),
+    ("installUnderLock", "may_seed(&log, key, generated)", "generated"),
+    ("reconcileStore", "generated: false", "generated: true"),
+    ("guardSigningKey", "cause.is::<super::records::ContradictedKey>()", "false"),
+    ("bindSigningKey", "records.check_signing_key(key)?;", ""),
+    ("bindSigningKey", "signing.key != *key", "false"),
+    ("keyContradicted", "load(Ordering::Acquire)", "load(Ordering::Relaxed)"),
+    ("commitContradiction", "LocalFault::RecordContradicted { .. }", "LocalFault::RecordContradicted { height: 0, .. }"),
+    ("commitContradiction", "mark_contradiction(&signing.key)", "check_signing_key(&signing.key)"),
+    ("closeNodeGate", "fetch_or(CLOSED,", "fetch_or(0,"),
     ("startKernel", "kernel.route(actions.clone())", "kernel.route(Vec::new())"),
     ("signTimeout", "self.persist();", "if false { self.persist(); }"),
     ("buildTimeout", "signer: me.index", "signer: 0"),
     ("nativePrepareSigner", "fn public_key(&self)", "fn sign_prepare_override(&self) {} fn public_key(&self)"),
     ("certifiedFor", "out.push(q.result)", "out.clear()"),
     ("kuraCommitPending", "self.read_synced_commit_marker(&expected_marker)", "self.read_commit_marker()"),
+    ("kuraStoreBlock", "self.store_block_with_index_witness(block, None)", "Ok(())"),
+    ("kuraProposalComparison", "!block.matches_publication_proposal_wire(wire)?", "false"),
+    ("kuraPublicationProjection", "self.lane_merge().is_none()", "true"),
+    ("kuraPublicationProjection", "frame_probe(&self.payload, frame)", "None"),
+    ("kuraPublicationProjection", "Self::matches_proposal_wire(&proposal, wire,", "Self::matches_proposal_wire(&proposal, &[],"),
+    ("kuraPublicationProjection", "Proposal::new(self)?.checked_payload_len()", "Ok(0)"),
+    ("kuraPublicationProjection", "self.matches_original_proposal_wire(wire)", "Ok(true)"),
+    ("kuraProposalComparison", "block.lane_merge().is_some()", "false"),
+    ("kuraProposalComparison", "!parent::closed_transfer_body(block)", "false"),
+    ("kuraPublicationField", "std::ptr::eq(p.block, block)", "true"),
+    ("kuraPublicationField", "p.registry.current()", "true"),
+    ("kuraPublicationField", "core::unmetered_encode_root()", "true"),
+    ("kuraPublicationField", "core::max_archive_len() == p.archive_limit", "true"),
+    ("kuraCanonicalStoredWire", "commit_certificate: self.commit_certificate.as_ref().map(OutputFieldRef)", "commit_certificate: None"),
+    ("kuraCanonicalStoredWire", "norito::core::to_bytes_in_with_prefix(&stored, &mut frame, &[Self::WIRE_VERSION])?", "frame.extend_from_slice(bytes)"),
+    ("kuraCanonicalStoredWire", "hint as u64 <= norito::core::max_archive_len()", "true"),
+    ("kuraCheckStorageBudget", "Self::block_required_bytes(block, measured.as_mut())?", "0"),
+    ("kuraBlockRequiredBytes", ".saturating_add(SIZE_OF_BLOCK_HASH)", ""),
+    ("kuraBuildIndex", "!Self::index_outputs_valid(block, witness)", "false"),
     ("kuraAppendBatch", "self.read_synced_commit_marker(&stage.new_marker)", "self.read_commit_marker()"),
     ("kuraSyncMarker", "Self::sync_commit_marker_file_after(path, parent, None)", "Ok(())"),
     ("kuraSyncMarkerAfter", "sync_dir(parent)", "Ok(())"),
     ("kuraSyncMarkerAfter", "if !fresh.is_some_and(", "if fresh.is_some_and("),
     ("kuraWriteMarker", "fresh.as_ref())?;", "None)?;"),
+    ("kuraCaptureCapacity", "if self.frozen_execution_output_capacity.is_some()", "if false"),
+    ("kuraCaptureCapacity", "crate::runtime::lifecycle_support::c10_outputs_required(&self.world)", "false"),
+    ("kuraC10OutputsRequired", "c10_for_selection(world, world.runtime_selection())", "false"),
+    ("kuraC10ForSelection", "super::catalog::ivm_c10::selected(selection)", "false"),
+    ("kuraC10ForSelection", "!world.c10_contract_profiles().is_empty()", "false"),
+    ("kuraC10ForSelection", "!world.c10_triggers().is_empty()", "false"),
     ("kuraBoundSeal", "attachment.verify_binding(sealed).is_ok()", "true"),
+    ("kuraValidWire", "wire.0 <= norito::core::max_archive_len()", "true"),
+    ("kuraValidWire", "!norito::core::encode_work_accounting_active()", "true"),
+    ("kuraValidMutation", "self.sealed_wire = None;", ""),
+    ("kuraValidSign", "self.block_mut()", "self.block"),
+    ("kuraValidReplace", "self.block_mut().replace_signatures(signatures)", "self.block.replace_signatures(signatures)"),
+    ("kuraValidWitness", "|| Ok(measured)", "|| Ok(stale)"),
+    ("kuraVerifiedAttachment", "self.bound_seal(&attachment)?", "self.unchecked_seal()?"),
+    ("kuraSealAfterAttach", "attachment.block.commit_certificate().is_none()", "true"),
     ("kuraSealBoundMeasurement", "std::ptr::eq(measured.block, block)", "true"),
     ("kuraCheckWitnessWith", "if norito::core::decode_limits_active()", "if false"),
     ("kuraValidateSealWith", "appended_outputs_revalidate(block, &limits, wire_bytes)", "true"),
     ("kuraAppendRevalidate", "block.validate_execution_result_structure().is_ok()", "true"),
+    ("kuraAppendExtent", "metadata.len() == end", "metadata.len() >= end"),
+    ("kuraProposalNew", "verified: Cell::new(false)", "verified: Cell::new(true)"),
+    ("kuraProposalChecked", "!reusable || !self.verified.get()", "!self.verified.get()"),
+    ("kuraProposalChecked", "TransactionEntrypoint::External(_)", "_"),
+    ("kuraProposalInstall", "self.checked()", "Ok(&self.block)"),
+    ("kuraProposalCommitRows", "self.validate_output_rows(&outputs, &fastpq_transcripts)", "Ok(())"),
+    ("kuraOutputTree", "&outputs[index]", "&outputs[0]"),
+    ("kuraIndexedTree", "lower[index * 2 + 1]", "lower[index * 2]"),
     ("kuraMintSeal", "None => MeasuredOutputAttachment::measure(block)?,", "None => { let attachment = MeasuredOutputAttachment::measure(&*block)?; block.retain_unchecked(); attachment }"),
     ("kuraMerkleView", "return Err(MerkleError::InconsistentCachedNodes);", "continue;"),
     ("route", "for action in actions {", "for action in actions.into_iter().rev() {"),
@@ -389,11 +580,24 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("enqueueInput", "self.sender.send(input)?;", "drop(input);"),
     ("perform", "Err(write)", "Ok(())"),
     ("writeRecord", "self.durable_dir(&dir)?;", "let _ = self.durable_dir(&dir);"),
+    ("contradictionPath", 'with_extension("contradicted")', 'with_extension("tmp")'),
+    ("markContradiction", "fs::create_dir(&path)", "Ok(())"),
+    ("markContradiction", "sync_dir(&*self.faults, &self.records_dir)", "Ok(())"),
+    ("checkSigningKey", "fs::symlink_metadata", "fs::metadata"),
+    ("checkSigningKey", "error.kind() == io::ErrorKind::NotFound", "true"),
     ("syncFile", "file.sync_all()", "Ok(())"),
-    ("appleSync", "file.sync_all()", "Ok(())"),
+    ("appleSync", "barrier_or_flush(file)", "Ok(())"),
+    ("appleBarrierOrFlush", "match barrier(file)", "match Ok(())"),
+    ("appleBarrierOrFlush", "file.sync_all()", "Ok(())"),
+    ("appleBarrierOrFlush", "result => result,", "result => Ok(()),"),
     ("appleBarrier", "!= -1", "== -1"),
     ("createDir", "parent.map_or(Ok(()), |parent| sync_dir(faults, parent))", "Ok(())"),
     ("syncDir", "File::open(dir)?.sync_all()", "Ok(())"),
+    ("syncDir", "iroha_fs::OwnerDirectory::open(dir)?.sync()", "Ok(())"),
+    ("atomicWrite", "AtomicWriteStep::Publish => FsStep::Rename", "AtomicWriteStep::Publish => FsStep::SyncDir"),
+    ("windowsSync", "sync_retained_directory_link(self.current())?;", ""),
+    ("windowsOpen", "FILE_FLAG_WRITE_THROUGH", "0"),
+    ("windowsPath", "checked.push(checked_name(name)?);", "checked.push(name);"),
 ])
 def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, original, changed):
     path, owner, declaration = gate._WIRING[key]
@@ -407,6 +611,7 @@ def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, origin
 
 
 @pytest.mark.parametrize(("key", "old", "new"), [
+    ("kuraValidSign", "pub(crate) mod valid {", "#[cfg(test)] pub(crate) mod valid {"),
     ("qcDigestEntry", "impl Qc {", "#[cfg(test)] impl Qc {"),
     ("wireLimits", "impl WireMessage {", "#[cfg(test)] impl WireMessage {"),
     ("lanePop", "impl Lane {", "#[cfg(any())] impl Lane {"),
@@ -414,6 +619,8 @@ def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, origin
     ("runLoop", "fn run_loop(", "mod alternate { fn run_loop("),
     ("spawnWorkers", "impl<N, R, B, K, C, E> WorkerStart", "impl<N, R, B, K, C, E> ShadowWorkers"),
     ("startNode", "impl Prepared {", "#[cfg(test)] impl Prepared {"),
+    ("commitContradiction", "impl NodeGate {", "#[cfg(test)] impl NodeGate {"),
+    ("checkSigningKey", "impl FileRecordStore {", "#[cfg(test)] impl FileRecordStore {"),
     ("writeRecord", "impl RecordStore for FileRecordStore", "impl RecordStore for ShadowRecordStore"),
     ("perform", "pub fn perform<R, B>(", "#[cfg(any())] pub fn perform<R, B>("),
     ("release", "pub fn release(", "#[cfg(test)] pub fn release("),
@@ -426,6 +633,14 @@ def test_conditional_and_shadow_owners_rejected(gate, key, old, new):
     text = replace_one((ROOT / path).read_text(), old, new)
     with pytest.raises(ValueError):
         gate._item(text, gate._source_code(text), key, path, owner, declaration)
+
+
+def test_valid_block_signer_ignores_builder_and_comment_braces(gate):
+    path, owner, declaration = gate._WIRING["kuraValidSign"]
+    source = (ROOT / path).read_text()
+    text = replace_one(source, "pub(crate) mod valid {", "pub(crate) mod valid /* { */ {")
+    item, _ = gate._item(text, gate._source_code(text), "kuraValidSign", path, owner, declaration)
+    assert "self.block_mut()" in item
 
 
 def test_conditional_module_edges_rejected(gate):
@@ -442,6 +657,11 @@ def test_conditional_module_edges_rejected(gate):
 @pytest.mark.parametrize(("path", "before", "after"), [
     ("crates/iroha_core/src/kura.rs", 'include!("kura/canonical_wire_identity.rs");',
      '#[cfg(test)] include!("kura/canonical_wire_identity.rs");'),
+    ("crates/iroha_core/src/lib.rs", "pub mod runtime;", '#[path = "other.rs"] pub mod runtime;'),
+    ("crates/iroha_core/src/runtime.rs", "pub(crate) mod lifecycle_support;",
+     '#[path = "other.rs"] pub(crate) mod lifecycle_support;'),
+    ("crates/iroha_core/src/lib.rs", "pub mod state;", '#[path = "other.rs"] pub mod state;'),
+    ("crates/iroha_core/src/state.rs", "mod output_capacity;", '#[path = "other.rs"] mod output_capacity;'),
     ("crates/iroha_data_model/src/block/mod.rs", "pub const WIRE_VERSION: u8 = 1;", "pub const WIRE_VERSION: u8 = 2;"),
     ("crates/iroha_sumeragi/src/message.rs", "availability_frames_mut, iter_mut, [mut];",
      "availability_frames_mut, iter_mut, [];"),
@@ -454,7 +674,7 @@ def test_conditional_module_edges_rejected(gate):
     ("crates/iroha_core/src/sumeragi/driver/startup.rs", "WorkerAdmission::new(&driver, &config, &start)?", "admit_another_worker(&driver, &config, &start)?"),
 ])
 def test_changed_platform_and_worker_links_rejected(gate, path, before, after):
-    paths = set(gate._BINDINGS) | {link[0] for link in gate._BINDING_TOKENS.values()} | {gate.STARTUP, gate.kura_append.BLOCK}
+    paths = set(gate._BINDINGS) | {link[0] for link in gate._BINDING_TOKENS.values()} | {gate.STARTUP, gate.kura_append.BLOCK, path}
     texts = {p: (ROOT / p).read_text() for p in paths}
     texts[path] = replace_one(texts[path], before, after)
     with pytest.raises(ValueError):
@@ -464,14 +684,14 @@ def test_changed_platform_and_worker_links_rejected(gate, path, before, after):
 def test_joined_replay_observers_use_native_wire_and_independent_disk(gate):
     fixture = ROOT / "crates/iroha_core/tests/sumeragi_driver_replay"
     joined = (fixture / "joined.rs").read_text()
-    store = (fixture / "store.rs").read_text()
+    store = (fixture / "publication.rs").read_text()
     form = gate.read_body(joined, gate._source_code(joined), "pub(super) fn form(", None, "joined.rs")
-    observation = gate.read_body(store, gate._source_code(store), "fn observation(", None, "store.rs")
+    observation = gate.read_body(store, gate._source_code(store), "pub(super) fn observation(", None, "publication.rs")
     rules = {
         "voteFrame": gate._statements(form, "let frame = serve::frame(", 4),
         "formedFrame": gate._statements(form, "let qc = formed.expect(", 6),
         "journalRead": gate._arm(observation, "if disk >= height {"),
-        "frameIdentity": gate.read_body(store, gate._source_code(store), "fn frame_identity(", None, "store.rs"),
+        "frameIdentity": gate.read_body(store, gate._source_code(store), "pub(super) fn frame_identity(", None, "publication.rs"),
     }
     # These test-only observations must still cross the live wire encoder and the
     # reopened journal. A copied expected digest can otherwise make both sides agree.
@@ -484,7 +704,7 @@ def test_joined_replay_observers_use_native_wire_and_independent_disk(gate):
         "formedFrame": """
             let qc = formed.expect("locally formed certificate");
             assert_eq!(kernel.core().committed_qc(), Some(&qc));
-            assert_eq!(kernel.core().status().applied_height, genesis);
+            assert_eq!(kernel.core().status().applied_height, parent);
             assert_eq!(kernel.core().status().footprint.pending_apply, 1);
             trace.push(format!("qc {}", hex::encode(&serve::frame(&WireMessage::Qc(qc.clone())).unwrap().bytes[..])));
             trace.push(format!("body {}", hex::encode(iroha_sumeragi::preimage::block_hash_preimage(h))));""",
@@ -501,7 +721,7 @@ def test_joined_replay_observers_use_native_wire_and_independent_disk(gate):
                 frame_identity(&block, wire)
             }""",
         "frameIdentity": """
-            fn frame_identity(block: &SignedBlock, wire: &[u8]) -> String {
+            pub(super) fn frame_identity(block: &SignedBlock, wire: &[u8]) -> String {
                 let certificate = block.commit_certificate().expect("original certificate");
                 let qc: Qc = norito::decode_canonical(certificate.commit_qc()).unwrap();
                 format!("{} {} {} {}", hex::encode(qc.block_hash.0), hex::encode(qc.result.0),

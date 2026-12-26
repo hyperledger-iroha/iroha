@@ -4,10 +4,13 @@ import { blake2b } from "@noble/hashes/blake2.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { AccountAddress } from "./address.js";
+import { AccountIdBytes } from "./accountIdCommitment.js";
 import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import { crc64Xz } from "./crc64Xz.js";
 import { connectSignatureSuite, verifyConnectSignature } from "./connectApproval.js";
-import { getCurveEntryById } from "./curveRegistry.js";
+import { getCurveEntryByAlgorithm, getCurveEntryById } from "./curveRegistry.js";
+import { accountCurveForWireTag, accountIdBindsSingleKey, isSingleKeyAccountId } from "./accountId.js";
+import { MAX_WITNESS_PUBLIC_KEY_BYTES, isStructurallyValidPublicKey } from "./authorityWitness.js";
 import { NetworkId, networkIdBytes } from "./networkId.js";
 import {
   OffchainSignaturePurposeV1,
@@ -86,6 +89,13 @@ const CONTROL_AFTER_KEY_REJECT = 1;
 // and `sig_wallet` is a u32 algorithm plus an element-framed signature sequence.
 const CONNECT_FIXED_ARRAY_BYTES = 32;
 const CONNECT_ELEMENT_FRAME_BYTES = 9;
+// `Approve.account_public_key` (specs/account_id_commitment.md section 6.4): a
+// Norito `PublicKey`, the `ConstVec<u8>` of the algorithm's wire tag and the
+// canonical key bytes. The approval preimage carries the key's complete
+// canonical frame (`norito::encode_canonical`), which uses the default
+// COMPACT_LEN layout, so each element there takes a one-byte varint prefix.
+const PUBLIC_KEY_FRAME_NAME = "iroha_crypto::PublicKey";
+const NORITO_COMPACT_LEN_FLAG = 0x02;
 const ALGORITHM_ED25519 = 0;
 
 export const TORII_CANONICAL_REQUEST_DOMAIN_TAG =
@@ -931,6 +941,39 @@ function decodeRelayWalletSignature(bytes, label) {
   };
 }
 
+/**
+ * Read a Norito `PublicKey` from a Connect frame: a u64 element count, then
+ * each byte with its own u64 length. The first element is the algorithm's wire
+ * tag. The key must be canonical, as Rust decodes it with the frame; here that
+ * is a known algorithm and the key's structural envelope.
+ */
+function decodeConnectPublicKey(bytes, label) {
+  const count = readU64(bytes, 0, `${label}.count`);
+  if (count < 2 || count > MAX_WITNESS_PUBLIC_KEY_BYTES + 1) {
+    throw new RangeError(`${label} must carry an algorithm tag and 1 to ${MAX_WITNESS_PUBLIC_KEY_BYTES} key bytes`);
+  }
+  const elements = decodeElementFramedBytes(bytes.subarray(8), count, label);
+  const curve = accountCurveForWireTag(elements[0]);
+  const algorithm = curve === undefined ? undefined : getCurveEntryById(curve)?.algorithm;
+  const publicKey = elements.subarray(1);
+  if (algorithm === undefined || !isStructurallyValidPublicKey(algorithm, publicKey)) {
+    throw new Error(`${label} is not a canonical public key`);
+  }
+  return Object.freeze({ algorithm, wireTag: elements[0], publicKey: Uint8Array.from(publicKey) });
+}
+
+/** `norito::encode_canonical(&PublicKey)`: the default-layout frame the approval preimage signs. */
+function canonicalPublicKeyFrame({ wireTag, publicKey }) {
+  const elements = concatBytes(Uint8Array.of(wireTag), publicKey);
+  const payload = new Uint8Array(8 + 2 * elements.length);
+  payload.set(u64ToBytes(elements.length), 0);
+  elements.forEach((byte, index) => {
+    payload[8 + 2 * index] = 1;
+    payload[9 + 2 * index] = byte;
+  });
+  return frameNoritoPayload(PUBLIC_KEY_FRAME_NAME, payload, NORITO_COMPACT_LEN_FLAG);
+}
+
 function decodeConnectControl(bytes) {
   if (bytes.length < 12) {
     throw new Error("control frame is truncated");
@@ -956,6 +999,10 @@ function decodeConnectControl(bytes) {
       readLengthPrefixedSlice(body, state, "approve.account_id"),
       "approve.account_id",
     );
+    const accountPublicKey = decodeConnectPublicKey(
+      readLengthPrefixedSlice(body, state, "approve.account_public_key"),
+      "approve.account_public_key",
+    );
     const permissions = readLengthPrefixedSlice(body, state, "approve.permissions");
     const proof = readLengthPrefixedSlice(body, state, "approve.proof");
     const signature = decodeRelayWalletSignature(
@@ -967,6 +1014,7 @@ function decodeConnectControl(bytes) {
       kind: "approve",
       walletCiphertext,
       accountId,
+      accountPublicKey,
       permissions,
       proof,
       signature,
@@ -1089,7 +1137,7 @@ function noritoSchemaHash(typeName) {
   return sha256(concatBytes(encoder.encode("norito:v1:type-name\0"), encoder.encode(typeName))).subarray(0, 16);
 }
 
-function frameNoritoPayload(typeName, payload) {
+function frameNoritoPayload(typeName, payload, flags = 0) {
   return concatBytes(
     encoder.encode("NRT0"),
     Uint8Array.of(0, 0),
@@ -1097,7 +1145,7 @@ function frameNoritoPayload(typeName, payload) {
     Uint8Array.of(0),
     u64ToBytes(payload.length),
     u64ToBytes(crc64Xz(payload)),
-    Uint8Array.of(0),
+    Uint8Array.of(flags),
     payload,
   );
 }
@@ -1342,6 +1390,7 @@ function buildApprovalPreimage(preview, control, relayToken) {
     taggedApproveField("app_pk", preview.appKeyPair.publicKey),
     taggedApproveField("wallet_ct", control.walletCiphertext),
     taggedApproveField("account_id", encoder.encode(control.accountId)),
+    taggedApproveField("account_public_key", canonicalPublicKeyFrame(control.accountPublicKey)),
   ];
   if (permissions !== null) {
     fields.push(taggedApproveField("permissions", blake2b(permissions, { dkLen: 32 })));
@@ -1355,30 +1404,46 @@ function buildApprovalPreimage(preview, control, relayToken) {
   );
 }
 
-function verifyApproval(preview, control, relayToken, nativeIdentity, baseUrl) {
+/**
+ * Verify a wallet approval in the order of specs/account_id_commitment.md
+ * section 6.4: a single-key account (the key was decoded canonically with the
+ * frame), the `sig_wallet` algorithm equals the key's, the key controls the
+ * account (`AccountId::new(key) == account`, through the account-ID owner),
+ * then the signature over the preimage. The key is the Approve frame's; it is
+ * never read out of the account ID.
+ */
+function verifyApproval(preview, control, relayToken, nativeIdentity, baseUrl, pairingPrefix) {
   const tag = control.signature.algorithm;
   const { algorithm } = connectSignatureSuite(tag);
-  let publicKey;
-  if (nativeIdentity === undefined) {
-    const controller = AccountAddress.fromI105(control.accountId).controllerInfo();
-    if (controller?.tag !== 0 || getCurveEntryById(controller.curve)?.algorithm !== algorithm) {
-      throw new Error("Connect approval algorithm does not match the account controller");
+  let accountBytes;
+  if (pairingPrefix !== undefined) {
+    // An empty-permission pairing proves possession only. This deliberately
+    // produces neither a Torii identity nor an authority for signing requests.
+    const id = AccountIdBytes.fromI105ForDiscriminant(control.accountId, pairingPrefix);
+    if (id.toI105(pairingPrefix) !== control.accountId) {
+      throw new Error("Connect pairing requires a canonical account literal");
     }
-    publicKey = Uint8Array.from(controller.publicKey);
+    accountBytes = id.bytes;
   } else {
-    const { controller } = requireToriiNativeIdentity(nativeIdentity, {
+    accountBytes = approvedAccountCanonicalBytes(control.accountId, nativeIdentity, {
       accountId: control.accountId, networkId: preview.networkId, baseUrl,
     });
-    if (controller.kind !== "single" || controller.algorithm !== algorithm) {
-      throw new Error("Connect approval algorithm does not match the account controller");
-    }
-    publicKey = Uint8Array.from(controller.publicKeyHex.match(/../gu), byte => Number.parseInt(byte, 16));
+  }
+  if (!isSingleKeyAccountId(accountBytes)) {
+    throw new Error("Connect approval account must be a single-key account");
+  }
+  const key = control.accountPublicKey;
+  if (key.algorithm !== algorithm) {
+    throw new Error("Connect approval algorithm does not match the approval key");
+  }
+  if (!accountIdBindsSingleKey(accountBytes, getCurveEntryByAlgorithm(key.algorithm).id, key.publicKey)) {
+    throw new Error("Connect approval key does not control the account");
   }
   const preimage = buildApprovalPreimage(preview, control, relayToken);
-  if (!verifyConnectSignature(tag, control.signature.signature, preimage, publicKey)) {
+  if (!verifyConnectSignature(tag, control.signature.signature, preimage, key.publicKey)) {
     throw new Error("Connect approval signature verification failed");
   }
-  return publicKey;
+  return { publicKey: Uint8Array.from(key.publicKey), accountBytes };
 }
 
 function buildAad(sidBytes, dir, seq) {
@@ -1494,6 +1559,31 @@ function copyConnectApproval(approval) {
 }
 
 export function createConnectAppSession(options = {}) {
+  return openAppSession(options);
+}
+
+/**
+ * Prove control of an account commitment before ledger onboarding. The caller
+ * pins both the network (in the preview) and its address prefix. No account
+ * lookup, transaction request, raw signing permission or socket is exposed.
+ */
+export function createConnectPairingSession(options = {}) {
+  const { networkPrefix, baseUrl, preview, session, webSocketImpl, protocols, appMeta } = options;
+  if (!Number.isInteger(networkPrefix) || networkPrefix < 0 || networkPrefix > 65535) {
+    throw new TypeError("Connect pairing requires a pinned networkPrefix");
+  }
+  if (options.permissions !== undefined || options.inspectAccountIdentity !== undefined
+      || options.resolveAccountSigningKey !== undefined) {
+    throw new TypeError("Connect pairing cannot request signing permissions or ledger access");
+  }
+  const { waitForApproval, close } = openAppSession({
+    baseUrl, preview, session, webSocketImpl, protocols, appMeta,
+    permissions: { methods: [], events: [], resources: [] },
+  }, networkPrefix);
+  return Object.freeze({ waitForApproval, close });
+}
+
+function openAppSession(options, pairingPrefix) {
   if (!options || typeof options !== "object") {
     throw new TypeError("options must be an object");
   }
@@ -1724,11 +1814,9 @@ export function createConnectAppSession(options = {}) {
           if (inspectAccountIdentity !== undefined) {
             requireToriiNativeIdentity(nativeIdentity, { accountId: control.accountId, networkId: preview.networkId, baseUrl });
           }
-          const signingPublicKey = verifyApproval(preview, control, session.tokenRelay, nativeIdentity, baseUrl);
+          const verified = verifyApproval(preview, control, session.tokenRelay, nativeIdentity, baseUrl, pairingPrefix);
           approvedAlgorithm = control.signature.algorithm;
-          approvedAccountBytes = approvedAccountCanonicalBytes(control.accountId, nativeIdentity, {
-            accountId: control.accountId, networkId: preview.networkId, baseUrl,
-          });
+          approvedAccountBytes = verified.accountBytes;
           keys = deriveDirectionKeys(
             decapsulateConnectSecret(preview.appKeyPair.privateKey, control.walletCiphertext),
             preview.sidBytes,
@@ -1737,7 +1825,7 @@ export function createConnectAppSession(options = {}) {
             accountId: control.accountId,
             networkId: preview.networkId,
             ...(nativeIdentity === undefined ? {} : { nativeIdentity }),
-            signingPublicKey: Uint8Array.from(signingPublicKey),
+            signingPublicKey: Uint8Array.from(verified.publicKey),
             walletCiphertext: Uint8Array.from(control.walletCiphertext),
             signature: Uint8Array.from(control.signature.signature),
           });
@@ -1944,10 +2032,12 @@ export function createConnectAppSession(options = {}) {
  * request under the Torii canonical-request tag. The wallet signs their
  * off-chain envelope with the account's signing key, the signature Torii
  * accepts once the account registered that key; no private key material is
- * accepted or exposed by this adapter.
+ * accepted or exposed by this adapter. `publicKey` is that signing key, which a
+ * canonical request names beside the signature (specs/account_id_commitment.md
+ * section 6.3).
  *
  * @param {{waitForApproval: () => Promise<{accountId: string, networkId: NetworkId}>, signRaw: (domainTag: string, bytes: Uint8Array) => Promise<Uint8Array>, accountSigningKey: () => Promise<{publicKey: Uint8Array, generation: number}>}} session
- * @returns {Promise<{readonly authAccountId: string, readonly sign: (input: {message: ArrayBuffer | ArrayBufferView}) => Promise<Uint8Array>}>}
+ * @returns {Promise<{readonly authAccountId: string, readonly publicKey: Uint8Array, readonly sign: (input: {message: ArrayBuffer | ArrayBufferView}) => Promise<Uint8Array>}>}
  */
 export async function createConnectCanonicalRequestAuth(session) {
   if (!session || typeof session !== "object") {
@@ -2004,5 +2094,10 @@ export async function createConnectCanonicalRequestAuth(session) {
       bytes: message,
     });
   };
-  return Object.freeze({ authAccountId, sign, ...(nativeIdentity === undefined ? {} : { nativeIdentity }) });
+  return Object.freeze({
+    authAccountId,
+    sign,
+    publicKey: Uint8Array.from(signingKey.publicKey),
+    ...(nativeIdentity === undefined ? {} : { nativeIdentity }),
+  });
 }

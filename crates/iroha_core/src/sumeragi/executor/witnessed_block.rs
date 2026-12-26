@@ -20,6 +20,21 @@ pub(super) struct WitnessedBlock {
 }
 
 impl WitnessedBlock {
+    /// Retain the ordered signed input identities before the irreversible certification move.
+    pub(super) fn publication_hashes(
+        &self,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<super::PublicationHashes, iroha_allocation::ChargedBufferError> {
+        let inputs = self.valid.as_ref().network_input_hashes();
+        let mut hashes = ChargedBuffer::new(inputs.len(), budget)?;
+        for hash in inputs {
+            hashes
+                .try_push(hash)
+                .expect("exact sealed network input count");
+        }
+        Ok(hashes)
+    }
+
     /// Leave the original phase intact on refusal. An exclusive phase borrow binds
     /// the measurement to the very graph moved out after verification.
     pub(super) fn verify(
@@ -30,7 +45,7 @@ impl WitnessedBlock {
         let PublicationPhase::Executed { valid, .. } = phase else {
             unreachable!("original executed phase")
         };
-        let identity = overlay.verify_captured_execution_witness(valid.as_ref(), witness)?;
+        let identity = overlay.verify_valid_execution_witness(valid, witness)?;
         let PublicationPhase::Executed { valid, preimage } =
             std::mem::replace(phase, PublicationPhase::Consuming)
         else {

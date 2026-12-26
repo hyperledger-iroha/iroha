@@ -4,7 +4,7 @@ use crate::{
     query::store::LiveQueryStore,
     state::{State, World},
 };
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::NonZeroU64;
 use iroha_crypto::{Algorithm, KeyPair, PrivateKey, Signature};
 use iroha_data_model::{
     Registrable,
@@ -1278,23 +1278,19 @@ fn pre_activation_appeal_retains_accounts_and_immutable_policy_asset() {
     let initial_signer = fixture.appellant_id();
     let member = MultisigMember::new(fixture.appellant.public_key().clone(), 1)
         .expect("valid pre-activation appellant member");
-    let multisig_appellant = AccountId::new_multisig(
-        MultisigPolicy::new(1, vec![member]).expect("valid pre-activation appellant policy"),
+    let policy =
+        MultisigPolicy::new(1, vec![member]).expect("valid pre-activation appellant policy");
+    let multisig_appellant = AccountId::new_multisig(policy.clone());
+    let multisig_spec = MultisigSpec::new(
+        policy,
+        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero transaction ttl"),
     );
-    let multisig_spec = MultisigSpec {
-        signatories: BTreeMap::from([(initial_signer.clone(), 1)]),
-        quorum: NonZeroU16::new(1).expect("nonzero quorum"),
-        transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-            .expect("nonzero transaction ttl"),
-    };
-    let registration_seed = account(&keypair(0x53));
     fixture
         .run(1_001_000, |transaction| {
             crate::smartcontracts::isi::multisig::execute_multisig_instruction(
                 transaction,
                 &initial_signer,
-                MultisigInstructionBox::Register(MultisigRegister::with_account(
-                    registration_seed,
+                MultisigInstructionBox::Register(MultisigRegister::from_spec(
                     None::<iroha_model_base::domain::DomainId>,
                     multisig_spec,
                 )),
@@ -1773,6 +1769,13 @@ impl Fixture {
         Self::new_with_policy(quorum, &(policy()))
     }
     fn new_with_policy(quorum: u16, case_policy: &ModerationLedgerPolicyV1) -> Self {
+        Self::new_with_genesis(quorum, case_policy, |_| {})
+    }
+    fn new_with_genesis(
+        quorum: u16,
+        case_policy: &ModerationLedgerPolicyV1,
+        setup: impl FnOnce(&mut StateTransaction<'_, '_>),
+    ) -> Self {
         let manager = keypair(0x11);
         let jurors = [keypair(0x21), keypair(0x22), keypair(0x23)];
         let outsider = keypair(0x31);
@@ -1786,6 +1789,7 @@ impl Fixture {
         state.gov.bond_escrow_account = case_policy.challenge_escrow_account.clone();
         state.gov.slash_receiver_account = case_policy.challenge_slash_receiver_account.clone();
         transact(&mut state, 1, OPENED_AT, |transaction| {
+            setup(transaction);
             SetSorafsModerationPolicy::new(case_policy.clone())
                 .execute(&manager_id, transaction)?;
             seed_activated_case(transaction, &manager_id, spec.clone(), case_policy.clone())

@@ -2,7 +2,7 @@ pub mod role {
     //! Role-related query definitions.
     //!
     //! Queries related to [`crate::role`].
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     // prelude not needed here; keep imports minimal
     use derive_more::Display;
     // Bring required IDs into scope for queries! items
@@ -81,7 +81,7 @@ pub mod account {
     //! Queries related to [`crate::account`].
     use derive_more::Display;
     use norito::codec::{Decode, Encode};
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     // Bring required IDs into scope for queries! items
     use crate::prelude::AssetDefinitionId;
     /// API-facing record describing one alias bound to an account.
@@ -131,6 +131,16 @@ pub mod account {
             #[norito_schema(name = "iroha_data_model::query::account::model::FindAccountById")]
             pub struct FindAccountById {
                 /// Domainless account identifier to resolve.
+                pub id: crate::account::AccountId,
+            }
+            /// [`FindAccountController`] Iroha Query finds the controller record of an
+            /// account: its key or multisig policy, recorded at registration or at its
+            /// first signature (`specs/account_id_commitment.md` section 7.1).
+            #[derive(Display)]
+            #[display("Find controller of account `{id}`")]
+            #[norito_schema(name = "iroha_data_model::query::account::model::FindAccountController")]
+            pub struct FindAccountController {
+                /// Domainless account identifier whose controller record should be loaded.
                 pub id: crate::account::AccountId,
             }
             /// [`FindAccountByAlias`] Iroha Query finds an `Account` by its stable alias.
@@ -209,6 +219,12 @@ pub mod account {
             &self.id
         }
     }
+    impl FindAccountController {
+        /// Return the account identifier whose controller record is queried.
+        pub fn account_id(&self) -> &crate::account::AccountId {
+            &self.id
+        }
+    }
     impl FindAccountByAlias {
         /// Return the queried stable alias.
         pub fn alias(&self) -> &crate::account::AccountAlias {
@@ -244,9 +260,9 @@ pub mod account {
     pub mod prelude {
         //! The prelude re-exports most commonly used traits, structs and macros from this crate.
         pub use super::{
-            AccountAliasBindingRecord, FindAccountByAlias, FindAccountById, FindAccountIds,
-            FindAccountRecoveryPolicyByAlias, FindAccountRecoveryRequestByAlias, FindAccounts,
-            FindAccountsWithAsset, FindAliasesByAccountId,
+            AccountAliasBindingRecord, FindAccountByAlias, FindAccountById, FindAccountController,
+            FindAccountIds, FindAccountRecoveryPolicyByAlias, FindAccountRecoveryRequestByAlias,
+            FindAccounts, FindAccountsWithAsset, FindAliasesByAccountId,
         };
     }
 
@@ -259,7 +275,7 @@ pub mod asset {
     //! Queries related to [`crate::asset`].
     #![allow(clippy::missing_inline_in_public_items)]
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     // Bring required IDs into scope for queries! items
     use crate::{AccountId, AssetId, asset::AssetDefinitionId};
     queries! {
@@ -738,7 +754,7 @@ pub mod nft {
     //! Queries related to [`crate::nft`].
     use crate::{AccountId, NftId};
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// [`FindNftById`] finds one `Nft` by its canonical identifier.
         #[derive(Display)]
@@ -786,7 +802,7 @@ pub mod rwa {
     //!
     //! Queries related to [`crate::rwa`].
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// [`FindRwas`] finds all registered RWA lots.
         #[derive(Copy, Display)]
@@ -806,7 +822,7 @@ pub mod domain {
     #![allow(clippy::missing_inline_in_public_items)]
     use crate::AccountId;
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// [`FindDomainById`] Iroha Query finds a `Domain` by its identifier.
         #[derive(Display)]
@@ -892,7 +908,7 @@ pub mod endorsement {
 pub mod peer {
     //! Queries for trusted peers identified by [`iroha_model_base::peer::PeerId`].
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// [`FindPeers`] Iroha Query finds all trusted peers presented.
         #[derive(Copy, Display)]
@@ -910,7 +926,7 @@ pub mod executor {
     //!
     //! Queries related to [`crate::executor`].
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// [`FindExecutorDataModel`] Iroha Query finds the data model of the current executor.
         #[derive(Copy, Display)]
@@ -974,7 +990,7 @@ pub mod proof {
     //!
     //! Queries related to zero-knowledge proofs and records.
     use derive_more::Display;
-    use std::{string::String, vec::Vec};
+    use std::string::String;
     queries! {
         /// Find a proof verification record by its identifier.
         #[derive(Display)]
@@ -2243,6 +2259,15 @@ pub mod game {
             /// Immutable session identifier.
             pub session_id: iroha_crypto::Hash,
         }
+        /// Read the selected replay session including its complete signed input prefix.
+        #[derive(Display)]
+        #[display("Find replay game session `{session_id}`")]
+        #[repr(transparent)]
+        #[norito_schema(name = "iroha_data_model::query::game::model::FindReplayGameSessionById")]
+        pub struct FindReplayGameSessionById {
+            /// Immutable session identifier.
+            pub session_id: iroha_crypto::Hash,
+        }
         /// Read one compact receipt identifying a proof in a finalized block.
         #[derive(Display)]
         #[display("Find execution proof verification `{verification_id}`")]
@@ -2255,7 +2280,9 @@ pub mod game {
     }
     /// Generic game session and proof-receipt query exports.
     pub mod prelude {
-        pub use super::{FindExecutionProofVerificationById, FindGameSessionById};
+        pub use super::{
+            FindExecutionProofVerificationById, FindGameSessionById, FindReplayGameSessionById,
+        };
     }
 }
 

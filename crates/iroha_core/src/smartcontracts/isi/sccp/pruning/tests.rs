@@ -5,7 +5,10 @@ use crate::{
     smartcontracts::isi::sccp::{
         anchor_record::RetainedSccpAnchors,
         committee_storage::CommitteeFixtureStorage as _,
-        test_support::{authority, blank_state, header, sample_generation_at},
+        test_support::{
+            authority, blank_state, header, publish_fixture_evidence, remove_fixture_evidence,
+            sample_generation_at,
+        },
     },
     state::{State, World, sccp_forgery_custody::OffenceKey},
 };
@@ -18,7 +21,6 @@ use iroha_data_model::{
     sumeragi_finality::certified_result::SccpFinalityHeaderV1,
 };
 use iroha_model_base::topology::LaneId;
-use mv::storage::StorageReadOnly as _;
 
 fn ended(id: u64, start: u64) -> SccpCommitteeGenerationV1 {
     let mut record = sample_generation_at(id, start);
@@ -105,7 +107,7 @@ fn pending_claim(world: &mut World, generation: &SccpCommitteeGenerationV1) -> H
         })
         .unwrap();
     let hash = Hash::prehashed(id);
-    world.consensus_evidence.insert(hash, record);
+    publish_fixture_evidence(world, hash, record);
     hash
 }
 
@@ -145,7 +147,7 @@ fn pruning_keeps_pending_exact_generation_until_penalty_is_applied() {
         .unwrap()
         .clone();
     record.penalty_status = EvidencePenaltyStatus::Applied { height: 30 };
-    state.world.consensus_evidence.insert(id, record);
+    publish_fixture_evidence(&state.world, id, record);
     let mut block = state.block(header(31));
     let mut tx = block.transaction();
     prune(&mut tx).unwrap();
@@ -221,6 +223,32 @@ fn pruning_preserves_inclusive_liability_pending_gaps_and_ascending_eight_limit(
     );
 }
 
+/// The scan runs in every block over every retained generation, so it must not repeat the
+/// subgroup checks of construction and restore. Keys that fail them make a repeat visible.
+#[test]
+fn pruning_reads_no_committee_key() {
+    let records = (1..=3)
+        .map(|id| {
+            let mut record = ended(id, id * 10);
+            record.keys = (1..=4).map(|byte| [byte; 48]).collect();
+            assert!(!record.is_well_formed(), "keys outside the curve group");
+            record
+        })
+        .collect::<Vec<_>>();
+    // The liability of the second generation ends last.
+    let expired = records[1].liable_until_lc + records[1].progress_cap_ms + 1;
+    let state = seeded(&records, 3, expired, 0);
+    let mut block = state.block(header(2));
+    let mut stx = block.transaction();
+    prune(&mut stx).expect("the immutable keys are not validated again");
+    assert_eq!(
+        store::committee_generations::iter(&*stx.world)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        [3]
+    );
+}
+
 #[test]
 fn pruning_sparse_generations_and_anchor_roots_each_stop_after_eight() {
     let mut records = (1..=12)
@@ -249,6 +277,24 @@ fn pruning_sparse_generations_and_anchor_roots_each_stop_after_eight() {
         original_open
     );
     assert_eq!(store::anchor_open::get(&*tx.world).as_slice().len(), 1);
+}
+
+#[test]
+fn pruning_keeps_the_handoff_chunk_of_the_oldest_retained_successor() {
+    // The old generation retires in this pass. Its last result can still prove
+    // installation of generation 3, even when that result closed a full chunk.
+    for (start, keep) in [(4_097, true), (4_098, false)] {
+        let predecessor = ended(2, start - 2);
+        let successor = sample_generation_at(3, start);
+        let state = seeded(&[predecessor, successor], 3, u64::MAX, 2);
+        let mut block = state.block(header(8_195));
+        let mut tx = block.transaction();
+        prune(&mut tx).unwrap();
+        assert!(!store::committee_generations::contains(&*tx.world, &2));
+        assert!(store::committee_generations::contains(&*tx.world, &3));
+        assert_eq!(store::anchor_chunks::contains(&*tx.world, &0), keep);
+        assert!(store::anchor_chunks::contains(&*tx.world, &1));
+    }
 }
 
 #[test]
@@ -282,11 +328,7 @@ fn pruning_missing_original_evidence_refuses_before_any_deletion() {
         2,
     );
     let id = pending_claim(&mut state.world, &old);
-    {
-        let mut records = state.world.consensus_evidence.block();
-        records.remove(id);
-        records.commit();
-    }
+    remove_fixture_evidence(&state.world, id);
     let mut block = state.block(header(30));
     let mut tx = block.transaction();
     assert_eq!(

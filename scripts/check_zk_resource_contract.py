@@ -310,8 +310,12 @@ LIMIT_NAME = re.compile(
     r"(?:^|_)(?:MAX|MAXIMUM)(?:_|$)|LIMIT|BUDGET|CEILING|OVERHEAD|RESERVE"
     r"|(?:^|_)CAP(?:ACITY)?(?:_|$)"
 )
+# An unassigned const generic ends at a comma or closing angle bracket. It
+# can share its name with a real limit in the same file.
+_NOT_CONST_PARAMETER = r"(?!\s*[A-Za-z_][A-Za-z_0-9]*\s*[,>])"
 CONST_DEFINITION = re.compile(
-    r"(?:^|[{;])[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?const[ \t]+([A-Z][A-Z0-9_]*)[ \t]*:",
+    r"(?:^|[{;])[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?const[ \t]+([A-Z][A-Z0-9_]*)[ \t]*:"
+    + _NOT_CONST_PARAMETER,
     re.MULTILINE,
 )
 # An immutable `static` is a limit written another way and is scanned like a constant.
@@ -3518,7 +3522,9 @@ def definition_spans(source: str, symbol: str) -> list:
     return list(_all_definition_spans(source).get(symbol, ()))
 
 
-_ITEM_DEFINITION = re.compile(r"\b(?:const|static)\s+([A-Za-z_][A-Za-z_0-9]*)\s*:")
+_ITEM_DEFINITION = re.compile(
+    r"\b(?:const|static)\s+([A-Za-z_][A-Za-z_0-9]*)\s*:" + _NOT_CONST_PARAMETER
+)
 
 
 def _all_definition_spans(source: str) -> dict:
@@ -4216,31 +4222,133 @@ def _function_body(source: str, function: str, where: str, path: str) -> str:
     return LINE_COMMENT.sub("", source[body:end])
 
 
+def _expand_policy_helpers(source: str, body: str, catalog: dict, where: str) -> str:
+    """Expand explicitly recorded, straight-line field helpers at their call sites.
+
+    A no-argument helper appends literal slots through `self.push`. A helper
+    taking one policy field must forward it unchanged into exactly one slot.
+    The inventory classifies that field by its live name at the call site.
+    """
+    helpers = catalog.get("policy_helpers", {})
+    identifier = r"[A-Za-z_][A-Za-z_0-9]*"
+    if not isinstance(helpers, dict) or any(
+        not isinstance(method, str) or not re.fullmatch(identifier, method)
+        or method == "push" or not isinstance(owner, str)
+        or not re.fullmatch(identifier, owner)
+        for method, owner in helpers.items()
+    ):
+        raise ContractError(f"{where}: policy_helpers maps method names to concrete builder types")
+    if re.search(r"\bpolicy\s*\.\s*[A-Za-z_]\w*\s*::", body):
+        raise ContractError(f"{where}: generic policy method calls are unsupported")
+    calls = list(re.finditer(r"\bpolicy\s*\.\s*([A-Za-z_]\w*)\s*\(", body))
+    used = [call.group(1) for call in calls if call.group(1) != "push"]
+    unknown = sorted(set(used) - set(helpers))
+    if unknown:
+        raise ContractError(f"{where}: unrecorded policy helper(s): {', '.join(unknown)}")
+    for method in helpers:
+        if used.count(method) != 1:
+            raise ContractError(f"{where}: policy helper `{method}` must be called exactly once")
+    replacements = []
+    clean_source = LINE_COMMENT.sub("", source)
+    for call in calls:
+        method = call.group(1)
+        if method == "push":
+            continue
+        owner = helpers[method]
+        bindings = re.findall(
+            rf"\blet\s+mut\s+policy\s*=\s*{re.escape(owner)}\s*::\s*default\s*\(\s*\)\s*;",
+            body,
+        )
+        if len(bindings) != 1:
+            raise ContractError(f"{where}: policy helper `{method}` requires one `{owner}` builder")
+        closing = _group_end(body, call.end() - 1, "(", ")")
+        if closing < 0:
+            raise ContractError(f"{where}: policy helper `{method}` has an unclosed call")
+        argument = body[call.end():closing - 1].strip()
+        owners = list(re.finditer(rf"\bimpl\s+{re.escape(owner)}\s*\{{", clean_source))
+        if len(owners) != 1:
+            raise ContractError(f"{where}: policy helper owner `{owner}` must have one plain impl")
+        declaration = owners[0]
+        if clean_source[:declaration.start()].rstrip().endswith("]"):
+            raise ContractError(f"{where}: policy helper owner `{owner}` has unsupported attributes")
+        end = _block_end(clean_source, declaration.end() - 1)
+        if end < 0:
+            raise ContractError(f"{where}: policy helper owner `{owner}` is not closed")
+        implementation = clean_source[declaration.end():end - 1]
+        definitions = list(re.finditer(rf"\bfn\s+{re.escape(method)}\b", implementation))
+        if len(definitions) != 1:
+            raise ContractError(f"{where}: policy helper `{method}` must have one definition")
+        definition = definitions[0]
+        if implementation[:definition.start()].rstrip().endswith("]"):
+            raise ContractError(f"{where}: policy helper `{method}` has unsupported attributes")
+        if not re.search(r"(?:^|[};])\s*$", implementation[:definition.start()]):
+            raise ContractError(f"{where}: policy helper `{method}` has unsupported declaration modifiers")
+        signature = re.match(
+            rf"\s*\(\s*&mut\s+self(?:\s*,\s*({identifier})\s*:\s*{identifier})?\s*\)\s*\{{",
+            implementation[definition.end():],
+        )
+        if signature is None:
+            raise ContractError(f"{where}: unsupported signature for policy helper `{method}`")
+        opening = definition.end() + signature.end() - 1
+        helper_end = _block_end(implementation, opening)
+        if helper_end < 0:
+            raise ContractError(f"{where}: policy helper `{method}` is not closed")
+        helper = implementation[opening + 1:helper_end - 1]
+        if parameter := signature.group(1):
+            if not re.fullmatch(rf"{identifier}(?:\.{identifier})+", argument):
+                raise ContractError(f"{where}: policy helper `{method}` requires one named policy field")
+            if not re.fullmatch(
+                rf'\s*self\s*\.\s*push\s*\(\s*"[^"]+"\s*,\s*&\s*{parameter}\s*,?\s*\)\s*;\s*',
+                helper,
+            ):
+                raise ContractError(f"{where}: policy helper `{method}` must forward its field to one slot")
+            replacements.append((call.start(), closing, f'policy.push("{argument}", &{argument})'))
+            continue
+        if argument:
+            raise ContractError(f"{where}: policy helper `{method}` takes no arguments")
+        cursor = 0
+        statements = []
+        while helper[cursor:].strip():
+            statement = re.match(r"\s*self\s*\.\s*push\s*\(", helper[cursor:])
+            if statement is None:
+                raise ContractError(f"{where}: policy helper `{method}` must contain only `self.push` statements")
+            statement_start = cursor
+            arguments_start = cursor + statement.end() - 1
+            arguments_end = _group_end(helper, arguments_start, "(", ")")
+            if arguments_end < 0:
+                raise ContractError(f"{where}: policy helper `{method}` has an unclosed field call")
+            if re.search(r"\bself\b", helper[arguments_start + 1:arguments_end - 1]):
+                raise ContractError(f"{where}: policy helper `{method}` cannot use its receiver in field values")
+            semicolon = re.match(r"\s*;", helper[arguments_end:])
+            if semicolon is None:
+                raise ContractError(f"{where}: policy helper `{method}` field call needs a semicolon")
+            cursor = arguments_end + semicolon.end()
+            statement_text = re.sub(r"^\s*self\s*\.\s*push", "policy.push", helper[statement_start:cursor])
+            if len(_policy_push_fields(statement_text, where)) != 1:
+                raise ContractError(f"{where}: policy helper `{method}` field name is unreadable")
+            statements.append(statement_text)
+        if not statements:
+            raise ContractError(f"{where}: policy helper `{method}` cannot be empty")
+        replacements.append((call.start(), closing, "{ " + " ".join(statements) + " }"))
+    for start, end, replacement in reversed(replacements):
+        body = body[:start] + replacement + body[end:]
+    return body
+
+
 def _policy_push_fields(body: str, where: str) -> list:
     """Field names of every `policy.push(name, ..)` call, in source order.
 
     A name is a string literal, or the first element of the tuples of the literal
-    table a `for (name, ..) in [..] { .. }` loop around the call iterates. A
-    `policy.push_frozen_*(owner.field)` helper keeps a signed slot name for the
-    field it is given, so it binds that field; one without an argument binds no
-    node field. Any other call fails: a field the checker cannot name is a field it
-    cannot classify.
+    table a `for (name, ..) in [..] { .. }` loop around the call iterates.
+    Registered helper calls have already been expanded.
     """
     fields = []
-    for call in re.finditer(r"policy\s*\.\s*push(_frozen_[a-z0-9_]+)?\s*\(\s*", body):
+    for call in re.finditer(r"policy\s*\.\s*push\s*\(\s*", body):
         rest = body[call.end() :]
         unreadable = ContractError(
             f"{where}: a `policy.push(` call binds a field whose name the checker cannot "
             f"read (`{' '.join(rest[:48].split())}`)"
         )
-        if call.group(1):
-            if rest.startswith(")"):
-                continue
-            argument = re.match(r"([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+)\s*\)", rest)
-            if argument is None:
-                raise unreadable
-            fields.append(argument.group(1))
-            continue
         literal = re.match(r"\"([^\"]+)\"", rest)
         if literal:
             fields.append(literal.group(1))
@@ -4375,10 +4483,11 @@ def catalog_fields(source: str, catalog: dict, where: str) -> list:
     """Return the field names an authoritative typed catalog binds, in source order.
 
     `policy_push` and `zk_policy_put` read the calls of the named function;
+    `policy_push` also scans explicitly recorded `policy_helpers` at their call sites;
     `struct_tree` reads the fields of the named struct and of the structs it nests,
     and, when a `function` is named, checks that the function builds that struct.
     """
-    reader = {key: catalog.get(key) for key in ("field_form", "function", "struct", "path")}
+    reader = {key: catalog.get(key) for key in ("field_form", "function", "struct", "path", "policy_helpers")}
     key = ("catalog_fields", json.dumps(reader, sort_keys=True), where)
     return list(_TEXTS.get(source, key, lambda: _catalog_fields(source, catalog, where)))
 
@@ -4399,7 +4508,7 @@ def _catalog_fields(source: str, catalog: dict, where: str) -> list:
     _require(catalog, ("function",), where)
     body = _function_body(source, catalog["function"], where, catalog["path"])
     if form == "policy_push":
-        return _policy_push_fields(body, where)
+        return _policy_push_fields(_expand_policy_helpers(source, body, catalog, where), where)
     return _zk_policy_put_fields(body, where)
 
 

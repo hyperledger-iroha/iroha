@@ -11,7 +11,7 @@ use iroha::{
     client::{
         AccountClient, AccountTransactionDraft, Client, FeeQuoteRequest,
         canonical_network_request_signature_message, canonical_request_account_header_value,
-        canonical_request_signature_header_value,
+        canonical_request_public_key_header_value, canonical_request_signature_header_value,
     },
     config::{Config, LoadPath},
     crypto::{Algorithm, KeyPair, PublicKey, Signature},
@@ -73,6 +73,10 @@ async fn capture_world(config: &Config, height: u64, path: &Path, carrier: bool)
         .header(
             "x-iroha-signature",
             canonical_request_signature_header_value(&signature)?,
+        )
+        .header(
+            "x-iroha-public-key",
+            canonical_request_public_key_header_value(config.key_pair.public_key())?,
         )
         .header("x-iroha-timestamp-ms", now.to_string())
         .header("x-iroha-nonce", nonce)
@@ -273,14 +277,11 @@ fn grant_originals(
         "grant history must start with a committed genesis"
     );
     use std::collections::{BTreeMap, BTreeSet};
-    let subjects = [source, recipient].map(|s| -> Result<_> {
-        Ok(AccountId::new(PublicKey::from_bytes(
-            Algorithm::Ed25519,
-            &hex::decode(s)?,
-        )?))
-    });
+    let subjects = [source, recipient]
+        .map(|s| -> Result<_> { Ok(PublicKey::from_bytes(Algorithm::Ed25519, &hex::decode(s)?)?) });
     let [source, recipient] = subjects;
-    let accounts = [source?, recipient?];
+    let keys = [source?, recipient?];
+    let accounts = keys.clone().map(AccountId::new);
     let mut sets = [BTreeSet::new(), BTreeSet::new()];
     let mut roles = BTreeMap::new();
     for (index, path) in wires.iter().enumerate() {
@@ -366,12 +367,9 @@ fn grant_originals(
             &roles.into_values().collect::<Vec<_>>(),
         )),
     );
-    for (account, set) in accounts.iter().zip(sets) {
-        let raw = account
-            .try_signatory()
-            .ok_or_else(|| eyre!("expected Ed25519 subject"))?
-            .to_bytes()
-            .1;
+    // The permission maps are keyed by each subject's raw Ed25519 key.
+    for (key, set) in keys.iter().zip(sets) {
+        let raw = key.to_bytes().1;
         result.insert(
             format!("permissions-{}.bare", hex::encode(raw)),
             hex::encode(norito::codec::encode_adaptive(&set)),
@@ -504,6 +502,7 @@ async fn main() -> Result<()> {
             .set_port(Some(port))
             .map_err(|()| eyre!("invalid loopback port"))?;
     }
+    let mut delegate_public_key = None;
     let delegate = if let Some(path) = delegate_seed {
         ensure!(
             config.torii_api_url.host_str() == Some("127.0.0.1"),
@@ -516,11 +515,13 @@ async fn main() -> Result<()> {
         )?)?;
         let mut cfg = config.clone();
         cfg.account = AccountId::new(key.public_key().clone());
+        delegate_public_key = Some(key.public_key().clone());
         cfg.key_pair = key;
         Some(Client::builder(cfg).build()?.account_client()?)
     } else {
         None
     };
+    let source_public_key = config.key_pair.public_key().clone();
     let account = Client::builder(config).build()?.account_client()?;
     let dir = Path::new(dir);
     let definition = if shared_currency {
@@ -571,8 +572,8 @@ async fn main() -> Result<()> {
         account.submit_transaction_and_wait(&tx).await?;
         fs::write(
             dir.join("destination.public"),
-            selected
-                .try_signatory()
+            delegate_public_key
+                .as_ref()
                 .ok_or_else(|| eyre!("expected Ed25519 delegate"))?
                 .to_string(),
         )?;
@@ -673,8 +674,8 @@ async fn main() -> Result<()> {
 
     if mode == "snapshot" || mode == "originals" || mode == "supply-snapshot" {
         let source_key = source
-            .try_signatory()
-            .ok_or_else(|| eyre!("expected a single Ed25519 source"))?;
+            .bind_signer_key(&source_public_key)
+            .map_err(|_| eyre!("expected a single Ed25519 source"))?;
         ensure!(
             source_key.algorithm() == Algorithm::Ed25519,
             "expected an Ed25519 sender"

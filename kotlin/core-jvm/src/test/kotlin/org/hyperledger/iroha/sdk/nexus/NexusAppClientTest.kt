@@ -35,6 +35,7 @@ import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
@@ -57,6 +58,38 @@ class NexusAppClientTest {
                 TEST_FEE_PAYMENT,
             ).quantity,
         )
+    }
+
+    @Test
+    fun `minimal transfer drafts bind their default lifetime and exact creation time`() {
+        val config = NexusAppConfig(
+            networkId = TEST_NETWORK_ID,
+            chainId = "test-chain",
+            chainDiscriminant = AccountAddress.DEFAULT_I105_DISCRIMINANT,
+            authority = ACCOUNT_ID,
+            signingPublicKey = PUBLIC_KEY,
+        )
+        val client = NexusAppClient(config)
+        val codec = NoritoJavaCodecAdapter(config.chainDiscriminant)
+        val source = "$ASSET_DEFINITION_ID#$ACCOUNT_ID"
+        for (input in listOf(
+            NexusTransferInput(source, "1.25", DESTINATION_ACCOUNT_ID, TEST_FEE_PAYMENT),
+            NexusTransferInput(source, KotodamaQuantity.parseCanonical("1.25"), DESTINATION_ACCOUNT_ID, TEST_FEE_PAYMENT),
+        )) {
+            val draft = client.buildTransferDraft(input)
+            val payload = codec.decodeTransaction(draft.signable.payloadBytes)
+            assertEquals(100_000L, payload.timeToLiveMs)
+            assertEquals(payload.timeToLiveMs, draft.input.ttlMs)
+            assertEquals(payload.creationTimeMs, draft.input.creationTimeMs)
+            assertContentEquals(draft.signable.payloadBytes, client.buildTransferDraft(draft.input).signable.payloadBytes)
+        }
+        for (ttl in listOf(0L, -1L)) {
+            assertFailsWith<IllegalArgumentException> {
+                client.buildTransferDraft(
+                    NexusTransferInput(source, "1.25", DESTINATION_ACCOUNT_ID, TEST_FEE_PAYMENT, ttlMs = ttl),
+                )
+            }
+        }
     }
 
     @Test
@@ -91,7 +124,7 @@ class NexusAppClientTest {
         assertEquals("Applied", finalStatus?.get("kind"))
         assertEquals(receipt.transactionHashHex, torii.submittedHash)
         assertEquals(receipt.transactionHashHex, SignedTransactionHasher.hashHex(receipt.signedTransaction))
-        assertContentEquals(PUBLIC_KEY, receipt.signedTransaction.publicKey())
+        assertEquals(AuthorityWitness.single(SigningAlgorithm.ED25519, PUBLIC_KEY), receipt.signedTransaction.authorityWitness())
         assertContentEquals(connect.signature, receipt.signedTransaction.signature())
         val decodedPayload = NoritoJavaCodecAdapter(AccountAddress.DEFAULT_I105_DISCRIMINANT)
             .decodeTransaction(receipt.signedTransaction.encodedPayload())
@@ -199,7 +232,7 @@ class NexusAppClientTest {
         val signed = SignedTransaction.builder()
             .setEncodedPayload(draft.signable.payloadBytes)
             .setSignature(fixtureSignature)
-            .setPublicKey(signingPublicKey)
+            .setAuthorityWitness(AuthorityWitness.single(SigningAlgorithm.fromAlgorithmName(algorithm), signingPublicKey))
             .setSchemaName(NoritoJavaCodecAdapter(chainDiscriminant).schemaName())
             .build()
 
@@ -323,7 +356,7 @@ class NexusAppClientTest {
         assertEquals(receipt.transactionHashHex, torii.submittedHash)
         assertEquals(receipt.transactionHashHex, SignedTransactionHasher.hashHex(receipt.signedTransaction))
         assertContentEquals(walletSignature, receipt.signedTransaction.signature())
-        assertContentEquals(PUBLIC_KEY, receipt.signedTransaction.publicKey())
+        assertEquals(AuthorityWitness.single(SigningAlgorithm.ED25519, PUBLIC_KEY), receipt.signedTransaction.authorityWitness())
     }
 
     @Test
@@ -480,8 +513,7 @@ class NexusAppClientTest {
         val config = NexusAppConfig(networkId = TEST_NETWORK_ID, chainId = "test-chain", chainDiscriminant = 753)
         for (entry in accounts.filter { it["policy"] == null }) {
             val account = string(entry, "i105")
-            val canonical = hexToBytes(string(entry, "canonical_address_hex"))
-            val key = canonical.copyOfRange(if (canonical[1].toInt() == 2) 5 else 4, canonical.size)
+            val key = hexToBytes(string(entry, "public_key_hex"))
             fun client(keyBytes: ByteArray) = NexusAppClient(config, ApprovalConnect(NexusApprovedAccount(account, keyBytes)))
             assertContentEquals(key, client(key).awaitApproval(session).signingPublicKey, string(entry, "name"))
             if (entry["name"] == "ml-dsa") {
@@ -695,7 +727,7 @@ class NexusAppClientTest {
             SignedTransaction.builder()
                 .setEncodedPayload(draft.signable.payloadBytes)
                 .setSignature(walletSignature)
-                .setPublicKey(PUBLIC_KEY)
+                .setAuthorityWitness(AuthorityWitness.single(SigningAlgorithm.ED25519, PUBLIC_KEY))
                 .setSchemaName(NoritoJavaCodecAdapter(org.hyperledger.iroha.sdk.address.AccountAddress.DEFAULT_I105_DISCRIMINANT).schemaName())
                 .build(),
         )
@@ -713,6 +745,7 @@ class NexusAppClientTest {
             mismatchClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("transaction_hash_mismatch", mismatchError.code)
+        assertEquals(localHash, mismatchError.transactionHashHex)
 
         val submitFailureClient = NexusAppClient(
                 config = NexusAppConfig(
@@ -727,6 +760,7 @@ class NexusAppClientTest {
             submitFailureClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("submit_failed", submitError.code)
+        assertEquals(localHash, submitError.transactionHashHex)
 
         val statusFailureClient = NexusAppClient(
                 config = NexusAppConfig(
@@ -741,6 +775,7 @@ class NexusAppClientTest {
             statusFailureClient.finalizeAndSubmit(draft.signable, NexusWalletSignature(walletSignature, "ed25519"))
         }
         assertEquals("status_wait_failed", statusError.code)
+        assertEquals(localHash, statusError.transactionHashHex)
 
         val committedOnlyClient = NexusAppClient(
                 config = NexusAppConfig(
@@ -758,6 +793,7 @@ class NexusAppClientTest {
             )
         }
         assertEquals("status_wait_non_applied", committedOnlyError.code)
+        assertEquals(localHash, committedOnlyError.transactionHashHex)
     }
 
     @Test
@@ -1014,9 +1050,9 @@ class NexusAppClientTest {
             hexToBytes(string(obj(fixture, "expected"), "wallet_signature_hex"))
         }
         private const val ACCOUNT_ID =
-            "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB"
+            "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664"
         private const val DESTINATION_ACCOUNT_ID =
-            "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L"
+            "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5"
         private val TEST_NETWORK_ID = NetworkId.parse(
             "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
         )

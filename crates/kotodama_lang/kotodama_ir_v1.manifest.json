@@ -667,8 +667,8 @@
     {
       "path": "crates/kotodama_lang/src/ir/test_sources/recovery_syscalls_lower_generation_as_checked_unsigned_scalar_1.ko",
       "owner": "crates/kotodama_lang/src/ir.rs",
-      "bytes": 556,
-      "sha256": "496d49ebbad21d2b4a23b47afab8337627d2d0a6ee8b929197c36853ad7f8bfb"
+      "bytes": 552,
+      "sha256": "ec3e22715030509f234721cb45b0f377b7a7be4e4bc37e0f6cf0c61b449d4344"
     },
     {
       "path": "crates/kotodama_lang/src/ir/fixtures/v1/i007.ko",
@@ -883,8 +883,8 @@
     {
       "path": "crates/kotodama_lang/src/ir/fixtures/v1/i041.ko",
       "owner": "crates/kotodama_lang/src/ir.rs",
-      "bytes": 654,
-      "sha256": "06084bf9e149c0d61a47c807c4f59e63534173a73604ab324ed2ea4e42a2b608"
+      "bytes": 683,
+      "sha256": "06a589689c610b859f15ed5c41480f5e2df3e4baa693cda980a1001f03a907bb"
     },
     {
       "path": "crates/kotodama_lang/src/ir/fixtures/v1/i042.ko",
@@ -1958,7 +1958,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 437484,
-    "sha256": "f6691ac18f6b3c3f4b8a6a0b33b1deda661c717dace04fb8c2cb433e46c12b24"
+    "bytes": 439527,
+    "sha256": "4812dc0df214bce3becaac7864565047de6c66dacd5adf725c32110983202e1a"
   }
 }

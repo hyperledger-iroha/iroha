@@ -475,7 +475,7 @@ fn multistripe_slow_recipient_resumes_its_own_systematic_and_parity_cursor() {
                 _ => panic!("expected signed row"),
             })
             .collect();
-        assert_eq!(indices, [0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 10, 11]);
+        assert_eq!(indices, [0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11]);
     }
     assert!(state.retries > 0);
     assert_eq!(state.attempts, 26);

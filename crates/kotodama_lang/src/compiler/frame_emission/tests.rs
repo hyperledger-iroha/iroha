@@ -5,7 +5,7 @@ use crate::session::{CompileOutput, CompileRequest, CompilerSession};
 pub(super) fn compile(source: &str, scalar: bool) -> CompileOutput {
     crate::session::run_with_compiler_stack(|| {
         let build = || {
-            CompilerSession::c10()
+            CompilerSession::default()
                 .build(CompileRequest {
                     source,
                     source_name: Some("frame_emission.ko"),
@@ -70,29 +70,14 @@ fn saved_register_windows_keep_every_ordered_memory_access_and_amortize_literal_
     let base = usize::try_from(IMM14_MAX).unwrap() + 1;
     for restore in [false, true] {
         let mut scalar = Vec::new();
-        let scalar_literals = LiteralPool::new(Isa::C10);
+        let scalar_literals = LiteralPool::new();
         with_scalar_frame_emission(|| {
-            emit_saved_registers(
-                Isa::C10,
-                &mut scalar,
-                &scalar_literals,
-                &registers,
-                base,
-                restore,
-            )
+            emit_saved_registers(&mut scalar, &scalar_literals, &registers, base, restore)
         })
         .unwrap();
         let mut windows = Vec::new();
-        let window_literals = LiteralPool::new(Isa::C10);
-        emit_saved_registers(
-            Isa::C10,
-            &mut windows,
-            &window_literals,
-            &registers,
-            base,
-            restore,
-        )
-        .unwrap();
+        let window_literals = LiteralPool::new();
+        emit_saved_registers(&mut windows, &window_literals, &registers, base, restore).unwrap();
         let opcode = if restore {
             instruction::wide::memory::LOAD64
         } else {
@@ -164,14 +149,14 @@ fn saved_register_windows_keep_every_ordered_memory_access_and_amortize_literal_
     // large slots: fewer than four large accesses never open a window.
     for base in [0, base - 24, base - 16, base - 8] {
         let mut scalar = Vec::new();
-        let a = LiteralPool::new(Isa::C10);
+        let a = LiteralPool::new();
         with_scalar_frame_emission(|| {
-            emit_saved_registers(Isa::C10, &mut scalar, &a, &registers[..3], base, false)
+            emit_saved_registers(&mut scalar, &a, &registers[..3], base, false)
         })
         .unwrap();
         let mut ordinary = Vec::new();
-        let b = LiteralPool::new(Isa::C10);
-        emit_saved_registers(Isa::C10, &mut ordinary, &b, &registers[..3], base, false).unwrap();
+        let b = LiteralPool::new();
+        emit_saved_registers(&mut ordinary, &b, &registers[..3], base, false).unwrap();
         assert_eq!(scalar, ordinary);
         let scalar_keys = a.finish([]).unwrap();
         let ordinary_keys = b.finish([]).unwrap();
@@ -186,10 +171,8 @@ fn saved_slot_overflow_and_reserved_scratch_aliases_refuse_before_emission() {
     }
     for (registers, base) in cases {
         let mut code = Vec::new();
-        let literals = LiteralPool::new(Isa::C10);
-        assert!(
-            emit_saved_registers(Isa::C10, &mut code, &literals, registers, base, false).is_err()
-        );
+        let literals = LiteralPool::new();
+        assert!(emit_saved_registers(&mut code, &literals, registers, base, false).is_err());
         assert!(code.is_empty());
         assert!(literals.finish([]).unwrap().is_empty());
     }
@@ -220,7 +203,7 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
     for name in [
         "bin_price",
         "min_quantity",
-        "swap_output_from_gross",
+        "available_output",
         "native_range_governor_tick",
     ] {
         let budget = after
@@ -235,7 +218,7 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
             .iter()
             .map(|word| u32::from_le_bytes(*word))
             .collect::<Vec<_>>();
-        assert_eq!(words.last(), Some(&Isa::C10.encode_return()), "{name}");
+        assert_eq!(words.last(), Some(&isa::encode_return()), "{name}");
         let sp_adjustment = words.len() - 2;
         assert_eq!(
             instruction::wide::opcode(words[sp_adjustment]),
@@ -252,11 +235,10 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
         let restore_start = sp_adjustment - restores;
         let publishes_result_count = |word| {
             instruction::wide::opcode(word) == instruction::wide::memory::LDI64
-                && Isa::C10.rd(word) == 11
+                && isa::rd(word) == 11
         };
         let is_jump = |word| {
-            instruction::wide::opcode(word) == instruction::wide::control::JAL
-                && Isa::C10.rd(word) == 0
+            instruction::wide::opcode(word) == instruction::wide::control::JAL && isa::rd(word) == 0
         };
         let last = words[restore_start - 1];
         let return_jumps = words[..restore_start]
@@ -265,7 +247,7 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
             .filter(|(at, pair)| {
                 publishes_result_count(pair[0])
                     && is_jump(pair[1])
-                    && (at + 1).checked_add_signed(Isa::C10.jal_offset(pair[1]) as isize)
+                    && (at + 1).checked_add_signed(isa::jal_offset(pair[1]) as isize)
                         == Some(restore_start)
             })
             .map(|(at, _)| at + 1)
@@ -313,7 +295,7 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
         }
         if name == "native_range_governor_tick" {
             // The final block jumps back into the loop. No return can fall through it.
-            assert!(is_jump(last) && Isa::C10.jal_offset(last) < 0);
+            assert!(is_jump(last) && isa::jal_offset(last) < 0);
             assert_eq!(
                 return_jumps.len(),
                 3,

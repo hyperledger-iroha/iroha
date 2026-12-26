@@ -1,0 +1,497 @@
+{
+  "asset_definition_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+  "call_name": "typed-room",
+  "chain_discriminant": 753,
+  "claim_negatives": [
+    {
+      "code": -702,
+      "name": "other_instance",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAABWnD8uxFnNLAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIPYXsjO1yWUbojtV1rjMOdI0hEUKS6BGPTMP+2W1GMPpOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkYILAAAAAABAqaeM96mzzd0svkJfF/1Xd+x4B9EqJdo+YlIGqxUBVfytfa8iAmzsnpDrSD3U0PtmPaeUhQFB/B5Ncu6LUECKBg=="
+    },
+    {
+      "code": -702,
+      "name": "other_network",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAAKjxH7ApcWRYAo8BIL5Vig5WNCP/dPbXejaMNZ1MIb7S7x0JQQ1xbAriZJwZIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkYILAAAAAABAntq00Oz+psRwbNfeFAMyb1wIvOVr6Qwdbd0Viz/uUP0lBGfXS2lsGcVMls7G/3VclU5YP2Z8IR2kP4sUtjcLCA=="
+    }
+  ],
+  "claim_window_ms": 3600000,
+  "deposit": "12.5",
+  "domain_id": "kaigi.universal",
+  "format": "iroha-kaigi-session-instructions-v1",
+  "instance": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f8537c3",
+  "instructions": [
+    {
+      "instruction": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQCSAAAAAAAAADiyOLZxrjS7Ah0caXJvaGEua2FpZ2kubWVkaWFfa2V5LnNldC52MXNrAAAAAAAAAE5SVDAAAFx9z9TkB/9ZoZr73MHRvTMAQwAAAAAAAAA3cKCASeJEjAIfEgYFa2FpZ2kKCXVuaXZlcnNhbAsKdHlwZWQtcm9vbSIBIE9QArIU/1Tj2yYBdm1qpF7YNU0zr3OAN9TmlXrHtETv",
+      "json": {
+        "call_id": {
+          "call_name": "typed-room",
+          "domain_id": "kaigi.universal"
+        },
+        "media_key": "hash:4F5002B214FF54E3DB2601766D6AA45ED8354D33AF738037D4E6957AC7B444EF#C8EE"
+      },
+      "name": "setMediaKey",
+      "wire_id": "iroha.kaigi.media_key.set.v1"
+    },
+    {
+      "instruction": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQBxAAAAAAAAALCLytkHcKRDAh0caXJvaGEua2FpZ2kubWVkaWFfa2V5LnNldC52MVJKAAAAAAAAAE5SVDAAAFx9z9TkB/9ZoZr73MHRvTMAIgAAAAAAAAAFTf3a5VIvKAIfEgYFa2FpZ2kKCXVuaXZlcnNhbAsKdHlwZWQtcm9vbQEA",
+      "json": {
+        "call_id": {
+          "call_name": "typed-room",
+          "domain_id": "kaigi.universal"
+        },
+        "media_key": null
+      },
+      "name": "withdrawMediaKey",
+      "wire_id": "iroha.kaigi.media_key.set.v1"
+    },
+    {
+      "instruction": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQCkAAAAAAAAAJ+v3Qmlr3cLAhoZaXJvaGEua2FpZ2kudGFyaWZmLnNldC52MYcBfwAAAAAAAABOUlQwAADWxrajDbw2emZT6zBYPUDPAFcAAAAAAAAAII5WqVfMorwCHxIGBWthaWdpCgl1bml2ZXJzYWwLCnR5cGVkLXJvb202IAFoAXIBRQFOAZwBBAFGAUEBqgFYAR4BxQHzAYABFgEZCwUBAAAAGQQCAAAACIDuNgAAAAAA",
+      "json": {
+        "call_id": {
+          "call_name": "typed-room",
+          "domain_id": "kaigi.universal"
+        },
+        "tariff": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 3600000,
+          "price_per_minute": "0.25"
+        }
+      },
+      "name": "setTariff",
+      "wire_id": "iroha.kaigi.tariff.set.v1"
+    },
+    {
+      "instruction": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQDyAAAAAAAAABzooM03yDuJAhoZaXJvaGEua2FpZ2kudXNhZ2UuZnVuZC52MdUBzQAAAAAAAABOUlQwAACeCkArTjovMmZdppcBZX6AAKUAAAAAAAAAaAPtrahLRPICHxIGBWthaWdpCgl1bml2ZXJzYWwLCnR5cGVkLXJvb20gCMgTGJL0lN7dm8bYo6PZUt3kQc2bQnomjgAvNT+FN8M2IAFoAXIBRQFOAZwBBAFGAUEBqgFYAR4BxQHzAYABFgEZCwUBAAAAGQQCAAAACIDuNgAAAAAAIMaCJjfH0xDsV2J74AuiWdJTdJ9Kr2REcM/75To19zJCCwUBAAAAfQQBAAAA",
+      "json": {
+        "amount": "12.5",
+        "call_id": {
+          "call_name": "typed-room",
+          "domain_id": "kaigi.universal"
+        },
+        "instance": "hash:08C8131892F494DEDD9BC6D8A3A3D952DDE441CD9B427A268E002F353F8537C3#990E",
+        "tariff": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 3600000,
+          "price_per_minute": "0.25"
+        },
+        "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242"
+      },
+      "name": "fundUsage",
+      "wire_id": "iroha.kaigi.usage.fund.v1"
+    },
+    {
+      "instruction": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQDyAAAAAAAAAOeFDMbsFLVDAhoZaXJvaGEua2FpZ2kudXNhZ2UuZnVuZC52MdUBzQAAAAAAAABOUlQwAACeCkArTjovMmZdppcBZX6AAKUAAAAAAAAABoxxePV0D+QCHxIGBWthaWdpCgl1bml2ZXJzYWwLCnR5cGVkLXJvb20gCMgTGJL0lN7dm8bYo6PZUt3kQc2bQnomjgAvNT+FN8M2IAFoAXIBRQFOAZwBBAFGAUEBqgFYAR4BxQHzAYABFgEZCwUBAAAAGQQCAAAACIDuNgAAAAAAIMaCJjfH0xDsV2J74AuiWdJTdJ9Kr2REcM/75To19zJCCwUBAAAAAQQBAAAA",
+      "json": {
+        "amount": "0.1",
+        "call_id": {
+          "call_name": "typed-room",
+          "domain_id": "kaigi.universal"
+        },
+        "instance": "hash:08C8131892F494DEDD9BC6D8A3A3D952DDE441CD9B427A268E002F353F8537C3#990E",
+        "tariff": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 3600000,
+          "price_per_minute": "0.25"
+        },
+        "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242"
+      },
+      "name": "topUpUsage",
+      "wire_id": "iroha.kaigi.usage.fund.v1"
+    },
+    {
+      "instruction": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQBCAQAAAAAAAG3taogwlJHXAhsaaXJvaGEua2FpZ2kudXNhZ2UuY2xhaW0udjGkAhwBAAAAAAAATlJUMAAAN1s5J15fEaLrG4B9BfWFBAD0AAAAAAAAAH++BUHiJiMSAh8SBgVrYWlnaQoJdW5pdmVyc2FsCwp0eXBlZC1yb29t0gGPASAXzce8o/KgvaYMbeW5b4KjYjm0S945ejhi1Sm6iz18YyAIyBMYkvSU3t2bxtijo9lS3eRBzZtCeiaOAC81P4U3wzoyAAAAAAAAAAQBrNP5pGhE7d61qwqqiF5TMM9HLYORjLDC0ovF6OTUFY+vblHBSpBmQ6rVcUOqmIwaCAMAAAAAAAAACJGCCwAAAAAAQB9xM4w0tvl2yuKs5YabFxZyeyc8g5UAa5dbCHAVdPxM1AuVnLp4BDivJrjKakj+0JOv6lYbT4o/HF7VCFRi8QI=",
+      "json": {
+        "call_id": {
+          "call_name": "typed-room",
+          "domain_id": "kaigi.universal"
+        },
+        "voucher": {
+          "body": {
+            "cumulative_ms": 754321,
+            "instance": "hash:08C8131892F494DEDD9BC6D8A3A3D952DDE441CD9B427A268E002F353F8537C3#990E",
+            "network": "hash:17CDC7BCA3F2A0BDA60C6DE5B96F82A36239B44BDE397A3862D529BA8B3D7C63#80E9",
+            "payer": "soraQﾌﾎﾏｿMGzｸｵd3ｸｷｲhtdnｱSﾏs6hpHｻﾌｳﾙEｲm7ｽﾖｴヱﾋ6ﾖﾛbhﾆNAｹPﾂﾖnbYｳSｶ4A49BPS",
+            "serial": 3
+          },
+          "signature": "1f71338c34b6f976cae2ace5869b1716727b273c8395006b975b08701574fc4cd40b959cba780438af26b8ca6a48fed093afea561b4f8a3f1c5ed5085462f102"
+        }
+      },
+      "name": "claimUsage",
+      "wire_id": "iroha.kaigi.usage.claim.v1"
+    },
+    {
+      "instruction": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQCqAAAAAAAAAKNuSPNtHITqAhwbaXJvaGEua2FpZ2kudXNhZ2UucmVmdW5kLnYxiwGDAAAAAAAAAE5SVDAAAM1Eo55vakNiAHFxu9oj9QIAWwAAAAAAAADwOPlbIHch6gIfEgYFa2FpZ2kKCXVuaXZlcnNhbAsKdHlwZWQtcm9vbToyAAAAAAAAAAQBrNP5pGhE7d61qwqqiF5TMM9HLYORjLDC0ovF6OTUFY+vblHBSpBmQ6rVcUOqmIwa",
+      "json": {
+        "call_id": {
+          "call_name": "typed-room",
+          "domain_id": "kaigi.universal"
+        },
+        "payer": "soraQﾌﾎﾏｿMGzｸｵd3ｸｷｲhtdnｱSﾏs6hpHｻﾌｳﾙEｲm7ｽﾖｴヱﾋ6ﾖﾛbhﾆNAｹPﾂﾖnbYｳSｶ4A49BPS"
+      },
+      "name": "refundUsage",
+      "wire_id": "iroha.kaigi.usage.refund.v1"
+    },
+    {
+      "instruction": "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQBnAAAAAAAAAHhkJFKOB/2GAhUUaXJvaGEua2FpZ2kucHJ1bmUudjFQSAAAAAAAAABOUlQwAADOr7T5oZFNN2UqfxpYnwhhACAAAAAAAAAA30NYVDj8nywCHxIGBWthaWdpCgl1bml2ZXJzYWwLCnR5cGVkLXJvb20=",
+      "json": {
+        "call_id": {
+          "call_name": "typed-room",
+          "domain_id": "kaigi.universal"
+        }
+      },
+      "name": "prune",
+      "wire_id": "iroha.kaigi.prune.v1"
+    }
+  ],
+  "media_key_id": "4f5002b214ff54e3db2601766d6aa45ed8354d33af738037d4e6957ac7b444ef",
+  "media_public_key": "ed0120D759793BBC13A2819A827C76ADB6FBA8A49AEE007F49F2D0992D99B825AD2C48",
+  "network_id": "17cdc7bca3f2a0bda60c6de5b96f82a36239b44bde397a3862d529ba8b3d7c63",
+  "payer_id": "soraQﾌﾎﾏｿMGzｸｵd3ｸｷｲhtdnｱSﾏs6hpHｻﾌｳﾙEｲm7ｽﾖｴヱﾋ6ﾖﾛbhﾆNAｹPﾂﾖnbYｳSｶ4A49BPS",
+  "price_per_minute": "0.25",
+  "reads": {
+    "call": {
+      "call_id": "kaigi.universal:typed-room",
+      "call_name": "typed-room",
+      "commitment_count": 0,
+      "created_at_ms": 1700000000000,
+      "domain": "kaigi.universal",
+      "expires_at_ms": 1700086400000,
+      "gas_rate_per_minute": 0,
+      "host_account_id": "soraQｺNgヰRﾂﾅzﾂxﾀYtﾗｲ4ﾙ5ｦｸﾖSﾀVｾR8aﾌｼﾈyｿhK3ﾙHceM8rｸｸﾎeﾚDrﾂﾒJjRnpﾋNL4V2A",
+      "instance_hex": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f8537c3",
+      "max_participants": 16,
+      "metadata": {
+        "topic": "weekly",
+        "weight": 0.5
+      },
+      "nullifier_count": 0,
+      "participant_count": 1,
+      "privacy_mode": "transparent",
+      "room_policy": "public",
+      "roster_root_hex": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f8537c3",
+      "segments_recorded": 0,
+      "status": "active",
+      "tariff": {
+        "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+        "claim_window_ms": 3600000,
+        "price_per_minute": "0.25"
+      },
+      "total_billed_gas": 0,
+      "total_duration_ms": 0,
+      "usage_commitment_count": 0
+    },
+    "negatives": [
+      {
+        "field": "tariff",
+        "name": "zero_price",
+        "read": "call",
+        "value": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 3600000,
+          "price_per_minute": "0"
+        }
+      },
+      {
+        "field": "tariff",
+        "name": "padded_price",
+        "read": "call",
+        "value": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 3600000,
+          "price_per_minute": "0.250"
+        }
+      },
+      {
+        "field": "tariff",
+        "name": "numeric_price",
+        "read": "call",
+        "value": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 3600000,
+          "price_per_minute": 1
+        }
+      },
+      {
+        "field": "tariff",
+        "name": "short_claim_window",
+        "read": "call",
+        "value": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 599999,
+          "price_per_minute": "0.25"
+        }
+      },
+      {
+        "field": "tariff",
+        "name": "long_claim_window",
+        "read": "call",
+        "value": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 86400001,
+          "price_per_minute": "0.25"
+        }
+      },
+      {
+        "field": "tariff",
+        "name": "invalid_asset",
+        "read": "call",
+        "value": {
+          "asset": "credits",
+          "claim_window_ms": 3600000,
+          "price_per_minute": "0.25"
+        }
+      },
+      {
+        "field": "tariff",
+        "name": "missing_claim_window",
+        "read": "call",
+        "value": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "price_per_minute": "0.25"
+        }
+      },
+      {
+        "field": "tariff",
+        "name": "unknown_tariff_field",
+        "read": "call",
+        "value": {
+          "asset": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+          "claim_window_ms": 3600000,
+          "fee": "1",
+          "price_per_minute": "0.25"
+        }
+      },
+      {
+        "field": "deposit",
+        "name": "short_voucher_key",
+        "read": "participation",
+        "value": {
+          "claimed_ms": 600000,
+          "departed_at_ms": null,
+          "funded": "12.5",
+          "metered_ms": 0,
+          "paid": "2.5",
+          "present_since_ms": 1700000001000,
+          "serial": 3,
+          "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f732"
+        }
+      },
+      {
+        "field": "deposit",
+        "name": "negative_serial",
+        "read": "participation",
+        "value": {
+          "claimed_ms": 600000,
+          "departed_at_ms": null,
+          "funded": "12.5",
+          "metered_ms": 0,
+          "paid": "2.5",
+          "present_since_ms": 1700000001000,
+          "serial": -1,
+          "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242"
+        }
+      },
+      {
+        "field": "deposit",
+        "name": "padded_funds",
+        "read": "participation",
+        "value": {
+          "claimed_ms": 600000,
+          "departed_at_ms": null,
+          "funded": "12.50",
+          "metered_ms": 0,
+          "paid": "2.5",
+          "present_since_ms": 1700000001000,
+          "serial": 3,
+          "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242"
+        }
+      },
+      {
+        "field": "deposit",
+        "name": "missing_paid",
+        "read": "participation",
+        "value": {
+          "claimed_ms": 600000,
+          "departed_at_ms": null,
+          "funded": "12.5",
+          "metered_ms": 0,
+          "present_since_ms": 1700000001000,
+          "serial": 3,
+          "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242"
+        }
+      },
+      {
+        "field": "deposit",
+        "name": "unknown_deposit_field",
+        "read": "participation",
+        "value": {
+          "claimed_ms": 600000,
+          "departed_at_ms": null,
+          "funded": "12.5",
+          "held": "10",
+          "metered_ms": 0,
+          "paid": "2.5",
+          "present_since_ms": 1700000001000,
+          "serial": 3,
+          "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242"
+        }
+      },
+      {
+        "field": "deposit",
+        "name": "uppercase_voucher_key",
+        "read": "participation",
+        "value": {
+          "claimed_ms": 600000,
+          "departed_at_ms": null,
+          "funded": "12.5",
+          "metered_ms": 0,
+          "paid": "2.5",
+          "present_since_ms": 1700000001000,
+          "serial": 3,
+          "voucher_key": "C6822637C7D310EC57627BE00BA259D253749F4AAF644470CFFBE53A35F73242"
+        }
+      },
+      {
+        "field": "instance_hex",
+        "name": "short_instance",
+        "read": "call",
+        "value": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f8537"
+      },
+      {
+        "field": "instance_hex",
+        "name": "uppercase_instance",
+        "read": "call",
+        "value": "08C8131892F494DEDD9BC6D8A3A3D952DDE441CD9B427A268E002F353F8537C3"
+      },
+      {
+        "field": "instance_hex",
+        "name": "unmarked_instance",
+        "read": "call",
+        "value": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f853700"
+      },
+      {
+        "field": "instance_hex",
+        "name": "short_instance",
+        "read": "participation",
+        "value": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f8537"
+      },
+      {
+        "field": "instance_hex",
+        "name": "uppercase_instance",
+        "read": "participation",
+        "value": "08C8131892F494DEDD9BC6D8A3A3D952DDE441CD9B427A268E002F353F8537C3"
+      },
+      {
+        "field": "instance_hex",
+        "name": "unmarked_instance",
+        "read": "participation",
+        "value": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f853700"
+      }
+    ],
+    "participation": {
+      "active": true,
+      "admission_granted": false,
+      "call_id": "kaigi.universal:typed-room",
+      "deposit": {
+        "claimed_ms": 600000,
+        "departed_at_ms": null,
+        "funded": "12.5",
+        "metered_ms": 0,
+        "paid": "2.5",
+        "present_since_ms": 1700000001000,
+        "serial": 3,
+        "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242"
+      },
+      "expires_at_ms": 1700086400000,
+      "host_account_id": "soraQｺNgヰRﾂﾅzﾂxﾀYtﾗｲ4ﾙ5ｦｸﾖSﾀVｾR8aﾌｼﾈyｿhK3ﾙHceM8rｸｸﾎeﾚDrﾂﾒJjRnpﾋNL4V2A",
+      "instance_hex": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f8537c3",
+      "is_host": false,
+      "original_account_id": "soraQﾌﾎﾏｿMGzｸｵd3ｸｷｲhtdnｱSﾏs6hpHｻﾌｳﾙEｲm7ｽﾖｴヱﾋ6ﾖﾛbhﾆNAｹPﾂﾖnbYｳSｶ4A49BPS",
+      "privacy_mode": "transparent",
+      "roster_root_hex": "08c8131892f494dedd9bc6d8a3a3d952dde441cd9b427a268e002f353f8537c3",
+      "segments_recorded": 0,
+      "status": "active"
+    }
+  },
+  "refused_claim_windows_ms": [
+    0,
+    599999,
+    86400001
+  ],
+  "refused_deposits": [
+    "0",
+    "0.24"
+  ],
+  "refused_prices": [
+    "0"
+  ],
+  "refused_top_ups": [
+    "0"
+  ],
+  "top_up": "0.1",
+  "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAAHbSQmbgdz9OAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkYILAAAAAABAH3EzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLxAg==",
+  "voucher_body": "TlJUMAAAmk7ePA9L/ESsWApwONlDSQCPAAAAAAAAAM0edmYM8OVtAiAXzce8o/KgvaYMbeW5b4KjYjm0S945ejhi1Sm6iz18YyAIyBMYkvSU3t2bxtijo9lS3eRBzZtCeiaOAC81P4U3wzoyAAAAAAAAAAQBrNP5pGhE7d61qwqqiF5TMM9HLYORjLDC0ovF6OTUFY+vblHBSpBmQ6rVcUOqmIwaCAMAAAAAAAAACJGCCwAAAAAA",
+  "voucher_cumulative_ms": 754321,
+  "voucher_digest": "955248734f41af6cc956fafd6fcd6e1419f35777fb31755d467c5be72b60b347",
+  "voucher_negatives": [
+    {
+      "code": -704,
+      "name": "changed_network",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAAAn4+ngn+BufAo8BIL5Vig5WNCP/dPbXejaMNZ1MIb7S7x0JQQ1xbAriZJwZIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkYILAAAAAABAH3EzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLxAg=="
+    },
+    {
+      "code": -704,
+      "name": "changed_instance",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAADVgokFXt8wqAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIPYXsjO1yWUbojtV1rjMOdI0hEUKS6BGPTMP+2W1GMPpOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkYILAAAAAABAH3EzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLxAg=="
+    },
+    {
+      "code": -704,
+      "name": "changed_payer",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAADqhwpeGvH/pAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAHeuW1Y/L8JZ6/2P2CgApi+pzeyoYOtm9/QtVKLxvIXSMxbtv2kVazbMF2Tbvn+5XEIAwAAAAAAAAAIkYILAAAAAABAH3EzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLxAg=="
+    },
+    {
+      "code": -704,
+      "name": "changed_serial",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAAMV1xniL+DnyAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIBAAAAAAAAAAIkYILAAAAAABAH3EzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLxAg=="
+    },
+    {
+      "code": -704,
+      "name": "changed_time",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAAMKl0HjUJRvTAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkoILAAAAAABAH3EzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLxAg=="
+    },
+    {
+      "code": -704,
+      "name": "changed_signature",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAAIWTlvtbmNwkAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkYILAAAAAABAHnEzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLxAg=="
+    },
+    {
+      "code": -702,
+      "name": "truncated_voucher",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAAHbSQmbgdz9OAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkYILAAAAAABAH3EzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLx"
+    },
+    {
+      "code": -702,
+      "name": "trailing_voucher",
+      "voucher": "TlJUMAAA82ytaPBJZQjNpVLD4u7V8ADSAAAAAAAAAHbSQmbgdz9OAo8BIBfNx7yj8qC9pgxt5blvgqNiObRL3jl6OGLVKbqLPXxjIAjIExiS9JTe3ZvG2KOj2VLd5EHNm0J6Jo4ALzU/hTfDOjIAAAAAAAAABAGs0/mkaETt3rWrCqqIXlMwz0ctg5GMsMLSi8Xo5NQVj69uUcFKkGZDqtVxQ6qYjBoIAwAAAAAAAAAIkYILAAAAAABAH3EzjDS2+XbK4qzlhpsXFnJ7JzyDlQBrl1sIcBV0/EzUC5WcungEOK8muMpqSP7Qk6/qVhtPij8cXtUIVGLxAgA="
+    },
+    {
+      "code": -704,
+      "name": "wrong_voucher_key",
+      "voucher_key": "34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746"
+    },
+    {
+      "code": -704,
+      "name": "small_order_voucher_key",
+      "voucher_key": "0100000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "code": -701,
+      "name": "short_voucher_key",
+      "voucher_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f732"
+    }
+  ],
+  "voucher_public_key": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+  "voucher_seed": "5555555555555555555555555555555555555555555555555555555555555555",
+  "voucher_serial": 3,
+  "voucher_signature": "1f71338c34b6f976cae2ace5869b1716727b273c8395006b975b08701574fc4cd40b959cba780438af26b8ca6a48fed093afea561b4f8a3f1c5ed5085462f102"
+}

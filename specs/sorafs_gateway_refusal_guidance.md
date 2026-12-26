@@ -70,12 +70,21 @@ dashboards and alerts remain portable across deployments.
 
 ### Admission Envelope Mismatch (`C3`)
 
-1. Run `cargo run -p sorafs_car --bin sorafs_manifest_builder -- provider-admission verify --envelope=<envelope.to>` to validate the provider admission envelope. Include `--proposal`, `--advert`, or `--advert-body` sidecars when available so the tool checks the envelope binding.
-2. Run `cargo run -p iroha_cli --bin iroha -- app sorafs toolkit validate admission --input <envelope.to>` to emit the SF-11 validation report and telemetry evidence.
-3. Confirm the admission verifier used the current governed council key set and
-   rotation epoch; do not trust a key carried only by the submitted envelope.
-4. If the envelope belongs to a revoked governance epoch, operators must fetch a
-   newer snapshot before the gateway accepts the manifest.
+Use the network ID, complete council key set and signature threshold from the
+current governed policy. Confirm the rotation epoch independently of the
+submitted envelope. Supply `--trusted-council-key` once per trusted key.
+
+```bash
+cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- \
+  provider-admission verify --envelope="$ENVELOPE" \
+  --network-id="$NETWORK_ID_HEX" \
+  --trusted-council-key="$COUNCIL_KEY_HEX" \
+  --signature-threshold="$THRESHOLD"
+```
+
+Include `--proposal=PATH`, `--advert=PATH` or `--advert-body=PATH` when
+available to check the bindings. For a revoked epoch, obtain a current
+snapshot and verify the replacement envelope.
 
 ### Capability TLV GREASE / Missing Dag Scope (`C4`, `C5`)
 

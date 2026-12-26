@@ -3,6 +3,7 @@
 fn core_query_account_filter_retains_original_vm_pool_until_input_is_dropped() {
     let pool = iroha_allocation::AllocationBudget::new(256 * 1024 * 1024);
     let mut vm = IVM::try_new_with_memory_budget(1_000_000, &pool).unwrap();
+    vm.attach_access_logs();
     let account = fixture_account("alice");
     let pointer = store_tlv(
         &mut vm,

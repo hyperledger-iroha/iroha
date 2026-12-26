@@ -13,7 +13,7 @@
 
 use crate::authenticated_genesis::AuthenticatedGenesis;
 use crate::{
-    Config, GenesisBlock, MainError, build_consensus_config_caps,
+    Config, GenesisBlock, MainError, build_local_handshake_inputs,
     build_signed_genesis_consensus_config_caps, consensus_caps_from_genesis,
     freeze_lane_compliance_for_startup_replay, freeze_lane_manifests_for_startup_replay,
 };
@@ -43,7 +43,8 @@ pub struct NodeConfigIdentityV1 {
     pub node_fingerprint: String,
     /// Native fingerprint of the effective local/driver settings and retired keys.
     pub node_config_fingerprint: String,
-    /// Ready committee size obtained from the executed genesis schedule.
+    /// First ready committee of the inspected startup schedule (genesis for
+    /// a config check, or the authenticated restart window for a replay).
     pub initial_committee_size: u64,
     /// Network identity authenticated by original signed genesis execution.
     pub network_id: NetworkId,
@@ -108,7 +109,7 @@ pub struct StorageCheckReportV1 {
     pub tip_hash: Option<String>,
 }
 
-fn hex_hash(hash: impl Into<Hash>) -> String {
+pub(super) fn hex_hash(hash: impl Into<Hash>) -> String {
     let hash: Hash = hash.into();
     let bytes: &[u8; Hash::LENGTH] = hash.as_ref();
     hex::encode(bytes)
@@ -145,27 +146,24 @@ pub fn config_compatibility_v1(
         .as_ref()
         .map(|engine| engine.consensus_policy_digest());
     let manifest_digest = Some(lane_manifests.baseline_consensus_policy_digest());
-    let caps = match genesis {
-        Some((block, _)) => build_signed_genesis_consensus_config_caps(
-            &config.nexus,
-            &block.0,
-            compliance_digest,
-            manifest_digest,
-        ),
-        None => {
-            build_consensus_config_caps(&config.nexus, None, compliance_digest, manifest_digest)
-        }
-    }
-    .change_context(MainError::Config)?;
+    let (nexus_policy_digest, host_profiles);
     let (status, config_fingerprint, execution_policy_hash, nexus_amx_context_hash, node_identity) =
         match genesis {
             Some((block, bootstrap)) => {
-                let (_, _, handshake, _, _) = consensus_caps_from_genesis(block, &caps)
-                .ok_or_else(|| {
-                    Report::new(MainError::Config).attach(
-                        "local genesis does not contain one valid canonical Sumeragi handshake context",
-                    )
-                })?;
+                let caps = build_signed_genesis_consensus_config_caps(
+                    &config.nexus,
+                    &block.0,
+                    compliance_digest,
+                    manifest_digest,
+                )
+                .change_context(MainError::Config)?;
+                if caps.execution_policy_hash != <[u8; 32]>::from(bootstrap.execution_policy_hash) {
+                    return Err(Report::new(MainError::Config)
+                        .attach("executed genesis policy differs from the signed handshake"));
+                }
+                (nexus_policy_digest, host_profiles) =
+                    (caps.nexus_policy_digest, caps.host_profiles);
+                let (_, _, handshake, _, _) = consensus_caps_from_genesis(block, &caps)?;
                 let context = bootstrap;
                 let node_id = iroha_model_base::peer::PeerId::new(
                     config.common.key_pair.public_key().clone(),
@@ -195,7 +193,18 @@ pub fn config_compatibility_v1(
                     Some(node_identity),
                 )
             }
-            None => ("pending", None, None, None, None),
+            None => {
+                let local = build_local_handshake_inputs(
+                    &config.nexus,
+                    None,
+                    compliance_digest,
+                    manifest_digest,
+                )
+                .change_context(MainError::Config)?;
+                (nexus_policy_digest, host_profiles) =
+                    (local.nexus_policy_digest, local.host_profiles);
+                ("pending", None, None, None, None)
+            }
         };
     Ok(ConfigCompatibilityV1 {
         status: status.to_owned(),
@@ -204,13 +213,8 @@ pub fn config_compatibility_v1(
         config_fingerprint,
         protocol_version: PROTOCOL_VERSION,
         wire_schema_hash: hex::encode(iroha_core::release_identity::wire_schema_hash()),
-        nexus_policy_digest: hex::encode(caps.nexus_policy_digest),
-        host_profiles: caps
-            .host_profiles
-            .as_slice()
-            .iter()
-            .map(hex::encode)
-            .collect(),
+        nexus_policy_digest: hex::encode(nexus_policy_digest),
+        host_profiles: host_profiles.as_slice().iter().map(hex::encode).collect(),
         execution_policy_hash,
         nexus_amx_context_hash,
     })
@@ -228,7 +232,9 @@ struct KuraTipV1 {
 /// store a running node owns), validates the durable commit marker and maps the hash journal
 /// read-only without repairing, creating or publishing anything. Every retained block body up to
 /// the tip is then decoded with this build's decoder and checked against the hash journal and its
-/// parent.
+/// parent. For an adopted Taira store the strict audit runs on a temporary
+/// copy, authenticating the staged predecessor chain and its encoding boundary
+/// before decoding the current suffix. It never executes the predecessor.
 ///
 /// A snapshot is authenticated only by its certified successor and the certified chain below it,
 /// which a read-only store cannot be restored against, so `--check-replay` checks snapshot
@@ -253,7 +259,30 @@ pub fn check_storage(config: &Config) -> Result<StorageCheckReportV1, String> {
         Ok(_) => {
             let kura = open_kura_read_only(config)?;
             let tip = durable_tip(&kura)?;
-            verify_retained_bodies(&store_root, &kura, tip.height)?;
+            if let Some(history) = crate::replay_check::commissioned_history(config)
+                .map_err(|error| format!("cannot authenticate predecessor archive: {error:?}"))?
+            {
+                let copy = iroha_core::sumeragi::node::replay_check::copy_store_with_history(
+                    &kura,
+                    &config.kura,
+                    &config.nexus.lane_config,
+                    &config.nexus.configured_lane_catalog,
+                    Some(history),
+                    &mut |_| {},
+                )
+                .map_err(|error| format!("cannot audit copied predecessor store: {error}"))?;
+                let copied = durable_tip(&copy)?;
+                if copy.taira_origin().is_none()
+                    || copied.height != tip.height
+                    || copied.hash != tip.hash
+                {
+                    return Err(
+                        "audited predecessor copy differs from the original durable tip".into(),
+                    );
+                }
+            } else {
+                verify_retained_bodies(&store_root, &kura, tip.height)?;
+            }
             tip
         }
     };

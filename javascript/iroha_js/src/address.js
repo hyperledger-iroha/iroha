@@ -1,4 +1,12 @@
 import { AccountAddressError, AccountAddressErrorCode } from "./addressErrors.js";
+import {
+  AccountIdBytes,
+  AccountIdCommitmentError,
+  AccountIdCommitmentInputError,
+  AccountIdCommitmentInputReason,
+  algorithmOfAccountCurveId,
+  canonicalMultisigMembers,
+} from "./accountIdCommitment.js";
 import { curveIdFromAlgorithm, curveIdToAlgorithm, ensureCurveIdEnabled, normalizeBytes } from "./addressPrimitives.js";
 export { AccountAddressError, AccountAddressErrorCode } from "./addressErrors.js";
 "use strict";
@@ -10,7 +18,6 @@ import {
   JS_TYPE_STRING,
 } from "./commonLiterals.js";
 import { CRYPTO_ALGORITHMS } from "./cryptoAlgorithms.js";
-import { blake2b256 } from "./blake2b.js";
 import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
 import { defaultNativeRuntime, resolveNativeRuntimeBinding } from "./nativeRuntime.js";
 import {
@@ -19,58 +26,19 @@ import {
 } from "./curveRegistry.js";
 const DEFAULT_I105_DISCRIMINANT = 0x02f1;
 const I105_DISCRIMINANT_MAX = 0xffff;
-const HEADER_VERSION_V1 = 0;
-const HEADER_NORM_VERSION_V1 = 1;
 const INVALID_ADDRESS_LENGTH_MESSAGE = "invalid length for address payload";
 const CANONICAL_I105_REQUIRED_MESSAGE = "account address literals must use canonical I105 form";
-const EMPTY_MULTISIG_POLICY_MESSAGE = "invalid multisig policy: EmptyMembers";
 const I105_STRING_MESSAGE = "i105 address must be a string";
 const encoder = new TextEncoder();
 const I105_WARNING =
   "i105 addresses use the canonical I105 alphabet: Base58 plus the 47 half-width katakana from the Iroha poem. Render and validate them with the intended chain discriminant.";
 
-const MULTISIG_DIGEST_PERSONALIZATION = (() => {
-  const bytes = new Uint8Array(16);
-  bytes.set(encoder.encode("iroha-ms-policy"));
-  return bytes;
-})();
-
-const AddressClass = Object.freeze({
-  SINGLE_KEY: 0,
-  MULTI_SIG: 1,
-});
-
-const CONTROLLER_TAG_SINGLE = 0x00;
-const CONTROLLER_TAG_MULTISIG = 0x01;
-const CONTROLLER_TAG_SINGLE_EXTENDED = 0x02;
-const MULTISIG_MEMBER_MAX = 0xffff;
-const MULTISIG_POLICY_VERSION = 1;
 const HEX_BODY_RE = /^[0-9a-fA-F]+$/;
 const SM2_DEFAULT_DISTINGUISHED_ID = "1234567812345678";
 
 const ED25519_FIELD_MODULUS = BigInt("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
 
 
-function concatBytes(parts) {
-  const total = parts.reduce((sum, part) => sum + part.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
-}
-
-function compareBytes(left, right) {
-  const length = Math.min(left.length, right.length);
-  for (let index = 0; index < length; index += 1) {
-    if (left[index] !== right[index]) {
-      return left[index] - right[index];
-    }
-  }
-  return left.length - right.length;
-}
 
 
 
@@ -108,7 +76,7 @@ function validatePublicKeyForCurve(curveId, keyBytes, context = "public key") {
 
 // Local checks provide precise input errors. Only the Rust codec admits a key
 // or complete controller; these checks never authorize an account on their own.
-function validatePublicKeyShapeForCurve(curveId, keyBytes, context = "public key") {
+export function validatePublicKeyShapeForCurve(curveId, keyBytes, context = "public key") {
   const entry = ensureCurveIdEnabled(curveId, context);
   if (entry.id === CurveId.SM2) {
     const rawSm2Length = entry.publicKeyLength;
@@ -230,22 +198,11 @@ export function _renderCanonicalAccountAddress(canonical, prefix, runtime) {
   return rendered.i105;
 }
 
-function assertNativeCanonicalAddress(canonical) {
-  const rendered = callNativeAddress("accountAddressRender", canonical, DEFAULT_I105_DISCRIMINANT);
-  if (rendered?.canonicalHex !== `0x${bytesToHex(canonical).toLowerCase()}`) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.INVALID_PUBLIC_KEY,
-      "native address admission did not preserve the exact canonical bytes",
-    );
-  }
-}
-
+// Rust `CurveId::admit_public_key`, the check account construction performs on
+// its key, called on the key alone (specs/account_id_commitment.md section 6.7).
+// A refusal carries the account-address error code, as the parser's do.
 function assertNativePublicKey(curveId, keyBytes) {
-  const length = keyBytes.length;
-  const prefix = length > 0xff
-    ? [0x02, CONTROLLER_TAG_SINGLE_EXTENDED, curveId, length >> 8, length & 0xff]
-    : [0x02, CONTROLLER_TAG_SINGLE, curveId, length];
-  assertNativeCanonicalAddress(concatBytes([Uint8Array.from(prefix), keyBytes]));
+  callNativeAddress("accountPublicKeyAdmit", curveId, Uint8Array.from(keyBytes));
 }
 
 function normalizeControllerPublicKeyForCurve(curveId, keyBytes, context = "public key") {
@@ -255,517 +212,75 @@ function normalizeControllerPublicKeyForCurve(curveId, keyBytes, context = "publ
     : keyBytes;
 }
 
-function invalidMultisigPolicy(policyError, message, extraDetails) {
-  const details = { policyError, ...extraDetails };
-  throw new AccountAddressError(
+// The section 2.3 parser and the commitment inputs refuse with stable codes;
+// the parser's codes are account-address codes.
+function accountIdRefusal(error) {
+  if (error instanceof AccountIdCommitmentError) {
+    return new AccountAddressError(error.code, error.message, { cause: error });
+  }
+  if (error instanceof AccountIdCommitmentInputError) {
+    return new AccountAddressError(
+      AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+      `account key cannot be committed: ${error.message}`,
+      { cause: error },
+    );
+  }
+  return error;
+}
+
+// Policy refusals keep the data model's `MultisigPolicyError` names.
+const MULTISIG_POLICY_ERROR_NAMES = new Map([
+  [AccountIdCommitmentInputReason.UNSUPPORTED_POLICY_VERSION, "UnsupportedVersion"],
+  [AccountIdCommitmentInputReason.MEMBER_COUNT, "EmptyMembers"],
+  [AccountIdCommitmentInputReason.ZERO_WEIGHT, "MemberWeightZero"],
+  [AccountIdCommitmentInputReason.ZERO_THRESHOLD, "ZeroThreshold"],
+  [AccountIdCommitmentInputReason.THRESHOLD_ABOVE_TOTAL_WEIGHT, "ThresholdExceedsTotal"],
+  [AccountIdCommitmentInputReason.NON_CANONICAL_MEMBER_ORDER, "DuplicateMember"],
+]);
+
+function multisigPolicyRefusal(error) {
+  const policyError = MULTISIG_POLICY_ERROR_NAMES.get(error?.reason);
+  if (!(error instanceof AccountIdCommitmentInputError) || policyError === undefined) {
+    return accountIdRefusal(error);
+  }
+  return new AccountAddressError(
     AccountAddressErrorCode.INVALID_MULTISIG_POLICY,
-    message ?? `invalid multisig policy: ${policyError}`,
-    { details },
+    `invalid multisig policy: ${policyError}`,
+    { cause: error, details: { policyError } },
   );
 }
 
-function normalizePolicyU16(value, context) {
-  if (
-    typeof value !== JS_TYPE_NUMBER ||
-    !Number.isFinite(value) ||
-    !Number.isInteger(value) ||
-    value < 0 ||
-    value > 0xffff
-  ) {
-    throw new TypeError(`${context} must be a 16-bit unsigned integer`);
-  }
-  return value;
-}
-
-function normalizeMultisigMembers(members) {
-  if (!Array.isArray(members) || members.length === 0) {
-    invalidMultisigPolicy("EmptyMembers", EMPTY_MULTISIG_POLICY_MESSAGE);
-  }
-  const normalized = members.map((member, index) => {
-    const curve = member.curve ?? CurveId.ED25519;
-    ensureCurveIdEnabled(curve, `multisig member ${index}`);
-    const weight = member.weight ?? 0;
-    if (!Number.isFinite(weight) || !Number.isInteger(weight)) {
-      throw new TypeError("multisig member weight must be an integer");
-    }
-    if (weight === 0) {
-      invalidMultisigPolicy("MemberWeightZero", "invalid multisig policy: MemberWeightZero");
-    }
-    if (weight < 0 || weight > 0xffff) {
-      throw new TypeError("multisig member weight must fit in a 16-bit unsigned integer");
-    }
-    const publicKey = normalizeBytes(member.publicKey);
-    const canonicalPublicKey = normalizeControllerPublicKeyForCurve(
-      curve,
-      publicKey,
-      `multisig member ${index} public key`,
-    );
-    const sortKey = concatBytes([
-      encoder.encode(curveIdToAlgorithm(curve)),
-      Uint8Array.of(0),
-      canonicalPublicKey,
-    ]);
-    return { curve, weight, publicKey: canonicalPublicKey, sortKey };
-  });
-  normalized.sort((left, right) => compareBytes(left.sortKey, right.sortKey));
-  for (let index = 1; index < normalized.length; index += 1) {
-    if (compareBytes(normalized[index].sortKey, normalized[index - 1].sortKey) === 0) {
-      invalidMultisigPolicy("DuplicateMember", "invalid multisig policy: DuplicateMember");
-    }
-  }
-  return normalized.map(({ sortKey: _sortKey, ...rest }) => rest);
-}
-
-function validateAndNormalizeMultisigController(controller) {
-  const version = normalizePolicyU16(
-    controller.version ?? MULTISIG_POLICY_VERSION,
-    "multisig policy version",
-  );
-  if (version !== MULTISIG_POLICY_VERSION) {
-    invalidMultisigPolicy("UnsupportedVersion", "invalid multisig policy: UnsupportedVersion", {
-      version,
-    });
-  }
-  const memberEntries = controller.members ?? [];
-  if (memberEntries.length === 0) {
-    invalidMultisigPolicy("EmptyMembers", EMPTY_MULTISIG_POLICY_MESSAGE);
-  }
-  if (memberEntries.length > MULTISIG_MEMBER_MAX) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.MULTISIG_MEMBER_OVERFLOW,
-      `multisig member overflow: ${memberEntries.length} entries exceeds ${MULTISIG_MEMBER_MAX}`,
-      { details: { count: memberEntries.length, limit: MULTISIG_MEMBER_MAX } },
-    );
-  }
-  const threshold = normalizePolicyU16(
-    controller.threshold ?? 0,
-    "multisig policy threshold",
-  );
-  if (threshold === 0) {
-    invalidMultisigPolicy("ZeroThreshold", "invalid multisig policy: ZeroThreshold");
-  }
-  const members = normalizeMultisigMembers(memberEntries);
-  const totalWeight = members.reduce((acc, member) => acc + member.weight, 0);
-  if (threshold > totalWeight) {
-    invalidMultisigPolicy(
-      "ThresholdExceedsTotal",
-      "invalid multisig policy: ThresholdExceedsTotal",
-      { threshold, totalWeight },
-    );
-  }
-
-  return {
-    tag: CONTROLLER_TAG_MULTISIG,
-    version,
-    threshold,
-    members,
-  };
-}
-
-
-
-function blake2b256Personalized(data, personalization, includeZeroKeyBlock = false) {
-  const normalized = normalizeBytes(data);
-  const options = {
-    includeZeroKeyBlock: includeZeroKeyBlock === true,
-  };
-  if (personalization !== undefined && personalization !== null) {
-    options.personalization = normalizeBytes(personalization);
-  }
-  return blake2b256(normalized, options);
-}
-
-
-
-function encodeHeader({ version, classId, normVersion, extFlag }) {
-  if (version !== HEADER_VERSION_V1) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.INVALID_HEADER_VERSION,
-      `unsupported address header version: ${version}`,
-    );
-  }
-  if (normVersion !== HEADER_NORM_VERSION_V1) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.INVALID_NORM_VERSION,
-      `unsupported normalization version: ${normVersion}`,
-    );
-  }
-  if (!Object.values(AddressClass).includes(classId)) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNKNOWN_ADDRESS_CLASS,
-      `unknown address class: ${classId}`,
-    );
-  }
-  if (extFlag) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNEXPECTED_EXTENSION_FLAG,
-      "unexpected address header extension flag",
-    );
-  }
-  let byte = ((version & 0b111) << 5) | ((classId & 0b11) << 3);
-  byte |= (normVersion & 0b11) << 1;
-  byte |= extFlag ? 1 : 0;
-  return byte;
-}
-
-function decodeHeader(byte) {
-  const version = (byte >> 5) & 0b111;
-  const classBits = (byte >> 3) & 0b11;
-  const normVersion = (byte >> 1) & 0b11;
-  const extFlag = (byte & 0b1) === 1;
-  if (version !== HEADER_VERSION_V1) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.INVALID_HEADER_VERSION,
-      `unsupported address header version: ${version}`,
-    );
-  }
-  if (normVersion !== HEADER_NORM_VERSION_V1) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.INVALID_NORM_VERSION,
-      `unsupported normalization version: ${normVersion}`,
-    );
-  }
-  if (!Object.values(AddressClass).includes(classBits)) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNKNOWN_ADDRESS_CLASS,
-      `unknown address class: ${classBits}`,
-    );
-  }
-  if (extFlag) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNEXPECTED_EXTENSION_FLAG,
-      "unexpected address header extension flag",
-    );
-  }
-  return { version, classId: classBits, normVersion, extFlag };
-}
-
-function assertHeaderMatchesController(header, controller) {
-  const expectedClass =
-    controller.tag === CONTROLLER_TAG_MULTISIG
-      ? AddressClass.MULTI_SIG
-      : controller.tag === CONTROLLER_TAG_SINGLE ||
-          controller.tag === CONTROLLER_TAG_SINGLE_EXTENDED
-        ? AddressClass.SINGLE_KEY
-        : undefined;
-  if (expectedClass !== undefined && header.classId !== expectedClass) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
-      "address header class does not match controller tag",
-    );
+function parseAccountId(data) {
+  try {
+    return AccountIdBytes.parse(data);
+  } catch (error) {
+    throw accountIdRefusal(error);
   }
 }
-
-function encodeController(controller) {
-  if (
-    controller.tag === CONTROLLER_TAG_SINGLE ||
-    controller.tag === CONTROLLER_TAG_SINGLE_EXTENDED
-  ) {
-    const keyBytes = normalizeControllerPublicKeyForCurve(
-      controller.curve,
-      controller.publicKey,
-      "controller public key",
-    );
-    if (keyBytes.length > 0xffff) {
-      throw new AccountAddressError(
-        AccountAddressErrorCode.KEY_PAYLOAD_TOO_LONG,
-        `key payload too long: ${keyBytes.length} bytes`,
-        { details: { length: keyBytes.length } },
-      );
-    }
-    const extended = keyBytes.length > 0xff;
-    const prefixLength = extended ? 4 : 3;
-    const out = new Uint8Array(prefixLength + keyBytes.length);
-    out[0] = extended ? CONTROLLER_TAG_SINGLE_EXTENDED : CONTROLLER_TAG_SINGLE;
-    out[1] = controller.curve;
-    if (extended) {
-      out[2] = (keyBytes.length >> 8) & 0xff;
-      out[3] = keyBytes.length & 0xff;
-    } else {
-      out[2] = keyBytes.length;
-    }
-    out.set(keyBytes, prefixLength);
-    return out;
-  }
-
-  if (controller.tag === CONTROLLER_TAG_MULTISIG) {
-    const normalized = validateAndNormalizeMultisigController(controller);
-    const members = normalized.members;
-    if (members.length > MULTISIG_MEMBER_MAX) {
-      throw new AccountAddressError(
-        AccountAddressErrorCode.MULTISIG_MEMBER_OVERFLOW,
-        `multisig member overflow: ${members.length} entries exceeds ${MULTISIG_MEMBER_MAX}`,
-        { details: { count: members.length, limit: MULTISIG_MEMBER_MAX } },
-      );
-    }
-    const parts = [];
-    parts.push(normalized.tag);
-    parts.push(normalized.version);
-    const threshold = normalized.threshold;
-    parts.push((threshold >> 8) & 0xff, threshold & 0xff);
-    parts.push((members.length >> 8) & 0xff, members.length & 0xff);
-    for (const member of members) {
-      const curve = member.curve ?? CurveId.ED25519;
-      ensureCurveIdEnabled(curve, "multisig member");
-      parts.push(curve);
-      const weight = member.weight ?? 0;
-      parts.push((weight >> 8) & 0xff, weight & 0xff);
-      const keyBytes = normalizeControllerPublicKeyForCurve(
-        curve,
-        normalizeBytes(member.publicKey),
-        "multisig member public key",
-      );
-      if (keyBytes.length > 0xffff) {
-        throw new AccountAddressError(
-          AccountAddressErrorCode.KEY_PAYLOAD_TOO_LONG,
-          `key payload too long: ${keyBytes.length} bytes`,
-          { details: { length: keyBytes.length } },
-        );
-      }
-      parts.push((keyBytes.length >> 8) & 0xff, keyBytes.length & 0xff);
-      parts.push(...keyBytes);
-    }
-    return Uint8Array.from(parts);
-  }
-
-  throw new AccountAddressError(AccountAddressErrorCode.UNKNOWN_CONTROLLER_TAG, "unsupported controller payload variant");
-}
-
-function decodeController(bytes, cursor) {
-  if (cursor >= bytes.length) {
-    throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-  }
-  const tag = bytes[cursor];
-  cursor += 1;
-  if (tag === CONTROLLER_TAG_SINGLE || tag === CONTROLLER_TAG_SINGLE_EXTENDED) {
-    if (cursor >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const curve = bytes[cursor];
-    cursor += 1;
-    const curveId = curveIdFromByte(curve);
-    let length;
-    if (tag === CONTROLLER_TAG_SINGLE_EXTENDED) {
-      if (cursor + 1 >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      length = (bytes[cursor] << 8) | bytes[cursor + 1];
-      cursor += 2;
-      if (length <= 0xff) {
-        throw new AccountAddressError(
-          AccountAddressErrorCode.INVALID_LENGTH,
-          "extended single-key payload must exceed 255 bytes",
-          { details: { length } },
-        );
-      }
-    } else {
-      if (cursor >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      length = bytes[cursor];
-      cursor += 1;
-    }
-    const end = cursor + length;
-    if (end > bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const publicKey = bytes.slice(cursor, end);
-    validatePublicKeyShapeForCurve(curveId, publicKey, "controller public key");
-    return [{ tag: CONTROLLER_TAG_SINGLE, curve: curveId, publicKey }, end];
-  }
-
-  if (tag === CONTROLLER_TAG_MULTISIG) {
-    if (cursor >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const version = bytes[cursor];
-    cursor += 1;
-    if (cursor + 1 >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const threshold = (bytes[cursor] << 8) | bytes[cursor + 1];
-    cursor += 2;
-    if (cursor >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    if (cursor + 1 >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const memberCount = (bytes[cursor] << 8) | bytes[cursor + 1];
-    cursor += 2;
-    if (memberCount > MULTISIG_MEMBER_MAX) {
-      throw new AccountAddressError(
-        AccountAddressErrorCode.MULTISIG_MEMBER_OVERFLOW,
-        `multisig member overflow: ${memberCount} entries exceeds ${MULTISIG_MEMBER_MAX}`,
-        { details: { count: memberCount, limit: MULTISIG_MEMBER_MAX } },
-      );
-    }
-    const members = [];
-    for (let index = 0; index < memberCount; index += 1) {
-      if (cursor >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      const curve = curveIdFromByte(bytes[cursor]);
-      cursor += 1;
-      if (cursor + 1 >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      const weight = (bytes[cursor] << 8) | bytes[cursor + 1];
-      cursor += 2;
-      if (cursor + 1 >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      const keyLength = (bytes[cursor] << 8) | bytes[cursor + 1];
-      cursor += 2;
-      const end = cursor + keyLength;
-      if (end > bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      const publicKey = bytes.slice(cursor, end);
-      cursor = end;
-      validatePublicKeyShapeForCurve(curve, publicKey, "multisig member public key");
-      members.push({ curve, weight, publicKey });
-    }
-    const normalized = validateAndNormalizeMultisigController({
-      tag,
-      version,
-      threshold,
-      members,
-    });
-    return [normalized, cursor];
-  }
-
-  throw new AccountAddressError(
-    AccountAddressErrorCode.UNKNOWN_CONTROLLER_TAG,
-    `unknown controller payload tag: ${tag}`,
-  );
-}
-
-function curveIdFromByte(value) {
-  const entry = ensureCurveIdEnabled(value);
-  return entry.id;
-}
-
-function encodeMultisigPolicyCbor(controller) {
-  const { version, threshold, members } = validateAndNormalizeMultisigController(controller);
-  const sortedMembers = members;
-
-  const parts = [];
-  cborAppendLength(parts, 0b101, 3);
-  cborAppendUnsigned(parts, 0x01);
-  cborAppendUnsigned(parts, version);
-  cborAppendUnsigned(parts, 0x02);
-  cborAppendUnsigned(parts, threshold);
-  cborAppendUnsigned(parts, 0x03);
-  cborAppendLength(parts, 0b100, sortedMembers.length);
-  for (const member of sortedMembers) {
-    cborAppendLength(parts, 0b101, 3);
-    cborAppendUnsigned(parts, 0x01);
-    cborAppendUnsigned(parts, member.curve);
-    cborAppendUnsigned(parts, 0x02);
-    cborAppendUnsigned(parts, member.weight ?? 0);
-    cborAppendUnsigned(parts, 0x03);
-    cborAppendBytes(parts, member.publicKey);
-  }
-  return Uint8Array.from(parts);
-}
-
-function cborAppendUnsigned(parts, value) {
-  if (value >= 0 && value <= 23) {
-    parts.push(value);
-  } else if (value <= 0xff) {
-    parts.push(0x18, value);
-  } else if (value <= 0xffff) {
-    parts.push(0x19, (value >> 8) & 0xff, value & 0xff);
-  } else if (value <= 0xffff_ffff) {
-    parts.push(
-      0x1a,
-      (value >> 24) & 0xff,
-      (value >> 16) & 0xff,
-      (value >> 8) & 0xff,
-      value & 0xff,
-    );
-  } else {
-    const hi = Math.floor(value / 0x1_0000_0000);
-    const lo = value & 0xffff_ffff;
-    parts.push(
-      0x1b,
-      (hi >> 24) & 0xff,
-      (hi >> 16) & 0xff,
-      (hi >> 8) & 0xff,
-      hi & 0xff,
-      (lo >> 24) & 0xff,
-      (lo >> 16) & 0xff,
-      (lo >> 8) & 0xff,
-      lo & 0xff,
-    );
-  }
-}
-
-function cborAppendLength(parts, major, length) {
-  const base = major << 5;
-  if (length >= 0 && length <= 23) {
-    parts.push(base | length);
-  } else if (length <= 0xff) {
-    parts.push(base | 24, length);
-  } else if (length <= 0xffff) {
-    parts.push(base | 25, (length >> 8) & 0xff, length & 0xff);
-  } else if (length <= 0xffff_ffff) {
-    parts.push(
-      base | 26,
-      (length >> 24) & 0xff,
-      (length >> 16) & 0xff,
-      (length >> 8) & 0xff,
-      length & 0xff,
-    );
-  } else {
-    const hi = Math.floor(length / 0x1_0000_0000);
-    const lo = length & 0xffff_ffff;
-    parts.push(
-      base | 27,
-      (hi >> 24) & 0xff,
-      (hi >> 16) & 0xff,
-      (hi >> 8) & 0xff,
-      hi & 0xff,
-      (lo >> 24) & 0xff,
-      (lo >> 16) & 0xff,
-      (lo >> 8) & 0xff,
-      lo & 0xff,
-    );
-  }
-}
-
-function cborAppendBytes(parts, bytes) {
-  cborAppendLength(parts, 0b010, bytes.length);
-  parts.push(...bytes);
-}
-
-
 
 function bytesToHex(bytes) {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("").toUpperCase();
 }
 
-function computeMultisigPolicyDigest(bytes) {
-  return blake2b256Personalized(bytes, MULTISIG_DIGEST_PERSONALIZATION, true);
-}
-
 const ADDRESS_STATE = new WeakMap();
 
+/**
+ * One canonical account ID: the 50-byte commitment of
+ * specs/account_id_commitment.md section 2 (a header byte, a curve byte and a
+ * 48-byte digest). It carries no key or policy; a carried key is bound by
+ * recomputing the ID from it (`accountIdBindsSingleKey`).
+ */
 export class AccountAddress {
-  constructor(header, controller) {
-    assertHeaderMatchesController(header, controller);
-    const canonical = concatBytes([
-      Uint8Array.of(encodeHeader(header)),
-      encodeController(controller),
-    ]);
-    assertNativeCanonicalAddress(canonical);
-    ADDRESS_STATE.set(this, {
-      header: decodeHeader(canonical[0]),
-      controller: decodeController(canonical, 1)[0],
-    });
+  /** @internal Use the static constructors. */
+  constructor(id) {
+    if (!(id instanceof AccountIdBytes)) {
+      throw new TypeError("AccountAddress is built by its static constructors");
+    }
+    ADDRESS_STATE.set(this, id);
+    Object.freeze(this);
   }
 
+  /** The ID of one admitted key (Rust `AccountId::new`). */
   static fromAccount(options) {
     if (!isPlainObject(options)) {
       throw new TypeError("AccountAddress.fromAccount options must be an object");
@@ -778,16 +293,72 @@ export class AccountAddress {
       );
     }
     const { publicKey, algorithm = CRYPTO_ALGORITHMS.ML_DSA } = options;
-    const header = {
-      version: HEADER_VERSION_V1,
-      classId: AddressClass.SINGLE_KEY,
-      normVersion: HEADER_NORM_VERSION_V1,
-      extFlag: false,
-    };
     const curve = curveIdFromAlgorithm(algorithm);
     const keyBytes = normalizeControllerPublicKeyForCurve(curve, normalizeBytes(publicKey), "public key");
-    const controller = { tag: CONTROLLER_TAG_SINGLE, curve, publicKey: keyBytes };
-    return new AccountAddress(header, controller);
+    if (keyBytes.length > 0xffff) {
+      throw new AccountAddressError(
+        AccountAddressErrorCode.KEY_PAYLOAD_TOO_LONG,
+        `key payload too long: ${keyBytes.length} bytes`,
+        { details: { length: keyBytes.length } },
+      );
+    }
+    assertNativePublicKey(curve, keyBytes);
+    try {
+      return new AccountAddress(AccountIdBytes.singleKey(algorithmOfAccountCurveId(curve), keyBytes));
+    } catch (error) {
+      throw accountIdRefusal(error);
+    }
+  }
+
+  /**
+   * The ID of a multisig policy (Rust `AccountId::new_multisig`): version 1, a
+   * threshold from 1 to the total weight and 1 to 65,535 members
+   * `{ curve, weight, publicKey }` in any order, each key admitted. The ID
+   * commits to the canonical member order, so a repeated key is refused.
+   */
+  static fromMultisigPolicy(policy) {
+    if (!isPlainObject(policy)) {
+      throw new TypeError("AccountAddress.fromMultisigPolicy policy must be an object");
+    }
+    const allowedKeys = new Set(["version", "threshold", "members"]);
+    const extras = Object.keys(policy).filter((key) => !allowedKeys.has(key));
+    if (extras.length > 0) {
+      throw new TypeError(
+        `AccountAddress.fromMultisigPolicy policy contains unsupported fields: ${extras.join(", ")}`,
+      );
+    }
+    const { version = 1, threshold, members } = policy;
+    if (!Array.isArray(members)) {
+      throw new TypeError("multisig policy members must be an array");
+    }
+    if (members.length > 0xffff) {
+      throw new AccountAddressError(
+        AccountAddressErrorCode.MULTISIG_MEMBER_OVERFLOW,
+        `multisig member overflow: ${members.length} entries exceeds 65535`,
+        { details: { count: members.length, limit: 0xffff } },
+      );
+    }
+    const normalized = members.map((member, index) => {
+      if (!isPlainObject(member)) {
+        throw new TypeError(`multisig member ${index} must be an object`);
+      }
+      const { curve, weight, publicKey } = member;
+      ensureCurveIdEnabled(curve, `multisig member ${index}`);
+      const keyBytes = normalizeControllerPublicKeyForCurve(
+        curve,
+        normalizeBytes(publicKey),
+        `multisig member ${index} public key`,
+      );
+      assertNativePublicKey(curve, keyBytes);
+      return { algorithm: curveIdToAlgorithm(curve), publicKey: keyBytes, weight };
+    });
+    try {
+      return new AccountAddress(
+        AccountIdBytes.multisig({ version, threshold, members: canonicalMultisigMembers(normalized) }),
+      );
+    } catch (error) {
+      throw multisigPolicyRefusal(error);
+    }
   }
 
   static fromCanonicalBytes(bytes) {
@@ -797,23 +368,7 @@ export class AccountAddress {
     if (typeof bytes === JS_TYPE_STRING) {
       throw new TypeError("canonical address bytes must be binary data or a numeric byte array");
     }
-    const data = normalizeBytes(bytes);
-    if (data.length === 0) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const header = decodeHeader(data[0]);
-    let controllerCursor = 1;
-    const [controller, decodedCursor] = decodeController(data, controllerCursor);
-    controllerCursor = decodedCursor;
-    if (controllerCursor !== data.length) {
-      throw new AccountAddressError(
-        AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES,
-        "unexpected trailing bytes in canonical payload",
-      );
-    }
-    assertHeaderMatchesController(header, controller);
-    assertNativeCanonicalAddress(data);
-    return new AccountAddress(header, controller);
+    return new AccountAddress(parseAccountId(normalizeBytes(bytes)));
   }
 
   static fromI105(encoded, expectedPrefix) {
@@ -822,8 +377,8 @@ export class AccountAddress {
         ? undefined
         : normalizeI105DiscriminantInput(
             expectedPrefix,
-	            "AccountAddress.fromI105 expectedPrefix",
-	          );
+            "AccountAddress.fromI105 expectedPrefix",
+          );
     const [, canonical] = decodeSupportedI105String(
       encoded,
       normalizedExpectedDiscriminant,
@@ -884,30 +439,21 @@ export class AccountAddress {
     }
   }
 
+  /** The 50 ID bytes, as a fresh copy. */
   canonicalBytes() {
-    const state = ADDRESS_STATE.get(this);
-    assertHeaderMatchesController(state.header, state.controller);
-    const headerByte = encodeHeader(state.header);
-    const header = Uint8Array.of(headerByte);
-    const controller = encodeController(state.controller);
-    const out = new Uint8Array(header.length + controller.length);
-    out.set(header, 0);
-    out.set(controller, header.length);
-    return out;
+    return ADDRESS_STATE.get(this).bytes;
   }
 
   canonicalHex() {
-    const canonical = this.canonicalBytes();
-    return `0x${bytesToHex(canonical).toLowerCase()}`;
+    return ADDRESS_STATE.get(this).canonicalHex;
   }
 
   toI105(prefix = DEFAULT_I105_DISCRIMINANT) {
     const normalizedDiscriminant = normalizeI105DiscriminantInput(
       prefix,
       "AccountAddress.toI105 chainDiscriminant",
-	);
-    const canonical = this.canonicalBytes();
-    return _renderCanonicalAccountAddress(canonical, normalizedDiscriminant, defaultNativeRuntime);
+    );
+    return _renderCanonicalAccountAddress(this.canonicalBytes(), normalizedDiscriminant, defaultNativeRuntime);
   }
 
   toString() {
@@ -933,60 +479,6 @@ export class AccountAddress {
       i105Warning: I105_WARNING,
     });
   }
-
-  /**
-   * Return a detached snapshot of the admitted, normalized controller.
-   *
-   * Single-key controllers use tag 0, including keys with extended wire lengths.
-   * Multisig controllers use tag 1 and retain canonical member order and weights.
-   * Records and member arrays are frozen; every public-key byte array is a fresh,
-   * writable copy. Changing a snapshot never changes this account's identity.
-   *
-   * @returns {import("../index.js").AccountAddressControllerInfo}
-   */
-  controllerInfo() {
-    const controller = ADDRESS_STATE.get(this).controller;
-    if (controller.tag === CONTROLLER_TAG_SINGLE) {
-      return Object.freeze({
-        tag: controller.tag,
-        curve: controller.curve,
-        publicKey: Uint8Array.from(controller.publicKey),
-      });
-    }
-    return Object.freeze({
-      tag: controller.tag,
-      version: controller.version,
-      threshold: controller.threshold,
-      members: Object.freeze(controller.members.map((member) => Object.freeze({
-        curve: member.curve,
-        weight: member.weight,
-        publicKey: Uint8Array.from(member.publicKey),
-      }))),
-    });
-  }
-
-  multisigPolicyInfo() {
-    const controller = ADDRESS_STATE.get(this).controller;
-    if (controller.tag !== CONTROLLER_TAG_MULTISIG) {
-      return null;
-    }
-    const ctap2 = encodeMultisigPolicyCbor(controller);
-    const digest = computeMultisigPolicyDigest(ctap2);
-    const members = controller.members.map((member) => ({
-      algorithm: curveIdToAlgorithm(member.curve),
-      weight: member.weight,
-      publicKeyHex: `0x${bytesToHex(member.publicKey)}`,
-    }));
-    const totalWeight = members.reduce((acc, member) => acc + member.weight, 0);
-    return {
-      version: controller.version,
-      threshold: controller.threshold,
-      totalWeight,
-      members,
-      ctap2CborHex: `0x${bytesToHex(ctap2)}`,
-      digestBlake2b256Hex: `0x${bytesToHex(digest)}`,
-    };
-  }
 }
 
 /**
@@ -1001,34 +493,15 @@ export function parseCanonicalI105AccountLiteral(input) {
     throw new TypeError("account address literal must be a string");
   }
   const [chainDiscriminant, canonical] = decodeSupportedI105String(input);
-  if (canonical.length === 0) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.INVALID_LENGTH,
-      INVALID_ADDRESS_LENGTH_MESSAGE,
-    );
-  }
-  const header = decodeHeader(canonical[0]);
-  const [controller, cursor] = decodeController(canonical, 1);
-  if (cursor !== canonical.length) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES,
-      "unexpected trailing bytes in canonical payload",
-    );
-  }
-  assertHeaderMatchesController(header, controller);
-  const normalized = concatBytes([
-    Uint8Array.of(encodeHeader(header)),
-    encodeController(controller),
-  ]);
-  if (encodeI105String(chainDiscriminant, normalized) !== input) {
+  const id = parseAccountId(canonical);
+  if (encodeI105String(chainDiscriminant, id.bytes) !== input) {
     throw new AccountAddressError(
       AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
       CANONICAL_I105_REQUIRED_MESSAGE,
     );
   }
-  assertNativeCanonicalAddress(normalized);
   return {
-    canonicalHex: `0x${bytesToHex(normalized).toLowerCase()}`,
+    canonicalHex: id.canonicalHex,
     chainDiscriminant,
   };
 }
@@ -1067,8 +540,7 @@ export function encodeI105AccountAddress(canonicalBytes, options = {}) {
     "encodeI105AccountAddress",
   );
   const canonical = normalizeBytes(canonicalBytes);
-  // This helper encodes AccountId bytes, so apply the same controller policy
-  // as the decoding path before rendering an I105 literal.
+  // The ID is parsed (section 2.3) before it is rendered.
   const address = AccountAddress.fromCanonicalBytes(canonical);
   return encodeI105String(
     normalizedOptions.chainDiscriminant,

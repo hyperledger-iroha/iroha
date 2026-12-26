@@ -65,6 +65,15 @@ class KaigiDemoSafetyTest(unittest.TestCase):
         self.assertLess(root, chdir)
         self.assertLess(chdir, first_cargo)
 
+    def test_every_join_has_a_fresh_grant_and_usage_has_a_matching_rate(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertEqual(
+            re.findall(r"(?:host|participant) app kaigi (invite|join) ", text),
+            ["invite", "join", "invite", "join"],
+        )
+        self.assertIn("--gas-rate-per-minute 345", text)
+        self.assertIn("--duration-ms 100 --billed-gas 1", text)
+
     def test_every_private_lifecycle_step_proves_from_a_secret_file(self) -> None:
         text = SCRIPT.read_text(encoding="utf-8")
 

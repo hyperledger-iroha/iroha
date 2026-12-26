@@ -518,16 +518,22 @@ class KagemushaSpartanWalletV1Test {
     }
 
     @Test fun `admission refuses another credential profile before Native`() {
+        val key = ByteArray(32) { 3 }
         for (count in listOf(0, 532, 595, 597)) assertFails {
-            KagemushaSpartanAccountOriginalsV1(ByteArray(count), ByteArray(172), byteArrayOf(1), byteArrayOf(2))
+            KagemushaSpartanAccountOriginalsV1(ByteArray(count), ByteArray(172), byteArrayOf(1), key, byteArrayOf(2))
         }
         for (count in listOf(0, 171, 173)) assertFails {
-            KagemushaSpartanAccountOriginalsV1(ByteArray(596), ByteArray(count), byteArrayOf(1), byteArrayOf(2))
+            KagemushaSpartanAccountOriginalsV1(ByteArray(596), ByteArray(count), byteArrayOf(1), key, byteArrayOf(2))
+        }
+        for (count in listOf(0, 31, 33)) assertFails {
+            KagemushaSpartanAccountOriginalsV1(ByteArray(596), ByteArray(172), byteArrayOf(1), ByteArray(count), byteArrayOf(2))
         }
         val credential = ByteArray(596) { 7 }
-        val originals = KagemushaSpartanAccountOriginalsV1(credential, ByteArray(172), byteArrayOf(1), byteArrayOf(2))
+        val originals = KagemushaSpartanAccountOriginalsV1(credential, ByteArray(172), byteArrayOf(1), key, byteArrayOf(2))
         credential.fill(0); originals.frames()[0].fill(0)
         assertContentEquals(ByteArray(596) { 7 }, originals.frames()[0])
+        // The key follows the account in the native argument order.
+        assertContentEquals(key, originals.frames()[3]); assertContentEquals(byteArrayOf(2), originals.frames()[4])
     }
     private fun projection(): ByteArray = ByteArray(291).also {
         it[0] = 1; it[2] = 3

@@ -2,15 +2,17 @@
 
 This document lists IVM syscall numbers and their ABI for `abi_version = 1`.
 The host and VM enforce the execution root's exact selected ABI V1 host profile.
-The baseline and the separately named `iroha.ivm.runtime_lifecycle.v1` profile use
-the same syscall numbers and pointer type IDs. Unknown or disallowed syscall
+The ordinary and `iroha.ivm.runtime_lifecycle.v1` host profiles use
+the same syscall numbers and pointer type IDs. The [restricted generic carrier
+profile](#restricted-generic-carrier-profile-abi-v1) admits only five calls and
+`NoritoBytes` pointers. Unknown or disallowed syscall
 numbers are rejected with `E_SCALL_UNKNOWN` (mapped to `VmTrap::UnknownSyscall`).
 The number policy is centralized in `ivm::syscalls::is_syscall_allowed(policy, number)`.
 
 ABI policy
-- V1 (1): allows the canonical ABI surface listed here and in `abi_syscall_list()`; unknown numbers
-  are rejected uniformly across all hosts. The list is kept sorted/deduplicated and the golden test
-  fails if ordering or contents drift.
+- `abi_syscall_list()` lists the ordinary profile's sorted syscall numbers.
+  Use `syscalls_for_policy(policy)` for the selected profile. The golden test
+  checks the ordinary list's contents and ordering.
 - `abi_hash` commits to every sorted allowed syscall number, its canonical argument and return
   signatures, its conservative host-access class, every sorted allowed pointer-ABI type ID, and
   the complete ABI-v1 semantic descriptor. That descriptor includes numeric domains, arithmetic
@@ -20,22 +22,21 @@ ABI policy
   pointer mappings, caps, operation-specific state paths, and CNTR-bound read/write record validation.
   It also binds the generic-program discriminator, reserved transaction metadata,
   and exact sorted list of syscalls unavailable without an authenticated contract identity.
-  Display names and gas prices are not part of this digest. This is the frozen baseline digest
-  (`ivm::syscalls::compute_abi_hash`, `7531b45d…`). The C10 profile's digest
-  (`compute_c10_abi_hash`), which no root selects yet, also binds the 48-byte program header
-  layout and the instruction-set section: the word layout, the operand format of every admitted
+  Display names and gas prices are outside this digest.
+  `ivm::syscalls::compute_abi_hash` also binds the 48-byte header, word layout and operand format of every admitted
   opcode, the 32-register file, the ZK privacy-tag join rule and the instruction fault mapping
   (`Numeric(DivisionByZero)`, `Numeric(RegisterIntegerOverflow)`, `CallDepthExceeded`,
   `ControlFlowViolation`).
   `ivm::gas::schedule_hash()` commits to the canonical gas schedule and every staged-metering phase
   name/tag independently.
-- Every allowed syscall must have exactly one explicit row in `spec/syscalls.toml`. Documentation
-  generation rejects missing, duplicate, or extra rows instead of inventing an ABI signature from
-  naming heuristics.
+- Every allowed syscall must have exactly one explicit row in `spec/syscalls.toml`.
+  The `args` field describes caller registers. The hash uses `args` directly
+  except for the [two name lookups](#reading-the-generated-abi-table) with
+  frozen `descriptor_args`. Both spec parsers reject this field on other calls.
 - First release accepts only `abi_version = 1`. Each named host profile has an exact immutable
-  `abi_hash`; a root admits a contract only under a selected matching profile. The baseline
-  descriptor is unchanged by the separately published runtime lifecycle profile. Ordinary parser
-  entrypoints select the baseline; explicit policy-aware admission selects the named profile.
+  `abi_hash`. The default compiler, parser and loader use `iroha.ivm.c10.v1`.
+  A root admits a contract only under a matching selected policy. Changes to
+  the host surface belong in a new governed descriptor with explicit typed operations.
   Unknown hashes fail closed without a fallback. A selected descriptor's semantics never change.
 
 Contract error presentation
@@ -85,7 +86,14 @@ Admission/host guardrails
   (including manifest-backed programs), and manifest `abi_hash` enforcement across both metadata and
   WSV manifests to keep the ABI surface deterministic end-to-end.
 
-`SCALL` carries an 8-bit syscall number in bytecode. `SYSTEM` is the extended `SCALLX` form and carries a 24-bit syscall number for ABI V1 calls outside the `SCALL` range. Under the C10 profile, `SCALL` carries a 24-bit syscall number in bits 23..0 of its instruction word and there is no other syscall encoding. The host receives all syscall numbers as `u32`, and admission checks every encoding before execution. Structured arguments use the pointer‑ABI: canonical Norito TLVs may reside in INPUT, the allocated HEAP prefix, or at an exact loader-validated literal start. Stack, OUTPUT, unallocated HEAP, and arbitrary code offsets are not valid pointer provenance. Scalar values are passed in `r10+`. Return values are `u64` unless noted; pointer results are returned in `r10` and host-produced TLVs prefer INPUT before spilling to allocated HEAP.
+`SCALL` carries the full syscall number in the low 24 bits of a single word.
+Admission checks each encoding before execution. Hosts receive a `u32` number.
+Structured arguments must point to canonical Norito TLVs in INPUT, within
+the allocated HEAP prefix or at the exact start of a loader-validated literal.
+Stack, OUTPUT, unallocated HEAP and arbitrary code offsets are invalid.
+Scalar arguments start in `r10`. Results are `u64` unless specified otherwise.
+Hosts return pointers in `r10` and place TLVs in INPUT before spilling into
+allocated HEAP.
 
 Query syscall (Norito)
 - `0xA1` and extended `0x010000` expect `r10=&NoritoBytes(QueryRequest)` and return `r10=&NoritoBytes(QueryResponse)`. The authority is always the calling contract; embedded authorities are ignored.
@@ -94,7 +102,7 @@ Query syscall (Norito)
 - Gas is `base + per_item + per_byte`, with per-item cost multiplied when sorting is requested and an offset penalty applied for large pagination skips.
 
 Vendor syscall (Norito)
-- Under the baseline profile, `0xA0` expects `r10=&NoritoBytes(InstructionBox)` and a mandatory exact operation tag in `r11`: `1` for `SubmitBallot`, or `2` for `SubmitPrivacyZkX509CertificateV1`. Tag `0`, every other tag, and mismatched instruction types are rejected with `PermissionDenied`. The separately selected runtime lifecycle profile also defines tags `3` and `4` below. The X509 request contains its public statement with zero request intent digest and an existing signed action attachment reference (slot zero), never copied proof bytes. The authoritative host derives the original signed intent and queues the request. Its `r10` result is a local `PendingAction` ordinal; verification and effects become authoritative only in the final transaction receipt. Hosts without original signed attachment custody refuse tag `2`. In particular a contract cannot execute `RecordSccpMessage` under any tag: an outbound SCCP record executes only from signed transactions, directly or through a multisig proposal that signed approvals execute (`specs/sccp.md` §4.4).
+- Under the ordinary profile, `0xA0` expects `r10=&NoritoBytes(InstructionBox)` and a mandatory exact operation tag in `r11`: `1` for `SubmitBallot`, or `2` for `SubmitPrivacyZkX509CertificateV1`. Tag `0`, every other tag, and mismatched instruction types are rejected with `PermissionDenied`. The separately selected runtime lifecycle profile also defines tags `3` and `4` below. The X509 request contains its public statement with zero request intent digest and an existing signed action attachment reference (slot zero), never copied proof bytes. The authoritative host derives the original signed intent and queues the request. Its `r10` result is a local `PendingAction` ordinal; verification and effects become authoritative only in the final transaction receipt. Hosts without original signed attachment custody refuse tag `2`. In particular a contract cannot execute `RecordSccpMessage` under any tag: an outbound SCCP record executes only from signed transactions, directly or through a multisig proposal that signed approvals execute (`specs/sccp.md` §4.4).
 
 Ordering and OUTPUT
 - Syscalls execute in program order. Hosts must apply their side effects in the order received.
@@ -134,9 +142,7 @@ Gas enforcement (CoreHost)
 - Contract administration bridge syscalls charge `G_contract_admin + bytes`.
 - `CALL_CONTRACT` charges `G_call_contract + request bytes + return bytes` in
   the parent VM; child execution gas is consumed by the child VM.
-- A nested call stays within the caller's exact execution profile (engine and named host
-  policy). When the callee's authenticated prepared artifact runs another profile (the frozen
-  baseline and a C10 profile in either direction, or two C10 profiles), `CALL_CONTRACT` refuses
+- When the callee's authenticated host policy differs from the caller's, `CALL_CONTRACT` refuses
   it with `PermissionDenied`, projected onto the caller profile's fault, after the boundary charge
   and before any argument copy, runtime checkout, attachment or child execution. The charge does
   not depend on whether the callee was already prepared.
@@ -311,11 +317,15 @@ Accounts
 - 0x1A SET_ACCOUNT_DETAIL — Args: `r10=&AccountId, r11=&Name, r12=&Json` → 0 — Gas: G_set_detail + bytes(val)
 
 Notes:
-- Signatory/quorum syscalls update the multisig spec stored in account metadata key `multisig/spec`.
-  The target account is selected by canonical `AccountId`; signatory accounts must exist and the
-  resulting spec must remain acyclic with quorum reachable.
-- These syscalls update multisig roles and metadata and rekey the account controller to the
-  canonical multisig id derived from the spec (signatories must be single-key accounts).
+- Signatory/quorum syscalls queue `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` for
+  the multisig account named by its canonical `AccountId`. The handler reads the account's
+  policy from its controller record, never from account metadata: an added key joins at
+  weight 1, a removed key leaves, and the quorum becomes the new threshold. The new policy
+  must be valid (threshold reachable), admitted by the committed crypto policy, and keep the
+  multisig membership graph acyclic, and the account must have no outstanding proposals.
+- A changed policy rekeys the account to the ID that policy derives and writes that ID's
+  controller record; the old ID keeps its record (`specs/account_id_commitment.md` sections 7.1
+  and 7.3). The record write is charged as transaction-level record gas.
 
 Assets (FT)
 - 0x20 REGISTER_ASSET — Args: `r10=&AssetDefinitionId, r11=&Blob(UTF-8 display name), r12=numeric_spec:u64, r13=mintability:u64, r14=&DomainId(owning domain)` → 0 — Gas: G_reg_asset
@@ -333,7 +343,7 @@ NFTs
 - 0x26 NFT_TRANSFER_ASSET — Args: `r10=&AccountId(from), r11=&NftId, r12=&AccountId(to)` → 0 — Gas: G_nft_transfer_asset
 - 0x27 NFT_SET_METADATA — Args: `r10=&NftId, r11=&Name, r12=&Json` → 0 — Gas: G_nft_set_metadata
 - 0x28 NFT_BURN_ASSET — Args: `r10=&NftId` → 0 — Gas: G_nft_burn_asset
-- 0x2C TRANSFER_ASSET_SCOPED — Args: `r10=&AccountId(from), r11=&AccountId(to), r12=&AssetDefinitionId, r13=&Quantity, r14=&DataSpaceId or 0` → 0 — Gas: G_transfer. Queues a transfer using the asset definition's balance-scope policy: global definitions use a global source balance and ignore `r14`; dataspace-restricted definitions use `Dataspace(r14)`. `r14 = 0` (Kotodama omits `dataspace:`) on a restricted definition traps with `NoritoInvalid`, as any missing `DataSpaceId` pointer does; no host falls back to an ambient or universal dataspace.
+- 0x2C TRANSFER_ASSET_SCOPED — Args: `r10=&AccountId(from), r11=&AccountId(to), r12=&AssetDefinitionId, r13=&Quantity, r14=&DataSpaceId or 0` → 0 — Gas: G_transfer. Core decodes any nonzero `r14` as a `DataSpaceId` pointer before selecting the source balance. Global definitions use the global balance regardless of the decoded ID. Definitions restricted to a data space use the balance for that ID and trap with `NoritoInvalid` if `r14 = 0` (Kotodama omits `dataspace:`).
 
 Zero‑knowledge (verification/state‑read)
 - 0x60 ZK_VOTE_VERIFY_BALLOT — Args: `r10=&NoritoBytes(iroha_data_model::zk::OpenVerifyEnvelope)` → `u64=0/1` — Gas: G_verify_proof + bytes
@@ -467,7 +477,7 @@ Smart‑contract helpers (Norito)
   - Executes the callee in a child VM. The parent escrows the available syscall gas and is charged the fixed request/return overhead plus all gas consumed by child instructions and child syscalls; unused escrow is refunded.
   - Every public callee has an explicit authorization policy and an authenticated permission declaration table. For a `kotoage fn` or `view fn`, `authorize(anyone)` opens invocation and `authorize(Role)` resolves the declared role. An instance role requires an exact address-and-name grant on the calling contract subject. An explicitly imported chain role requires that exact chain token with canonical JSON `null` payload; a typed built-in permission payload cannot satisfy it. Lifecycle hooks require the separate runtime address-and-hook token. Missing permission rejects the syscall with `PermissionDenied`. Invocation authority never supplies the separate permissions needed for ledger effects.
 
-Extended query/sysvar surface (numbers above `0xFF`: `SYSTEM` / SCALLX in the baseline)
+Extended query/sysvar surface (24-bit `SCALL` numbers above `0xFF`)
 - 0x010000 QUERY_EXECUTE_NORITO — Args: `r10=&NoritoBytes(QueryRequest)` → `ptr (&NoritoBytes(QueryResponse))` — Gas: G_scq
 - 0x010001 CORE_QUERY_GET — Args: `r10=CoreQueryEntityTagV1`, `r11=&typed entity id` → `r10=Option<View>` sum handle. The active projection is flattened in declaration order and contains exact typed leaf TLVs.
 - 0x010002 CORE_QUERY_PAGE — Args: `r10=CoreQueryEntityTagV1`, `r11=offset:i64 bits`, `r12=limit:1..=64` → `r10=List<View,64>` handle, `r11=Option<int>` sum handle. Pages preserve canonical ID order and expose a next offset only after a one-item lookahead proves another page exists.
@@ -486,7 +496,7 @@ Extended query/sysvar surface (numbers above `0xFF`: `SYSTEM` / SCALLX in the ba
 - 0x010200 SET_ASSET_TRANSFER_AVAILABILITY — Args: `r10=&AccountId, r11=&AssetDefinitionId, r12=expected_revision:u64, r13=availability_flags:u64 (bit 0 incoming, bit 1 outgoing; reserved bits zero), r14=&Option<String>` → 0 — Gas: G_sci + bytes
 - 0x010201 SET_ASSET_TRANSFER_DAILY_LIMIT — Args: `r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity>` → 0 — Gas: G_sci + bytes
 - 0x010202 SET_ASSET_HOLDING_LIMIT — Args: `r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity>` → 0 — Gas: G_sci + bytes
-- 0x010210 ACCOUNT_RECOVERY_PROPOSE — Args: `r10=&Blob(alias), r11=&AccountId(replacement), r12=request_generation` → 0 — Gas: G_sci + bytes
+- 0x010210 ACCOUNT_RECOVERY_PROPOSE — Args: `r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation` → 0 — Gas: G_sci + bytes
 - 0x010211 ACCOUNT_RECOVERY_APPROVE — Args: `r10=&Blob(alias), r11=request_generation` → 0 — Gas: G_sci + bytes
 - 0x010212 ACCOUNT_RECOVERY_CANCEL — Args: `r10=&Blob(alias), r11=request_generation` → 0 — Gas: G_sci + bytes
 - 0x010213 ACCOUNT_RECOVERY_FINALIZE — Args: `r10=&Blob(alias), r11=request_generation` → 0 — Gas: G_sci + bytes
@@ -534,8 +544,8 @@ Canonical instruction bridge
 
 AXT host flow
 - 0xB0 AXT_BEGIN — Args: `r10=&AxtDescriptor`. Resets any in-progress envelope and records its canonical binding. Gas: G_axt + bytes.
-- 0xB1 AXT_TOUCH — Args: `r10=&DataSpaceId`, `r11=&NoritoBytes(TouchManifest)` or `0`. Declares the manifest of keys touched for the dataspace within the current envelope. Gas: G_axt + bytes.
-- 0xB2 AXT_COMMIT — Args: none. Validates the declared dataspaces, touches, and proofs for the active public envelope and clears host state on success. Remote spends are not accumulated through this syscall. Gas: G_axt + entries.
+- 0xB1 AXT_TOUCH — Args: `r10=&DataSpaceId`, `r11=&NoritoBytes(TouchManifest)` or `0`. Declares the manifest of keys touched for the data space within the current envelope. Gas: G_axt + bytes.
+- 0xB2 AXT_COMMIT — Args: none. Validates the declared data spaces, touches, and proofs for the active public envelope and clears host state on success. Remote spends are not accumulated through this syscall. Gas: G_axt + entries.
 - 0xB3 VERIFY_DS_PROOF — Args: `r10=&DataSpaceId`, `r11=&ProofBlob` (or `0` to clear). A zero proof pointer clears the recorded proof and cache entry. Iroha's production CoreHost rejects every non-zero standalone proof with `PermissionDenied` and an `AxtRejectReason::Proof` context until the proof is bound to an authoritative finalized source-state anchor; rejection does not record the proof or alter an existing verified-proof cache entry. Gas: G_verify + bytes.
 - 0xB5 AXT_STAGE_ANCHORED_SPEND — Args: `r10=&AxtAnchoredSpendV1`. CoreHost accepts only a canonical typed TLV whose public signed-spend fields and active descriptor binding are internally consistent, then stages that exact wire in the active envelope. Staging does not authenticate issuer authority, finality, source execution, transfer occurrence, or replay state. State admission rejects every nonempty spend before effects until those owners are connected. Standalone hosts reject the call. Gas: G_axt + bytes.
 
@@ -550,8 +560,8 @@ typed producer stages a public signed-spend claim; authenticated State
 admission remains open.
 
 The completed anchored-spend admission relation must check handle eras and
-sub-nonces against a permanent consensus-persisted per-dataspace authorization
-generation and counter. Zero is the inactive sentinel and an active generation
+sub-nonces against a permanent consensus-persisted authorization
+generation and counter for each data space. Zero is the inactive sentinel and an active generation
 is at least one. Policy-identity transitions atomically advance
 both dimensions, with the generation also bounded below by the new manifest's
 derived activation era, and neither dimension resets on rotation, reassignment,
@@ -673,7 +683,7 @@ Native asset escrow
 - 0xBD ESCROW_OPEN_DISPUTE — Args: `r10=&Name(escrow)`, `r11=&NoritoBytes(Vec<Hash>)` or `0` → 0. Gas: G_escrow + bytes. Queues `OpenEscrowDispute` for the seller or accepted buyer.
 - 0xBE ESCROW_RESOLVE_DISPUTE — Args: `r10=&Name(escrow)`, `r11=&Quantity(buyer_amount)`, `r12=&Quantity(seller_amount)`, `r13=&NoritoBytes(Vec<Hash>)` or `0` → 0. Gas: G_escrow + bytes. Queues `ResolveEscrowDispute`; core enforces `CanResolveEscrowDispute` and that the split sums to the held amount.
 - IDs `0xAA` through `0xAF` and `0xBF` are unassigned holes and must report `UnknownSyscall`.
-- Kotodama escrow names are deterministically mapped to `EscrowId`; native ISIs perform custody movement directly and `TRANSFER_ASSET_SCOPED` resolves the source balance scope from the asset definition policy, using `r14` only for dataspace-restricted definitions and rejecting them when `r14 = 0`.
+- Kotodama escrow names are deterministically mapped to `EscrowId`; native ISIs perform custody movement directly and `TRANSFER_ASSET_SCOPED` resolves the source balance scope from the asset definition policy, requiring a nonzero `r14` for definitions restricted to a data space.
 
 Soracloud runtime host surface
 - 0xC0 SORACLOUD_READ_COMMITTED_STATE — Args: `r10=&SoracloudRequest(ReadCommittedState)` → `r10=&SoracloudResponse(ReadCommittedState)`. Returns committed service-state metadata for one declared binding/key pair.
@@ -755,10 +765,10 @@ Notes
 
 `iroha.ivm.runtime_lifecycle.v1` is a separate immutable host definition, selected
 through `iroha.runtime.contract_lifecycle.v1` after kernel lifecycle storage is
-installed. It retains ABI version `1`, every baseline syscall number and pointer
+installed. It retains ABI version `1`, every ordinary syscall number and pointer
 ID, and the same independently committed gas schedule. Its descriptor embeds the
-exact baseline descriptor and binds the additional operation tags, record schema
-identities, registration limits and authenticated kernel semantics. The baseline
+exact ordinary descriptor and binds the additional operation tags, record schema
+identities, registration limits and authenticated kernel semantics. The ordinary
 `0xA0` signature and generated table remain unchanged.
 
 | `0xA0/r11` | Canonical `r10` payload | Queued result |
@@ -787,7 +797,7 @@ Named-profile artifacts require deployable `CNTR` metadata. The header,
 `CNTR.abi_hash` and on-chain manifest must carry the same exact selected hash;
 generic programs and local test-harness artifacts cannot select this profile.
 The generated hash table in [`ivm_header.md`](../../../specs/ivm_header.md) lists
-the two distinct definitions. No ABI V2 or node-local policy toggle is introduced.
+the hashes for the ordinary, runtime lifecycle and restricted generic carrier profiles.
 
 ## Restricted generic carrier profile (ABI v1)
 
@@ -819,6 +829,25 @@ the original signed root's limits. VM gas remains chargeable after semantic reje
 local resource refusals retain the original unpublished attempt owner. Scans, nested
 calls, native instructions, events, parameters and permission operations are absent.
 
+## Node-local resource refusals (ABI v1)
+
+When the allocator, the State execution pool or an enclosing Norito decode
+scope refuses work on a node, execution must return a retryable
+`VmDeferral` to IVM or `ExecutionDeferred` to Core. Only a completed attempt
+may produce a guest-visible status, metered fault, instruction rejection or
+block verdict. Check the request against its committed bound before reserving
+memory so malformed input and protocol-limit violations keep their deterministic
+outcomes.
+
+- Map a decode error with `ivm_abi::error::trap_unless_deferred` (or
+  `preserve_execution_deferral`), never with a closure that ignores it.
+- Reserve instruction buffers with `execution_attempt::reserve_for_execution`
+  and query buffers with `execution_attempt::query_reservation`. The Core host
+  finishes each guest query’s `QueryAllocationScope` before interpreting its result.
+- Run `python3 scripts/check_execution_deferral_erasure.py --check` to check
+  the covered decoder and reservation error-mapping patterns. Each exception
+  names its reason in `scripts/execution_deferral_erasure_allowlist.json`.
+
 ## ABI Stability (ABI v1)
 
 This is the first release and ABI V1 is the only version. A definition may change
@@ -831,23 +860,23 @@ exact host profile each contract requires.
 - ABI goldens (syscall list, ABI hash, pointer type IDs) are pinned to the current
   v1 surface and must be updated in the same change whenever the first-release
   surface intentionally changes.
-- Replacing the unreleased baseline ABI hash is a `contract_redeployment` cutover
+- Replacing the unreleased ordinary ABI hash is a `contract_redeployment` cutover
   ([`specs/first_release_history_cutover.md`](../../../specs/first_release_history_cutover.md)).
   Record the new hash under `declared_abi_cutover` in
   `specs/first_release_history_cutover.json` and regenerate, through its own
   generator, every artifact the `abi` surface lists as carrying it;
   `scripts/check_first_release_history.py` fails until the golden, the carriers
-  and the inventory agree. Publishing a distinct named profile keeps the baseline
+  and the inventory agree. Publishing a distinct named profile keeps the ordinary
   hash and its artifacts intact; the root must explicitly select the new definition.
-- Under the baseline profile, syscall `0xA0` defines two typed operation tags,
+- Under the ordinary profile, syscall `0xA0` defines two typed operation tags,
   `1=SubmitBallot` and `2=SubmitPrivacyZkX509CertificateV1`; every other tag is
   rejected. The runtime lifecycle profile additionally admits exactly tags `3`
   and `4` as specified above. Contracts cannot record outbound SCCP messages: an
   encoded `RecordSccpMessage` fails under every tag, and a contract-registered
   trigger or any other opaque execution output that derives `RecordSccpMessage`
-  is refused (`specs/sccp.md` §4.4). The argument text of `spec/syscalls.toml`
-  is part of the hashed surface, so it must match the implemented registers
-  exactly.
+  is refused (`specs/sccp.md` §4.4). New descriptors must record the exact
+  register types in `spec/syscalls.toml`. Changes to those strings change the
+  ABI hash.
 - Callable metadata carries complete flat `CallSchemaV1` argument/result trees.
   The sole CS1 body uses magic `43533100`, fixed `u64` node count and one-byte
   node tags with complete canonical payloads; enclosing Norito flags declare
@@ -868,6 +897,13 @@ exact host profile each contract requires.
   scalar and legacy `NoritoBytes(Numeric)` amount arguments remain invalid.
 - Compiler transport normalizes semantic request bytes to `NoritoBytes` before strict VRF
   verification, while typed durable `bytes` values persist only canonical `Blob` atoms.
+- `ACCOUNT_RECOVERY_PROPOSE` takes its replacement controller in r11 as
+  `&NoritoBytes(AccountController)`, one canonical Norito controller frame. Kotodama's
+  `ledger::account::recovery::propose(alias, replacement: bytes, request_generation)` passes
+  the bytes through `NORMALIZE_NORITO_BYTES` immediately before the call. The host refuses any
+  other pointer type in r11, `&AccountId` and `&Blob` included, with `NoritoInvalid`, and a
+  payload that is not one canonical controller with `DecodeError`; the instruction's handler
+  validates the controller.
 - Every `abi_syscall_list()` entry, with its `syscall_name`, is mapped to its proof-relation
   obligations in [`proof_coverage/syscalls.rs`](../src/proof_coverage/syscalls.rs). There is no
   default exclusion list: an added, removed or renamed syscall fails the inventory tests until
@@ -875,6 +911,23 @@ exact host profile each contract requires.
   [`proof_coverage.md`](proof_coverage.md).
 - Any new host semantics require a separately named immutable profile with updated
   tests and docs. A different ABI version requires its own explicit protocol definition.
+
+### Reading the generated ABI table
+
+The table and `iroha tools ivm syscalls --format markdown` show the `args`
+from [the syscall specification](../spec/syscalls.toml).
+[Core](../../iroha_core/src/smartcontracts/ivm/host.rs) requires `&Name` for
+parameter names and contract aliases. Only `QUERY_GET_PARAMETER` and
+`QUERY_GET_CONTRACT_INSTANCE` have a separate `descriptor_args` field.
+It preserves the exact text used to hash the selected ABI V1 profiles.
+[Core tests](../../iroha_core/src/smartcontracts/ivm/host/core_query_execution_tests.rs)
+verify that both calls reject `&NoritoBytes(Name)`.
+
+Regenerate the table and Rust assets with
+`cargo run --locked -p ivm --features dev-tools --bin gen_syscalls_doc -- --write`.
+Use `--check` in place of `--write` to verify them. Run
+`python3 scripts/gen_syscall_doc.py --check` for the separate
+[public constant list](../../../specs/ivm_syscalls_generated.md).
 
 <!-- BEGIN GENERATED SYSCALLS -->
 | Number | Name | Args | Return | Gas |
@@ -934,33 +987,33 @@ exact host profile each contract requires.
 | 0x5A | SCHEMA_DECODE | r10=&Name(schema), r11=&NoritoBytes | ptr (&Json) | asset:gas/G_schema@ivm.core/v2 + bytes |
 | 0x5B | SCHEMA_INFO | r10=&Name(schema) | ptr (&Json{"id":...,"version":...}) | asset:gas/G_schema@ivm.core/v2 + bytes |
 | 0x5C | NAME_DECODE | r10=&NoritoBytes(UTF-8 string) | ptr (&Name) | asset:gas/G_name_decode@ivm.core/v2 + bytes |
-| 0x5D | POINTER_TO_NORITO | r10=&PointerType<T> | ptr (&NoritoBytes(TLV envelope)) | asset:gas/G_pointer@ivm.core/v2 + bytes |
-| 0x5E | POINTER_FROM_NORITO | r10=&NoritoBytes(TLV envelope), r11=expected?:u16 | ptr (&PointerType<T>) | asset:gas/G_pointer@ivm.core/v2 + bytes |
+| 0x5D | POINTER_TO_NORITO | r10=&PointerType&lt;T&gt; | ptr (&NoritoBytes(TLV envelope)) | asset:gas/G_pointer@ivm.core/v2 + bytes |
+| 0x5E | POINTER_FROM_NORITO | r10=&NoritoBytes(TLV envelope), r11=expected?:u16 | ptr (&PointerType&lt;T&gt;) | asset:gas/G_pointer@ivm.core/v2 + bytes |
 | 0x5F | TLV_EQ | r10=&Tlv, r11=&Tlv | r10=1/0 | asset:gas/G_tlv_eq@ivm.core/v2 + bytes |
 | 0x60 | ZK_VOTE_VERIFY_BALLOT | r10=&NoritoBytes(OpenVerifyEnvelope) | u64=0/1 | asset:gas/G_verify_proof@ivm.core/v2 + bytes |
 | 0x61 | ZK_VOTE_VERIFY_TALLY | r10=&NoritoBytes(OpenVerifyEnvelope) | u64=0/1 | asset:gas/G_verify_proof@ivm.core/v2 + bytes |
 | 0x62 | ZK_ROOTS_GET | r10=&NoritoBytes(RootsGetRequest) | ptr (NoritoBytes in INPUT) | asset:gas/G_roots_get@ivm.core/v2 + bytes |
 | 0x63 | ZK_VOTE_GET_TALLY | r10=&NoritoBytes(VoteGetTallyRequest) | ptr (NoritoBytes in INPUT) | asset:gas/G_vote_get@ivm.core/v2 + bytes |
-| 0x64 | ZK_VERIFY_BATCH | r10=&NoritoBytes(Vec<OpenVerifyEnvelope>) | r10=ptr (&NoritoBytes(Vec<u8> statuses)), r11=status:u64 | 250,000 per proof + 5 per encoded byte + bounded per-proof archive/status bytes |
-| 0x66 | VRF_VERIFY | r10=&NoritoBytes(VrfVerifyRequest), canonical frame <=65536 bytes | r10=ptr (&Blob(32-byte output)), r11=status:u64 | 64 + 250,000 per examined item + 5 per canonical request byte |
-| 0x67 | VRF_VERIFY_BATCH | r10=&NoritoBytes(VrfVerifyBatchRequest), 1..=16 items, canonical frame <=65536 bytes | r10=ptr (&NoritoBytes(Vec<[u8;32]>)), r11=status:u64, r12=fail_index?:u64 | 64 + 250,000 per examined item + 5 per canonical request byte |
+| 0x64 | ZK_VERIFY_BATCH | r10=&NoritoBytes(Vec&lt;OpenVerifyEnvelope&gt;) | r10=ptr (&NoritoBytes(Vec&lt;u8&gt; statuses)), r11=status:u64 | 250,000 per proof + 5 per encoded byte + bounded per-proof archive/status bytes |
+| 0x66 | VRF_VERIFY | r10=&NoritoBytes(VrfVerifyRequest), canonical frame &lt;=65536 bytes | r10=ptr (&Blob(32-byte output)), r11=status:u64 | 64 + 250,000 per examined item + 5 per canonical request byte |
+| 0x67 | VRF_VERIFY_BATCH | r10=&NoritoBytes(VrfVerifyBatchRequest), 1..=16 items, canonical frame &lt;=65536 bytes | r10=ptr (&NoritoBytes(Vec&lt;[u8;32]&gt;)), r11=status:u64, r12=fail_index?:u64 | 64 + 250,000 per examined item + 5 per canonical request byte |
 | 0x77 | TLV_LEN | r10=&Tlv | r10=payload_len:u64 | asset:gas/G_tlv_len@ivm.core/v2 + bytes |
-| 0x79 | JSON_GET_JSON | r10=&Json(object), r11=&Name(key) | r10=Option<Json> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x7A | JSON_GET_NAME | r10=&Json(object), r11=&Name(key) | r10=Option<Name> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x7B | JSON_GET_ACCOUNT_ID | r10=&Json(object), r11=&Name(key) | r10=Option<AccountId> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x7C | JSON_GET_NFT_ID | r10=&Json(object), r11=&Name(key) | r10=Option<NftId> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x7D | JSON_GET_BLOB_HEX | r10=&Json(object), r11=&Name(key) | r10=Option<bytes> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x79 | JSON_GET_JSON | r10=&Json(object), r11=&Name(key) | r10=Option&lt;Json&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x7A | JSON_GET_NAME | r10=&Json(object), r11=&Name(key) | r10=Option&lt;Name&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x7B | JSON_GET_ACCOUNT_ID | r10=&Json(object), r11=&Name(key) | r10=Option&lt;AccountId&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x7C | JSON_GET_NFT_ID | r10=&Json(object), r11=&Name(key) | r10=Option&lt;NftId&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x7D | JSON_GET_BLOB_HEX | r10=&Json(object), r11=&Name(key) | r10=Option&lt;bytes&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
 | 0x7E | VRF_EPOCH_SEED | r10=epoch:u64 | r10=&Blob(seed[32]) or 0 if absent | asset:gas/G_state_query@ivm.core/v2 + 8 + 32 if found, otherwise G_state_query + 8 |
-| 0x80 | JSON_GET_ASSET_DEFINITION_ID | r10=&Json(object), r11=&Name(key) | r10=Option<AssetDefinitionId> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x80 | JSON_GET_ASSET_DEFINITION_ID | r10=&Json(object), r11=&Name(key) | r10=Option&lt;AssetDefinitionId&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
 | 0x81 | JSON_OBJECT | - | r10=&Json(empty object) | asset:gas/G_json@ivm.core/v2 + encoded bytes |
 | 0x82 | JSON_SET_I64 | r10=&Json(object), r11=&Name(key), r12=value:i64 | r10=&Json | asset:gas/G_json@ivm.core/v2 + encoded bytes |
 | 0x83 | JSON_SET_ACCOUNT_ID | r10=&Json(object), r11=&Name(key), r12=&AccountId | r10=&Json | asset:gas/G_json@ivm.core/v2 + encoded bytes |
 | 0x90 | SM3_HASH | r10=&Blob(message) | r10=ptr (&Blob(digest)) | asset:gas/G_hash@ivm.core/v2 + bytes |
 | 0x91 | SM2_VERIFY | r10=&Blob(msg), r11=&Blob(sig), r12=&Blob(pubkey), r13=&Blob(distid)? | u64=0/1 | asset:gas/G_verify@ivm.core/v2 + bytes |
-| 0x92 | SM4_GCM_SEAL | r10=&Blob(key16), r11=&Blob(nonce12), r12=&Blob(aad)?, r13=&Blob(plaintext) | r10=ptr (&Blob(ciphertext || tag16)) | asset:gas/G_sm4@ivm.core/v2 + bytes |
-| 0x93 | SM4_GCM_OPEN | r10=&Blob(key16), r11=&Blob(nonce12), r12=&Blob(aad)?, r13=&Blob(ciphertext || tag16) | r10=ptr (&Blob(plaintext)) or 0 | asset:gas/G_sm4@ivm.core/v2 + bytes |
-| 0x94 | SM4_CCM_SEAL | r10=&Blob(key16), r11=&Blob(nonce[7..13]), r12=&Blob(aad)?, r13=&Blob(plaintext), r14=tag_len:u64 | r10=ptr (&Blob(ciphertext || tag)) | asset:gas/G_sm4@ivm.core/v2 + bytes |
-| 0x95 | SM4_CCM_OPEN | r10=&Blob(key16), r11=&Blob(nonce[7..13]), r12=&Blob(aad)?, r13=&Blob(ciphertext || tag), r14=tag_len:u64 | r10=ptr (&Blob(plaintext)) or 0 | asset:gas/G_sm4@ivm.core/v2 + bytes |
+| 0x92 | SM4_GCM_SEAL | r10=&Blob(key16), r11=&Blob(nonce12), r12=&Blob(aad)?, r13=&Blob(plaintext) | r10=ptr (&Blob(ciphertext &#124;&#124; tag16)) | asset:gas/G_sm4@ivm.core/v2 + bytes |
+| 0x93 | SM4_GCM_OPEN | r10=&Blob(key16), r11=&Blob(nonce12), r12=&Blob(aad)?, r13=&Blob(ciphertext &#124;&#124; tag16) | r10=ptr (&Blob(plaintext)) or 0 | asset:gas/G_sm4@ivm.core/v2 + bytes |
+| 0x94 | SM4_CCM_SEAL | r10=&Blob(key16), r11=&Blob(nonce[7..13]), r12=&Blob(aad)?, r13=&Blob(plaintext), r14=tag_len:u64 | r10=ptr (&Blob(ciphertext &#124;&#124; tag)) | asset:gas/G_sm4@ivm.core/v2 + bytes |
+| 0x95 | SM4_CCM_OPEN | r10=&Blob(key16), r11=&Blob(nonce[7..13]), r12=&Blob(aad)?, r13=&Blob(ciphertext &#124;&#124; tag), r14=tag_len:u64 | r10=ptr (&Blob(plaintext)) or 0 | asset:gas/G_sm4@ivm.core/v2 + bytes |
 | 0x96 | SHA256_HASH | r10=&Blob(message) | r10=ptr (&Blob(digest)) | asset:gas/G_hash@ivm.core/v2 + bytes |
 | 0x97 | SHA3_HASH | r10=&Blob(message) | r10=ptr (&Blob(digest)) | asset:gas/G_hash@ivm.core/v2 + bytes |
 | 0x98 | BLAKE2B256_HASH | r10=&Blob(message) | r10=ptr (&Blob(raw Blake2b-256 digest)) | asset:gas/G_hash@ivm.core/v2 + bytes |
@@ -982,13 +1035,13 @@ exact host profile each contract requires.
 | 0xB2 | AXT_COMMIT | - | u64=0 | asset:gas/G_axt@ivm.core/v2 + entries |
 | 0xB3 | VERIFY_DS_PROOF | r10=&DataSpaceId, r11=&ProofBlob or 0 | u64=0/1 | asset:gas/G_verify@ivm.core/v2 + bytes |
 | 0xB5 | AXT_STAGE_ANCHORED_SPEND | r10=&AxtAnchoredSpendV1 | u64=0 | asset:gas/G_axt@ivm.core/v2 + bytes |
-| 0xB8 | ESCROW_OPEN_OFFER | r10=&Name(escrow), r11=&AssetDefinitionId, r12=&Quantity, r13=&NoritoBytes(Vec<Hash>) or 0 | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
+| 0xB8 | ESCROW_OPEN_OFFER | r10=&Name(escrow), r11=&AssetDefinitionId, r12=&Quantity, r13=&NoritoBytes(Vec&lt;Hash&gt;) or 0 | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
 | 0xB9 | ESCROW_ACCEPT | r10=&Name(escrow) | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
 | 0xBA | ESCROW_MARK_PAYMENT_SENT | r10=&Name(escrow) | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
 | 0xBB | ESCROW_RELEASE | r10=&Name(escrow) | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
 | 0xBC | ESCROW_CANCEL | r10=&Name(escrow) | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
-| 0xBD | ESCROW_OPEN_DISPUTE | r10=&Name(escrow), r11=&NoritoBytes(Vec<Hash>) or 0 | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
-| 0xBE | ESCROW_RESOLVE_DISPUTE | r10=&Name(escrow), r11=&Quantity(buyer_amount), r12=&Quantity(seller_amount), r13=&NoritoBytes(Vec<Hash>) or 0 | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
+| 0xBD | ESCROW_OPEN_DISPUTE | r10=&Name(escrow), r11=&NoritoBytes(Vec&lt;Hash&gt;) or 0 | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
+| 0xBE | ESCROW_RESOLVE_DISPUTE | r10=&Name(escrow), r11=&Quantity(buyer_amount), r12=&Quantity(seller_amount), r13=&NoritoBytes(Vec&lt;Hash&gt;) or 0 | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
 | 0xC0 | SORACLOUD_READ_COMMITTED_STATE | r10=&SoracloudRequest(ReadCommittedState) | r10=&SoracloudResponse(ReadCommittedState) under SoracloudIvmHost; CoreHostImpl returns metered NotImplemented after validation | asset:gas/G_soracloud@ivm.core/v2 + request bytes (+ response bytes under SoracloudIvmHost) |
 | 0xC1 | SORACLOUD_EMIT_STATE_MUTATION | r10=&SoracloudRequest(EmitStateMutation) | r10=&SoracloudResponse(EmitStateMutation) under SoracloudIvmHost; CoreHostImpl returns metered NotImplemented after validation | asset:gas/G_soracloud@ivm.core/v2 + request bytes (+ response bytes under SoracloudIvmHost) |
 | 0xC2 | SORACLOUD_EMIT_MAILBOX_MESSAGE | r10=&SoracloudRequest(EmitMailboxMessage) | r10=&SoracloudResponse(EmitMailboxMessage) under SoracloudIvmHost; CoreHostImpl returns metered NotImplemented after validation | asset:gas/G_soracloud@ivm.core/v2 + request bytes (+ response bytes under SoracloudIvmHost) |
@@ -1003,19 +1056,19 @@ exact host profile each contract requires.
 | 0xF5 | GROW_HEAP | r10=bytes:u64 | u64=new_limit | asset:gas/G_grow_heap@ivm.core/v2 per page |
 | 0xF6 | VERIFY_PROOF | r10=&NoritoBytes(OpenVerifyEnvelope) | r10=0/1, r11=status:u64 | asset:gas/G_verify_proof@ivm.core/v2 + bytes |
 | 0xF7 | GET_MERKLE_PATH | r10=addr:u64, r11=out:u64, r12=root_out?:u64 | u64=len | asset:gas/G_mpath@ivm.core/v2 + len |
-| 0xF8 | PRIVATE_NUMERIC_VALCOM | r10=private:&Int|&Decimal|&Quantity(value), r11=private:&Int|&Decimal|&Quantity(blind) | r10=public:&Int(full compressed Pedersen point) | asset:gas/G_private_numeric_valcom@ivm.core/v2 |
+| 0xF8 | PRIVATE_NUMERIC_VALCOM | r10=private:&Int&#124;&Decimal&#124;&Quantity(value), r11=private:&Int&#124;&Decimal&#124;&Quantity(blind) | r10=public:&Int(full compressed Pedersen point) | asset:gas/G_private_numeric_valcom@ivm.core/v2 |
 | 0xF9 | GET_ACCOUNT_BALANCE | r10=&AccountId, r11=&AssetDefinitionId | ptr (&Quantity) | asset:gas/G_get_bal@ivm.core/v2 |
 | 0xFA | GET_MERKLE_COMPACT | r10=addr, r11=out, r12=depth_cap?, r13=root_out? | u64=depth | asset:gas/G_mpath@ivm.core/v2 + depth |
 | 0xFC | VERIFY_SIGNATURE | r10=&Blob(message), r11=&Blob(signature), r12=&Blob(pubkey), r13=scheme:u8 | r10=0/1 | asset:gas/G_verify_sig@ivm.core/v2 + bytes |
-| 0xFD | GET_PRIVATE_INPUT | r10=index:u64, r11=PrivateInputKindV1 | r10=private:&Int|&Decimal|&Quantity | asset:gas/G_get_priv@ivm.core/v2 |
+| 0xFD | GET_PRIVATE_INPUT | r10=index:u64, r11=PrivateInputKindV1 | r10=private:&Int&#124;&Decimal&#124;&Quantity | asset:gas/G_get_priv@ivm.core/v2 |
 | 0xFE | COMMIT_OUTPUT | - | u64=0 | asset:gas/G_commit@ivm.core/v2 |
 | 0xFF | GET_REGISTER_MERKLE_COMPACT | r10=reg, r11=out, r12=depth_cap?, r13=root_out? | u64=depth | asset:gas/G_mpath@ivm.core/v2 + depth |
 | 0x10000 | QUERY_EXECUTE_NORITO | r10=&NoritoBytes(QueryRequest) | r10=ptr (&NoritoBytes(QueryResponse)) | asset:gas/G_scq@ivm.core/v2 |
-| 0x10001 | CORE_QUERY_GET | r10=CoreQueryEntityTagV1:u64, r11=&typed entity id | r10=Option<View> sum handle (typed leaf TLVs) | asset:gas/G_scq@ivm.core/v2 + query items + encoded bytes |
-| 0x10002 | CORE_QUERY_PAGE | r10=CoreQueryEntityTagV1:u64, r11=offset:i64 bits, r12=limit:1..=64, r13=nullable AccountId pointer (Asset only; zero for every other tag) | r10=List<View,64> handle, r11=Option<int> sum handle | asset:gas/G_scq@ivm.core/v2 + offset + query items + encoded bytes + (32 + AccountId payload bytes when filtered) |
-| 0x10006 | QUERY_GET_PARAMETER | r10=&NoritoBytes(Name) | r10=ptr (&NoritoBytes(Parameter)) | asset:gas/G_scq@ivm.core/v2 |
+| 0x10001 | CORE_QUERY_GET | r10=CoreQueryEntityTagV1:u64, r11=&typed entity id | r10=Option&lt;View&gt; sum handle (typed leaf TLVs) | asset:gas/G_scq@ivm.core/v2 + query items + encoded bytes |
+| 0x10002 | CORE_QUERY_PAGE | r10=CoreQueryEntityTagV1:u64, r11=offset:i64 bits, r12=limit:1..=64, r13=nullable AccountId pointer (Asset only; zero for every other tag) | r10=List&lt;View,64&gt; handle, r11=Option&lt;int&gt; sum handle | asset:gas/G_scq@ivm.core/v2 + offset + query items + encoded bytes + (32 + AccountId payload bytes when filtered) |
+| 0x10006 | QUERY_GET_PARAMETER | r10=&Name | r10=ptr (&NoritoBytes(Parameter)) | asset:gas/G_scq@ivm.core/v2 |
 | 0x10007 | QUERY_GET_CONTRACT_MANIFEST | r10=&NoritoBytes(ContractArtifactId) | r10=ptr (&NoritoBytes(ContractManifest)) | asset:gas/G_scq@ivm.core/v2 |
-| 0x10008 | QUERY_GET_CONTRACT_INSTANCE | r10=&NoritoBytes(ContractAddress | Name) | r10=ptr (&NoritoBytes(ContractInstance)) | asset:gas/G_scq@ivm.core/v2 |
+| 0x10008 | QUERY_GET_CONTRACT_INSTANCE | r10=&NoritoBytes(ContractAddress) or &Name(alias) | r10=ptr (&NoritoBytes(ContractInstance)) | asset:gas/G_scq@ivm.core/v2 |
 | 0x10020 | SYSVAR_CHAIN_ID | - | r10=ptr (&Blob(chain_id)) or 0 | asset:gas/G_sysvar@ivm.core/v2 + bytes |
 | 0x10021 | SYSVAR_BLOCK_HEIGHT | - | r10=height:u64 | asset:gas/G_sysvar@ivm.core/v2 |
 | 0x10022 | SYSVAR_BLOCK_TIME_MS | - | r10=block_time_ms:u64 | asset:gas/G_sysvar@ivm.core/v2 |
@@ -1028,14 +1081,14 @@ exact host profile each contract requires.
 | 0x10031 | STATE_HAS | r10=&NoritoBytes(StatePath) | r10=present:u64 | asset:gas/G_state_has@ivm.core/v2 + canonical path frame bytes |
 | 0x10032 | STATE_LEN | r10=&NoritoBytes(StatePath) | r10=len:u64, r11=found:u64 | asset:gas/G_state_len@ivm.core/v2 + canonical path frame bytes |
 | 0x10033 | STATE_COUNT | r10=&NoritoBytes(StatePath prefix) | r10=total:u64 | asset:gas/G_state_count@ivm.core/v2 + canonical prefix frame bytes + 1 per examined candidate + examined candidate UTF-8 bytes |
-| 0x10034 | STATE_MAP_KEY_AT | r10=&NoritoBytes(Vec<StatePath>), r11=&Name(base), r12=index:u64 | r10=ptr (&NoritoBytes(canonical key)) or 0 | asset:gas/G_path@ivm.core/v2 + bytes |
+| 0x10034 | STATE_MAP_KEY_AT | r10=&NoritoBytes(Vec&lt;StatePath&gt;), r11=&Name(base), r12=index:u64 | r10=ptr (&NoritoBytes(canonical key)) or 0 | asset:gas/G_path@ivm.core/v2 + bytes |
 | 0x10035 | STATE_VALUE_ENCODE | r10=&NoritoBytes(StateValueSchemaV1), r11=&[u64], r12=word_count:u64 | r10=ptr (&NoritoBytes(StateValueRecordV1)) | asset:gas/G_state_value@ivm.core/v2 + schema + words + pointers + output |
 | 0x10036 | STATE_VALUE_DECODE | r10=&NoritoBytes(StateValueSchemaV1), r11=&NoritoBytes(StateValueRecordV1) | r10=ptr (&Blob(pad:u8 then [u64; word_count])) | asset:gas/G_state_value@ivm.core/v2 + schema + record + pointers + output |
 | 0x10037 | STATE_PATH_FROM_NAME | r10=&Name | r10=ptr (&NoritoBytes(StatePath)) | asset:gas/G_path@ivm.core/v2 + bytes |
-| 0x10038 | STATE_SCAN | r10=&NoritoBytes(StatePath map), r11=&NoritoBytes(StateCursorV1) or 0, r12=limit(1..64), r13=0, r14=0, r15=0 | r10=&NoritoBytes(Vec<StatePath>), r11=&NoritoBytes(StateCursorV1) or 0, r12=selected, r13=examined | asset:gas/G_state_query@ivm.core/v2 + canonical map and cursor input frame bytes + canonical map schema bytes + instance UTF-8 bytes + 1 per examined candidate + examined physical key UTF-8 bytes + canonical response frame bytes; at most 64 candidate positions, no count or lookahead |
+| 0x10038 | STATE_SCAN | r10=&NoritoBytes(StatePath map), r11=&NoritoBytes(StateCursorV1) or 0, r12=limit(1..64), r13=0, r14=0, r15=0 | r10=&NoritoBytes(Vec&lt;StatePath&gt;), r11=&NoritoBytes(StateCursorV1) or 0, r12=selected, r13=examined | asset:gas/G_state_query@ivm.core/v2 + canonical map and cursor input frame bytes + canonical map schema bytes + instance UTF-8 bytes + 1 per examined candidate + examined physical key UTF-8 bytes + canonical response frame bytes; at most 64 candidate positions, no count or lookahead |
 | 0x1004E | JSON_BUILD | r10=&NoritoBytes(JsonConstructionSchemaV1), r11=word_table, r12=word_count | r10=&Json | asset:gas/G_json_build@ivm.core/v2 + schema bytes + source bytes + words + collection elements + encoded bytes |
 | 0x10050 | VALUE_ENCODE | r10=&NoritoBytes(EntrypointValueTypeV1), r11=owned public heap table, r12=exact word count | r10=&Blob(EntrypointReturnRecordV1) | 32 + 1 per schema byte + value quote + 1 per encoded output byte |
-| 0x10051 | BLOB_CONCAT | r10=&Blob(left), r11=&Blob(right) | r10=&Blob(left || right) | 32 + 2 per combined payload byte |
+| 0x10051 | BLOB_CONCAT | r10=&Blob(left), r11=&Blob(right) | r10=&Blob(left &#124;&#124; right) | 32 + 2 per combined payload byte |
 | 0x10052 | UTF8_VALIDATE | r10=&Blob | r10=same pointer for valid UTF-8, otherwise zero | 32 + 1 per payload byte |
 | 0x10053 | VALUE_TO_STRING | r10=&NoritoBytes(scalar EntrypointValueTypeV1), r11=owned public heap table, r12=1 | r10=&Blob(canonical scalar text) | 32 + 1 per schema byte + value quote + 1 per UTF-8 output byte |
 | 0x10100 | INT_FROM_I64 | r10=value:i64 | r10=&Int, r11=status:0 | asset:gas/G_numeric_staged@ivm.core/v2 |
@@ -1099,15 +1152,15 @@ exact host profile each contract requires.
 | 0x1014E | QUANTITY_GT | r10=&Quantity, r11=&Quantity | r10=0/1 | asset:gas/G_numeric_staged@ivm.core/v2 |
 | 0x1014F | QUANTITY_GE | r10=&Quantity, r11=&Quantity | r10=0/1 | asset:gas/G_numeric_staged@ivm.core/v2 |
 | 0x10150 | QUANTITY_MUL_DIV_ROUND | r10=&Quantity, r11=&Decimal multiplier, r12=&Decimal divisor, r13=&Int scale, r14=rounding:u64, r15=0 | r10=&Quantity | asset:gas/G_numeric_staged@ivm.core/v2 |
-| 0x10160 | JSON_GET_INT | r10=&Json(object), r11=&Name(key) | r10=Option<&Int> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x10161 | JSON_GET_DECIMAL | r10=&Json(object), r11=&Name(key) | r10=Option<&Decimal> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x10162 | JSON_GET_QUANTITY | r10=&Json(object), r11=&Name(key) | r10=Option<&Quantity> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x10166 | JSON_GET_STRING | r10=&Json(object), r11=&Name(key) | r10=Option<&Blob(UTF-8)> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x10167 | JSON_GET_BOOL | r10=&Json(object), r11=&Name(key) | r10=Option<bool> sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
-| 0x10200 | SET_ASSET_TRANSFER_AVAILABILITY | r10=&AccountId, r11=&AssetDefinitionId, r12=expected_revision:u64, r13=availability_flags:u64 (bit 0 incoming, bit 1 outgoing; reserved bits zero), r14=&Option<string> | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
-| 0x10201 | SET_ASSET_TRANSFER_DAILY_LIMIT | r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity> | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
-| 0x10202 | SET_ASSET_HOLDING_LIMIT | r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity> | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
-| 0x10210 | ACCOUNT_RECOVERY_PROPOSE | r10=&Blob(alias), r11=&AccountId(replacement), r12=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
+| 0x10160 | JSON_GET_INT | r10=&Json(object), r11=&Name(key) | r10=Option&lt;&Int&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x10161 | JSON_GET_DECIMAL | r10=&Json(object), r11=&Name(key) | r10=Option&lt;&Decimal&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x10162 | JSON_GET_QUANTITY | r10=&Json(object), r11=&Name(key) | r10=Option&lt;&Quantity&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x10166 | JSON_GET_STRING | r10=&Json(object), r11=&Name(key) | r10=Option&lt;&Blob(UTF-8)&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x10167 | JSON_GET_BOOL | r10=&Json(object), r11=&Name(key) | r10=Option&lt;bool&gt; sum handle | asset:gas/G_json_get@ivm.core/v2 + input bytes + active payload + sum allocation |
+| 0x10200 | SET_ASSET_TRANSFER_AVAILABILITY | r10=&AccountId, r11=&AssetDefinitionId, r12=expected_revision:u64, r13=availability_flags:u64 (bit 0 incoming, bit 1 outgoing; reserved bits zero), r14=&Option&lt;string&gt; | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
+| 0x10201 | SET_ASSET_TRANSFER_DAILY_LIMIT | r10=&AccountId, r11=&AssetDefinitionId, r12=&Option&lt;Quantity&gt; | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
+| 0x10202 | SET_ASSET_HOLDING_LIMIT | r10=&AccountId, r11=&AssetDefinitionId, r12=&Option&lt;Quantity&gt; | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
+| 0x10210 | ACCOUNT_RECOVERY_PROPOSE | r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10211 | ACCOUNT_RECOVERY_APPROVE | r10=&Blob(alias), r11=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10212 | ACCOUNT_RECOVERY_CANCEL | r10=&Blob(alias), r11=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10213 | ACCOUNT_RECOVERY_FINALIZE | r10=&Blob(alias), r11=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
@@ -1115,13 +1168,13 @@ exact host profile each contract requires.
 | 0x10221 | ASSET_LOCK_DRAWDOWN | r10=&Blob(key:1..4096 bytes), r11=&Quantity(amount), r12=&Quantity(expected_remaining); controller=authenticated frame | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10222 | ASSET_LOCK_CANCEL | r10=&Blob(key:1..4096 bytes), r11=&Quantity(expected_remaining); controller=authenticated frame | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10223 | ASSET_LOCK_EXPIRE | r10=&Blob(key:1..4096 bytes); controller=authenticated frame | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
-| 0x10224 | ASSET_UID_HOLDING_QUOTE | r10=&AssetDefinitionId, r11=&AccountId, r12=&Quantity(incoming); exact active controller and asset-owner reader grant required | r10=owned public six-word AssetUidHoldingQuote heap table [asset_definition_id:&AssetDefinitionId, account_id:&AccountId, policy_revision:&Int(exact u64), beneficial_holdings:&Quantity, holding_limit:Option<Quantity> sum handle, required_overflow:&Quantity] | asset:gas/G_scq@ivm.core/v2 + query items + source and encoded response bytes |
+| 0x10224 | ASSET_UID_HOLDING_QUOTE | r10=&AssetDefinitionId, r11=&AccountId, r12=&Quantity(incoming); exact active controller and asset-owner reader grant required | r10=owned public six-word AssetUidHoldingQuote heap table [asset_definition_id:&AssetDefinitionId, account_id:&AccountId, policy_revision:&Int(exact u64), beneficial_holdings:&Quantity, holding_limit:Option&lt;Quantity&gt; sum handle, required_overflow:&Quantity] | asset:gas/G_scq@ivm.core/v2 + query items + source and encoded response bytes |
 | 0x10225 | TRANSFER_TO_LINKED_FI | r10=&AssetDefinitionId, r11=&AccountId, r12=&Quantity(amount), r13=policy_revision:u64, r14=link_revision:u64; authenticated controller; current owner-approved FI is native-derived | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10226 | ASSET_LOCK_DRAWDOWN_WATERFALL | r10=&Blob(key:1..4096 bytes), r11=&Quantity(amount), r12=&Quantity(expected_remaining), r13=policy_revision:u64, r14=link_revision:u64; authenticated controller; native derives beneficiary, FI and atomic split | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10227 | ASSET_LOCK_CANCEL_WATERFALL | r10=&Blob(key:1..4096 bytes), r11=&Quantity(expected_remaining), r12=policy_revision:u64, r13=link_revision:u64; authenticated controller; native derives original payer, FI and atomic split | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10228 | ASSET_LOCK_EXPIRE_WATERFALL | r10=&Blob(key:1..4096 bytes), r11=policy_revision:u64, r12=link_revision:u64; authenticated controller; native derives original payer, authoritative remainder, FI and atomic split | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10229 | ASSET_FI_LINK_REVISION | r10=&AssetDefinitionId, r11=&AccountId, r12=&AccountId(expected_fi); exact active link controller, enabled owner grant, expected-FI equality and current native FI/attestation revisions required | r10=&Int(exact current nonzero u64 link revision); no FI identity or reference returned | asset:gas/G_scq@ivm.core/v2 + query items + source and encoded response bytes |
-| 0x1022A | ASSET_SAME_UID | r10=&AssetDefinitionId, r11=&AccountId(source), r12=&AccountId(destination); exact active frame and current asset-owner reader grant; both exact native retail memberships/policies required, institutional or unknown operands fail | r10=0|1 (bool); false only for two valid distinct retail UIDs; no UID or roster returned | asset:gas/G_scq@ivm.core/v2 + query items + source and canonical response bytes |
+| 0x1022A | ASSET_SAME_UID | r10=&AssetDefinitionId, r11=&AccountId(source), r12=&AccountId(destination); exact active frame and current asset-owner reader grant; both exact native retail memberships/policies required, institutional or unknown operands fail | r10=0&#124;1 (bool); false only for two valid distinct retail UIDs; no UID or roster returned | asset:gas/G_scq@ivm.core/v2 + query items + source and canonical response bytes |
 <!-- END GENERATED SYSCALLS -->
 
 

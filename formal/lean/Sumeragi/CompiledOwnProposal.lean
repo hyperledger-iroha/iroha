@@ -165,10 +165,20 @@ theorem requestAuthoring_some {i : AuthoringIn} {j : Option TcHead} (h : request
           exact Or.inr ⟨tc, h.symm, rfl, checkedAdd_one hn⟩
         · simp [hn] at h
 
+/-- A deferred authoring reaches no `propose_block` call. The model has no
+`proposal_admission` field. That the Rust branch also writes none is pinned by the
+MIR template in `sumeragi_own_proposal_mir.py`, not proved here. -/
+theorem deferred_no_proposal (i : AuthoredIn) (defer : i.deferReservation = true) :
+    onPayloadAuthored i = none := by
+  simp [onPayloadAuthored, defer]
+
 theorem onPayloadAuthored_some {i : AuthoredIn} {body : Nat} {j : Option TcHead}
     (h : onPayloadAuthored i = some (body, j)) :
     i.authoring = some j ∧ i.originView = i.view ∧ body = i.body := by
   unfold onPayloadAuthored at h
+  split at h
+  · contradiction
+  unfold authoredCandidate at h
   by_cases stop : (i.awaiting || i.eligible.isNone || !i.admitted || i.otherInstance || i.otherConfig) = true
   · simp [stop] at h
   simp only [stop, Bool.false_eq_true, ite_false] at h
@@ -363,7 +373,7 @@ theorem authoring_ignores_lock :
   let me : Me := ⟨0, 1⟩
   let a : AuthoringIn := ⟨some me, 1, some tc⟩
   let d : AuthoredIn := ⟨false, some me, true, false, false, some 3, 3, some (some tc), false, 5, 5, 1, 1,
-    false, false, false, true, 40⟩
+    false, false, false, true, false, 0, 40⟩
   let b : BlockIn := ⟨some me, 40, some tc, fun x => x, 1, true⟩
   let o : BlockOut := ⟨me, 40, some tc, some ⟨1, 40, some tc⟩⟩
   let s : SendIn := ⟨40, some tc, fun x => x, none, some 9, 1, none⟩
@@ -511,7 +521,7 @@ theorem sent_repropose : Sent P send :=
 theorem sent_authored : Sent P ⟨40, some tcNoLock, fun x => x, none, some 9, 4, none⟩ :=
   .authored ⟨some me, 4, some tcNoLock⟩ (some tcNoLock) rfl
     ⟨false, some me, true, false, false, some 3, 3, some (some tcNoLock), false, 5, 5, 4, 4,
-      false, false, false, true, 40⟩ rfl rfl
+      false, false, false, true, false, 0, 40⟩ rfl rfl
     ⟨some me, 40, some tcNoLock, fun x => x, 4, true⟩
     ⟨me, 40, some tcNoLock, some ⟨4, 40, some tcNoLock⟩⟩ rfl rfl rfl rfl rfl
     (fun _ h _ => by cases h; rfl) (fun _ h => by cases h; rfl)

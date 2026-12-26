@@ -13,8 +13,8 @@ pub enum Boundary {
     BeforeWrite,
     /// The complete stage was written and synced, before canonical publication.
     StageSynced,
-    /// Canonical bytes and directory were synced. Unix retains the hard-linked stage;
-    /// Windows' exact-original rename has already removed its staging name.
+    /// Canonical bytes and directory were synced. Only hard-link publication
+    /// retains the stage until a second directory sync.
     CanonicalSynced,
     /// Canonical publication and durable stage removal finished.
     Complete,

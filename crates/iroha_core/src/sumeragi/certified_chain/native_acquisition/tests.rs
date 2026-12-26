@@ -379,6 +379,11 @@ fn native_late_certificate_capacity_retains_same_decoder_children_and_original_r
         unreachable!()
     };
     assert_eq!(again.allocation_refusal(), cause.allocation_refusal());
+    let Err(ExecutionAttemptError::Deferred(measured)) = acquisition.complete_measured() else {
+        panic!("receipt acquisition must preserve the same original certificate refusal")
+    };
+    assert_eq!(measured.allocation_refusal(), cause.allocation_refusal());
+    assert!(!acquisition.delivered && acquisition.shell.is_some());
     assert!(registration.poll_wait(release, &mut context).is_pending());
     let source = acquisition.bytes.as_ref().unwrap().charged_source();
     assert!(BlockSignatures::ptr_eq(
@@ -491,7 +496,18 @@ fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding
         donor.adopt_delivered(usize::MAX).is_none(),
         "an undelivered acquisition lends nothing"
     );
-    let body = donor.complete().unwrap();
+    let body = donor.complete_measured().unwrap();
+    assert!(body.proposal_identity().is_some());
+    assert_eq!(
+        body.executed_identity().unwrap(),
+        body.block().executed_block_wire_identity().unwrap()
+    );
+    assert!(matches!(
+        donor.complete_measured(),
+        Err(ExecutionAttemptError::Rejected(ChainReadError::NotInView {
+            height: 2
+        }))
+    ));
     let adopted = donor.adopt_delivered(usize::MAX).unwrap();
     assert!(adopted.delivered, "the adopter owns a delivered body");
     assert!(
@@ -509,9 +525,194 @@ fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding
         NativeCarrierAcquisition::new(chain.kura(), index, expected, budget.clone(), usize::MAX);
     let borrowed_body = borrowed.complete().unwrap();
     assert_eq!(borrowed_body.hash(), expected);
+    let compared =
+        MeasuredBlockWire::measure(borrowed_body.clone(), borrowed.original_bytes().unwrap());
+    assert_eq!(compared.proposal_identity(), body.proposal_identity());
     assert!(
         borrowed.adopt_delivered(usize::MAX).is_none(),
         "a borrowed storage owner cannot back an owned adopter"
     );
     drop((adopted, donor, body, borrowed, borrowed_body));
+}
+
+#[test]
+fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_read() {
+    use crate::kura::INDEX_STRUCTURE_REUSES;
+    use crate::sumeragi::test_chain::native_payment::{
+        PaymentKind, asset, fee_asset, payment_chain, recipient,
+    };
+    use iroha_data_model::{
+        asset::AssetId,
+        isi::Transfer,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder},
+    };
+
+    let (mut chain, signer) = payment_chain(PaymentKind::Applied, 2);
+    let payer = chain.genesis_account().clone();
+    let mut builder = TransactionBuilder::new(
+        chain.network_id(),
+        payer.clone(),
+        FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                fee_asset(),
+                1_u32.into(),
+            )],
+            None,
+        ),
+    );
+    builder.set_creation_time(std::time::Duration::from_millis(10_100));
+    let signed = builder
+        .with_instructions([Transfer::asset_quantity(
+            AssetId::of(asset("cash"), payer),
+            1_u32,
+            recipient(),
+        )])
+        .sign(signer.private_key());
+    INDEX_STRUCTURE_REUSES.set(0);
+    assert_eq!(chain.commit(vec![signed]), [true]);
+    assert_eq!(INDEX_STRUCTURE_REUSES.get(), 1);
+
+    let view = chain.state().view();
+    let budget = view.execution_budget();
+    let height = NonZeroUsize::new(2).unwrap();
+    let expected = *view.block_hashes().get(1).unwrap();
+    let kura = view.kura();
+    let resident = kura.resident_parent(height).unwrap();
+
+    // A bounded caller disables optional cache reuse and result speculation.
+    // A cold parent read must cost the ordinary read plus exactly one check
+    // of the resident header, even when the prepared cache has no entry.
+    let metered_read = |parent: bool| {
+        use norito::core::{
+            EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work,
+            with_cumulative_encode_work,
+        };
+
+        let mut read = NativeCarrierAcquisition::new_owned(
+            view.kura_handle(),
+            height,
+            expected,
+            budget.clone(),
+            usize::MAX,
+        );
+        let mut work = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 1024,
+        };
+        with_cumulative_encode_work(&mut work, || {
+            with_bounded_encode_work(limits, || {
+                if !parent {
+                    assert_eq!(resident.hash(), expected);
+                }
+                let body = read
+                    .complete_measured_with_parent(parent.then_some(kura))
+                    .unwrap();
+                assert!(!SharedSignedBlock::ptr_eq(body.block(), &resident));
+                Ok(())
+            })
+        })
+        .unwrap()
+        .unwrap();
+        (work.remaining_byte_visits(), work.remaining_operations())
+    };
+    let reference = metered_read(false);
+    assert!(reference.0 < usize::MAX);
+    assert_eq!(metered_read(true), reference);
+
+    let acquire = || {
+        let mut read = NativeCarrierAcquisition::new_owned(
+            view.kura_handle(),
+            height,
+            expected,
+            budget.clone(),
+            usize::MAX,
+        );
+        let measured = read.complete_measured_with_parent(Some(kura)).unwrap();
+        read.recheck_original_source().unwrap();
+        assert_eq!(
+            read.original_bytes().unwrap().as_slice(),
+            resident.encode_wire().unwrap()
+        );
+        (read, measured)
+    };
+    let (first_read, first) = acquire();
+    let (second_read, second) = acquire();
+    assert!(!SharedSignedBlock::ptr_eq(first.block(), &resident));
+    assert!(SharedSignedBlock::ptr_eq(second.block(), &resident));
+    assert_eq!(first.proposal_identity(), second.proposal_identity());
+    let mut expected_wire = Vec::new();
+    resident
+        .write_resultless_proposal_wire(&mut expected_wire)
+        .unwrap();
+    let mut projected = vec![0; expected_wire.len()];
+    for parent in [&first, &second] {
+        projected.fill(0x55);
+        assert!(parent.try_write_parent_proposal_into(parent.block(), &mut projected));
+        assert_eq!(projected, expected_wire);
+    }
+    assert!(!first.try_write_parent_proposal_into(second.block(), &mut projected));
+    assert_eq!(
+        first.executed_identity().unwrap(),
+        second.executed_identity().unwrap()
+    );
+    assert_ne!(
+        first_read.original_bytes().unwrap().as_slice().as_ptr(),
+        second_read.original_bytes().unwrap().as_slice().as_ptr()
+    );
+
+    let ordinary = |parent: bool| {
+        let mut result = None;
+        let mut source = view.canonical_history();
+        if parent {
+            source = source.for_parent_service();
+        }
+        source
+            .visit_executed_backwards_admitted_until(
+                height,
+                height,
+                |_, _| Ok(()),
+                |receipt| {
+                    result = Some(receipt.block().clone());
+                    Ok(core::ops::ControlFlow::Continue(()))
+                },
+            )
+            .unwrap();
+        result.unwrap()
+    };
+    assert!(!SharedSignedBlock::ptr_eq(&ordinary(true), &resident));
+    assert!(SharedSignedBlock::ptr_eq(&ordinary(true), &resident));
+    assert!(!SharedSignedBlock::ptr_eq(&ordinary(false), &resident));
+
+    // With both hints warm, a retry must still consume its original
+    // prepaid control and retain the exact bytes it acquired before refusal.
+    let mut retained = NativeCarrierAcquisition::new_owned(
+        view.kura_handle(),
+        height,
+        expected,
+        budget.clone(),
+        usize::MAX,
+    );
+    retained.read_original().unwrap();
+    let raw = retained.original_bytes().unwrap().as_slice().as_ptr();
+    let (attempt, refused) = crate::test_allocations::refuse_one_layout_during(
+        SharedSignedBlock::allocation_layout(),
+        || retained.decode_original_body(),
+    );
+    assert!(refused);
+    assert!(matches!(attempt, Err(ExecutionAttemptError::Deferred(_))));
+    assert!(retained.shell_charge.as_ref().unwrap().belongs_to(&budget));
+    let recovered = retained.complete_measured_with_parent(Some(kura)).unwrap();
+    retained.recheck_original_source().unwrap();
+    assert!(retained.shell_charge.is_none());
+    assert_eq!(retained.original_bytes().unwrap().as_slice().as_ptr(), raw);
+    assert!(!SharedSignedBlock::ptr_eq(recovered.block(), &resident));
+    assert_eq!(recovered.proposal_identity(), first.proposal_identity());
+    assert_eq!(
+        recovered.executed_identity().unwrap(),
+        first.executed_identity().unwrap()
+    );
 }

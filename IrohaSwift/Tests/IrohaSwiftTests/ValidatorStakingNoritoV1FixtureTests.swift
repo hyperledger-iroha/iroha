@@ -11,6 +11,8 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         "validator_generation", "epoch_authorization", "dkg_session", "dkg_transcript",
         "committee_transition", "monetary_plan", "monetary_bond_plan", "monetary_unbond_plan",
         "monetary_slash_plan", "fee_reward_claim_plan", "rebind_peer",
+        "pq_validator_generation", "pq_epoch_authorization", "pq_retention_authorization",
+        "voting_upgrade_authorization",
     ]
 
     func testCanonicalRustFixtures() throws {
@@ -65,14 +67,23 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         XCTAssertEqual(try ValidatorStakingNoritoV1.ElectionPolicy(noritoPayload: policy.noritoPayload).noritoPayload,
                        policy.noritoPayload)
         for member in transition.preparation.committee {
-            XCTAssertEqual(member.blsPublicKey.count, 48)
+            XCTAssertEqual(member.publicKey.count, 48)
             XCTAssertEqual(member.proofOfPossession.count, 96)
             XCTAssertEqual(try ValidatorStakingNoritoV1.CommitteeMember(noritoPayload: member.noritoPayload).noritoPayload,
                            member.noritoPayload)
         }
+        XCTAssertTrue(transition.pqReadiness.isEmpty)
+        guard case let .installed(binding) = try XCTUnwrap(transition.outcome).beacon else {
+            return XCTFail("expected installed threshold transcript")
+        }
+        XCTAssertEqual(binding.noritoPayload, transition.credentials?.beacon.noritoPayload)
         XCTAssertEqual(transition.credentials?.beacon.sessionID, Data(repeating: 0x31, count: 32))
         XCTAssertEqual(transition.outcome?.decision, .activate)
         XCTAssertEqual(transition.noritoPayload, rows["committee_transition"])
+        var retired = try fields(transition.noritoPayload)
+        XCTAssertEqual(retired.count, 5)
+        XCTAssertEqual(retired.remove(at: 3), vector([]))
+        XCTAssertThrowsError(try ValidatorStakingNoritoV1.CommitteeTransition(noritoPayload: record(retired)))
 
         let plan = try ValidatorStakingNoritoV1.MonetaryPlan(
             noritoPayload: rows["monetary_plan"]!
@@ -106,7 +117,113 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         XCTAssertEqual(rebind.noritoPayload, rows["rebind_peer"])
     }
 
-    func testValidatorGenerationRequiresTheExactOrderedBlsRoster() throws {
+    func testPqGenerationAndVotingUpgradeMatchRustBytes() throws {
+        let rows = try fixtureRows()
+        let generation = try XCTUnwrap(rows["pq_validator_generation"], "regenerate norito_v1.tsv")
+        let authority = try ValidatorStakingNoritoV1.ValidatorGeneration(noritoPayload: generation)
+        XCTAssertEqual(authority.validators.count, 4)
+        XCTAssertTrue(authority.validators.allSatisfy { $0.algorithm == .mlDsa })
+        XCTAssertEqual(authority.noritoPayload, generation)
+
+        let pqGenesis = try XCTUnwrap(rows["pq_epoch_authorization"], "regenerate norito_v1.tsv")
+        let genesis = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: pqGenesis)
+        XCTAssertEqual(genesis.version, 1)
+        XCTAssertEqual(genesis.decision, .genesis)
+        guard case .pqV1 = genesis.beacon else { return XCTFail("expected PQ beacon") }
+        XCTAssertEqual(genesis.noritoPayload, pqGenesis)
+
+        let pqRetention = try XCTUnwrap(rows["pq_retention_authorization"], "regenerate norito_v1.tsv")
+        let retention = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: pqRetention)
+        XCTAssertEqual(retention.version, 1)
+        XCTAssertEqual(retention.epoch, 1)
+        XCTAssertEqual(retention.decision, .retain)
+        guard case .pqV1 = retention.beacon else { return XCTFail("expected PQ beacon") }
+        XCTAssertEqual(retention.noritoPayload, pqRetention)
+
+        let original = try XCTUnwrap(rows["voting_upgrade_authorization"], "regenerate norito_v1.tsv")
+        let upgrade = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: original)
+        XCTAssertEqual(upgrade.version, 2)
+        XCTAssertEqual(upgrade.epoch, 3)
+        XCTAssertEqual(upgrade.decision, .activate)
+        guard case .installed = upgrade.beacon else { return XCTFail("expected installed beacon") }
+        XCTAssertEqual(upgrade.noritoPayload, original)
+        let authorization = try fields(original)
+        let changes: [(Int, Data)] = [
+            (0, uint(3, bytes: 2)), (2, uint(2)), (7, uint(2, bytes: 4)), (10, uint(3, bytes: 4)),
+        ]
+        for (index, value) in changes {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.EpochAuthorization(
+                noritoPayload: replacing(authorization, index: index, value: value)))
+        }
+    }
+
+    func testEveryRowThatRustRefusesIsRefused() throws {
+        let refused = try fixtureLines().filter { $0.key.hasPrefix("refused_") }
+        let decoders: [String: (Data) throws -> Void] = [
+            "refused_validator_generation_": { _ = try ValidatorStakingNoritoV1.ValidatorGeneration(noritoPayload: $0) },
+            "refused_epoch_authorization_": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
+        ]
+        for prefix in decoders.keys {
+            XCTAssertTrue(refused.keys.contains { $0.hasPrefix(prefix) }, "missing \(prefix) rows")
+        }
+        for (name, bytes) in refused {
+            let decode = try XCTUnwrap(decoders.first { name.hasPrefix($0.key) }?.value, name)
+            XCTAssertThrowsError(try decode(bytes), "\(name) was accepted")
+        }
+    }
+
+    /// One change per clause of Rust `ValidatorEpochAuthorizationV1::validate`, refused for its reason.
+    func testEpochAuthorizationsThatRustRefusesDoNotDecode() throws {
+        typealias Authorization = ValidatorStakingNoritoV1.EpochAuthorization
+        let rows = try fixtureRows()
+        let absent = Data(repeating: 0, count: 32)
+        let named = Data(repeating: 7, count: 32)
+        let interval = "invalid epoch authorization"
+        let beacon = "incompatible beacon decision"
+        let authority = "epoch authorization names no authority"
+        let identity = "epoch authorization contradicts its decision"
+        func installed(_ session: Data, _ transcript: Data) -> Data {
+            uint(1, bytes: 4) + record([record([session, transcript])])
+        }
+        func assertRefused(_ name: String, _ fields: [Data], _ changes: [(Int, Data, String)], line: UInt = #line) {
+            for (index, value, reason) in changes {
+                let bytes = replacing(fields, index: index, value: value)
+                XCTAssertThrowsError(try Authorization(noritoPayload: bytes), "\(name) field \(index)", line: line) { error in
+                    guard case CanonicalNoritoDecodingError.invalidField(let actual) = error else {
+                        return XCTFail("\(name) field \(index): unexpected \(error)", line: line)
+                    }
+                    XCTAssertEqual(actual, reason, "\(name) field \(index)", line: line)
+                }
+            }
+        }
+
+        for name in ["epoch_authorization", "pq_epoch_authorization"] {
+            assertRefused(name, try fields(XCTUnwrap(rows[name])), [
+                (2, uint(1), identity), (3, uint(2), identity), (5, uint(1), identity), (6, absent, authority),
+                (7, installed(named, named), beacon), (8, named, identity), (9, named, identity),
+            ])
+        }
+
+        var activation = try fields(XCTUnwrap(rows["voting_upgrade_authorization"]))
+        activation[0] = uint(1, bytes: 2)
+        XCTAssertNoThrow(try Authorization(noritoPayload: record(activation)))
+        XCTAssertNoThrow(try Authorization(
+            noritoPayload: replacing(activation, index: 7, value: installed(named, named))))
+        assertRefused("activation", activation, [
+            (2, uint(0), identity), (3, uint(0), interval), (3, uint(1), identity), (4, uint(300), interval),
+            (6, absent, authority), (7, uint(0, bytes: 4), beacon),
+            (7, installed(absent, named), beacon), (7, installed(named, absent), beacon),
+            (8, absent, identity), (9, absent, identity), (10, uint(2, bytes: 4), identity),
+        ])
+
+        var retention = activation
+        retention[9] = absent
+        retention[10] = uint(2, bytes: 4)
+        XCTAssertEqual(try Authorization(noritoPayload: record(retention)).decision, .retain)
+        assertRefused("retention", retention, [(9, named, identity), (10, uint(3, bytes: 4), identity)])
+    }
+
+    func testValidatorGenerationRequiresAnExactOrderedSingleSuiteRoster() throws {
         let rows = try fixtureRows()
         let generation = try fields(XCTUnwrap(rows["validator_generation"]))
         let validators = try vectorFields(generation[2])
@@ -171,7 +288,7 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         }
         XCTAssertEqual(bondBinding.peerID.algorithm, .blsNormal)
         XCTAssertEqual(bondBinding.peerID.noritoPayload, transition.preparation.committee[0].validator)
-        XCTAssertEqual(bondBinding.peerID.publicKey, transition.preparation.committee[0].blsPublicKey)
+        XCTAssertEqual(bondBinding.peerID.publicKey, transition.preparation.committee[0].publicKey)
         XCTAssertEqual(unbondBinding.requestHash, Data(repeating: 0x75, count: 32))
         XCTAssertEqual(slashBinding.slashableExposure.mantissaLittleEndian, Data([0xdc, 0x05]))
         XCTAssertEqual(slashBinding.slashableExposure.scale, 0)
@@ -190,6 +307,78 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
             XCTAssertEqual(plan.destinationAsset.noritoPayload, deposits ? registration.destinationAsset.noritoPayload : registration.sourceAsset.noritoPayload)
             XCTAssertEqual(plan.noritoPayload, rows[name])
         }
+    }
+
+    func testAssetScopeRequiresCanonicalDataSpaceId() throws {
+        let plan = try fields(fixtureRows()["monetary_plan"]!)
+        let source = try fields(plan[2])
+        let destination = try fields(plan[3])
+        let tag = uint(1, bytes: 4)
+        for id in [UInt64(0), 42, UInt64.max] {
+            let scope = tag + record([record([uint(id)])])
+            if id == 42 {
+                // Rust asset_balance_scope_dataspace_encoding_shape.
+                XCTAssertEqual(scope, Data([1, 0, 0, 0, 9, 8, 42, 0, 0, 0, 0, 0, 0, 0]))
+            }
+            let payload = replacing(source, index: 2, value: scope)
+            let asset = try ValidatorStakingNoritoV1.AssetID(noritoPayload: payload)
+            XCTAssertEqual(asset.scopeDataspace, id)
+            XCTAssertEqual(asset.noritoPayload, payload)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: replacing(plan, index: 2, value: payload)))
+            var bothScoped = plan
+            bothScoped[2] = payload
+            bothScoped[3] = replacing(destination, index: 2, value: scope)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: record(bothScoped)))
+        }
+        for body in [uint(42), record([uint(42, bytes: 7)]), record([uint(42) + Data([0])]),
+                     record([uint(42), Data()])] {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.AssetID(
+                noritoPayload: replacing(source, index: 2, value: tag + record([body]))))
+        }
+    }
+
+    func testAssetRejectsNoncanonicalAccountController() throws {
+        let plan = try fields(fixtureRows()["monetary_plan"]!)
+        let source = try fields(plan[2])
+        let invalidKey = uint(0, bytes: 4) + record([vector([Data([0xff])])])
+        for account in [Data(), uint(127, bytes: 4), invalidKey, source[0] + Data([0])] {
+            let payload = replacing(source, index: 0, value: account)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.AssetID(noritoPayload: payload))
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: replacing(plan, index: 2, value: payload)))
+        }
+    }
+
+    func testRebindAndBeaconRecordsRejectMalformedIdentitiesAndSignatures() throws {
+        let rows = try fixtureRows()
+        let rebind = try fields(rows["rebind_peer"]!)
+        let badSignatures = [uint(0), uint(UInt64.max), rebind[3] + Data([0]),
+                             vector(Array(repeating: Data([0]), count: 64)),
+                             uint(1) + record([Data([1, 2])])]
+        for signature in badSignatures {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.RebindPeer(
+                noritoPayload: replacing(rebind, index: 3, value: signature)))
+        }
+        for index in [1, 2] {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.RebindPeer(
+                noritoPayload: replacing(rebind, index: index, value: rebind[index] + Data([0]))))
+        }
+        let transcript = try fields(rows["dkg_transcript"]!)
+        for index in 3...6 {
+            var records = try vectorFields(transcript[index])
+            let signed = try fields(records[0])
+            // The rebind fixture contains a valid Ed25519 envelope. DKG requires BLS-normal.
+            for signature in [rebind[3], vector(Array(repeating: Data([0]), count: 96))] {
+                records[0] = replacing(signed, index: signed.count - 1, value: signature)
+                XCTAssertThrowsError(try ValidatorStakingNoritoV1.DkgTranscript(
+                    noritoPayload: replacing(transcript, index: index, value: vector(records))))
+            }
+        }
+        let recipient = try fields(vectorFields(transcript[4])[0])
+        XCTAssertThrowsError(try ValidatorStakingNoritoV1.DkgRecipientKey(
+            noritoPayload: replacing(recipient, index: 1, value: rebind[2])))
     }
 
     func testMonetaryBindingsRejectMalformedPeerHashAndExposure() throws {
@@ -236,12 +425,43 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPrecondition(noritoPayload: nonminimal))
     }
 
+    func testMonetaryPlanRequiresActiveTenureAndSufficientSlashableExposure() throws {
+        let rows = try fixtureRows()
+        for kind in ["monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan"] {
+            let plan = try fields(rows[kind]!)
+            let binding = try fields(fields(plan[5].dropFirst(4))[0])
+            let zero = plan[5].prefix(4) + record([replacing(binding, index: 0, value: uint(0))])
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: replacing(plan, index: 5, value: zero)))
+        }
+
+        let slash = try fields(rows["monetary_slash_plan"]!)
+        func payload(_ amount: Data, _ exposure: Data) -> Data {
+            var plan = slash
+            plan[4] = amount
+            plan[5] = uint(3, bytes: 4) + record([record([uint(201), exposure])])
+            return record(plan)
+        }
+        let one = quantity([1], scale: 0)
+        let justOver = quantity([101], scale: 2)
+        let wide = quantity(Array(repeating: 0, count: 50) + [1], scale: 0)
+        let wider = quantity([1] + Array(repeating: 0, count: 49) + [1], scale: 0)
+        for bytes in [payload(justOver, justOver), payload(justOver, quantity([2], scale: 0)),
+                      payload(one, justOver), payload(wide, wide)] {
+            XCTAssertEqual(try ValidatorStakingNoritoV1.MonetaryPlan(noritoPayload: bytes).noritoPayload, bytes)
+        }
+        for bytes in [payload(one, quantity([], scale: 0)), payload(one, quantity([99], scale: 2)),
+                      payload(justOver, one), payload(wider, wide)] {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(noritoPayload: bytes))
+        }
+    }
+
     func testMonetaryBindingsPreserveUnsignedHeightAndOwnedValues() throws {
         let rows = try fixtureRows()
         for (kind, tag) in [("monetary_bond_plan", UInt64(1)), ("monetary_unbond_plan", 2), ("monetary_slash_plan", 3)] {
             var plan = try fields(rows[kind]!)
             var binding = try fields(fields(plan[5].dropFirst(4))[0])
-            for height in [UInt64(0), UInt64.max] {
+            for height in [UInt64(1), UInt64.max] {
                 binding[0] = uint(height)
                 plan[5] = uint(tag, bytes: 4) + record([record(binding)])
                 var bytes = record(plan)
@@ -285,6 +505,10 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
             "monetary_slash_plan": { _ = try ValidatorStakingNoritoV1.MonetaryPlan(noritoPayload: $0) },
             "fee_reward_claim_plan": { _ = try ValidatorStakingNoritoV1.RewardClaimPlan(noritoPayload: $0) },
             "rebind_peer": { _ = try ValidatorStakingNoritoV1.RebindPeer(noritoPayload: $0) },
+            "pq_validator_generation": { _ = try ValidatorStakingNoritoV1.ValidatorGeneration(noritoPayload: $0) },
+            "pq_epoch_authorization": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
+            "pq_retention_authorization": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
+            "voting_upgrade_authorization": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
         ]
         for (kind, bytes) in rows {
             XCTAssertThrowsError(try decoders[kind]!(Data(bytes.dropLast())), kind)
@@ -342,6 +566,61 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         }
         XCTAssertThrowsError(try ValidatorStakingNoritoV1.ElectionPolicy(noritoPayload: record(Array(policy.dropLast()))))
         XCTAssertThrowsError(try ValidatorStakingNoritoV1.ElectionPolicy(noritoPayload: record(policy + [uint(1, bytes: 4)])))
+    }
+
+    func testPqReadinessAndBeaconAreSeparateFromInstalledThresholdCredentials() throws {
+        // Synthetic widths and seat order exercise decoding only.
+        let proof = uint(3_309) + Data(repeating: 5, count: 3_309)
+        let members = (1...4).map { seat -> Data in
+            let key = [Data([4])] + Array(repeating: Data([UInt8(seat)]), count: 1_952)
+            return record([record([vector(key)]), proof])
+        }
+        var frozen = try preparationFields()
+        frozen[12] = vector(members)
+        var authorization = try fields(fixtureRows()["epoch_authorization"]!)
+        authorization[2] = frozen[5]
+        authorization[3] = frozen[6]
+        authorization[4] = frozen[7]
+        authorization[5] = frozen[8]
+        authorization[7] = uint(2, bytes: 4)
+        authorization[8] = frozen[9]
+        authorization[9] = Data(repeating: 9, count: 32)
+        authorization[10] = uint(1, bytes: 4)
+        let seats = (0..<4).map { record([uint(UInt64($0), bytes: 4), proof]) }
+        let transition = [record(frozen), Data([0]), vector([]), vector(seats), option(record(authorization))]
+        let payload = record(transition)
+        let decoded = try ValidatorStakingNoritoV1.CommitteeTransition(noritoPayload: payload)
+        XCTAssertEqual(decoded.noritoPayload, payload)
+        XCTAssertEqual(decoded.pqReadiness.map(\.validatorIndex), [0, 1, 2, 3])
+        XCTAssertTrue(decoded.preparation.committee.allSatisfy { $0.algorithm == .mlDsa })
+        guard case .pqV1 = try XCTUnwrap(decoded.outcome).beacon else {
+            return XCTFail("expected PQ beacon")
+        }
+
+        var mixed = frozen
+        mixed[12] = vector(Array(members.dropLast()) + [try vectorFields(preparationFields()[12])[0]])
+        let credential = record([record([Data(repeating: 1, count: 32), Data(repeating: 2, count: 32)])])
+        for invalid in [
+            replacing(transition, index: 0, value: record(mixed)),
+            replacing(transition, index: 1, value: option(credential)),
+            replacing(transition, index: 2, value: vector([record([uint(0, bytes: 4), proof])])),
+            replacing(transition, index: 3, value: vector(Array(seats.dropLast()))),
+            replacing(transition, index: 3, value: vector(Array(seats.reversed()))),
+            replacing(transition, index: 3, value: vector([seats[0], seats[0], seats[2], seats[3]])),
+            replacing(transition, index: 4, value: option(replacing(authorization, index: 7, value: uint(0, bytes: 4)))),
+            record(Array(transition.dropLast())),
+        ] {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.CommitteeTransition(noritoPayload: invalid))
+        }
+        for tag in [uint(2, bytes: 4) + Data([0]), uint(3, bytes: 4)] {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.EpochAuthorization(
+                noritoPayload: replacing(authorization, index: 7, value: tag)))
+        }
+        for width in [3_308, 3_310] {
+            let signature = uint(UInt64(width)) + Data(repeating: 1, count: width)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.PqSeatReadiness(
+                noritoPayload: record([uint(1, bytes: 4), signature])))
+        }
     }
 
     func testPreparationRejectsRetiredLayoutMalformedMembersAndOverflow() throws {
@@ -449,6 +728,28 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         XCTAssertEqual(decoded.noritoPayload, record(high))
     }
 
+    func testStakingTransfersAndFeeClaimsRequireWholeXorMinorUnits() throws {
+        let rows = try fixtureRows()
+        let minor = quantity([1], scale: 9)
+        let subMinor = quantity([1], scale: 10)
+        XCTAssertEqual(try ValidatorStakingNoritoV1.Quantity(noritoPayload: subMinor).scale, 10)
+        for name in ["monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan"] {
+            let plan = try fields(rows[name]!)
+            let valid = replacing(plan, index: 4, value: minor)
+            XCTAssertEqual(try ValidatorStakingNoritoV1.MonetaryPlan(noritoPayload: valid).noritoPayload, valid)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: replacing(plan, index: 4, value: subMinor)))
+        }
+        let reward = try fields(rows["fee_reward_claim_plan"]!)
+        let fee = try fields(reward[2])
+        let validFee = replacing(fee, index: 5, value: minor)
+        let invalidFee = replacing(fee, index: 5, value: subMinor)
+        let valid = replacing(reward, index: 2, value: validFee)
+        XCTAssertEqual(try ValidatorStakingNoritoV1.RewardClaimPlan(noritoPayload: valid).noritoPayload, valid)
+        XCTAssertThrowsError(try ValidatorStakingNoritoV1.RewardClaimPlan(
+            noritoPayload: replacing(reward, index: 2, value: invalidFee)))
+    }
+
     func testFeeRewardClaimRejectsChangedCustodyAndZeroAmount() throws {
         let bytes = try fixtureRows()["fee_reward_claim_plan"]!
         let decoded = try ValidatorStakingNoritoV1.RewardClaimPlan(noritoPayload: bytes)
@@ -456,19 +757,26 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         let claim = try fields(fee.noritoPayload)
         let source = try fields(claim[3])
         let destination = try fields(claim[4])
+        let scope = uint(1, bytes: 4) + record([record([uint(7)])])
+        let scopedSource = replacing(source, index: 2, value: scope)
+        let scopedDestination = replacing(destination, index: 2, value: scope)
+        var bothScoped = claim
+        bothScoped[3] = scopedSource
+        bothScoped[4] = scopedDestination
         let invalid: [Data] = [
             record(Array(claim.dropLast())), record(claim + [Data([0])]),
             replacing(claim, index: 0, value: Data(repeating: 0, count: 32)),
             replacing(claim, index: 0, value: Data(repeating: 0x77, count: 31)),
             replacing(claim, index: 0, value: Data(repeating: 0x77, count: 33)),
             replacing(claim, index: 0, value: record(Array(repeating: Data([0x77]), count: 32))),
+            replacing(claim, index: 1, value: Data([1])),
+            replacing(claim, index: 1, value: claim[1] + Data([0])),
             replacing(claim, index: 5, value: quantity([], scale: 0)),
-            replacing(claim, index: 3, value: replacing(source, index: 2,
-                value: uint(1, bytes: 4) + record([uint(7)]))),
+            replacing(claim, index: 3, value: scopedSource),
             replacing(claim, index: 4, value: replacing(destination, index: 1,
                 value: record(Array(repeating: Data([9]), count: 16)))),
-            replacing(claim, index: 4, value: replacing(destination, index: 2,
-                value: uint(1, bytes: 4) + record([uint(7)]))),
+            replacing(claim, index: 4, value: scopedDestination),
+            record(bothScoped),
         ]
         for payload in invalid {
             XCTAssertThrowsError(try ValidatorStakingNoritoV1.FeeRewardClaim(noritoPayload: payload))
@@ -549,7 +857,12 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         record([uint(UInt64(mantissa.count), bytes: 4) + Data(mantissa), uint(UInt64(scale), bytes: 4)])
     }
 
+    /// The rows that Rust accepts; rows named `refused_*` hold encodings that Rust refuses.
     private func fixtureRows() throws -> [String: Data] {
+        try fixtureLines().filter { !$0.key.hasPrefix("refused_") }
+    }
+
+    private func fixtureLines() throws -> [String: Data] {
         var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         while directory.path != "/" {
             let fixture = directory.appendingPathComponent("fixtures/validator_staking/norito_v1.tsv")
@@ -558,7 +871,8 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
                 for line in try String(contentsOf: fixture, encoding: .utf8).split(separator: "\n") {
                     if line.isEmpty || line.hasPrefix("#") { continue }
                     let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-                    guard fields.count == 2, expectedKinds.contains(String(fields[0])), rows[String(fields[0])] == nil,
+                    guard fields.count == 2, rows[String(fields[0])] == nil,
+                          expectedKinds.contains(String(fields[0])) || fields[0].hasPrefix("refused_"),
                           fields[1].count.isMultiple(of: 2) else {
                         throw FixtureError.invalidRow(String(line))
                     }

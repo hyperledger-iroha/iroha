@@ -95,6 +95,54 @@ struct BlockWitness {
     reads: BTreeMap<Vec<u8>, Vec<u8>>,  // key -> value (pre)
     writes: BTreeMap<Vec<u8>, Vec<u8>>, // key -> value (post; empty for delete)
     fastpq_transcripts: BTreeMap<Hash, Vec<TransferTranscript>>,
+    pending_transcripts: TranscriptSuffix,
+}
+
+/// Ordered appends since the last complete recorder replacement. The common
+/// transaction overlay owns one transfer inline. Its parent can accumulate a
+/// block without building a second call index that finalization will discard.
+#[derive(Clone, Default)]
+struct TranscriptSuffix {
+    first: Option<TransferTranscript>,
+    rest: Vec<TransferTranscript>,
+}
+
+impl TranscriptSuffix {
+    fn push(&mut self, transcript: TransferTranscript) {
+        if self.first.is_none() {
+            self.first = Some(transcript);
+        } else {
+            self.rest.push(transcript);
+        }
+    }
+
+    fn append(&mut self, mut later: Self) {
+        if self.first.is_none() {
+            *self = later;
+        } else if let Some(first) = later.first {
+            self.rest.push(first);
+            self.rest.append(&mut later.rest);
+        }
+    }
+
+    fn group_into(self, map: &mut BTreeMap<Hash, Vec<TransferTranscript>>) {
+        for transcript in self.first.into_iter().chain(self.rest) {
+            map.entry(transcript.batch_hash)
+                .or_default()
+                .push(transcript);
+        }
+    }
+}
+
+impl BlockWitness {
+    fn group_transcripts(&mut self) {
+        std::mem::take(&mut self.pending_transcripts).group_into(&mut self.fastpq_transcripts);
+    }
+
+    fn replace_transcripts(&mut self, finalized: &BTreeMap<Hash, Vec<TransferTranscript>>) {
+        self.pending_transcripts = TranscriptSuffix::default();
+        self.fastpq_transcripts.clone_from(finalized);
+    }
 }
 #[derive(Default)]
 struct WitnessOverlayFrame {
@@ -219,6 +267,23 @@ fn same_recorder_generation(left: &BlockWitness, right: &BlockWitness) -> bool {
     }
 }
 
+/// Move a committed fragment into its own recorder. A new call already
+/// owns its backing storage. Later fragments extend the same call in order.
+pub(crate) fn merge_transfer_transcripts(
+    target: &mut BTreeMap<Hash, Vec<TransferTranscript>>,
+    call: Hash,
+    mut transcripts: Vec<TransferTranscript>,
+) {
+    use std::collections::btree_map::Entry;
+
+    match target.entry(call) {
+        Entry::Vacant(slot) => {
+            slot.insert(transcripts);
+        }
+        Entry::Occupied(mut slot) => slot.get_mut().append(&mut transcripts),
+    }
+}
+
 fn merge_witness_records(
     target: &mut BlockWitness,
     source: BlockWitness,
@@ -233,14 +298,19 @@ fn merge_witness_records(
     target.writes.extend(source.writes);
     if replaces_fastpq_transcripts {
         target.fastpq_transcripts = source.fastpq_transcripts;
+        target.pending_transcripts = source.pending_transcripts;
     } else {
-        for (batch_hash, mut transcripts) in source.fastpq_transcripts {
-            target
-                .fastpq_transcripts
-                .entry(batch_hash)
-                .or_default()
-                .append(&mut transcripts);
+        // A materialized prefix follows all earlier parent appends. Preserve
+        // its original outer keys even for an empty or malformed bundle.
+        if !source.fastpq_transcripts.is_empty() {
+            target.group_transcripts();
         }
+        for (batch_hash, transcripts) in source.fastpq_transcripts {
+            merge_transfer_transcripts(&mut target.fastpq_transcripts, batch_hash, transcripts);
+        }
+        target
+            .pending_transcripts
+            .append(source.pending_transcripts);
     }
     true
 }
@@ -379,6 +449,7 @@ fn clear_block() {
     g.reads.clear();
     g.writes.clear();
     g.fastpq_transcripts.clear();
+    g.pending_transcripts = TranscriptSuffix::default();
 }
 /// Hold exclusive access to the global witness recorder for the duration of a block execution.
 ///
@@ -440,6 +511,7 @@ pub fn start_block() {
     g.reads.clear();
     g.writes.clear();
     g.fastpq_transcripts.clear();
+    g.pending_transcripts = TranscriptSuffix::default();
 }
 /// Drain the accumulated witness into an `ExecWitness` and clear the store.
 /// Calls without the exclusive guard return an empty witness without touching the recorder.
@@ -466,6 +538,7 @@ pub fn drain_exec_witness() -> ExecWitness {
     g.writes.clear();
     g.active = false;
     g.generation = None;
+    g.group_transcripts();
     let mut fastpq_map = std::mem::take(&mut g.fastpq_transcripts);
     crate::fastpq::finalize_transfer_transcript_digests_in_map(&mut fastpq_map);
     let fastpq_transcripts = map_to_bundles(fastpq_map);
@@ -526,6 +599,9 @@ pub(crate) fn drain_exec_witness_checked(
         if !reset.witness.active {
             return Err("ordinary witness capture has no active global recorder".to_owned());
         }
+        // Complete grouping inside the checked reset and the original lock.
+        // No digest repair or normalization may precede this validation.
+        reset.witness.group_transcripts();
         validate(&reset.witness.fastpq_transcripts)?;
         std::mem::take(&mut *reset.witness)
     };
@@ -569,7 +645,11 @@ pub(crate) fn finish_cached_exec_witness_capture() -> Result<(), String> {
         Some("cached witness capture has a pending current-thread overlay")
     } else if g.active {
         Some("cached witness capture has an unexpected active global recorder")
-    } else if !g.reads.is_empty() || !g.writes.is_empty() || !g.fastpq_transcripts.is_empty() {
+    } else if !g.reads.is_empty()
+        || !g.writes.is_empty()
+        || !g.fastpq_transcripts.is_empty()
+        || g.pending_transcripts.first.is_some()
+    {
         Some("cached witness capture has unexpected recorder contents")
     } else {
         None
@@ -808,10 +888,7 @@ pub(crate) fn record_write_private_dataspace(
 /// Record a FASTPQ transfer transcript so `ExecWitness` consumers can replay transfers.
 pub fn record_fastpq_transcript(transcript: &TransferTranscript) {
     with_active_slot(|g| {
-        g.fastpq_transcripts
-            .entry(transcript.batch_hash)
-            .or_default()
-            .push(transcript.clone());
+        g.pending_transcripts.push(transcript.clone());
     });
 }
 /// Replace speculative FASTPQ transcripts with the transactionally finalized block set.
@@ -838,14 +915,14 @@ pub(crate) fn synchronize_fastpq_transcripts(finalized: &BTreeMap<Hash, Vec<Tran
             return false;
         };
         if same_recorder_generation(&witness, &overlay.witness) {
-            overlay.witness.fastpq_transcripts.clone_from(finalized);
+            overlay.witness.replace_transcripts(finalized);
             overlay.replaces_fastpq_transcripts = true;
         }
         // Discard stale replacement, including an empty map, without a global fallback.
         true
     });
     if !synchronized_overlay {
-        witness.fastpq_transcripts.clone_from(finalized);
+        witness.replace_transcripts(finalized);
     }
 }
 #[cfg(test)]
@@ -1050,7 +1127,13 @@ pub fn snapshot_exec_witness() -> ExecWitness {
             value: v.clone(),
         });
     }
-    let mut fastpq_transcripts = map_ref_to_bundles(&g.fastpq_transcripts);
+    let mut fastpq_transcripts = if g.pending_transcripts.first.is_some() {
+        let mut map = g.fastpq_transcripts.clone();
+        g.pending_transcripts.clone().group_into(&mut map);
+        map_to_bundles(map)
+    } else {
+        map_ref_to_bundles(&g.fastpq_transcripts)
+    };
     crate::fastpq::finalize_transfer_transcript_bundle_digests_in_place(&mut fastpq_transcripts);
     ExecWitness {
         reads,
@@ -1831,6 +1914,24 @@ mod tests {
         assert_eq!(witness.fastpq_transcripts.len(), 1);
         assert_eq!(witness.fastpq_transcripts[0].entry_hash, retained_hash);
     }
+    #[test]
+    fn transfer_transcripts_move_once_and_append_in_fragment_order() {
+        let call = Hash::new(b"repeated call");
+        let other = Hash::new(b"other call");
+        let (first, _) = sample_fastpq_transcript(1, call);
+        let (second, _) = sample_fastpq_transcript(2, call);
+        let (third, _) = sample_fastpq_transcript(3, other);
+        let mut target = BTreeMap::new();
+        let pending = vec![first.clone()];
+        let original = pending.as_ptr();
+        merge_transfer_transcripts(&mut target, call, pending);
+        assert_eq!(target[&call].as_ptr(), original);
+        merge_transfer_transcripts(&mut target, other, vec![third.clone()]);
+        merge_transfer_transcripts(&mut target, call, vec![second.clone()]);
+        assert_eq!(target[&call], [first, second]);
+        assert_eq!(target[&other], [third]);
+    }
+
     #[test]
     fn transaction_overlay_commit_merges_all_record_types() {
         let _guard = exec_witness_guard();

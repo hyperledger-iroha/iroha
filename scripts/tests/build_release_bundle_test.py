@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from collections.abc import Iterator
@@ -287,6 +290,7 @@ def _run(
     omit_options: set[str] | None = None,
     target: str = "x86_64-unknown-linux-gnu",
     cuda_approval: bool = True,
+    zstd_dylib_digest: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     environment["PATH"] = f"{zstd.parent}{os.pathsep}{environment['PATH']}"
@@ -313,6 +317,8 @@ def _run(
         ("--zstd", str(zstd)),
         ("--trusted-zstd-sha256", digest),
     ]
+    if zstd_dylib_digest is not None:
+        option_pairs.append(("--trusted-zstd-dylib-sha256", zstd_dylib_digest))
     omitted = omit_options or set()
     command = [str(source_root / "scripts/build_release_bundle.sh")]
     for option, value in option_pairs:
@@ -389,6 +395,166 @@ def _outputs(
         "checksum": root / f"{stem}.sha256",
         "manifest": root / f"iroha3-{VERSION}-{os_tag}-{arch}-manifest.json",
     }
+
+
+def _target_fixture(target: str, native: bool) -> bytes:
+    """Supply a real CLI for native probes and non-runnable headers for foreign targets."""
+    if native:
+        return Path(sys.executable).read_bytes()
+    arm = target.startswith("aarch64-")
+    header = bytearray(256)
+    if target.endswith("-linux-gnu"):
+        header[:7] = b"\x7fELF\x02\x01\x01"
+        header[16:20] = bytes([2, 0, 183 if arm else 62, 0])
+    elif target.endswith("-apple-darwin"):
+        header[:4] = b"\xcf\xfa\xed\xfe"
+        header[4:8] = bytes([12 if arm else 7, 0, 0, 1])
+        header[12] = 2
+    else:
+        header[:2] = b"MZ"
+        header[60] = 128
+        header[128:134] = b"PE\0\0\x64\x86"
+        header[150:154] = b"\x02\x00\x0b\x02"
+    return bytes(header)
+
+
+@pytest.mark.parametrize(
+    "target,os_tag,arch",
+    [
+        ("x86_64-unknown-linux-gnu", "linux", "x86_64"),
+        ("aarch64-unknown-linux-gnu", "linux", "aarch64"),
+        ("x86_64-apple-darwin", "mac", "x86_64"),
+        ("aarch64-apple-darwin", "mac", "aarch64"),
+        ("x86_64-pc-windows-msvc", "win", "x86_64"),
+    ],
+)
+def test_bundle_ci_consumes_real_archive_across_targets(
+    tmp_path: Path, target: str, os_tag: str, arch: str
+) -> None:
+    binaries, _, _ = _fixture(tmp_path)
+    host_os = {"linux": "linux", "darwin": "mac", "win32": "win"}.get(sys.platform)
+    machine = platform.machine().lower()
+    host_arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+    native = (os_tag, arch) == (host_os, host_arch)
+    body = _target_fixture(target, native)
+    for path in binaries.iterdir():
+        path.write_bytes(body)
+    compressor = shutil.which("zstd")
+    assert compressor, "release bundle CI requires zstd"
+    zstd = Path(compressor).resolve()
+    dylib = zstd.parent.parent / "lib/libzstd.1.dylib"
+    dylib_digest = None
+    if sys.platform == "darwin" and dylib.is_file():
+        dylib_digest = hashlib.sha256(dylib.read_bytes()).hexdigest()
+    output = tmp_path / "out"
+    result = _run(
+        output, binaries, zstd, hashlib.sha256(zstd.read_bytes()).hexdigest(),
+        target=target, zstd_dylib_digest=dylib_digest,
+    )
+    assert result.returncode == 0, result.stderr
+    bundle = _outputs(output, os_tag=os_tag, arch=arch)["archive"]
+    report = tmp_path / "inventory.json"
+    inventory = REPO_ROOT / "ci/release_bundle_inventory.sh"
+    smoke = REPO_ROOT / "ci/release_bundle_smoke.sh"
+    result = subprocess.run(
+        [inventory, "--output", report, "--expect-version", VERSION, "--zstd", zstd, bundle],
+        cwd=tmp_path, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert result.returncode == 0, result.stderr
+    entry, = json.loads(report.read_text())["entries"]
+    assert entry["target"] == target
+    assert entry["required_config_files"] == ["config/client.toml", "config/config.toml"]
+    assert entry["bundle_sha256"] == hashlib.sha256(bundle.read_bytes()).hexdigest()
+    executables = entry["executables"]
+    assert len(executables) == (5 if os_tag == "win" else 7)
+    assert all(row["name"].endswith(".exe") == (os_tag == "win") for row in executables)
+    assert all(row["sha256"] == hashlib.sha256(body).hexdigest() for row in executables)
+    check = subprocess.run([smoke, bundle], cwd=tmp_path, capture_output=True, text=True)
+    if native:
+        assert entry["native_probes"] == "passed"
+        assert {row["command"] for row in executables if "command" in row} == {
+            f"{program}{'.exe' if os_tag == 'win' else ''} {option}"
+            for program, option in (("iroha3d", "--version"), ("iroha", "--help"), ("kagami", "--help"))
+        }
+        assert check.returncode == 0, check.stderr
+    else:
+        assert entry["native_probes"] == "not_run_foreign_target"
+        assert all("command" not in row for row in executables)
+        assert check.returncode != 0
+        assert "matching host" in check.stderr
+
+
+@pytest.mark.parametrize(
+    "fault,diagnostic",
+    [
+        ("genesis", "expected only config/client.toml"),
+        ("missing-client", "expected only config/client.toml"),
+        ("wrong-arch", "not an executable for"),
+        ("missing-execute", "not an executable for"),
+        ("wrong-name", "unexpected binary inventory"),
+        ("bad-config", "expected iroha3 profile"),
+        ("wrong-profile", "expected iroha3 profile"),
+        ("wrong-target", "profile and archive name must match"),
+        ("version", "expected version"),
+    ],
+)
+def test_bundle_inventory_rejects_invalid_layout_before_probing(
+    tmp_path: Path, fault: str, diagnostic: str
+) -> None:
+    stem = f"iroha3-{VERSION}-win-x86_64"
+    target = "x86_64-pc-windows-msvc"
+    profile = {
+        "profile": "invalid" if fault == "wrong-profile" else "iroha3",
+        "config": "invalid" if fault == "bad-config" else "nexus",
+        "version": VERSION,
+        "target": "x86_64-apple-darwin" if fault == "wrong-target" else target,
+        "os": "win",
+        "arch": "x86_64",
+        "external_software_signer": "absent",
+        "commit": SOURCE_COMMIT,
+        "features": "",
+        "built_at": "2009-02-13T23:31:30Z",
+    }
+    files = {
+        "PROFILE.toml": "".join(f'{key} = "{value}"\n' for key, value in profile.items()).encode(),
+        "config/config.toml": b"[nexus]\n",
+        "config/client.toml": b"[account]\n",
+    }
+    for name in ("iroha3d", "iroha", "kagami", "sorafs_governance_dag", "attachment_sanitizer"):
+        files[f"bin/{name}.exe"] = _target_fixture(target, native=False)
+    if fault == "genesis":
+        files["config/genesis.json"] = b"{}"
+    if fault == "missing-client":
+        del files["config/client.toml"]
+    if fault == "wrong-arch":
+        files["bin/iroha.exe"] = _target_fixture("aarch64-unknown-linux-gnu", native=False)
+    if fault == "wrong-name":
+        files["bin/kagami"] = files.pop("bin/kagami.exe")
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        for name in ("bin", "config"):
+            directory = tarfile.TarInfo(f"{stem}/{name}")
+            directory.type = tarfile.DIRTYPE
+            archive.addfile(directory)
+        for name, body in files.items():
+            item = tarfile.TarInfo(f"{stem}/{name}")
+            item.size = len(body)
+            if name.startswith("bin/") and fault != "missing-execute":
+                item.mode = 0o755
+            archive.addfile(item, io.BytesIO(body))
+    bundle = tmp_path / f"{stem}.tar.zst"
+    bundle.write_bytes(subprocess.check_output(["zstd", "-cq"], input=payload.getvalue()))
+    report = tmp_path / "inventory.json"
+    expected_version = "wrong" if fault == "version" else VERSION
+    result = subprocess.run(
+        [REPO_ROOT / "ci/release_bundle_inventory.sh", "--output", report,
+         "--expect-version", expected_version, bundle],
+        cwd=tmp_path, text=True, capture_output=True,
+    )
+    assert result.returncode != 0
+    assert diagnostic in result.stderr
+    assert not report.exists()
 
 
 def test_bundle_replay_is_byte_identical_and_metadata_normalized(

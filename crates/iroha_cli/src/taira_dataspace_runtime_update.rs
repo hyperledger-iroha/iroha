@@ -3,6 +3,7 @@
 //! Original deployment intent and genesis/peer/config authority are never rewritten.
 
 use super::*;
+use crate::taira::RELEASE_BINARIES;
 use base64::Engine as _;
 use iroha_crypto::Hash;
 
@@ -600,9 +601,131 @@ fn number(value: &json::Value, name: &str) -> Result<u64> {
         .ok_or_else(|| eyre!("runtime update integer field differs: {name}"))
 }
 
-fn authenticated_replay_height(events: &json::Value) -> Result<u64> {
-    let events = rows(events)?;
+fn replay_events(value: &json::Value) -> Result<&[json::Value]> {
+    let events = rows(value)?;
     require(events.len() <= 64, "runtime replay event bound exceeded")?;
+    Ok(events)
+}
+
+fn replay_height_token<'a>(message: &'a str, prefix: &str) -> Result<&'a str> {
+    let mut tokens = message
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix(prefix));
+    let token = tokens.next().unwrap_or_default();
+    require(
+        tokens.next().is_none()
+            && !token.is_empty()
+            && token.bytes().all(|byte| byte.is_ascii_digit()),
+        "runtime native replay height missing or ambiguous",
+    )?;
+    Ok(token)
+}
+
+/// A snapshot published at the stopped tip has no certified successor yet.
+/// Bind the earlier authenticated snapshot and the final committed State to
+/// one new invocation. The endpoint can already be ahead of the local replay.
+fn verify_strict_tip_replay(
+    restored: &json::Value,
+    stopped: &json::Value,
+    after: &json::Value,
+    deployment: &json::Value,
+) -> Result<()> {
+    let tip = number(field(stopped, "kura_tip")?, "height")?;
+    let loaded = number(restored, "strict_snapshot_height")?;
+    let floor = number(deployment, "replay_floor")?;
+    flag(stopped, "cohort_stopped", true)?;
+    require(
+        text(stopped, "proof_kind")? == "native_publication"
+            && number(stopped, "checkpoint_height")? == tip
+            && floor > 0
+            && (floor.max(2)..tip).contains(&loaded)
+            && number(restored, "restored_height")? == tip
+            && number(field(after, "public")?, "height")? >= tip,
+        "runtime Strict replay checkpoint differs",
+    )?;
+    let invocation = text(field(after, "systemd")?, "InvocationID")?;
+    require(
+        invocation.len() == 32
+            && invocation
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && text(restored, "invocation_id")? == invocation
+            && text(stopped, "invocation_id")? != invocation
+            && text(stopped, "proof_invocation_id")? != invocation,
+        "runtime Strict replay invocation differs",
+    )?;
+
+    let stages: [(&str, &[(&str, u64)]); 4] = [
+        (
+            "Validated snapshot block hashes against Kura",
+            &[("snapshot_height=", loaded), ("kura_height=", tip)],
+        ),
+        (
+            "Successfully loaded the state from a snapshot",
+            &[("at_height=", loaded)],
+        ),
+        (
+            "Strict startup replay complete",
+            &[("restored_height=", loaded), ("stored_height=", tip)],
+        ),
+        (
+            "Sumeragi rebuilt the state from genesis and Kura",
+            &[("height=", tip)],
+        ),
+    ];
+    let mut next = 0;
+    let mut previous_time = 0;
+    for event in replay_events(field(restored, "events")?)? {
+        let message = text(event, "message")?;
+        require(
+            text(event, "invocation_id")? == invocation
+                && ![
+                    "Failed to load state snapshot",
+                    "creating an empty state",
+                    "Snapshot restore is disabled",
+                    "emergency Fast",
+                    "Kura retains the configured-primary replay floor",
+                ]
+                .iter()
+                .any(|marker| message.contains(marker))
+                && message.split_whitespace().last() != Some("error=NativeExecutionReplayRequired"),
+            "runtime Strict replay has mixed invocation or startup evidence",
+        )?;
+        if message.contains("Replaying authenticated complete Kura prefix") {
+            require(
+                replay_height_token(message, "start_height=")?.parse::<u64>()? > loaded,
+                "runtime replay crosses its authenticated snapshot",
+            )?;
+        }
+        let mut matches = stages
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _))| message.contains(*label));
+        let Some((index, (_, expected))) = matches.next() else {
+            continue;
+        };
+        let time = number(event, "time_us")?;
+        require(
+            matches.next().is_none() && index == next && time > 0 && time >= previous_time,
+            "runtime Strict replay sequence differs",
+        )?;
+        for &(prefix, height) in *expected {
+            require(
+                replay_height_token(message, prefix)? == height.to_string(),
+                "runtime Strict replay height differs",
+            )?;
+        }
+        next += 1;
+        previous_time = time;
+    }
+    require(
+        next == stages.len(),
+        "runtime Strict replay evidence incomplete",
+    )
+}
+
+fn authenticated_replay_height(events: &json::Value) -> Result<u64> {
+    let events = replay_events(events)?;
     let mut failed = Vec::new();
     let mut begun = Vec::new();
     let mut completed = Vec::new();
@@ -644,17 +767,7 @@ fn authenticated_replay_height(events: &json::Value) -> Result<u64> {
             && number(begun[0], "time_us")? <= number(completed[0], "time_us")?,
         "runtime native replay policy or event order differs",
     )?;
-    let heights = text(completed[0], "message")?
-        .split_whitespace()
-        .filter_map(|word| word.strip_prefix("height="))
-        .collect::<Vec<_>>();
-    require(
-        heights.len() == 1
-            && !heights[0].is_empty()
-            && heights[0].bytes().all(|byte| byte.is_ascii_digit()),
-        "runtime native replay completion height missing",
-    )?;
-    let height = heights[0].parse()?;
+    let height = replay_height_token(text(completed[0], "message")?, "height=")?.parse()?;
     require(height > 0, "runtime native replay completion is empty")?;
     Ok(height)
 }
@@ -666,7 +779,10 @@ fn verify_restored_record(
     source: &str,
     network: NetworkId,
     modern: bool,
+    deployment: &json::Value,
 ) -> Result<bool> {
+    let has_strict_receipt =
+        restored.get("strict_snapshot_height").is_some() || restored.get("invocation_id").is_some();
     if field(restored, "native_strict_checkpoint_verified")?.as_bool() == Some(true) {
         require(
             ![
@@ -680,8 +796,18 @@ fn verify_restored_record(
             .any(|key| restored.get(*key).is_some()),
             "Strict restore receipt cannot claim native replay",
         )?;
+        let at_tip =
+            number(stopped, "checkpoint_height")? == number(field(stopped, "kura_tip")?, "height")?;
+        if has_strict_receipt || (at_tip && text(stopped, "proof_kind")? != "native_strict_restore")
+        {
+            verify_strict_tip_replay(restored, stopped, after, deployment)?;
+        }
         return Ok(true);
     }
+    require(
+        !has_strict_receipt,
+        "native replay cannot claim a Strict snapshot",
+    )?;
     require(modern, "legacy runtime requires native Strict restoration")?;
     flag(restored, "native_strict_checkpoint_verified", false)?;
     flag(restored, "native_authenticated_kura_replay_verified", true)?;
@@ -788,16 +914,22 @@ fn validate_records(
     let units = rows(field(plan, "units")?)?;
     let artifacts = rows(field(plan, "artifacts")?)?;
     require(
-        units.len() == 4 && artifacts.len() == 3,
+        units.len() == 4 && artifacts.len() == RELEASE_BINARIES.len(),
         "runtime update artifact or cohort count differs",
     )?;
-    for (artifact, expected) in artifacts.iter().zip(["iroha3d_taira", "iroha", "kagami"]) {
+    for (artifact, &(role, name, package)) in artifacts.iter().zip(RELEASE_BINARIES) {
+        let sha256 = text(artifact, "sha256")?;
+        // Only the daemon has the deployed size floor. Helpers can be small but
+        // must still accommodate a complete ELF64 header.
+        let minimum = if role == "iroha3d" { 1_000_001 } else { 64 };
         require(
-            text(artifact, "name")? == expected
-                && text(artifact, "sha256")?.len() == 64
-                && field(artifact, "size")?
-                    .as_u64()
-                    .is_some_and(|n| n > 1_000_000 && n < 1024 * 1024 * 1024),
+            text(artifact, "name")? == name
+                && text(artifact, "package")? == package
+                && sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && (minimum..1024 * 1024 * 1024).contains(&number(artifact, "size")?),
             "runtime update artifact identity differs",
         )?;
     }
@@ -880,7 +1012,9 @@ fn validate_records(
                 && retained_tips[index].0 >= number(field(before, "public")?, "height")?,
             "runtime stopped tip predates its retained observation",
         )?;
-        let strict = verify_restored_record(restored, stopped, after, source, network, modern)?;
+        let strict = verify_restored_record(
+            restored, stopped, after, source, network, modern, deployment,
+        )?;
         if !strict {
             let final_ready = field(&final_rows[index], "cohort_observation")?;
             flag(final_ready, "ready", true)?;
@@ -1329,6 +1463,7 @@ impl Verified {
                 "runtime verifier is not the actual prepared candidate CLI",
             )?;
             let mut binaries = Vec::new();
+            let mut buffer = crate::zeroed_stream_buffer()?;
             for artifact in rows(field(&records["intent.json"], "artifacts")?)? {
                 let path = release.join(text(artifact, "name")?);
                 let snapshot = root_path(&path, false)?;
@@ -1343,7 +1478,6 @@ impl Verified {
                     rustix::fs::Mode::empty(),
                 )?);
                 let mut hash = Sha256::new();
-                let mut buffer = vec![0u8; 65_536].into_boxed_slice();
                 loop {
                     let n = file.read(&mut buffer)?;
                     if n == 0 {
@@ -1562,6 +1696,7 @@ pub(super) fn test_transition_trust() -> DeploymentTrustV1 {
             .unwrap()
     };
     DeploymentTrustV1 {
+        parent_tls: None,
         chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
         account_chain_discriminant: 369,
         genesis_public_key: key(9).public_key().clone(),
@@ -1626,12 +1761,12 @@ mod tests {
                 "systemd":{"MainPID":"123","InvocationID":"actual","NRestarts":"0"}});
             before.push(row.clone());
             after.push(row);
-            stopped.push(norito::json!({"role":(role.clone()),"cohort_stopped":true,"checkpoint_height":12,"kura_tip":{"height":12,"hash":(hex::encode(Hash::new(b"retained fixture block").as_ref()))}}));
+            stopped.push(norito::json!({"role":(role.clone()),"cohort_stopped":true,"proof_kind":"native_strict_restore","checkpoint_height":12,"kura_tip":{"height":12,"hash":(hex::encode(Hash::new(b"retained fixture block").as_ref()))}}));
             restored.push(norito::json!({"role":role,"native_strict_checkpoint_verified":true,"restored_height":12}));
         }
-        let artifacts: Vec<_> = ["iroha3d_taira", "iroha", "kagami"]
-            .into_iter()
-            .map(|name| norito::json!({"name":name,"sha256":("a".repeat(64)),"size":2_000_000}))
+        let artifacts: Vec<_> = RELEASE_BINARIES
+            .iter()
+            .map(|&(_, name, package)| norito::json!({"name":name,"package":package,"sha256":("a".repeat(64)),"size":2_000_000}))
             .collect();
         let intent = norito::json!({"schema":"taira.daemon-update.plan.v2","operation":(operation.clone()),"commit":SOURCE,
             "network_id":(network.to_string()),"secret_contents_read":false,"transaction_submission":false,
@@ -2613,8 +2748,201 @@ mod tests {
     }
 
     #[test]
+    fn runtime_transition_strict_tip_requires_one_complete_local_replay() {
+        let (mut records, operation, network, trust) = fixture();
+        let invocation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let stopped = records
+            .get_mut("checkpoint-stopped.json")
+            .unwrap()
+            .get_mut(0usize)
+            .unwrap();
+        put(stopped, "proof_kind", norito::json!("native_publication"));
+        put(stopped, "invocation_id", norito::json!("a".repeat(32)));
+        put(
+            stopped,
+            "proof_invocation_id",
+            norito::json!("a".repeat(32)),
+        );
+        put(
+            records
+                .get_mut("intent.json")
+                .unwrap()
+                .get_mut("deployment")
+                .unwrap(),
+            "replay_floor",
+            norito::json!(10),
+        );
+        for name in ["after.json", "cohort-ready.json"] {
+            let record = records.get_mut(name).unwrap();
+            let peers = if name == "after.json" {
+                record
+            } else {
+                record.get_mut("observations").unwrap()
+            };
+            let peer = peers.get_mut(0usize).unwrap();
+            put(
+                peer.get_mut("systemd").unwrap(),
+                "InvocationID",
+                norito::json!(invocation),
+            );
+            put(peer.get_mut("public").unwrap(), "height", norito::json!(18));
+        }
+        let validate = |candidate: &BTreeMap<String, json::Value>| {
+            validate_records(candidate, &operation, network, SOURCE, &trust, VERSION)
+        };
+        // The stopped publication itself requires the join, even if the
+        // recovered row was stripped back to an ordinary Strict verdict.
+        assert!(validate(&records).is_err());
+        let recovered = records
+            .get_mut("checkpoint-restored.json")
+            .unwrap()
+            .get_mut(0usize)
+            .unwrap();
+        put(recovered, "strict_snapshot_height", norito::json!(10));
+        put(recovered, "invocation_id", norito::json!(invocation));
+        put(
+            recovered,
+            "events",
+            norito::json!([
+                {"invocation_id":invocation,"time_us":1,"message":"Validated snapshot block hashes against Kura snapshot_height=10 kura_height=12"},
+                {"invocation_id":invocation,"time_us":2,"message":"Successfully loaded the state from a snapshot at_height=10"},
+                {"invocation_id":invocation,"time_us":3,"message":"Strict startup replay complete restored_height=10 stored_height=12"},
+                {"invocation_id":invocation,"time_us":4,"message":"Sumeragi rebuilt the state from genesis and Kura height=12 instance=abc"}
+            ]),
+        );
+        validate(&records).unwrap();
+        for (name, key, value) in [
+            (
+                "checkpoint-stopped.json",
+                "proof_kind",
+                norito::json!("native_strict_restore"),
+            ),
+            (
+                "checkpoint-stopped.json",
+                "invocation_id",
+                norito::json!(invocation),
+            ),
+            (
+                "checkpoint-stopped.json",
+                "proof_invocation_id",
+                norito::json!(invocation),
+            ),
+            (
+                "checkpoint-stopped.json",
+                "checkpoint_height",
+                norito::json!(11),
+            ),
+            (
+                "checkpoint-restored.json",
+                "restored_height",
+                norito::json!(18),
+            ),
+            (
+                "checkpoint-restored.json",
+                "strict_snapshot_height",
+                norito::json!(12),
+            ),
+            (
+                "checkpoint-restored.json",
+                "invocation_id",
+                norito::json!("c".repeat(32)),
+            ),
+            (
+                "checkpoint-restored.json",
+                "proof_kind",
+                norito::json!("native_authenticated_kura_replay"),
+            ),
+        ] {
+            let mut bad = records.clone();
+            put(
+                bad.get_mut(name).unwrap().get_mut(0usize).unwrap(),
+                key,
+                value,
+            );
+            assert!(validate(&bad).is_err(), "{name}/{key}");
+        }
+        let mut below = records.clone();
+        put(
+            below
+                .get_mut("intent.json")
+                .unwrap()
+                .get_mut("deployment")
+                .unwrap(),
+            "replay_floor",
+            norito::json!(11),
+        );
+        assert!(validate(&below).is_err());
+
+        let malformed = |change: &dyn Fn(&mut Vec<json::Value>)| {
+            let mut bad = records.clone();
+            let receipt = bad
+                .get_mut("checkpoint-restored.json")
+                .unwrap()
+                .get_mut(0usize)
+                .unwrap();
+            change(receipt.get_mut("events").unwrap().as_array_mut().unwrap());
+            assert!(validate(&bad).is_err());
+        };
+        for index in 0..4 {
+            malformed(&|events| {
+                events.remove(index);
+            });
+            malformed(&|events| events.push(events[index].clone()));
+            malformed(&|events| {
+                put(
+                    &mut events[index],
+                    "invocation_id",
+                    norito::json!("a".repeat(32)),
+                )
+            });
+        }
+        malformed(&|events| events.swap(0, 1));
+        malformed(&|events| put(&mut events[2], "time_us", norito::json!(5)));
+        for (index, message) in [
+            (
+                0,
+                "Validated snapshot block hashes against Kura snapshot_height=10 kura_height=11",
+            ),
+            (
+                1,
+                "Successfully loaded the state from a snapshot at_height=11",
+            ),
+            (
+                2,
+                "Strict startup replay complete restored_height=9 stored_height=12",
+            ),
+            (
+                2,
+                "Strict startup replay complete restored_height=10 stored_height=11",
+            ),
+            (
+                3,
+                "Sumeragi rebuilt the state from genesis and Kura height=18",
+            ),
+            (
+                3,
+                "Sumeragi rebuilt the state from genesis and Kura height=12 height=12",
+            ),
+        ] {
+            malformed(&|events| put(&mut events[index], "message", norito::json!(message)));
+        }
+        for message in [
+            "Failed to load state snapshot error=NativeExecutionReplayRequired",
+            "Kura retains the configured-primary replay floor; rebuilding state from blocks",
+            "emergency Fast",
+            "Replaying authenticated complete Kura prefix start_height=10",
+        ] {
+            malformed(&|events| {
+                events
+                    .push(norito::json!({"invocation_id":invocation,"time_us":5,"message":message}))
+            });
+        }
+    }
+
+    #[test]
     fn runtime_transition_native_replay_requires_exact_policy_prefix_and_ready_identity() {
         let (_, _, network, _) = fixture();
+        let deployment = norito::json!({"replay_floor": 10});
         let events = norito::json!([
             {"time_us":1,"message":"Failed to load state snapshot; checking whether Kura can rebuild from an empty state error=NativeExecutionReplayRequired"},
             {"time_us":2,"message":"Kura retains the configured-primary replay floor; rebuilding state from blocks"},
@@ -2628,13 +2956,33 @@ mod tests {
             "source_commit":SOURCE,"network_id":(network.to_string()),"retained_kura_tip":tip,
             "restored_height":12,"events":events});
         assert!(
-            !verify_restored_record(&restored, &stopped, &after, SOURCE, network, true).unwrap()
+            !verify_restored_record(
+                &restored,
+                &stopped,
+                &after,
+                SOURCE,
+                network,
+                true,
+                &deployment
+            )
+            .unwrap()
         );
         assert!(
-            verify_restored_record(&restored, &stopped, &after, SOURCE, network, false).is_err()
+            verify_restored_record(
+                &restored,
+                &stopped,
+                &after,
+                SOURCE,
+                network,
+                false,
+                &deployment
+            )
+            .is_err()
         );
         for (name, value) in [
             ("native_strict_checkpoint_verified", norito::json!(true)),
+            ("strict_snapshot_height", norito::json!(10)),
+            ("invocation_id", norito::json!("a".repeat(32))),
             ("source_commit", norito::json!(PREVIOUS)),
             ("network_id", norito::json!("foreign")),
             (
@@ -2649,7 +2997,10 @@ mod tests {
         ] {
             let mut bad = restored.clone();
             bad.as_object_mut().unwrap().insert(name.into(), value);
-            assert!(verify_restored_record(&bad, &stopped, &after, SOURCE, network, true).is_err());
+            assert!(
+                verify_restored_record(&bad, &stopped, &after, SOURCE, network, true, &deployment)
+                    .is_err()
+            );
         }
         let events = field(&restored, "events").unwrap();
         for (index, name, value) in [
@@ -2700,7 +3051,16 @@ mod tests {
                 .unwrap()
                 .insert(key.into(), norito::json!(false));
             assert!(
-                verify_restored_record(&restored, &stopped, &bad, SOURCE, network, true).is_err()
+                verify_restored_record(
+                    &restored,
+                    &stopped,
+                    &bad,
+                    SOURCE,
+                    network,
+                    true,
+                    &deployment
+                )
+                .is_err()
             );
         }
     }
@@ -2724,6 +3084,48 @@ mod tests {
                 .unwrap()
                 .insert(key.into(), value);
             assert!(validate_records(&bad, &operation, network, SOURCE, &trust, VERSION).is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_transition_requires_every_ordered_release_artifact() {
+        let (records, operation, network, trust) = fixture();
+        let artifacts = rows(field(&records["intent.json"], "artifacts").unwrap()).unwrap();
+        let validate = |candidate: Vec<json::Value>| {
+            let mut changed = records.clone();
+            put(
+                changed.get_mut("intent.json").unwrap(),
+                "artifacts",
+                norito::json!(candidate),
+            );
+            validate_records(&changed, &operation, network, SOURCE, &trust, VERSION)
+        };
+        validate(artifacts.clone()).unwrap();
+        for (index, &(_, name, _)) in RELEASE_BINARIES.iter().enumerate() {
+            let mut missing = artifacts.clone();
+            missing.remove(index);
+            assert!(validate(missing).is_err(), "missing {name}");
+            let mut reordered = artifacts.clone();
+            reordered.swap(index, (index + 1) % artifacts.len());
+            assert!(validate(reordered).is_err(), "reordered {name}");
+            let floor = if name == "iroha3d_taira" {
+                1_000_001_u64
+            } else {
+                64
+            };
+            let mut smallest = artifacts.clone();
+            put(&mut smallest[index], "size", norito::json!(floor));
+            validate(smallest).unwrap();
+            for (key, value) in [
+                ("package", norito::json!("unexpected")),
+                ("sha256", norito::json!("G".repeat(64))),
+                ("size", norito::json!(floor - 1)),
+                ("size", norito::json!(1024_u64 * 1024 * 1024)),
+            ] {
+                let mut malformed = artifacts.clone();
+                put(&mut malformed[index], key, value);
+                assert!(validate(malformed).is_err(), "{name}/{key}");
+            }
         }
     }
 

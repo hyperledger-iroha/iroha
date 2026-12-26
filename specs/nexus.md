@@ -28,7 +28,7 @@ Terminology
 - Data Space (DS): A bounded execution and storage domain with its own validators, governance, privacy class, DA policy, quotas, and fee policy. Two classes exist: public DS and private DS.
 - Private Data Space: Permissioned validators and access control; transaction data and state never leave the DS. Only commitments/metadata are anchored globally.
 - Public Data Space: Permissionless participation; full data and state are publicly available.
-- Data Space Manifest (DS Manifest): A Norito-encoded manifest that declares DS parameters (validators/QC keys, privacy class, ISI policy, DA parameters, retention, quotas, ZK policy, fees). The manifest hash is anchored on the nexus chain. Unless overridden, DS quorum certificates use ML‑DSA‑87 (Dilithium5‑class) as the default post‑quantum signature scheme.
+- Data Space Manifest (DS Manifest): A Norito-encoded manifest that declares DS parameters (validators/QC keys, privacy class, ISI policy, DA parameters, retention, quotas, ZK policy, fees). The manifest hash is anchored on the nexus chain. Data space and lane quorum certificates use the Sumeragi BLS12-381 suite ([`sumeragi.md`](sumeragi.md) §1 item 6); post-quantum finality is planned as a hybrid ([`sumeragi_pq_finality.md`](sumeragi_pq_finality.md)).
 - Space Directory: A global on‑chain directory contract that tracks DS manifests, versions, and governance/rotation events for resolvability and audits.
 - DSID: A globally unique identifier for a physical Data Space. It qualifies an
   object's execution/storage location but is not the object's namespace.
@@ -74,6 +74,9 @@ Gossip routing by data space
 - Transaction gossip batches carry a plane tag (public or restricted) derived from the lane catalog. Each restricted batch contains one exact lane/data space route. Recipients come from that route’s current committed native incarnation and live participant-role keys with matching pinned proofs of possession. Restricted gossip receivers enforce the same membership before materializing transactions; Torii ingress remains a separate admission boundary. Restricted batches target only connected authorized members, respecting `transaction_gossip_restricted_target_cap`; missing authority or unavailable recipients defer delivery without using the public overlay. Public batches use `transaction_gossip_public_target_cap` (set `null` for broadcast). Target selection reshuffles on the per-plane cadence set by `transaction_gossip_public_target_reshuffle_ms` and `transaction_gossip_restricted_target_reshuffle_ms` (default: `transaction_gossip_period_ms`). Telemetry reports recipient selections, outcomes, and drop reasons for each data space.
 - Unknown data spaces are re-queued when `transaction_gossip_drop_unknown_dataspace` is enabled; otherwise they fall back to restricted targeting to avoid leaks.
 - Receive-side validation drops entries whose lanes/data spaces disagree with the local catalog, whose plane tag does not match the derived data space visibility, or whose advertised route does not match the locally re-derived routing decision.
+- Outbound sampling takes Queue routes, physical lane activity and visibility from the same committed view. A restricted frame with an incomplete or mixed route or plan is refused as a whole before opening any transaction. An independent signed data space root selects its lane-zero recipients from its authenticated next-height schedule.
+- If a local resource limit interrupts a restricted recipient's root authority read, the inbound worker retains the original frame, transport credit and refusal until retry. Retry checks current membership again before opening the body. Outbound senders keep the sampled hashes on the resend ring.
+- The first shared relay drop starts a cooldown of `transaction_gossip_resend_ticks` gossip periods. Later drops cannot extend a pending cooldown. Pending routes get a bounded sampling turn when the cooldown ends, with the existing recipient, frame and queue limits.
 
 Capability manifests & UAID
 - Universal accounts: Every participant receives a deterministic canonical UAID (`UniversalAccountId` in `crates/iroha_data_model/src/nexus/manifest.rs`) that spans all data spaces. UAIDs are Blake2b-256 digests with the final-byte LSB set to `1`; onboarding clients must submit the explicit `uaid` literal, and Torii rejects mutable alias/account-derived fallback generation. Capability manifests (`AssetPermissionManifest`) bind a UAID to a specific data space, activation/expiry epochs, and an ordered list of allow/deny `ManifestEntry` rules that scope `dataspace`, `program_id`, `method`, `asset`, and optional AMX roles. Deny rules always win; the evaluator emits either `ManifestVerdict::Denied` with an audit reason or an `Allowed` grant with the matching allowance metadata.
@@ -244,8 +247,8 @@ Smart Contracts and IVM Extensions
   - `amx_begin()` / `amx_commit()` demarcate an atomic multi‑DS transaction in the IVM host.
   - `amx_touch(dsid, key)` declares read/write intent for conflict detection against slot snapshot roots.
   - `verify_space_proof(dsid, proof, statement)` → bool
-  - Remote spends use the signed `AxtAnchoredSpendV1` envelope wire. Production admission remains closed until the finalized source anchor, successful execution receipt, exact transfer occurrence, and atomic nonce/budget/effect owner are connected; no reusable-handle VM syscall is admitted.
-  - State permanently retains both the issuer-context nonce and the physical source transfer coordinate `(network, dataspace, lane, finalized block header, transaction index, transcript index, delta index)`. One transactional reservation pairs them, and snapshot restore rejects missing or inconsistent pairs. Neither a new nonce nor a different handle or proof can make a consumed physical transfer fresh. This replay substrate does not authorize a remote spend while source finality and issuer authority remain unverified.
+  - Remote spends use the signed `AxtAnchoredSpendV1` envelope wire. The [apply-time issuer and deployment checks](amx.md#remote-spend-availability) project ordered counters, replay and budgets. Settlement still requires authenticated transaction roots, effects, QC and DA evidence, a complete-root proof and atomic consumption.
+  - State permanently retains both the issuer-context nonce and the physical source transfer coordinate `(network, dataspace, lane, finalized block header, transaction index, transcript index, delta index)`. One transactional reservation pairs them, and snapshot restore rejects missing or inconsistent pairs. Neither a new nonce nor a different handle or proof can make a consumed physical transfer fresh. This replay substrate does not authorize a remote spend without authenticated source execution and effects.
 - Asset Handles and Fees:
   - Asset operations are authorized by the DS’s ISI/role policies; fees are paid in the DS’s gas token. Optional capability tokens and richer policy (multi‑approver, rate‑limits, geofencing) can be added later without changing the atomic model.
 - Determinism: All syscalls are pure and deterministic given inputs and declared AMX read/write sets. No hidden time or environment effects.
@@ -324,20 +327,20 @@ Data Availability and Storage Design
 - Proof‑Carrying Access: Contracts can provide (or request) state proofs (Merkle/Verkle) anchored by snapshot commitments. Private DS may supply zero‑knowledge attestations instead of raw proofs.
 
 5) Retention and Pruning
-- No pruning for public DS: retain all Kura bodies and WSV snapshots via DA (horizontal scaling). Private DS may define internal retention, but exported commitments remain immutable. Nexus layer retains all Nexus Blocks and DS artifact commitments.
+- No pruning for public DS: retain all Kura bodies and WSV snapshots via DA. Private DS may define internal retention, but exported commitments remain immutable. Nexus layer retains all Nexus Blocks and DS artifact commitments.
 
 Networking and Node Roles
 - Global Validators: Participate in nexus consensus, validate Nexus Blocks and DS artifacts, perform DA checks for public DS.
-- Data Space Validators: Run DS consensus, execute contracts, manage local Kura/WSV, handle DA for their DS.
+- Data Space Validators: for a data space with an independently signed root (`sumeragi.md` §11), run its consensus, execute its transactions, keep its Kura/State and handle DA for it. A catalog-only data space executes on the global validators.
 - DA Nodes (optional): Store/publicize public blobs, facilitate sampling. For private DS, DA nodes are co-located with validators or trusted custodians.
 
 System‑Level Improvements and Considerations
 - Sequencing/mempool decoupling: Adopt a DAG mempool (e.g., Narwhal‑style) feeding a pipelined BFT at the nexus layer to lower latency and improve throughput without changing the logical model.
 - DS quotas and fairness: Per‑DS per‑block quotas and weight caps to avoid head‑of‑line blocking and ensure predictable latency for private DS.
-- DS attestation (PQ): Default DS quorum certificates use ML‑DSA‑87 (Dilithium5‑class). This is post‑quantum and larger than EC signatures but acceptable at one QC per slot. DS may explicitly opt for ML‑DSA‑65/44 (smaller) or EC signatures if declared in the DS Manifest; public DS are strongly encouraged to keep ML‑DSA‑87.
+- DS attestation: data space and lane quorum certificates use the Sumeragi BLS12-381 suite; there is no per-data-space signature choice. Post-quantum finality is planned as a hybrid BLS12-381 plus ML-DSA-65 certificate enabled by a governed suite change ([`sumeragi_pq_finality.md`](sumeragi_pq_finality.md)).
 - DA attesters: For public DS, use VRF‑sampled regional attesters that issue DA certificates. The nexus committee validates certificates instead of raw shard sampling; private DS keep DA attestations internal.
 - Recursion and epoch proofs: Optionally aggregate multiple micro‑batches within a DS into one recursive proof per slot/epoch to keep proof sizes and verify time steady under high load.
-- Lane scaling: lanes are Sumeragi instances opened and closed by deterministic autoscale in the global chain (`sumeragi_lanes.md` §6).
+- Lane scaling: lanes are Sumeragi instances opened and closed by deterministic autoscale in the global chain. They add admission and certification capacity, not execution capacity (`sumeragi_lanes.md` §0, §6).
 - Deterministic acceleration: Provide SIMD/CUDA feature‑gated kernels for hashing/FFT with a bit‑exact CPU fallback to preserve cross‑hardware determinism.
 
 Fees and Economics (Initial Defaults)
@@ -363,7 +366,7 @@ Changes to Iroha Components
 Configuration and Determinism
 - All runtime behavior configured via `iroha_config` and threaded through constructors/hosts. No production env toggles.
 - Hardware acceleration (SIMD/NEON/METAL/CUDA) is optional and feature-gated; deterministic fallbacks must produce identical results across hardware.
-- - Post‑Quantum default: All DS must use PQ validity proofs (STARK/FRI) and ML‑DSA‑87 for DS QCs by default. Alternatives require explicit DS Manifest declaration and policy approval.
+- - Post‑Quantum default: All DS must use PQ validity proofs (STARK/FRI) by default; alternatives require explicit DS Manifest declaration and policy approval. DS quorum certificates are BLS12-381 (classical); the planned hybrid is [`sumeragi_pq_finality.md`](sumeragi_pq_finality.md).
 
 ### Runtime Lane Lifecycle Control
 

@@ -428,6 +428,39 @@ fn frozen_reader_clone_keeps_earlier_values_after_duplicate_promotions() {
 }
 
 #[test]
+fn ingress_admission_misses_use_the_pinned_membership_until_it_changes() {
+    let storage = owner();
+    commit(&storage, 1, &[key(1)], false);
+    commit(&storage, 2, &[key(2)], false);
+    let reader = storage.view();
+    let mut registration = crate::unit_test_support::release_registration(&storage.budget);
+    let wait = storage.reader_release_wait_for_tests();
+    let mut released = std::pin::pin!(wait.wait_for_release(&mut registration));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(released.as_mut().poll(&mut context).is_pending());
+    assert!(!reader.excludes_current_entrypoint(&key(1)));
+    assert!(!reader.excludes_current_entrypoint(&key(2)));
+    assert!(reader.excludes_current_entrypoint(&key(3)));
+    assert!(released.as_mut().poll(&mut context).is_pending());
+    // A separate acquisition really does signal this exact reader source.
+    assert!(storage.view().excludes_current_entrypoint(&key(3)));
+    assert!(released.as_mut().poll(&mut context).is_ready());
+
+    commit(&storage, 2, &[key(3)], true);
+    assert_eq!(reader.get(&key(3)), None, "original snapshot is immutable");
+    assert!(!reader.excludes_current_entrypoint(&key(3)));
+    assert!(!reader.excludes_current_entrypoint(&key(4)));
+    let current = storage.view();
+    assert!(!current.excludes_current_entrypoint(&key(3)));
+    assert!(current.excludes_current_entrypoint(&key(4)));
+    // Exercise the odd sequence of an in-progress publication without taking
+    // another reader, which would have to wait for the writer to finish.
+    storage.publication_sequence.fetch_add(1, Ordering::Release);
+    assert!(!current.excludes_current_entrypoint(&key(4)));
+    storage.publication_sequence.fetch_add(1, Ordering::Release);
+}
+
+#[test]
 fn replacement_preserves_original_history_and_old_readers() {
     let storage = owner();
     commit(&storage, 1, &[key(1), key(2)], false);

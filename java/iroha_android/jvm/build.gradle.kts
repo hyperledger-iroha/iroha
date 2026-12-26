@@ -97,6 +97,13 @@ tasks.named<Jar>("jar").configure {
     from(coreMain.output)
 }
 
+tasks.withType<Test>().configureEach {
+    val nativeLibPath = System.getenv("IROHA_NATIVE_LIBRARY_PATH")
+    if (!nativeLibPath.isNullOrBlank()) {
+        jvmArgs("-Djava.library.path=$nativeLibPath")
+    }
+}
+
 fun sha256(file: File): String {
     val digest = MessageDigest.getInstance("SHA-256")
     file.inputStream().use { input ->

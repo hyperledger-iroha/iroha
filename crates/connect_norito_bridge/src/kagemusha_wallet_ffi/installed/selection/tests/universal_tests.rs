@@ -1,6 +1,7 @@
 //! Generic release and exact native registration component tests. Synthetic successful rows do
 //! not qualify real asset execution, a complete financial grant, hardware or a device runtime.
 use super::*;
+use crate::kagemusha_wallet_ffi::installed::tests::private_registration_root;
 use iroha_core_zk::kagemusha_wallet_registration_v1::{
     RegistrationSelectionV1, publish_registration_source_v1,
 };
@@ -56,8 +57,10 @@ fn selection(f: &BaseFixture) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         .external_transactions()
         .next()
         .unwrap()
-        .authority()
-        .try_signatory()
+        .bound_authority_witness()
+        .expect("the genesis transaction's witness binds its authority")
+        .view()
+        .single_public_key()
         .unwrap()
         .to_string();
     let identity = |raw: &[u8]| norito::json!({"bytes":(raw.len()),"sha256":(hex::encode(BlobV1::of(raw).sha256))});
@@ -180,14 +183,7 @@ fn load(
 fn one_authenticated_release_derives_exact_policies_for_distinct_registered_tokens() {
     let f = BaseFixture::new();
     let original = selection(&f);
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().canonicalize().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let parent = iroha_fs::PrivateDirectory::open_exact(path).unwrap();
+    let (_temp, parent) = private_registration_root();
     for (name, seed, scale) in [("first", 2, 0), ("second", 4, 28)] {
         let (source, asset) = registration(&f, &parent, name, seed, scale);
         let selected = load(&f, &original, &source).unwrap();
@@ -241,6 +237,35 @@ fn generic_release_refuses_missing_registration_wrong_key_or_reintroduced_asset_
     input.2.push(0);
     assert!(load(&f, &input, &[]).is_err());
 }
+#[test]
+fn generic_release_genesis_key_must_be_the_genesis_authority_key() {
+    let f = BaseFixture::new();
+    let original = selection(&f);
+    let input = RuntimeOriginals {
+        app_manifest: &original.0,
+        envelope: &original.1,
+        wallet_runtime: &original.2,
+        verifier_pack: TEST_PACK,
+        producer_inventory: TEST_CATALOG,
+        signed_genesis: &f.genesis,
+        originals_root: TEST_ROOT,
+        registration_source: b"",
+    };
+    let document = json(&original.0, APP_MANIFEST_MAX, true).unwrap();
+    let app = universal::application(&document).unwrap();
+    assert!(universal::finality(app, &input, &f.scheme).is_ok());
+    let mut substituted = document.clone();
+    object_mut(&mut substituted).insert(
+        "genesisPublicKey".into(),
+        Value::String(
+            KeyPair::from_seed(vec![92; 32], Algorithm::Ed25519)
+                .public_key()
+                .to_string(),
+        ),
+    );
+    let app = universal::application(&substituted).unwrap();
+    assert!(universal::finality(app, &input, &f.scheme).is_err());
+}
 
 fn generic_session(f: &BaseFixture, android: bool, mutation: Option<&str>) -> [Vec<u8>; 3] {
     let proof_key = g1_key(31);
@@ -285,14 +310,7 @@ fn generic_session(f: &BaseFixture, android: bool, mutation: Option<&str>) -> [V
 fn generic_provider_sessions_bind_selected_role_apps_origin_and_root() {
     let f = BaseFixture::new();
     let original = selection(&f);
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().canonicalize().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let parent = iroha_fs::PrivateDirectory::open_exact(path).unwrap();
+    let (_temp, parent) = private_registration_root();
     let (source, _) = registration(&f, &parent, "registered", 6, 2);
     let selected = load(&f, &original, &source).unwrap();
     for android in [true, false] {
@@ -335,14 +353,7 @@ fn generic_provider_sessions_bind_selected_role_apps_origin_and_root() {
 #[test]
 fn generic_release_selects_only_the_apple_root_original() {
     let f = BaseFixture::new();
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().canonicalize().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let parent = iroha_fs::PrivateDirectory::open_exact(path).unwrap();
+    let (_temp, parent) = private_registration_root();
     let (source, _) = registration(&f, &parent, "roots", 6, 2);
     let original = selection(&f);
     load(&f, &original, &source).unwrap();

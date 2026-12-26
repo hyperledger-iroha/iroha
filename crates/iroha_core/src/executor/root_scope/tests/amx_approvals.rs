@@ -59,7 +59,7 @@ fn direct_amx_consent_wrappers_require_exact_immutable_private_root() {
     let exact = approval(&mut tx);
     for instruction in direct_instructions(exact.permission().unwrap()) {
         assert!(
-            ensure_instruction_scope(&instruction, &mut tx).is_ok(),
+            ensure_instruction_scope(&instruction, &ALICE_ID, &mut tx).is_ok(),
             "exact direct consent must reach debit-owner authorization on its bank root"
         );
     }
@@ -93,9 +93,90 @@ fn direct_amx_consent_wrappers_require_exact_immutable_private_root() {
         let permission: Permission =
             iroha_executor_data_model::permission::amx::CanPrepareAmx { approval: foreign }.into();
         for instruction in direct_instructions(permission) {
-            assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());
+            assert!(ensure_instruction_scope(&instruction, &ALICE_ID, &mut tx).is_err());
             assert!(!tx.is_execution_deferred());
         }
+    }
+}
+
+#[test]
+fn permissive_executor_and_native_dispatch_cannot_issue_or_revoke_another_owners_amx_consent() {
+    use crate::state::WorldReadOnly as _;
+    use iroha_test_samples::BOB_ID;
+
+    let (state, ds) = private_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    bind_scope(&mut tx, ds);
+    tx.world.accounts.insert(
+        BOB_ID.clone(),
+        iroha_data_model::account::AccountValue::new(
+            iroha_data_model::account::AccountDetails::default(),
+        ),
+    );
+    let permission = approval(&mut tx).permission().unwrap();
+    let grant: InstructionBox =
+        Grant::account_permission(permission.clone(), BOB_ID.clone()).into();
+    let revoke: InstructionBox =
+        Revoke::account_permission(permission.clone(), BOB_ID.clone()).into();
+    let executor = crate::executor::allowing_executor_for_testing();
+    for (instruction, was_granted) in [(&grant, false), (&revoke, true)] {
+        for result in [
+            executor.execute_instruction(&mut tx, &BOB_ID, instruction),
+            executor.execute_borrowed_overlay_instruction(&mut tx, &BOB_ID, instruction, None),
+        ] {
+            assert!(
+                matches!(result, Err(ValidationFail::NotPermitted(ref reason))
+                    if reason.contains("only the AMX debit owner")),
+                "a permissive executor cannot stand in for the debit owner: {result:?}"
+            );
+        }
+        let error = instruction.clone().execute(&BOB_ID, &mut tx).unwrap_err();
+        assert!(error.to_string().contains("only the AMX debit owner"));
+        assert_eq!(
+            tx.world
+                .account_contains_inherent_permission(&BOB_ID, &permission),
+            was_granted
+        );
+        instruction.clone().execute(&ALICE_ID, &mut tx).unwrap();
+        assert_eq!(
+            tx.world
+                .account_contains_inherent_permission(&BOB_ID, &permission),
+            !was_granted
+        );
+    }
+}
+
+#[test]
+fn amx_consent_belongs_to_the_executing_multisig_and_never_to_global() {
+    use crate::tx::parse_fixtures::proposal;
+    use iroha_test_samples::BOB_ID;
+
+    let (state, ds) = private_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    bind_scope(&mut tx, ds);
+    let [grant, revoke] = direct_instructions(approval(&mut tx).permission().unwrap());
+    for (subject, signer, expected) in [(&*ALICE_ID, &*BOB_ID, true), (&*BOB_ID, &*ALICE_ID, false)]
+    {
+        let proposal = proposal(subject.clone(), vec![grant.clone(), revoke.clone()]);
+        assert_eq!(
+            ensure_instruction_scope(&proposal, signer, &mut tx).is_ok(),
+            expected
+        );
+    }
+    let global = State::new_for_testing(
+        test_support::world(SumeragiRootScope::Global),
+        crate::kura::Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut block = global.block(header(2));
+    let mut global_tx = block.transaction();
+    for instruction in [&grant, &revoke] {
+        assert!(matches!(
+            ensure_instruction_scope(instruction, &ALICE_ID, &mut global_tx),
+            Err(ValidationFail::NotPermitted(reason)) if reason.contains("post-genesis grant")
+        ));
     }
 }
 
@@ -112,7 +193,7 @@ fn amx_consent_scope_does_not_whitelist_roles_unrelated_or_inexact_permissions()
         Revoke::role_permission(permission.clone(), "amx-relay-role".parse().unwrap()).into(),
     ];
     for instruction in roles {
-        assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());
+        assert!(ensure_instruction_scope(&instruction, &ALICE_ID, &mut tx).is_err());
     }
     let mut value: norito::json::Value = permission.payload().try_into_any().unwrap();
     value
@@ -125,7 +206,7 @@ fn amx_consent_scope_does_not_whitelist_roles_unrelated_or_inexact_permissions()
         Permission::new("CanPrepareAmx".into(), "null".parse::<Json>().unwrap()),
     ] {
         for instruction in direct_instructions(permission) {
-            assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());
+            assert!(ensure_instruction_scope(&instruction, &ALICE_ID, &mut tx).is_err());
             assert!(!tx.is_execution_deferred());
         }
     }
@@ -142,7 +223,7 @@ fn amx_consent_scope_decode_refusal_retains_retryable_execution() {
     let [instruction, _] = direct_instructions(exact.permission().unwrap());
     let result = norito::core::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64),
-        || is_exact_local_amx_approval(&instruction, &mut tx, scope),
+        || is_exact_local_amx_approval(&instruction, &ALICE_ID, &mut tx, scope),
     );
     assert!(result.is_err());
     assert!(

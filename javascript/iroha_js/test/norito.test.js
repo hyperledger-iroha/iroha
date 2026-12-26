@@ -49,11 +49,11 @@ const {
   noritoEncodeInstruction: boundNoritoEncodeInstruction,
   noritoEncodeInstructionBoxArchive: boundNoritoEncodeInstructionBoxArchive,
 } = NATIVE_NORITO_API;
-const ACCOUNT_ID = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+const ACCOUNT_ID = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const SEED_11_ED25519_PUBLIC_KEY_HEX =
   "D04AB232742BB4AB3A1368BD4615E4E6D0224AB71A016BAF8520A332C9778737";
 const MULTISIG_SIGNER_ID =
-  "sorauﾛ1P738ｷﾈｹｵﾙﾍﾉﾂUｿﾚｹﾑbﾄ1xYﾆｷvWzﾒkﾒ5ﾛﾘuE1ﾌsﾛXB6V1Y";
+  "soraQｹﾆﾁﾏﾔｺgnｺﾗZ76Jfcrﾗdｱｳｻﾜﾜiﾏfﾄﾃuﾓﾌヰf9ｶuEK4ﾖﾍUyrgﾉヰcLﾎﾒﾏTﾐﾌｸｷLN5X9Q";
 
 baseTest("Norito instruction APIs isolate immutable native runtimes", async () => {
   const bindingA = {
@@ -78,8 +78,8 @@ baseTest("Norito instruction APIs isolate immutable native runtimes", async () =
     Promise.resolve().then(() => apiB.inspectSubscriptionTriggerAction("action-b", 753)),
   ]);
   assert.equal(Object.isFrozen(apiA), true);
-  assert.deepEqual(resultA, { label: "A" });
-  assert.deepEqual(resultB, { label: "B" });
+  assert.deepEqual(resultA, { __proto__: null, label: "A" });
+  assert.deepEqual(resultB, { __proto__: null, label: "B" });
 });
 
 baseTest("encodeQuantityNoritoValue enforces the nominal Quantity boundary", () => {
@@ -712,6 +712,7 @@ const REGISTER_ACCOUNT = {
   Register: {
     Account: {
       id: ACCOUNT_ID,
+      controller: null,
       label: null,
       uaid: null,
       opaque_ids: [],

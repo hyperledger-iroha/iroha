@@ -36,7 +36,7 @@ pub fn enrollment_key(definition: &AssetDefinitionId) -> StatePath {
 fn enrollment_keys_keep_the_original_identifier_text_digest_spelling() {
     use iroha_test_samples::ALICE_ID;
     let definition = AssetDefinitionId::derive_from_components(
-        iroha_model_base::domain::DomainId::try_new("retail", "bpng").expect("test domain"),
+        iroha_model_base::domain::DomainId::try_new("retail", "bank").expect("test domain"),
         "kina".parse().expect("asset name"),
     );
     let text_digest = |text: String| hex::encode(Hash::new(text.as_bytes()).as_ref());
@@ -77,7 +77,7 @@ where
 
 fn read_with_owner<T>(
     world: &impl WorldReadOnly,
-    key: &StatePath,
+    key: &impl AsRef<str>,
     owner: Option<&WorldTransaction<'_, '_>>,
 ) -> Result<Option<T>, Error>
 where
@@ -86,7 +86,7 @@ where
 {
     world
         .smart_contract_state()
-        .get(key)
+        .get(key.as_ref())
         .map(|bytes| {
             crate::execution_attempt::canonical_policy_decode(
                 owner,
@@ -123,8 +123,16 @@ pub fn enrollment_with_owner(
     definition: &AssetDefinitionId,
     owner: Option<&WorldTransaction<'_, '_>>,
 ) -> Result<Option<AssetUidEnrollmentV1>, Error> {
-    let value: Option<AssetUidEnrollmentV1> =
-        read_with_owner(world, &enrollment_key(definition), owner)?;
+    // No canonical enrollment can exist outside this prefix. Any candidate
+    // still requires the exact key, original decode owner and field checks.
+    if !super::canonical_text_digest::has_prefix(world.smart_contract_state(), ENROLLMENT_ROOT) {
+        return Ok(None);
+    }
+    let value: Option<AssetUidEnrollmentV1> = read_with_owner(
+        world,
+        &super::asset_context_keys::uid_definition_text(ENROLLMENT_ROOT, definition),
+        owner,
+    )?;
     if value
         .as_ref()
         .is_some_and(|v| v.asset_definition_id != *definition || v.activated_at_height == 0)
@@ -136,6 +144,47 @@ pub fn enrollment_with_owner(
     Ok(value)
 }
 
+#[cfg(test)]
+#[test]
+fn enrollment_observes_live_rows_and_retains_the_decode_owner() {
+    use crate::smartcontracts::isi::sccp::test_support::{blank_state, header};
+
+    let definition = iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id();
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    let path = enrollment_key(&definition);
+    let read =
+        |world: &WorldTransaction<'_, '_>| enrollment_with_owner(world, &definition, Some(world));
+    assert_eq!(read(&tx.world).unwrap(), None);
+    tx.world.smart_contract_state.insert(
+        format!("{ENROLLMENT_ROOT}neighbour").parse().unwrap(),
+        vec![1],
+    );
+    assert_eq!(read(&tx.world).unwrap(), None);
+    tx.world.smart_contract_state.insert(path.clone(), vec![1]);
+    assert!(read(&tx.world).is_err());
+    assert!(!tx.is_execution_deferred());
+
+    let row = AssetUidEnrollmentV1 {
+        asset_definition_id: definition.clone(),
+        activated_at_height: 2,
+    };
+    tx.world
+        .smart_contract_state
+        .insert(path.clone(), norito::to_bytes(&row).unwrap());
+    assert_eq!(read(&tx.world).unwrap(), Some(row));
+    let limits = norito::DecodeLimits::new(0, 0, 0, 0, 0);
+    assert!(norito::with_decode_limits_scope(limits, || read(&tx.world)).is_err());
+    assert!(tx.is_execution_deferred());
+    assert!(
+        tx.borrow_execution_deferral()
+            .unwrap()
+            .decode_refusal()
+            .is_some()
+    );
+}
+
 pub fn system(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
@@ -144,7 +193,7 @@ pub fn system(
     system_with_owner(world, definition, account, None)
 }
 
-fn system_with_owner(
+pub(crate) fn system_with_owner(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
     account: &AccountId,
@@ -184,21 +233,70 @@ pub fn beneficial_with_owner(
     account: &AccountId,
     owner: Option<&WorldTransaction<'_, '_>>,
 ) -> Result<Option<BeneficialEnrollment>, Error> {
-    let retail =
-        super::asset_uid::member_policy_with_owner(world, definition, account, owner)?.is_some();
-    let fi = super::asset_fi::fi_with_owner(world, definition, account, owner)?;
-    let system = system_with_owner(world, definition, account, owner)?;
+    let retail = match owner {
+        Some(owner) => {
+            super::asset_uid::member_policy_with_owner(world, definition, account, owner)?.is_some()
+        }
+        None => super::asset_uid::member_policy(world, definition, account)?.is_some(),
+    };
+    let (fi, system) = if let Some(owner) = owner {
+        use iroha_data_model::asset::uid::AllocatedAssetEnrollmentV1;
+        let key = super::asset_context_keys::uid_account_text(
+            super::asset_fi::FI_ROOT,
+            definition,
+            account,
+        );
+        let fi = world
+            .smart_contract_state()
+            .get(key.as_ref())
+            .map(|bytes| {
+                super::asset_uid::decode_admitted(
+                    owner,
+                    bytes,
+                    AllocatedAssetEnrollmentV1::decode_fi,
+                )
+            })
+            .transpose()?;
+        if fi.as_ref().is_some_and(|v| {
+            v.asset_definition_id != *definition || &v.account != account || v.revision == 0
+        }) {
+            return Err(reject("native FI record differs from its canonical key"));
+        }
+        let key = super::asset_context_keys::uid_account_text(SYSTEM_ROOT, definition, account);
+        let system = world
+            .smart_contract_state()
+            .get(key.as_ref())
+            .map(|bytes| {
+                super::asset_uid::decode_admitted(
+                    owner,
+                    bytes,
+                    AllocatedAssetEnrollmentV1::decode_system,
+                )
+            })
+            .transpose()?;
+        if system.as_ref().is_some_and(|v| {
+            v.asset_definition_id != *definition || &v.account != account || v.revision == 0
+        }) {
+            return Err(reject(
+                "native system enrollment differs from its canonical key",
+            ));
+        }
+        (fi.map(|v| v.enabled), system.map(|v| v.enabled))
+    } else {
+        (
+            super::asset_fi::fi(world, definition, account)?.map(|v| v.enabled),
+            system(world, definition, account)?.map(|v| v.enabled),
+        )
+    };
     if usize::from(retail) + usize::from(fi.is_some()) + usize::from(system.is_some()) > 1 {
         return Err(reject("asset enrollment categories overlap"));
     }
     Ok(if retail {
         Some(BeneficialEnrollment::Retail)
-    } else if let Some(fi) = fi {
-        Some(BeneficialEnrollment::Fi {
-            enabled: fi.enabled,
-        })
+    } else if let Some(enabled) = fi {
+        Some(BeneficialEnrollment::Fi { enabled })
     } else {
-        system.map(|v| BeneficialEnrollment::System { enabled: v.enabled })
+        system.map(|enabled| BeneficialEnrollment::System { enabled })
     })
 }
 
@@ -239,10 +337,13 @@ pub fn require_active_beneficial_with_owner(
 /// This is also the snapshot invariant: revocation does not make existing funds
 /// disappear or reclassify them as retail. A stale institutional approval stops
 /// new movements while preserving the retained institutional ownership category.
+/// A transaction passes itself as `owner`, so a refused local read defers it.
 pub fn validate_reconciliation(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
+    owner: Option<&WorldTransaction<'_, '_>>,
 ) -> Result<(), Error> {
+    let beneficial = |account: &AccountId| beneficial_with_owner(world, definition, account, owner);
     // Build one borrowed index for the exact asset. Each retained row is visited
     // once; activation must not rescan all escrows for every positive holder.
     let mut custody = BTreeMap::new();
@@ -251,7 +352,7 @@ pub fn validate_reconciliation(
             continue;
         }
         if custody.insert(&record.custody, record).is_some()
-            || beneficial(world, definition, &record.custody)?.is_some()
+            || beneficial(&record.custody)?.is_some()
         {
             return Err(reject("asset custody classification is ambiguous"));
         }
@@ -261,7 +362,7 @@ pub fn validate_reconciliation(
                 .assets()
                 .get(&id)
                 .is_none_or(|value| value.as_ref() != &record.remaining_amount)
-                || beneficial(world, definition, &record.seller)?.is_none()
+                || beneficial(&record.seller)?.is_none()
             {
                 return Err(reject("unresolved native custody is not fully reconciled"));
             }
@@ -277,7 +378,7 @@ pub fn validate_reconciliation(
                 "positive non-Global balance blocks UID enrollment activation",
             ));
         }
-        if beneficial(world, definition, id.account())?.is_some() {
+        if beneficial(id.account())?.is_some() {
             continue;
         }
         let record = custody.get(id.account()).ok_or_else(|| {
@@ -285,7 +386,7 @@ pub fn validate_reconciliation(
         })?;
         if record.remaining_amount.is_zero()
             || asset.value().as_ref() != &record.remaining_amount
-            || beneficial(world, definition, &record.seller)?.is_none()
+            || beneficial(&record.seller)?.is_none()
         {
             return Err(reject(
                 "unreconciled native custody blocks UID enrollment activation",
@@ -306,7 +407,7 @@ pub fn validate_persistence(world: &impl WorldReadOnly) -> Result<(), Error> {
                 return Err(reject("invalid retained asset enrollment"));
             }
             world.asset_definition(&value.asset_definition_id)?;
-            validate_reconciliation(world, &value.asset_definition_id)?;
+            validate_reconciliation(world, &value.asset_definition_id, None)?;
         } else if key.as_ref().starts_with(SYSTEM_ROOT) {
             let value: AssetUidSystemAccountV1 =
                 read(world, key)?.ok_or_else(|| reject("missing system enrollment"))?;
@@ -360,4 +461,61 @@ pub fn retained(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+#[test]
+fn sccp_uid_institutional_eligibility_matches_current_rows_and_refuses_overlap() {
+    use crate::smartcontracts::isi::sccp::test_support::{authority, blank_state, header};
+    use iroha_data_model::asset::fi_link::AssetFiV1;
+    let definition = iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id();
+    let account = authority(13);
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let fi = AssetFiV1 {
+        asset_definition_id: definition.clone(),
+        fi_account_id: account.clone(),
+        revision: 3,
+        enabled: false,
+    };
+    let system = AssetUidSystemAccountV1 {
+        asset_definition_id: definition.clone(),
+        account_id: account.clone(),
+        revision: 7,
+        enabled: true,
+    };
+    let fi_path = super::asset_fi::fi_key(&definition, &account);
+    let system_path = system_key(&definition, &account);
+    assert_eq!(
+        super::asset_context_keys::uid_definition_text(ENROLLMENT_ROOT, &definition).as_ref(),
+        enrollment_key(&definition).as_ref()
+    );
+    block
+        .world
+        .smart_contract_state
+        .insert(fi_path, norito::encode_canonical(&fi).unwrap());
+    {
+        let tx = block.transaction();
+        assert!(matches!(
+            beneficial_with_owner(tx.world(), &definition, &account, Some(tx.world())).unwrap(),
+            Some(BeneficialEnrollment::Fi { enabled: false })
+        ));
+        assert!(!tx.is_execution_deferred());
+    }
+    block
+        .world
+        .smart_contract_state
+        .insert(system_path, norito::encode_canonical(&system).unwrap());
+    let tx = block.transaction();
+    let rejected = beneficial_with_owner(tx.world(), &definition, &account, Some(tx.world()))
+        .err()
+        .unwrap();
+    assert_eq!(
+        rejected.to_string(),
+        beneficial(tx.world(), &definition, &account)
+            .err()
+            .unwrap()
+            .to_string()
+    );
+    assert!(!tx.is_execution_deferred());
 }

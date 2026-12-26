@@ -1,5 +1,4 @@
-fn sccp_retained_challenge_fixture(finalized: bool) -> Fixture {
-    let mut fixture = Fixture::new(1);
+fn sccp_retained_challenge_fixture(mut fixture: Fixture, finalized: bool) -> Fixture {
     let challenger = account(&fixture.outsider);
     fixture
         .run(2_500, |tx| {
@@ -39,6 +38,25 @@ fn sccp_retained_challenge_fixture(finalized: bool) -> Fixture {
 }
 
 #[test]
+fn sccp_empty_moderation_bond_scan_borrows_the_challenge_prefix() {
+    use crate::smartcontracts::isi::sccp::test_support;
+    let state = test_support::blank_state();
+    let mut block = state.block(test_support::header(2));
+    let tx = block.transaction();
+    let custody = AssetId::of(
+        iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+        test_support::authority(1),
+    );
+    let allocations = crate::test_allocations::allocations_during(|| {
+        let liability =
+            unsettled_moderation_bond_liability_with_owner(tx.world(), &custody, Some(tx.world()))
+                .expect("empty moderation history");
+        assert!(liability.is_zero());
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
 fn sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck() {
     use crate::smartcontracts::isi::sccp::{escrow, store, test_support};
     use iroha_data_model::{
@@ -46,7 +64,18 @@ fn sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck() {
         isi::{Mint, Register},
         sccp::{escrow::sccp_taira_xor_asset_definition_id, registry::SccpRouteActivationV1},
     };
-    let fixture = sccp_retained_challenge_fixture(false);
+    let network = SccpNetworkV1::EthereumMainnet;
+    // The protocol escrow account must exist before the challenge is raised.
+    let fixture = Fixture::new_with_genesis(1, &policy(), |tx| {
+        test_support::install_value_route(
+            tx,
+            network,
+            1,
+            SccpRouteActivationV1::Bidirectional,
+            100 * test_support::ONE_XOR,
+        );
+    });
+    let fixture = sccp_retained_challenge_fixture(fixture, false);
     let manager = fixture.manager_id();
     let recipient = test_support::authority(72);
     let mut block = fixture.state.block(header(fixture.next_height, 2_600));
@@ -67,19 +96,11 @@ fn sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck() {
         .execute(&manager, &mut tx)
         .unwrap();
     Mint::asset_quantity(
-        escrow::xor_quantity(10 * test_support::ONE_XOR).unwrap(),
+        escrow::unit_quantity(10 * test_support::ONE_XOR).unwrap(),
         AssetId::of(xor.clone(), manager.clone()),
     )
     .execute(&manager, &mut tx)
     .unwrap();
-    let network = SccpNetworkV1::EthereumMainnet;
-    test_support::install_value_route(
-        &mut tx,
-        network,
-        1,
-        SccpRouteActivationV1::Bidirectional,
-        100 * test_support::ONE_XOR,
-    );
     escrow::lock(
         &mut tx,
         network,
@@ -143,7 +164,7 @@ fn sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck() {
 #[test]
 fn sccp_moderation_nested_challenge_case_and_outcome_readers_keep_original_refusal() {
     for stage in 0..3 {
-        let fixture = sccp_retained_challenge_fixture(true);
+        let fixture = sccp_retained_challenge_fixture(Fixture::new(1), true);
         let mut block = fixture
             .state
             .block(header(fixture.next_height, FINALIZE_AT + 1));
@@ -530,32 +551,22 @@ fn pending_challenge_retains_challenger_until_permissionless_expiry_settles() {
 fn pending_challenge_blocks_native_multisig_controller_rekey() {
     let mut fixture = Fixture::new(1);
     let initial_signer = account(&fixture.outsider);
-    let added_signatory = fixture
-        .juror_id(0)
-        .controller()
-        .single_signatory()
-        .expect("juror is a single-signatory account")
-        .clone();
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(initial_signer.clone(), 1)]),
-        quorum: NonZeroU16::new(1).expect("nonzero quorum"),
-        transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-            .expect("nonzero transaction ttl"),
-    };
+    let added_signatory = fixture.jurors[0].public_key().clone();
     let member = MultisigMember::new(fixture.outsider.public_key().clone(), 1)
         .expect("valid multisig member");
-    let challenger = AccountId::new_multisig(
-        MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
+    let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
+    let challenger = AccountId::new_multisig(policy.clone());
+    let spec = MultisigSpec::new(
+        policy,
+        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero transaction ttl"),
     );
-    let registration_seed = account(&keypair(0x32));
     let voting_asset_id = fixture.state.gov.voting_asset_id.clone();
     fixture
         .run(2_400, |transaction| {
             crate::smartcontracts::isi::multisig::execute_multisig_instruction(
                 transaction,
                 &initial_signer,
-                MultisigInstructionBox::Register(MultisigRegister::with_account(
-                    registration_seed,
+                MultisigInstructionBox::Register(MultisigRegister::from_spec(
                     None::<iroha_model_base::domain::DomainId>,
                     spec,
                 )),

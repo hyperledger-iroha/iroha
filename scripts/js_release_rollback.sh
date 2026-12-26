@@ -8,8 +8,10 @@ usage() {
   cat <<'USAGE' >&2
 Usage: scripts/js_release_rollback.sh --incident <ID> --bad-version <semver> [options]
 
-Collect verification artefacts for a problematic JS SDK release, copy them into
-artifacts/js/incidents/<ID>/, and emit a summary.json bundle for governance.
+Collect verification artefacts for a problematic JS SDK release under
+artifacts/js/incidents/<ID>/. Write summary.json even on verification failure,
+then return the first failing verification status. Requires Bash, Python 3,
+npm and the JS SDK dependencies. No registry mutations are performed.
 
 Required arguments:
   --incident <ID>          Incident or ticket identifier (e.g., INC-1234)
@@ -126,6 +128,7 @@ if [[ -z "${STAGING_REGISTRY_URL}" ]]; then
 fi
 
 OUTPUT_ROOT="${OUT_DIR:-${ROOT_DIR}/artifacts/js/incidents}"
+[[ "${OUTPUT_ROOT}" == /* ]] || OUTPUT_ROOT="${PWD}/${OUTPUT_ROOT}"
 INCIDENT_DIR="${OUTPUT_ROOT}/${INCIDENT_ID}"
 LOG_DIR="${INCIDENT_DIR}/logs"
 EVIDENCE_DIR="${INCIDENT_DIR}/evidence"
@@ -145,49 +148,41 @@ print(os.path.relpath(target, root))
 PY
 }
 
+EXIT_STATUS=0
 run_verify() {
   local version="$1"
   local log_path="$2"
   local label="$3"
+  local attempt
+  local -a statuses generated
+  VERIFY_STATUS=0
+  VERIFY_DIR=""
   info "Verifying ${label} release ${version} against ${REGISTRY_URL}"
   if (( DRY_RUN )); then
     printf '[dry-run] npm run release:verify -- --version %s --registry %s\n' \
       "${version}" "${REGISTRY_URL}" | tee "${log_path}" >&2
-    echo 0
     return 0
   fi
-  pushd "${JS_DIR}" >/dev/null
-  set +e
-  npm run release:verify -- --version "${version}" --registry "${REGISTRY_URL}" \
-    2>&1 | tee "${log_path}" >&2
-  local status=${PIPESTATUS[0]}
-  set -e
-  popd >/dev/null
-  if [[ ${status} -ne 0 ]]; then
-    info "Verification for ${label} (${version}) exited with status ${status}"
+  # A failed npm invocation must never attach evidence from a previous run.
+  attempt="$(mktemp -d "${EVIDENCE_DIR}/verify_${label}.XXXXXX")"
+  if (cd "${JS_DIR}" && npm run release:verify -- --version "${version}" \
+      --registry "${REGISTRY_URL}" --out-dir "${attempt}") 2>&1 | tee "${log_path}" >&2; then
+    VERIFY_STATUS=0
+  else
+    statuses=("${PIPESTATUS[@]}")
+    [[ ${statuses[1]} -eq 0 ]] || error "Cannot record verification log ${log_path}"
+    VERIFY_STATUS="${statuses[0]}"
+    info "Verification for ${label} (${version}) exited with status ${VERIFY_STATUS}"
+    if (( EXIT_STATUS == 0 )); then
+      EXIT_STATUS="${VERIFY_STATUS}"
+    fi
   fi
-  echo "${status}"
-  return "${status}"
-}
-
-copy_verification_artifacts() {
-  local version="$1"
-  local dest_dir="$2"
-  local label="$3"
-  if (( DRY_RUN )); then
-    info "[dry-run] would copy verification artefacts for ${label} (${version})"
-    return 0
+  generated=("${attempt}/v${version}_"*)
+  if [[ ${#generated[@]} -eq 1 && -f "${generated[0]}/summary.json" ]]; then
+    VERIFY_DIR="${generated[0]}"
+  elif (( VERIFY_STATUS == 0 )); then
+    error "Missing or ambiguous verification evidence for ${label} (${version})"
   fi
-  local latest
-  latest="$(ls -td "${ROOT_DIR}/artifacts/js/verification/v${version}_"* 2>/dev/null | head -n 1 || true)"
-  if [[ -z "${latest}" ]]; then
-    info "No verification artefacts found for ${label} (${version})"
-    return 1
-  fi
-  rm -rf "${dest_dir}"
-  mkdir -p "${dest_dir}"
-  cp -R "${latest}/." "${dest_dir}/"
-  info "Copied verification artefacts for ${label} (${version}) into ${dest_dir}"
 }
 
 stage_replacement() {
@@ -211,45 +206,19 @@ stage_replacement() {
   info "Copied staging artefacts into ${dest_dir}"
 }
 
-verify_replacement_against_registry() {
-  local version="$1"
-  local log_path="$2"
-  info "Verifying replacement release ${version} against ${REGISTRY_URL}"
-  if (( DRY_RUN )); then
-    printf '[dry-run] npm run release:verify -- --version %s --registry %s\n' \
-      "${version}" "${REGISTRY_URL}" | tee "${log_path}" >&2
-    echo 0
-    return 0
-  fi
-  pushd "${JS_DIR}" >/dev/null
-  set +e
-  npm run release:verify -- --version "${version}" --registry "${REGISTRY_URL}" \
-    2>&1 | tee "${log_path}" >&2
-  local status=${PIPESTATUS[0]}
-  set -e
-  popd >/dev/null
-  if [[ ${status} -ne 0 ]]; then
-    info "Replacement verification exited with status ${status}"
-  fi
-  echo "${status}"
-  return "${status}"
-}
-
 BAD_VERIFY_LOG="${LOG_DIR}/verify_bad.log"
-BAD_STATUS_STR="$(run_verify "${BAD_VERSION}" "${BAD_VERIFY_LOG}" "bad")"
-BAD_VERIFY_STATUS="${BAD_STATUS_STR:-0}"
-BAD_ARTIFACT_DIR="${EVIDENCE_DIR}/verify_bad"
-copy_verification_artifacts "${BAD_VERSION}" "${BAD_ARTIFACT_DIR}" "bad" || true
+run_verify "${BAD_VERSION}" "${BAD_VERIFY_LOG}" "bad"
+BAD_VERIFY_STATUS="${VERIFY_STATUS}"
+BAD_ARTIFACT_DIR="${VERIFY_DIR}"
 
 KNOWN_GOOD_LOG=""
 KNOWN_GOOD_STATUS=""
 KNOWN_GOOD_ARTIFACT_DIR=""
 if [[ -n "${KNOWN_GOOD_VERSION}" ]]; then
   KNOWN_GOOD_LOG="${LOG_DIR}/verify_known_good.log"
-  KNOWN_STATUS_STR="$(run_verify "${KNOWN_GOOD_VERSION}" "${KNOWN_GOOD_LOG}" "known-good")"
-  KNOWN_GOOD_STATUS="${KNOWN_STATUS_STR:-0}"
-  KNOWN_GOOD_ARTIFACT_DIR="${EVIDENCE_DIR}/verify_known_good"
-  copy_verification_artifacts "${KNOWN_GOOD_VERSION}" "${KNOWN_GOOD_ARTIFACT_DIR}" "known-good" || true
+  run_verify "${KNOWN_GOOD_VERSION}" "${KNOWN_GOOD_LOG}" "known_good"
+  KNOWN_GOOD_STATUS="${VERIFY_STATUS}"
+  KNOWN_GOOD_ARTIFACT_DIR="${VERIFY_DIR}"
 fi
 
 REPLACEMENT_STAGE_DIR=""
@@ -263,10 +232,9 @@ REPLACEMENT_VERIFY_STATUS=""
 REPLACEMENT_VERIFY_DIR=""
 if [[ -n "${REPLACEMENT_VERSION}" && ${VERIFY_REPLACEMENT} -eq 1 ]]; then
   REPLACEMENT_VERIFY_LOG="${LOG_DIR}/verify_replacement.log"
-  REPLACEMENT_STATUS_STR="$(verify_replacement_against_registry "${REPLACEMENT_VERSION}" "${REPLACEMENT_VERIFY_LOG}")"
-  REPLACEMENT_VERIFY_STATUS="${REPLACEMENT_STATUS_STR:-0}"
-  REPLACEMENT_VERIFY_DIR="${EVIDENCE_DIR}/verify_replacement"
-  copy_verification_artifacts "${REPLACEMENT_VERSION}" "${REPLACEMENT_VERIFY_DIR}" "replacement" || true
+  run_verify "${REPLACEMENT_VERSION}" "${REPLACEMENT_VERIFY_LOG}" "replacement"
+  REPLACEMENT_VERIFY_STATUS="${VERIFY_STATUS}"
+  REPLACEMENT_VERIFY_DIR="${VERIFY_DIR}"
 fi
 
 SUMMARY_PATH="${INCIDENT_DIR}/summary.json"
@@ -281,7 +249,7 @@ REPLACEMENT_LOG_REL="$(relpath "${REPLACEMENT_VERIFY_LOG}")"
 REPLACEMENT_ARTIFACT_REL="$(relpath "${REPLACEMENT_VERIFY_DIR}")"
 
 RECOMMENDED_ACTIONS_STR=""
-if [[ -n "${KNOWN_GOOD_VERSION}" ]]; then
+if [[ -n "${KNOWN_GOOD_VERSION}" && "${KNOWN_GOOD_STATUS}" == 0 ]]; then
   RECOMMENDED_ACTIONS_STR+="npm dist-tag add @iroha/iroha-js@${KNOWN_GOOD_VERSION} latest"
 fi
 
@@ -290,7 +258,7 @@ if [[ -n "${RECOMMENDED_ACTIONS_STR}" ]]; then
 fi
 RECOMMENDED_ACTIONS_STR+="npm deprecate @iroha/iroha-js@${BAD_VERSION} \"${INCIDENT_ID} rollback\""
 
-if [[ -n "${REPLACEMENT_VERSION}" ]]; then
+if [[ -n "${REPLACEMENT_VERSION}" && "${REPLACEMENT_VERIFY_STATUS:-0}" == 0 ]]; then
   if [[ -n "${RECOMMENDED_ACTIONS_STR}" ]]; then
     RECOMMENDED_ACTIONS_STR+="||"
   fi
@@ -358,3 +326,4 @@ INCIDENT_REL="$(relpath "${INCIDENT_DIR}")"
 
 info "Summary written to ${SUMMARY_REL}"
 info "Incident artefacts stored under ${INCIDENT_REL}"
+exit "${EXIT_STATUS}"

@@ -639,6 +639,12 @@ fn native_credentials_refuse_windows_relative_unc_device_and_traversal_paths() {
     }
 }
 
+const REPAIR_CREDENTIAL: &str = if cfg!(windows) {
+    "C:/private/runtime/repair-source"
+} else {
+    "/private/runtime/repair-source"
+};
+
 #[test]
 fn native_repair_source_and_all_signers_use_configured_account_context() {
     use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
@@ -653,7 +659,7 @@ fn native_repair_source_and_all_signers_use_configured_account_context() {
         let source = format!("chain_discriminant = {discriminant}\n")
             + &complete_source(&fixtures)
             + &format!(
-                "\n[sorafs.repair.source]\nauthority = {:?}\ncredential = \"/private/runtime/repair-source\"\ntimeout_ms = 60000\n[sorafs.repair.source.origins]\n\"{}\" = \"https://provider.example\"\n",
+                "\n[sorafs.repair.source]\nauthority = {:?}\ncredential = \"{REPAIR_CREDENTIAL}\"\ntimeout_ms = 60000\n[sorafs.repair.source.origins]\n\"{}\" = \"https://provider.example\"\n",
                 fixtures[1].authority,
                 hex::encode([0x64; 32]),
             );
@@ -703,7 +709,7 @@ fn native_repair_source_rejects_foreign_and_noncanonical_account_literals() {
         let source = "chain_discriminant = 369\n".to_owned()
             + &complete_source(&fixtures)
             + &format!(
-                "\n[sorafs.repair.source]\nauthority = {authority:?}\ncredential = \"/private/runtime/repair-source\"\ntimeout_ms = 60000\n[sorafs.repair.source.origins]\n\"{}\" = \"https://provider.example\"\n",
+                "\n[sorafs.repair.source]\nauthority = {authority:?}\ncredential = \"{REPAIR_CREDENTIAL}\"\ntimeout_ms = 60000\n[sorafs.repair.source.origins]\n\"{}\" = \"https://provider.example\"\n",
                 hex::encode([0x64; 32]),
             );
         let error =
@@ -715,4 +721,90 @@ fn native_repair_source_rejects_foreign_and_noncanonical_account_literals() {
             "failure must restore caller context"
         );
     }
+}
+
+#[test]
+fn recovery_issuer_is_an_explicit_independent_role_on_a_non_provider() {
+    use iroha_data_model::{
+        account::address::{ChainDiscriminantGuard, chain_discriminant},
+        asset::AssetDefinitionId,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent},
+    };
+    use iroha_model_base::domain::DomainId;
+
+    let _caller = ChainDiscriminantGuard::enter(777);
+    let baseline = parse_overlay("").expect("base configuration");
+    assert!(baseline.torii.sorafs_repair.recovery.is_none());
+
+    let key = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("issuer");
+    let authority = AccountId::new(key.public_key().clone());
+    let literal = authority.to_i105_for_discriminant(369).unwrap();
+    let asset = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("reserve", "universal").expect("domain"),
+        "xor".parse().expect("asset name"),
+    );
+    let fees = FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            asset,
+            7_u32.into(),
+        )],
+        None,
+    );
+    let root = if cfg!(windows) {
+        "C:/runtime"
+    } else {
+        "/runtime"
+    };
+    let copy = format!("{}/{}", "ab".repeat(32), "cd".repeat(32));
+    let source = format!(
+        r#"chain_discriminant = 369
+[sorafs.discovery]
+discovery_enabled = false
+[sorafs.repair.recovery]
+authority = "{literal}"
+credential = "{root}/issuer.key"
+journal_dir = "{root}/journal"
+copies = ["{copy}"]
+valid_from_unix_ms = 100
+valid_until_unix_ms = 200
+fee_payment_json = '{}'
+"#,
+        norito::json::to_json(&fees).unwrap(),
+    );
+    let config = parse_overlay(&source).expect("standalone recovery issuer");
+    assert!(config.uses_sorafs_features());
+    assert!(config.uses_sora_features());
+    assert!(!config.torii.sorafs_discovery.discovery_enabled);
+    assert!(!config.torii.sorafs_gc.enabled);
+    assert!(!config.torii.sorafs_repair.enabled);
+    assert!(config.torii.sorafs_repair.source.is_none());
+    assert!(!config.torii.sorafs_storage.enabled);
+    assert!(config.torii.sorafs_storage.provider_id.is_none());
+    let issuer = config
+        .torii
+        .sorafs_repair
+        .recovery
+        .expect("configured issuer");
+    assert_eq!(issuer.authority, authority);
+    assert_eq!(issuer.fee_payment, fees);
+    assert_eq!(issuer.interval_secs, 30);
+    assert_eq!(issuer.valid_from_unix_ms, 100);
+    assert_eq!(issuer.valid_until_unix_ms, 200);
+    assert_eq!(
+        issuer.copies,
+        std::collections::BTreeSet::from([([0xab; 32], [0xcd; 32])])
+    );
+    let foreign = authority.to_i105_for_discriminant(753).unwrap();
+    for invalid in [
+        source.replace(&literal, &foreign),
+        source.replace("valid_until_unix_ms = 200", "valid_until_unix_ms = 100"),
+        source.replace("valid_from_unix_ms = 100", ""),
+        format!("{source}interval_secs = 0\n"),
+        format!("{source}unexpected = true\n"),
+        "[sorafs.repair.recovery]\n".into(),
+    ] {
+        assert!(parse_overlay(&invalid).is_err(), "invalid recovery policy");
+    }
+    assert_eq!(chain_discriminant(), 777);
 }

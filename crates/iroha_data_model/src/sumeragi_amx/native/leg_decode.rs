@@ -5,20 +5,17 @@
 //! input and diagnostic Strings remain enclosing-owner obligations. The completed
 //! owner keeps the actual canonical counter controls and graph for a Worker borrow.
 //! Partial destinations retain their exact backing across original Worker retry.
-//! Multisig semantic failures retain the original Copy cause without a diagnostic
-//! allocation. Ordinary codec errors and final Core diagnostics remain separate.
+//! The source and destination accounts are 50-byte IDs read by `AccountId`'s own
+//! decoder; they retain no allocation. Ordinary codec errors and final Core
+//! diagnostics remain separate.
 //! TODO: fund remaining diagnostic Strings without changing canonical error ordering.
 
 use super::AmxTransferLegV1;
 use crate::{
-    account::{
-        AccountId,
-        prepared_decode::{
-            AccountDecodeError, AccountDestination, ChargedAccount, ControllerCustody,
-        },
-    },
+    account::AccountId,
     asset::{AssetBalanceScope, AssetDefinitionId, AssetId},
     sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES,
+    validation_fee::RetailFeeAssessmentV1,
 };
 use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBufferError};
 use iroha_crypto::Hash;
@@ -39,10 +36,6 @@ pub enum AmxLegDecodeErrorV1 {
     /// The original fixed transfer payload bound was exceeded.
     #[error("{0}")]
     Record(&'static str),
-    /// Original canonical multisig relation, retaining every dynamic cause field.
-    /// This intrinsic rejection owns no diagnostic allocation or retry provenance.
-    #[error(transparent)]
-    Multisig(#[from] crate::account::MultisigPolicyError),
     /// Original canonical field, cumulative work or scalar validation cause.
     #[error(transparent)]
     Codec(#[from] norito::Error),
@@ -79,16 +72,6 @@ impl From<QuantityDecodeAdmissionError> for Error {
         }
     }
 }
-impl From<AccountDecodeError> for Error {
-    fn from(error: AccountDecodeError) -> Self {
-        match error {
-            AccountDecodeError::Codec(error) => Self::Codec(error),
-            AccountDecodeError::Multisig(error) => Self::Multisig(error),
-            AccountDecodeError::Allocation(error) => Self::Allocation(error),
-            AccountDecodeError::Invariant(error) => Self::Invariant(error),
-        }
-    }
-}
 fn destination(error: Error) -> DecodeIntoError<Error> {
     match error {
         Error::Codec(error) => DecodeIntoError::Codec(error),
@@ -98,15 +81,12 @@ fn destination(error: Error) -> DecodeIntoError<Error> {
 
 /// One complete immutable leg whose canonical values are destroyed before all refunds.
 ///
-/// The member Vec, each compact key, native Quantity digits and key-ledger
-/// buffers retain their actual original-pool charges. Transient span scratch is
-/// already reclaimed on return. This is an inline move-only owner; no shared
-/// shell, mutation, replacement or extraction API can detach that graph.
+/// The native Quantity digits retain their actual original-pool charge. Transient
+/// span scratch is already reclaimed on return. This is an inline move-only owner;
+/// no shared shell, mutation, replacement or extraction API can detach that graph.
 /// Ordinary clones made from the borrow are separate unfunded graphs.
 pub struct AllocatedAmxTransferLegV1 {
     value: AmxTransferLegV1,
-    source: ControllerCustody,
-    destination: ControllerCustody,
     amount: AllocationCharge,
 }
 impl fmt::Debug for AllocatedAmxTransferLegV1 {
@@ -123,20 +103,15 @@ impl AllocatedAmxTransferLegV1 {
     pub fn canonical(&self) -> &AmxTransferLegV1 {
         &self.value
     }
-    /// Check all real retained allocations, including the key-ledger buffers.
+    /// Check the retained amount allocation's original pool.
     #[must_use]
     pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {
-        self.source.belongs_to(budget)
-            && self.destination.belongs_to(budget)
-            && self.amount.belongs_to(budget)
+        self.amount.belongs_to(budget)
     }
     /// Exact retained layout sum, excluding already-destroyed span scratch.
     #[must_use]
     pub fn allocation_bytes(&self) -> Option<usize> {
-        self.source
-            .bytes()?
-            .checked_add(self.destination.bytes()?)?
-            .checked_add(self.amount.layout().size())
+        Some(self.amount.layout().size())
     }
 }
 
@@ -179,10 +154,6 @@ impl CompletedAmxTransferLegDecodeV1 {
     }
 }
 
-struct ChargedAsset {
-    value: AssetId,
-    custody: ControllerCustody,
-}
 /// One original occurrence's move-only partial destination and canonical controls.
 ///
 /// No input borrow escapes a synchronous decode. The caller owns the immutable
@@ -310,10 +281,14 @@ impl PendingAmxTransferLegDecodeV1 {
     }
 }
 
+/// A decoded absence must be rechecked on retry, just like a present quote.
+struct DecodedAssessment(Option<RetailFeeAssessmentV1>);
+
 struct LegDestination {
     complete: Option<AllocatedAmxTransferLegV1>,
     source: AssetDestination,
-    receiver: AccountDestination,
+    receiver: Option<AccountId>,
+    assessment: Option<DecodedAssessment>,
     amount: Option<PreparedQuantityDecode>,
     budget: AllocationBudget,
     valid: bool,
@@ -321,8 +296,9 @@ struct LegDestination {
 impl LegDestination {
     fn new(budget: &AllocationBudget) -> Self {
         Self {
-            source: AssetDestination::new(budget),
-            receiver: AccountDestination::new(budget),
+            source: AssetDestination::default(),
+            receiver: None,
+            assessment: None,
             amount: None,
             complete: None,
             budget: budget.clone(),
@@ -331,8 +307,6 @@ impl LegDestination {
     }
     fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.budget.same_pool(budget)
-            && self.source.belongs_to(budget)
-            && self.receiver.belongs_to(budget)
             && self
                 .amount
                 .as_ref()
@@ -380,11 +354,7 @@ impl DecodeField<0, AssetId> for LegDestination {
         field: CanonicalField<'_, AssetId>,
     ) -> Result<(), DecodeIntoError<Error>> {
         let cached = self.complete.as_ref().map(|leg| &leg.canonical().source);
-        field.with_payload(|bytes| {
-            self.source
-                .decode(bytes, &self.budget, cached)
-                .map_err(destination)
-        })
+        field.with_payload(|bytes| self.source.decode(bytes, cached).map_err(destination))
     }
 }
 impl DecodeField<1, AccountId> for LegDestination {
@@ -403,13 +373,43 @@ impl DecodeField<1, AccountId> for LegDestination {
             .as_ref()
             .map(|leg| &leg.canonical().destination);
         field.with_payload(|bytes| {
-            self.receiver
-                .decode(bytes, &self.budget, cached)
-                .map_err(|error| destination(error.into()))
+            decode_account(bytes, cached, &mut self.receiver).map_err(destination)
         })
     }
 }
-impl DecodeField<2, Quantity> for LegDestination {
+impl DecodeField<2, Option<RetailFeeAssessmentV1>> for LegDestination {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Option<RetailFeeAssessmentV1>>,
+    ) -> Result<(), DecodeIntoError<Error>> {
+        if self.complete.is_none() && self.receiver.is_none() {
+            return Err(destination(Error::Invariant(
+                "native AMX leg assessment order changed",
+            )));
+        }
+        // The quote has no heap fields. Keep the first decoded value across a
+        // digit allocation refusal and recheck the original payload on retry.
+        let assessment = field.with_payload(|bytes| {
+            scalar::<Option<RetailFeeAssessmentV1>>(bytes).map_err(destination)
+        })?;
+        let cached = self
+            .complete
+            .as_ref()
+            .map(|leg| &leg.canonical().retail_assessment);
+        if let Some(original) = cached.or_else(|| self.assessment.as_ref().map(|value| &value.0)) {
+            if *original != assessment {
+                return Err(destination(Error::Invariant(
+                    "original native AMX assessment changed",
+                )));
+            }
+        } else {
+            self.assessment = Some(DecodedAssessment(assessment));
+        }
+        Ok(())
+    }
+}
+impl DecodeField<3, Quantity> for LegDestination {
     type Value = ();
     fn decode_field(
         &mut self,
@@ -420,7 +420,10 @@ impl DecodeField<2, Quantity> for LegDestination {
                 PreparedQuantityDecode::recheck_payload(bytes).map_err(DecodeIntoError::Codec)
             })?;
         } else {
-            if self.source.complete.is_none() || self.receiver.complete.is_none() {
+            if self.source.complete.is_none()
+                || self.receiver.is_none()
+                || self.assessment.is_none()
+            {
                 return Err(destination(Error::Invariant(
                     "native AMX leg amount order changed",
                 )));
@@ -448,10 +451,13 @@ impl DecodeField<2, Quantity> for LegDestination {
                 self.source.complete.take().ok_or_else(|| {
                     destination(Error::Invariant("missing native AMX leg source"))
                 })?;
-            let receiver = self.receiver.complete.take().ok_or_else(|| {
+            let receiver = self.receiver.take().ok_or_else(|| {
                 destination(Error::Invariant("missing native AMX leg destination"))
             })?;
-            self.complete = Some(bind_leg(source, receiver, amount));
+            let DecodedAssessment(assessment) = self.assessment.take().ok_or_else(|| {
+                destination(Error::Invariant("missing native AMX leg assessment"))
+            })?;
+            self.complete = Some(bind_leg(source, receiver, assessment, amount));
         }
         self.valid = true;
         Ok(())
@@ -460,8 +466,9 @@ impl DecodeField<2, Quantity> for LegDestination {
 
 #[allow(unsafe_code)]
 fn bind_leg(
-    source: ChargedAsset,
-    destination: ChargedAccount,
+    source: AssetId,
+    destination: AccountId,
+    retail_assessment: Option<RetailFeeAssessmentV1>,
     amount: ChargedQuantity,
 ) -> AllocatedAmxTransferLegV1 {
     // SAFETY: all following operations are infallible moves into one private
@@ -469,49 +476,69 @@ fn bind_leg(
     let (amount, amount_charge) = unsafe { amount.into_allocation_parts() };
     AllocatedAmxTransferLegV1 {
         value: AmxTransferLegV1 {
-            source: source.value,
-            destination: destination.value,
+            source,
+            destination,
+            retail_assessment,
             amount,
         },
-        source: source.custody,
-        destination: destination.custody,
         amount: amount_charge,
     }
 }
+/// Decode an account payload with `AccountId`'s own decoder into `slot`. A
+/// retry, or a cached value, must carry the account read first.
+fn decode_account(
+    bytes: &[u8],
+    cached: Option<&AccountId>,
+    slot: &mut Option<AccountId>,
+) -> Result<(), Error> {
+    let account: AccountId = scalar(bytes)?;
+    match cached.or(slot.as_ref()) {
+        Some(original) if *original != account => {
+            Err(Error::Invariant("original native AMX account changed"))
+        }
+        Some(_) => Ok(()),
+        None => {
+            *slot = Some(account);
+            Ok(())
+        }
+    }
+}
+#[derive(Default)]
 struct AssetDestination {
-    complete: Option<ChargedAsset>,
-    account: AccountDestination,
+    complete: Option<AssetId>,
+    account: Option<AccountId>,
     definition: Option<AssetDefinitionId>,
     scope: Option<AssetBalanceScope>,
 }
 struct AssetDestinationFields<'destination> {
-    account: &'destination mut AccountDestination,
+    account: &'destination mut Option<AccountId>,
     definition: &'destination mut Option<AssetDefinitionId>,
     scope: &'destination mut Option<AssetBalanceScope>,
 }
-struct AssetFields<'destination, 'pool, 'cached> {
+struct AssetFields<'destination, 'cached> {
     destination: AssetDestinationFields<'destination>,
-    budget: &'pool AllocationBudget,
     cached: Option<&'cached AssetId>,
 }
-impl FieldDestination for AssetFields<'_, '_, '_> {
+impl FieldDestination for AssetFields<'_, '_> {
     type Error = Error;
 }
-impl DecodeField<0, AccountId> for AssetFields<'_, '_, '_> {
+impl DecodeField<0, AccountId> for AssetFields<'_, '_> {
     type Value = ();
     fn decode_field(
         &mut self,
         field: CanonicalField<'_, AccountId>,
     ) -> Result<(), DecodeIntoError<Error>> {
         field.with_payload(|bytes| {
-            self.destination
-                .account
-                .decode(bytes, self.budget, self.cached.map(AssetId::account))
-                .map_err(|error| destination(error.into()))
+            decode_account(
+                bytes,
+                self.cached.map(AssetId::account),
+                self.destination.account,
+            )
+            .map_err(destination)
         })
     }
 }
-impl DecodeField<1, AssetDefinitionId> for AssetFields<'_, '_, '_> {
+impl DecodeField<1, AssetDefinitionId> for AssetFields<'_, '_> {
     type Value = ();
     fn decode_field(
         &mut self,
@@ -533,7 +560,7 @@ impl DecodeField<1, AssetDefinitionId> for AssetFields<'_, '_, '_> {
         Ok(())
     }
 }
-impl DecodeField<2, AssetBalanceScope> for AssetFields<'_, '_, '_> {
+impl DecodeField<2, AssetBalanceScope> for AssetFields<'_, '_> {
     type Value = ();
     fn decode_field(
         &mut self,
@@ -547,35 +574,14 @@ impl DecodeField<2, AssetBalanceScope> for AssetFields<'_, '_, '_> {
     }
 }
 impl AssetDestination {
-    fn new(budget: &AllocationBudget) -> Self {
-        Self {
-            complete: None,
-            account: AccountDestination::new(budget),
-            definition: None,
-            scope: None,
-        }
-    }
-    fn belongs_to(&self, budget: &AllocationBudget) -> bool {
-        self.account.belongs_to(budget)
-            && self
-                .complete
-                .as_ref()
-                .is_none_or(|value| value.custody.belongs_to(budget))
-    }
-    fn decode(
-        &mut self,
-        bytes: &[u8],
-        budget: &AllocationBudget,
-        cached: Option<&AssetId>,
-    ) -> Result<(), Error> {
-        let cached = cached.or_else(|| self.complete.as_ref().map(|asset| &asset.value));
+    fn decode(&mut self, bytes: &[u8], cached: Option<&AssetId>) -> Result<(), Error> {
+        let cached = cached.or(self.complete.as_ref());
         let mut fields = AssetFields {
             destination: AssetDestinationFields {
                 account: &mut self.account,
                 definition: &mut self.definition,
                 scope: &mut self.scope,
             },
-            budget,
             cached,
         };
         let (_, used) = AssetId::decode_fields(bytes, &mut fields)?;
@@ -585,7 +591,6 @@ impl AssetDestination {
         }
         let account = self
             .account
-            .complete
             .take()
             .ok_or(Error::Invariant("missing asset account"))?;
         let definition = self
@@ -596,10 +601,7 @@ impl AssetDestination {
             .scope
             .take()
             .ok_or(Error::Invariant("missing asset scope"))?;
-        self.complete = Some(ChargedAsset {
-            value: AssetId::with_scope(definition, account.value, scope),
-            custody: account.custody,
-        });
+        self.complete = Some(AssetId::with_scope(definition, account, scope));
         Ok(())
     }
 }

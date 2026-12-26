@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
-import struct
-import sys
 from pathlib import Path
 
 import pytest
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "norito_fixture_alignment.py"
-SPEC = importlib.util.spec_from_file_location("norito_fixture_alignment", MODULE_PATH)
-MODULE = importlib.util.module_from_spec(SPEC)
-assert SPEC and SPEC.loader  # pragma: no cover - defensive
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
+import norito_fixture_alignment as MODULE
+from norito_fixture_builders import canonical_frame, encode_field, signed_transaction
+from norito_fixture_frame import (
+    SIGNED_TRANSACTION_SCHEMA,
+    TRANSACTION_PAYLOAD_SCHEMA,
+    decode_canonical_norito_frame,
+    iroha_hash_hex,
+    signed_transaction_entrypoint_hash_hex,
+)
 
 TEST_NETWORK_ID = (
     "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
@@ -24,37 +24,6 @@ TEST_NETWORK_ID = (
 TEST_OTHER_NETWORK_ID = (
     "hash:82531CE8EAE8BFF6BEECA4698BFD13A3BC8BEC5F0EE0D23D428C97FC17AB0F3B#3E94"
 )
-
-
-def _field(value: bytes) -> bytes:
-    return MODULE._compact_length(len(value)) + value
-
-
-def _signed_transaction(payload: bytes, signature: bytes = b"signature") -> bytes:
-    return _field(signature) + _field(payload) + _field(b"\x00")
-
-
-def _crc64_xz(data: bytes) -> int:
-    crc = 0xFFFF_FFFF_FFFF_FFFF
-    for value in data:
-        crc ^= value
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0xC96C_5795_D787_0F42 if crc & 1 else crc >> 1
-    return crc ^ 0xFFFF_FFFF_FFFF_FFFF
-
-
-def _frame(payload: bytes, schema: bytes) -> bytes:
-    return b"".join(
-        (
-            b"NRT0\x00\x00",
-            schema,
-            b"\x00",
-            struct.pack("<Q", len(payload)),
-            struct.pack("<Q", _crc64_xz(payload)),
-            b"\x02",
-            payload,
-        )
-    )
 
 
 def _current_transaction_fields(
@@ -65,17 +34,17 @@ def _current_transaction_fields(
     identity = bytes.fromhex(network_id[5:69])
     domain = domain_tag.to_bytes(4, "little")
     if domain_tag == 0:
-        domain += _field(identity)
+        domain += encode_field(identity)
     charge_limits = (0).to_bytes(8, "little")
-    authority_payment = _field(charge_limits) + _field(b"\x00")
+    authority_payment = encode_field(charge_limits) + encode_field(b"\x00")
     return [
         domain,
         b"authority",
         creation_time_ms.to_bytes(8, "little"),
         (0).to_bytes(4, "little") + (0).to_bytes(8, "little"),
-        b"\x01" + _field((100_000).to_bytes(8, "little")),
+        b"\x01" + encode_field((100_000).to_bytes(8, "little")),
         b"\x00",
-        (0).to_bytes(4, "little") + _field(authority_payment),
+        (0).to_bytes(4, "little") + encode_field(authority_payment),
         (0).to_bytes(8, "little"),
         b"\x00",
     ]
@@ -87,7 +56,7 @@ def _transaction_payload(
     domain_tag: int = 0,
 ) -> bytes:
     return b"".join(
-        _field(value)
+        encode_field(value)
         for value in _current_transaction_fields(
             network_id=network_id,
             creation_time_ms=creation_time_ms,
@@ -97,7 +66,7 @@ def _transaction_payload(
 
 
 def _encode_transaction_fields(fields: list[bytes]) -> bytes:
-    return b"".join(_field(value) for value in fields)
+    return b"".join(encode_field(value) for value in fields)
 
 
 def _fixture_entry(
@@ -106,18 +75,18 @@ def _fixture_entry(
     payload_bare = _transaction_payload(
         network_id=network_id, creation_time_ms=creation_time_ms
     )
-    signed_bare = _signed_transaction(payload_bare)
-    payload = _frame(payload_bare, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
-    signed = _frame(signed_bare, MODULE.SIGNED_TRANSACTION_SCHEMA)
+    signed_bare = signed_transaction(payload_bare)
+    payload = canonical_frame(payload_bare, TRANSACTION_PAYLOAD_SCHEMA)
+    signed = canonical_frame(signed_bare, SIGNED_TRANSACTION_SCHEMA)
     return {
         "name": "alpha",
         "encoded_file": "alpha.norito",
         "network_id": network_id,
-        "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         "payload_base64": base64.b64encode(payload).decode("ascii"),
-        "payload_hash": MODULE.iroha_hash_hex(payload),
+        "payload_hash": iroha_hash_hex(payload),
         "signed_base64": base64.b64encode(signed).decode("ascii"),
-        "signed_hash": MODULE.signed_transaction_entrypoint_hash_hex(signed_bare),
+        "signed_hash": signed_transaction_entrypoint_hash_hex(signed_bare),
         "encoded_len": len(payload),
         "signed_len": len(signed),
         "creation_time_ms": creation_time_ms,
@@ -183,15 +152,15 @@ def test_load_manifest_rejects_mismatched_or_genesis_transaction_domain(
     genesis = _write_manifest(tmp_path / "genesis.json", creation_time_ms=100)
     document = json.loads(genesis.read_text(encoding="utf-8"))
     genesis_bare = _transaction_payload(domain_tag=1)
-    signed_bare = _signed_transaction(genesis_bare)
-    genesis_payload = _frame(genesis_bare, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
-    signed = _frame(signed_bare, MODULE.SIGNED_TRANSACTION_SCHEMA)
+    signed_bare = signed_transaction(genesis_bare)
+    genesis_payload = canonical_frame(genesis_bare, TRANSACTION_PAYLOAD_SCHEMA)
+    signed = canonical_frame(signed_bare, SIGNED_TRANSACTION_SCHEMA)
     entry = document["fixtures"][0]
     entry["payload_base64"] = base64.b64encode(genesis_payload).decode("ascii")
-    entry["payload_hash"] = MODULE.iroha_hash_hex(genesis_payload)
+    entry["payload_hash"] = iroha_hash_hex(genesis_payload)
     entry["encoded_len"] = len(genesis_payload)
     entry["signed_base64"] = base64.b64encode(signed).decode("ascii")
-    entry["signed_hash"] = MODULE.signed_transaction_entrypoint_hash_hex(signed_bare)
+    entry["signed_hash"] = signed_transaction_entrypoint_hash_hex(signed_bare)
     entry["signed_len"] = len(signed)
     genesis.write_text(json.dumps(document, indent=2), encoding="utf-8")
     with pytest.raises(SystemExit, match="genesis-only"):
@@ -224,8 +193,8 @@ def test_transaction_payload_layout_rejects_reordered_domain_and_authority() -> 
 @pytest.mark.parametrize(
     "payload",
     [
-        _field(_current_transaction_fields()[0]),
-        _transaction_payload() + _field(b"legacy"),
+        encode_field(_current_transaction_fields()[0]),
+        _transaction_payload() + encode_field(b"legacy"),
     ],
     ids=["domain-only", "trailing-field"],
 )
@@ -237,8 +206,8 @@ def test_transaction_payload_layout_rejects_legacy_field_sets(payload: bytes) ->
 def test_transaction_payload_layout_rejects_legacy_fee_without_gas_limit() -> None:
     fields = _current_transaction_fields()
     charge_limits = (0).to_bytes(8, "little")
-    legacy_payment = _field(charge_limits)
-    fields[6] = (0).to_bytes(4, "little") + _field(legacy_payment)
+    legacy_payment = encode_field(charge_limits)
+    fields[6] = (0).to_bytes(4, "little") + encode_field(legacy_payment)
 
     with pytest.raises(ValueError, match="missing required field gas_limit"):
         MODULE._transaction_payload_network_id(
@@ -275,7 +244,7 @@ def test_transaction_payload_frame_rejects_noncanonical_archives(
     case: str, message: str
 ) -> None:
     bare = _transaction_payload()
-    frame = bytearray(_frame(bare, MODULE.TRANSACTION_PAYLOAD_SCHEMA))
+    frame = bytearray(canonical_frame(bare, TRANSACTION_PAYLOAD_SCHEMA))
     if case == "bare":
         candidate = b"bare"
     elif case == "header":
@@ -297,10 +266,10 @@ def test_transaction_payload_frame_rejects_noncanonical_archives(
         candidate = bytes(frame[:40] + b"\x00" + frame[40:])
 
     with pytest.raises(ValueError, match=message):
-        MODULE.decode_canonical_norito_frame(
+        decode_canonical_norito_frame(
             candidate,
             "payload",
-            expected_schema=MODULE.TRANSACTION_PAYLOAD_SCHEMA,
+            expected_schema=TRANSACTION_PAYLOAD_SCHEMA,
         )
 
 
@@ -311,7 +280,7 @@ def test_load_manifest_rejects_legacy_unframed_archives(
     path = _write_manifest(tmp_path / "manifest.json", creation_time_ms=100)
     document = json.loads(path.read_text(encoding="utf-8"))
     payload_bare = _transaction_payload(creation_time_ms=100)
-    bare = payload_bare if archive == "payload" else _signed_transaction(payload_bare)
+    bare = payload_bare if archive == "payload" else signed_transaction(payload_bare)
     document["fixtures"][0][f"{archive}_base64"] = base64.b64encode(bare).decode(
         "ascii"
     )
@@ -325,8 +294,8 @@ def test_load_manifest_requires_signed_transaction_schema(tmp_path: Path) -> Non
     path = _write_manifest(tmp_path / "manifest.json", creation_time_ms=100)
     document = json.loads(path.read_text(encoding="utf-8"))
     payload_bare = _transaction_payload(creation_time_ms=100)
-    signed_bare = _signed_transaction(payload_bare)
-    wrong_schema = _frame(signed_bare, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
+    signed_bare = signed_transaction(payload_bare)
+    wrong_schema = canonical_frame(signed_bare, TRANSACTION_PAYLOAD_SCHEMA)
     document["fixtures"][0]["signed_base64"] = base64.b64encode(
         wrong_schema
     ).decode("ascii")
@@ -342,7 +311,7 @@ def test_compare_manifests_flags_authority_drift(tmp_path: Path) -> None:
 
     payload = json.loads(target_path.read_text(encoding="utf-8"))
     payload["fixtures"][0]["authority"] = (
-        "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+        "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
     )
     target_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -481,6 +450,37 @@ def test_load_manifest_rejects_non_positive_integer_ttl(
         MODULE.load_manifest(path)
 
 
+@pytest.mark.parametrize("repeated", ["fixtures", "nonce"])
+def test_load_manifest_rejects_duplicate_json_keys(tmp_path: Path, repeated: str) -> None:
+    path = _write_manifest(tmp_path / "manifest.json", creation_time_ms=100)
+    raw = path.read_text(encoding="utf-8")
+    first = {"fixtures": '"fixtures": [], ', "nonce": '"nonce": 7, '}[repeated]
+    assert raw.count(f'"{repeated}":') == 1
+    path.write_text(raw.replace(f'"{repeated}":', f'{first}"{repeated}":'), encoding="utf-8")
+
+    with pytest.raises(SystemExit, match=f"duplicate JSON object key '{repeated}'"):
+        MODULE.load_manifest(path)
+
+
+def test_main_fails_when_nothing_is_compared(tmp_path: Path) -> None:
+    path = _write_manifest(tmp_path / "manifest.json", creation_time_ms=100)
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"fixtures": []}', encoding="utf-8")
+    report = tmp_path / "report.json"
+    options = ["--no-default-targets", "--json-out", str(report)]
+
+    for allow_drift in ([], ["--allow-drift"]):
+        with pytest.raises(SystemExit, match="no manifest to compare"):
+            MODULE.main(["--canonical", str(path), *options, *allow_drift])
+        with pytest.raises(SystemExit, match="lists no fixtures to compare"):
+            MODULE.main(["--canonical", str(empty), *options, "--target", f"sdk={empty}", *allow_drift])
+    with pytest.raises(SystemExit, match="'sdk' was given twice"):
+        MODULE.main(["--canonical", str(path), *options, "--target", f"sdk={empty}", "--target", f"sdk={path}"])
+    assert not report.exists()
+    assert MODULE.main(["--canonical", str(path), *options, "--target", f"sdk={path}"]) == 0
+    assert json.loads(report.read_text(encoding="utf-8"))["targets"][0]["status"] == "ok"
+
+
 def test_load_manifest_rejects_duplicate_fixture_names(tmp_path: Path) -> None:
     path = tmp_path / "manifest.json"
     entry = _fixture_entry(creation_time_ms=100)
@@ -536,19 +536,19 @@ def test_compare_manifests_flags_canonical_payload_byte_drift(tmp_path: Path) ->
     target_path = _write_manifest(tmp_path / "target.json", creation_time_ms=100)
     payload = json.loads(target_path.read_text(encoding="utf-8"))
     alternate_bare = _transaction_payload(creation_time_ms=2)
-    alternate_payload = _frame(alternate_bare, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
+    alternate_payload = canonical_frame(alternate_bare, TRANSACTION_PAYLOAD_SCHEMA)
     payload["fixtures"][0]["payload_base64"] = base64.b64encode(
         alternate_payload
     ).decode("ascii")
-    payload["fixtures"][0]["payload_hash"] = MODULE.iroha_hash_hex(alternate_payload)
+    payload["fixtures"][0]["payload_hash"] = iroha_hash_hex(alternate_payload)
     payload["fixtures"][0]["encoded_len"] = len(alternate_payload)
-    alternate_signed_bare = _signed_transaction(alternate_bare)
-    alternate_signed = _frame(alternate_signed_bare, MODULE.SIGNED_TRANSACTION_SCHEMA)
+    alternate_signed_bare = signed_transaction(alternate_bare)
+    alternate_signed = canonical_frame(alternate_signed_bare, SIGNED_TRANSACTION_SCHEMA)
     payload["fixtures"][0]["signed_base64"] = base64.b64encode(
         alternate_signed
     ).decode("ascii")
     payload["fixtures"][0]["signed_hash"] = (
-        MODULE.signed_transaction_entrypoint_hash_hex(alternate_signed_bare)
+        signed_transaction_entrypoint_hash_hex(alternate_signed_bare)
     )
     payload["fixtures"][0]["signed_len"] = len(alternate_signed)
     target_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

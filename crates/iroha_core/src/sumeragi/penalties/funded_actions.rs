@@ -4,7 +4,7 @@ use super::*;
 use iroha_allocation::RetainedPayload;
 use iroha_primitives::numeric::{ChargedQuantity, QuantityAccumulator};
 
-/// Move-only action vector and every nested key, account and quantity allocation.
+/// Move-only action vector and its nested peer key and quantity allocations.
 pub struct FundedPenaltyActions(RetainedPayload<Vec<NposPenaltyAction>>);
 
 impl FundedPenaltyActions {
@@ -16,6 +16,28 @@ impl FundedPenaltyActions {
     /// Borrow canonical actions without separating them from allocation custody.
     pub(crate) fn as_slice(&self) -> &[NposPenaltyAction] {
         self.0.get()
+    }
+
+    /// Keep the exact action backing and all nested charges until the last proposal clone drops.
+    pub(super) fn into_proposal(
+        self,
+        budget: &AllocationBudget,
+    ) -> Result<iroha_data_model::consensus::NposPenaltyActions, EvidencePreparationError> {
+        use iroha_allocation::PrepaidSharedError;
+        use iroha_data_model::consensus::{NposPenaltyActions, NposPenaltyActionsCustodyError};
+
+        if cfg!(all(test, sumeragi_core_mutation = "HC917")) {
+            return Ok(NposPenaltyActions::from_untrusted(self.as_slice().to_vec()));
+        }
+        NposPenaltyActions::try_from_retained(self.0, budget).map_err(|(_, error)| match error {
+            NposPenaltyActionsCustodyError::ControlAdmission(error) => {
+                EvidencePreparationError::Admission(error)
+            }
+            NposPenaltyActionsCustodyError::ControlAllocation(PrepaidSharedError::Allocator {
+                requested_bytes,
+            }) => EvidencePreparationError::Allocator { requested_bytes },
+            _ => EvidencePreparationError::Invariant,
+        })
     }
 
     #[cfg(test)]
@@ -55,23 +77,10 @@ impl ActionDemand {
         Ok(())
     }
 
-    fn slash(&mut self, validator: &AccountId) -> Result<(), EvidencePreparationError> {
+    fn slash(&mut self) -> Result<(), EvidencePreparationError> {
         self.marker()?;
         // One peer key and one native quantity backing, including zero-sized digits.
         self.nested_charges = self.nested_charges.checked_add(2).ok_or_else(overflow)?;
-        let mut failed = false;
-        validator
-            .for_each_admission_clone_layout(|_| {
-                if let Some(count) = self.nested_charges.checked_add(1) {
-                    self.nested_charges = count;
-                } else {
-                    failed = true;
-                }
-            })
-            .map_err(|_| EvidencePreparationError::Invariant)?;
-        if failed {
-            return Err(overflow());
-        }
         Ok(())
     }
 
@@ -82,28 +91,43 @@ impl ActionDemand {
         let mut demand = Self::default();
         let mut previous = None;
         for pending in snapshot.pending.as_slice() {
-            if previous != Some(pending.0.0) {
+            let (key, scope, offence_height, _, _, signer) = &pending.0;
+            if previous != Some(*key) {
                 demand.marker()?;
-                previous = Some(pending.0.0);
+                previous = Some(*key);
             }
-            if matches!(pending.0.1, EvidenceScope::SccpGeneration { .. }) {
+            if matches!(scope, EvidenceScope::SccpGeneration { .. }) {
                 // Planning's canonical refusal: sizing must not mask native metadata
                 // that claims an SCCP scope without its retained original record.
                 let original = snapshot
                     .sccp_pending
                     .as_slice()
                     .iter()
-                    .find(|row| row.key == pending.0.0)
+                    .find(|row| row.key == *key)
                     .ok_or_else(|| eyre!("SCCP evidence cannot use native penalty metadata"))?;
                 let material = sccp::material(&original.key, &original.record)?;
-                for offender in &material.offenders {
-                    demand.slash(&offender.validator)?;
+                for _ in &material.offenders {
+                    demand.slash()?;
                 }
-            } else if let Some((_, peer, _, _)) = &pending.0.5
+            } else if let Some((_, peer, binding, _)) = signer
                 && let Some(locators) = snapshot.validator_map.get(peer.public_key())
             {
+                // Only exclude impossible candidates using the immutable parent cut.
+                // Planning still checks original signer custody and the actual escrow
+                // against the scratch World before every monetary action.
                 for locator in locators {
-                    demand.slash(locator.validator())?;
+                    let candidate = if matches!(scope, EvidenceScope::Root) {
+                        locator.covers_root_offence(*offence_height)
+                    } else {
+                        binding.is_some_and(|stake| {
+                            stake.owner_lane == locator.lane_id()
+                                && (stake.activation_height == locator.activation_height
+                                    || cfg!(all(test, sumeragi_core_mutation = "HC1047")))
+                        })
+                    };
+                    if candidate || cfg!(all(test, sumeragi_core_mutation = "HC1041")) {
+                        demand.slash()?;
+                    }
                 }
             }
         }
@@ -266,36 +290,18 @@ impl ActionBuilder {
             return Err(EvidencePreparationError::Invariant);
         }
         let key_layout = fields.peer_id.public_key().retained_allocation_layout();
-        let mut bytes = key_layout.size();
-        let mut slots = 2_usize;
-        let mut failed = false;
-        fields
-            .validator
-            .for_each_admission_clone_layout(|layout| {
-                match (bytes.checked_add(layout.size()), slots.checked_add(1)) {
-                    (Some(next_bytes), Some(next_slots)) => {
-                        bytes = next_bytes;
-                        slots = next_slots;
-                    }
-                    _ => failed = true,
-                }
-            })
-            .map_err(|_| EvidencePreparationError::Invariant)?;
-        if failed {
-            return Err(overflow());
-        }
-        // Keep one ledger slot for the final action-vector backing move.
-        if slots.checked_add(1).ok_or_else(overflow)?
-            > self
-                .charges
-                .capacity()
-                .saturating_sub(self.charges.as_slice().len())
+        // The validator ID is inline. Keep slots for the peer key, the
+        // quantity and the final action-vector backing.
+        if 3 > self
+            .charges
+            .capacity()
+            .saturating_sub(self.charges.as_slice().len())
         {
             return Err(EvidencePreparationError::Invariant);
         }
         let mut reservation = self
             .budget
-            .try_reserve_bytes(bytes)
+            .try_reserve_bytes(key_layout.size())
             .map_err(EvidencePreparationError::Admission)?;
         let key_charge = reservation
             .try_split(key_layout)
@@ -312,8 +318,7 @@ impl ActionBuilder {
                 },
                 _ => EvidencePreparationError::Invariant,
             })?;
-        let validator =
-            clone_locator_account(fields.validator, &mut reservation, &mut self.charges)?;
+        let validator = fields.validator.clone();
         // SAFETY: fixed slots were checked before extraction. The exact key, account
         // and native digits enter this immutable graph and retire before its ledger.
         let (peer, key_charge) = unsafe { peer.into_allocation_parts() };
@@ -371,15 +376,14 @@ impl ActionBuilder {
     }
 }
 
-/// Compute the same clamped basis-point amount using bounded stack arithmetic.
+/// Floor the clamped penalty in nano-XOR using bounded stack arithmetic.
 pub(super) fn slash_amount(
-    total: &Quantity,
+    mut amount: QuantityAccumulator,
     max_bps: u16,
     budget: &AllocationBudget,
 ) -> Result<ChargedQuantity, EvidencePreparationError> {
-    let mut amount = QuantityAccumulator::from_quantity(total);
     amount
-        .try_scale_basis_points(max_bps.min(10_000))
+        .try_scale_xor_basis_points(max_bps.min(10_000))
         .map_err(|_| EvidencePreparationError::Invariant)?;
     ChargedQuantity::try_from_accumulator(amount, budget).map_err(EvidencePreparationError::from)
 }

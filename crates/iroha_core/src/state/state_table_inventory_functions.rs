@@ -24,6 +24,9 @@ pub(super) struct StateHashFunction {
 const BLOCK_HASH: &str = "Reads committed block hashes or the hash of the current block header: authenticated history and block identity, not a digest of State content";
 const RETIREMENT_ROOT_IDENTITY: &str = "Validates the original certified execution tip and returns the network, root scope and consensus instance that own the retirement cut";
 const RECORD_IDENTITY: &str = "Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell";
+const TAIRA_REPLAY_ENTRIES: &str = "Returns stored transaction entrypoint hashes and inclusion heights from the restored Taira replay index without computing a new State commitment";
+const RECOVERY_SOURCES: &str = "Returns individual provider identifiers from the validated placement and completion records for one SoraFS recovery order";
+const SIGNED_INSTANCE: &str = "Returns the consensus instance derived from signed genesis after checking the original source, with its root scope when requested";
 const DERIVED_SEED: &str =
     "Derives a sampling seed or an identifier from committed records or from the current block";
 const EXPECTED_VALUE: &str = "Canonical hash of one State value (the protected runtime catalog parameter) that a lane lifecycle transaction names as its expected value and that the status endpoint serves";
@@ -31,6 +34,7 @@ const TEST_ONLY: &str =
     "Table accessors and fixtures compiled for tests or under a test-only feature";
 const CERTIFIED_IDENTITY: &str = "Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own";
 const ORIGINAL_WIRE_FENCE: &str = "Hashes or returns the exact original native block-wire prefix identity used only to invalidate a local finality-proof cursor; no State root or independent finality authority";
+const ATTACHED_BLOCK_WIRE: &str = "Returns the measured length and hash of the certificate-free executed block wire after checking the original attachment against the State output seal";
 const SEALED_BLOCK_WIRE: &str = "Returns the length and hash of the certificate-free executed block wire after validating its attachment and execution witness against the State output seal";
 const BLOCK_PROOF: &str =
     "Merkle proofs of a transaction entrypoint and its result inside their block: block content";
@@ -66,6 +70,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Seed, DERIVED_SEED),
     ),
     function(
+        "crates/iroha_core/src/block.rs",
+        "execute_and_record_canonical_outputs_in_context",
+        1,
+        UseOwner::Other(Use::BlockContent, ATTACHED_BLOCK_WIRE),
+    ),
+    function(
         "crates/iroha_core/src/governance/parliament/planner.rs",
         "verified_pulse",
         1,
@@ -90,6 +100,33 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
     ),
     function(
+        "crates/iroha_core/src/private_settlement/committee.rs",
+        "finalized_leg_commitments",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the leg's own output and account-funded input commitments that already have an output record in the leg's pool: existing record identities, no digest over a table or cell",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/private_settlement/global_state.rs",
+        "rebuild_private_settlement_lock_indexes_v1",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Indexes canonical lock records by their existing bundle identity and expiry height",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/private_settlement/protocol.rs",
+        "private_settlement_registered_incarnations_v1",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Projects existing lane incarnation IDs from the legs of registered bundles to hold retirement while their locks are staged",
+        ),
+    ),
+    function(
         "crates/iroha_core/src/query/musubi_pin_outbox/mod.rs",
         "consume_attempt",
         1,
@@ -110,6 +147,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     function(
         "crates/iroha_core/src/query/native_receipts.rs",
         "fee_evidence_window_proof",
+        1,
+        UseOwner::Roots(&["execution_witness_roots", "fee_evidence_record_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/query/native_receipts.rs",
+        "fee_evidence_window_proof_bounded",
         1,
         UseOwner::Roots(&["execution_witness_roots", "fee_evidence_record_root"]),
     ),
@@ -168,6 +211,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["execution_witness_roots"]),
     ),
     function(
+        "crates/iroha_core/src/query/native_receipts/fee_windows.rs",
+        "read",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
         "crates/iroha_core/src/query/native_receipts/reward_history.rs",
         "committed_fee_evidence",
         1,
@@ -178,6 +227,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "authenticate_proved_retention_anchors",
         1,
         UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/query/provider_ingest_source.rs",
+        "recovery_source_candidates_v1",
+        1,
+        UseOwner::Other(Use::Record, RECOVERY_SOURCES),
     ),
     function(
         "crates/iroha_core/src/retail_fee/native_maintenance.rs",
@@ -262,6 +317,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
             Use::Record,
             "Lists original unsettled AMX transaction identities for completion and shared-tracker membership checks; computes no digest",
         ),
+    ),
+    function(
+        "crates/iroha_core/src/runtime/parliament_candidate_activation.rs",
+        "validate_context",
+        1,
+        UseOwner::Other(Use::Record, RECORD_IDENTITY),
     ),
     function(
         "crates/iroha_core/src/runtime/retirement.rs",
@@ -450,6 +511,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
     ),
     function(
+        "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs",
+        "generation_offences",
+        1,
+        UseOwner::Other(Use::Record, RECORD_IDENTITY),
+    ),
+    function(
         "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs",
         "verify_source_proof",
         1,
@@ -577,9 +644,78 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/smartcontracts/isi/sorafs.rs",
+        "due_pin_expiries",
+        1,
+        UseOwner::Other(Use::Record, RECORD_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs.rs",
         "read_repair_indexed_task",
         1,
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs/pin_history.rs",
+        "read_cursor",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the stored manifest digest of the next retired pin to recycle",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability.rs",
+        "routing_loss",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the lost provider identifier after checking the repair ticket and routing loss marker",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
+        "source_candidates",
+        1,
+        UseOwner::Other(Use::Record, RECOVERY_SOURCES),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
+        "surviving_sources",
+        1,
+        UseOwner::Other(Use::Record, RECOVERY_SOURCES),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
+        "validate_ticket",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the original replication order and the failed provider identifier bound to one terminal repair ticket",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
+        "validated_sources",
+        1,
+        UseOwner::Other(Use::Record, RECOVERY_SOURCES),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs_orderbook/active.rs",
+        "expired_channels",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the stored identifiers of a bounded number of open orderbook channels whose expiry has come",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs_orderbook/active.rs",
+        "orders",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the stored identifiers of the orderbook orders that can still trade",
+        ),
     ),
     function(
         "crates/iroha_core/src/smartcontracts/isi/triggers/invocation_identity.rs",
@@ -898,6 +1034,15 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "prev_block_hash",
         2,
         UseOwner::Other(Use::Record, BLOCK_HASH),
+    ),
+    function(
+        "crates/iroha_core/src/state.rs",
+        "private_settlement_lock_index_storage",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Indexes canonical lock records by their existing bundle identity and expiry height",
+        ),
     ),
     function(
         "crates/iroha_core/src/state.rs",
@@ -1335,6 +1480,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, BLOCK_HASH),
     ),
     function(
+        "crates/iroha_core/src/state/committed_hash_journal.rs",
+        "committed_entrypoint_binding",
+        1,
+        UseOwner::Other(Use::Record, BLOCK_HASH),
+    ),
+    function(
         "crates/iroha_core/src/state/deserialize_core.rs",
         "nexus_from_snapshot_runtime",
         1,
@@ -1378,7 +1529,19 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state/keyed_state/recovery.rs",
+        "verify_cold_publication",
+        1,
+        UseOwner::Roots(&["keyed_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/keyed_state/recovery.rs",
         "verify_replayed_state_commitment",
+        1,
+        UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/keyed_state/recovery.rs",
+        "verify_taira_candidate_roots",
         1,
         UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
     ),
@@ -1423,6 +1586,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state/output_seal.rs",
+        "execute_and_seal_ordinary_outputs_with_amx",
+        1,
+        UseOwner::Other(Use::BlockContent, ATTACHED_BLOCK_WIRE),
+    ),
+    function(
+        "crates/iroha_core/src/state/output_seal.rs",
         "verify_captured_execution_witness",
         1,
         UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
@@ -1441,7 +1610,7 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state/output_seal.rs",
-        "verify_sumeragi_execution_witness",
+        "verify_valid_execution_witness",
         1,
         UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
     ),
@@ -1482,6 +1651,30 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["transaction_membership_root"]),
     ),
     function(
+        "crates/iroha_core/src/state/taira_opening.rs",
+        "original_root",
+        1,
+        UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/taira_replay_membership.rs",
+        "committed_prefix",
+        1,
+        UseOwner::Other(Use::Record, TAIRA_REPLAY_ENTRIES),
+    ),
+    function(
+        "crates/iroha_core/src/state/taira_replay_membership.rs",
+        "taira_replay_membership",
+        1,
+        UseOwner::Other(Use::Record, TAIRA_REPLAY_ENTRIES),
+    ),
+    function(
+        "crates/iroha_core/src/state/taira_successor.rs",
+        "capture",
+        1,
+        UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
         "crates/iroha_core/src/state/world_projection.rs",
         "net_state_delta",
         1,
@@ -1502,6 +1695,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     function(
         "crates/iroha_core/src/state/world_state_accumulator.rs",
         "capture",
+        1,
+        UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/world_state_accumulator.rs",
+        "lthash_transition",
         1,
         UseOwner::Roots(&["world_state_root"]),
     ),
@@ -1536,6 +1735,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["world_state_root"]),
     ),
     function(
+        "crates/iroha_core/src/state/world_state_cut.rs",
+        "seal_original_execution",
+        1,
+        UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
+    ),
+    function(
         "crates/iroha_core/src/state/world_state_snapshot.rs",
         "capture_original_snapshot",
         1,
@@ -1552,6 +1757,18 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "proof_source_cut",
         1,
         UseOwner::Other(Use::Record, ORIGINAL_WIRE_FENCE),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/certified_chain/taira_resume.rs",
+        "authenticated_instance",
+        1,
+        UseOwner::Other(Use::Seed, SIGNED_INSTANCE),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/certified_chain/taira_resume.rs",
+        "authenticated_root",
+        1,
+        UseOwner::Other(Use::Seed, SIGNED_INSTANCE),
     ),
     function(
         "crates/iroha_core/src/sumeragi/evidence.rs",
@@ -1612,6 +1829,48 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "header_digest",
         1,
         UseOwner::Other(Use::Record, BLOCK_HASH),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq.rs",
+        "current_proof",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq.rs",
+        "execution_proof",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq.rs",
+        "original_proof",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq.rs",
+        "sign",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq.rs",
+        "sign_with_beacon",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq/transport.rs",
+        "sign_frame",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality/pq/transport.rs",
+        "sign_frame_with_beacon",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
     ),
     function(
         "crates/iroha_core/src/sumeragi/genesis_meta.rs",

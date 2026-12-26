@@ -79,6 +79,14 @@ fn authority_registry_declares_every_owner_and_typed_canonical_schema() {
         67 + usize::from(cfg!(feature = "telemetry"))
     );
     assert_eq!(
+        fields().contains_key("state.telemetry"),
+        cfg!(feature = "telemetry")
+    );
+    assert!(matches!(
+        fields()["world.account_controllers"].role,
+        Role::Canonical(Canonical::Table { .. })
+    ));
+    assert_eq!(
         crate::smartcontracts::isi::triggers::set::AUTHORITY_FIELDS.len(),
         10
     );
@@ -87,6 +95,10 @@ fn authority_registry_declares_every_owner_and_typed_canonical_schema() {
     assert_eq!(V1_LAYOUT.flags, norito::core::header_flags::COMPACT_LEN);
     assert!(matches!(
         fields()["state.ivm_execution_budget"].role,
+        Role::Local(_)
+    ));
+    assert!(matches!(
+        fields()["state.pq_beacon_staging"].role,
         Role::Local(_)
     ));
     assert!(matches!(
@@ -199,6 +211,8 @@ fn semantic_cursors_and_mixed_configuration_are_not_physical_caches() {
     for id in [
         "world.domains_by_owner",
         "world.private_settlement_recipient_index",
+        "world.private_settlement_lock_counts",
+        "world.private_settlement_lock_expiries",
         "world.asset_definition_aliases",
         "world.proofs_by_tag",
         "triggers.ids",
@@ -263,7 +277,9 @@ fn semantic_cursors_and_mixed_configuration_are_not_physical_caches() {
     ));
     for id in [
         "world.external_event_buf",
+        "state.ivm",
         "state.trigger_ivm_cache",
+        "state.pipeline_ivm_prepared_cache",
         "state.native_pending_evidence",
         "state.view_generation",
     ] {

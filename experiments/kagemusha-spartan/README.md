@@ -1,5 +1,7 @@
 # KAGEMUSHA Spartan experimental backend
 
+> The [historical output index](LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 This crate implements the KAGEMUSHA proof engine, Payment codec and native
 custody integration used by the Iroha Swift and Kotlin wallets. The registered
 five-family profile covers Bootstrap, Control, Send, Receive and ArchiveSent.
@@ -243,7 +245,7 @@ start any of the four proof kinds. A phone reporting the target allowance of
 730,144,440 bytes would be refused at that check. The separate accounting for
 the Receive primary prover estimated 741,937,508 bytes from retained capacity
 and projected workspace. The v4 chain did not record process RSS.
-[Full v4 chain](output/production-20261119/chain-v4-final.log)
+[Full v4 chain](LOCAL_ARTIFACTS.md#run-production-20261119-chain-v4-final-log)
 
 On 2026-11-21 the physical Pixel 6 completed a holder-confirmed Send, received
 its counterparty’s 10,711-byte return Payment, and recovered both Payments after
@@ -253,7 +255,7 @@ its phase peak and the process-lifetime peak were **1,078,714,368 bytes RSS**.
 The third launch recovered all four operations with zero executions or prompts.
 The authenticated fixture APK was `a3812a9c…9a31`. The 3 s and 730,144,440-byte
 targets remain open on this device.
-[Pixel measurements and original report digests](output/production-20261119/pixel6-v4-protected-result.json)
+[Pixel measurements and original report digests](LOCAL_ARTIFACTS.md#run-production-20261119-pixel6-v4-protected-result-json)
 
 A separate three-launch v4 custody fixture measured the software counterparty on
 the first Mac launch. Its valid Receive took 263.666 s in finalization alone
@@ -261,7 +263,7 @@ and reached 1,557,184,512 bytes RSS during that phase. Both Payments were
 10,711 bytes. In a fresh process the first wallet credited the return Payment and
 recovered its exact Send and Receive outputs. Its normal Receive flow took
 630.233 s and the process peaked at 1,055,408,128 bytes RSS. These timings
-were collected alongside other builds. [Counterparty measurements](output/production-20261119/device-host-current-v4-attempt2/device-measurements-launch-1.json) · [Fresh-process Receive](output/production-20261119/device-host-current-v4-attempt2/device-measurements-launch-2.json)
+were collected alongside other builds. [Counterparty measurements](LOCAL_ARTIFACTS.md#run-production-20261119-device-host-current-v4-attempt2-device-measurements-launch-1-json) · [Fresh-process Receive](LOCAL_ARTIFACTS.md#run-production-20261119-device-host-current-v4-attempt2-device-measurements-launch-2-json)
 
 The Payment envelope has 172 bytes of room under the 10,034-byte limit. The three
 layouts available in the fixture keep the same primary witness size and fail the current
@@ -274,7 +276,7 @@ The authenticated manifest-v3 three-mode Mac chain produced a 10,780-byte Paymen
 and an 11,629-byte complete IPM1 message. The envelope exceeds the production
 10,034-byte limit by 746 bytes. The message fits the experimental 12,000-byte
 QR budget. Device latency, peak memory, and protected debit confirmation still
-require physical qualification. [Measured chain](output/takeover-20261118/recursive-control-result.json)
+require physical qualification. [Measured chain](LOCAL_ARTIFACTS.md#run-takeover-20261118-recursive-control-result-json)
 and [wallet wire limits](../../specs/kagemusha_wallet_wire_v1.md).
 
 Re-encoding that signed historical Payment under future peer schema 3 yielded
@@ -282,16 +284,16 @@ a 9,862-byte envelope and a 10,711-byte complete message. The decoder recovered
 the exact proof pair and the 749-byte credential companion. Encoding the eight
 historical public programs produced a 5,678,766-byte bundle with every instruction
 preserved. These historical measurements cover the saved v3 originals.
-[Payment measurement](output/production-20261119/historical-payment-v4-encoding.log) ·
-[Program round trip](output/production-20261119/compact-program-bundle.log)
+[Payment measurement](LOCAL_ARTIFACTS.md#run-production-20261119-historical-payment-v4-encoding-log) ·
+[Program round trip](LOCAL_ARTIFACTS.md#run-production-20261119-compact-program-bundle-log)
 
 On November 19 the preserved v3 host wallet received the retained return
 Payment in a second process. The measured flow took 670.188 s and peaked at
 1,482,604,544 bytes RSS, including 623.57 s in Execute. This concurrent-build
 measurement used software custody and exceeded the 0.68 GiB phone budget. The
 third process recovered all four completed operations. The host test passed
-all three launches. [Restart result](output/production-20261119/two-wallet-retry.log) ·
-[Host Receive measurements](output/production-20261119/host-custody.gK4TLd/device-measurements-launch-2.json)
+all three launches. [Restart result](LOCAL_ARTIFACTS.md#run-production-20261119-two-wallet-retry-log) ·
+[Host Receive measurements](LOCAL_ARTIFACTS.md#run-production-20261119-host-custody-gk4tld-device-measurements-launch-2-json)
 
 The heavy `backend_chain_tests::complete_recursive_bootstrap_load_send_receive`
 test compiles the fixed programs, proves the fresh monetary chain, measures the
@@ -313,11 +315,11 @@ Run from this directory and preserve the warm target across iterations:
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
-cargo iroha-fast -- test --manifest-path "$PWD/Cargo.toml" --locked --offline --release --lib -- --test-threads=1
+../../scripts/cargo_fast.sh -- test --manifest-path "$PWD/Cargo.toml" --locked --offline --release --lib -- --test-threads=1
 run_dir="$PWD/output/full-backend-run-$(date -u +%Y%m%dT%H%M%SZ)"
 KAGEMUSHA_SPARTAN_TEST_LAYOUT=p18-s17 \
   KAGEMUSHA_SPARTAN_TEST_OUTPUT="$run_dir" \
-  cargo iroha-fast -- test --manifest-path "$PWD/Cargo.toml" --locked --offline --release --lib \
+  ../../scripts/cargo_fast.sh -- test --manifest-path "$PWD/Cargo.toml" --locked --offline --release --lib \
   full::backend_chain_tests::complete_recursive_bootstrap_load_send_receive \
   -- --ignored --exact --nocapture --test-threads=1
 ```

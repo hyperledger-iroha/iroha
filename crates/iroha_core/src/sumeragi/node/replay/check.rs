@@ -35,6 +35,9 @@ use iroha_data_model::{
 };
 use iroha_sumeragi::{message::Qc, types::Hash32};
 
+#[cfg(windows)]
+mod snapshot_copy;
+
 use super::super::{
     IsolatedSource, NodeError, PrepareInputs, Prepared, prepare_genesis, prepare_restored,
 };
@@ -341,6 +344,31 @@ pub fn copy_store(
     configured_lane_catalog: &iroha_data_model::nexus::LaneCatalog,
     progress: &mut dyn FnMut(u64),
 ) -> Result<Arc<Kura>, ReplayCheckError> {
+    copy_store_with_history(
+        source,
+        config,
+        lane_config,
+        configured_lane_catalog,
+        None,
+        progress,
+    )
+}
+
+/// Copy a locked store as in [`copy_store`], with the same optional staged
+/// predecessor evidence used at startup. An archive must pass the complete
+/// strict journal audit before its original foundation checkpoint is installed.
+///
+/// # Errors
+/// Refuses a copy or journal error, an incorrect commissioned archive or
+/// any mismatch between its foundation checkpoint and the copied journal.
+pub fn copy_store_with_history(
+    source: &Kura,
+    config: &KuraConfig,
+    lane_config: &LaneConfig,
+    configured_lane_catalog: &iroha_data_model::nexus::LaneCatalog,
+    history: Option<crate::kura::TairaArchiveV1>,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Arc<Kura>, ReplayCheckError> {
     let directory = tempfile::Builder::new()
         .prefix("iroha-replay-check-")
         .tempdir()
@@ -349,7 +377,6 @@ pub fn copy_store(
     copy_tree(
         &source.store_root(),
         directory.path(),
-        true,
         &mut copied,
         progress,
     )?;
@@ -357,11 +384,12 @@ pub fn copy_store(
     strict.init_mode = iroha_config::kura::InitMode::Strict;
     strict.max_disk_usage_bytes = iroha_config::base::util::Bytes(0);
     strict.debug_output_new_blocks = false;
-    Kura::adopt_temporary_with_configured_lane_catalog(
+    Kura::adopt_temporary_with_history(
         &strict,
         lane_config,
         configured_lane_catalog,
         directory,
+        history,
     )
     .map_err(|error| ReplayCheckError::Open(Box::new(error)))
 }
@@ -369,29 +397,80 @@ pub fn copy_store(
 fn copy_tree(
     from: &Path,
     to: &Path,
-    root: bool,
     copied: &mut u64,
     progress: &mut dyn FnMut(u64),
 ) -> Result<(), ReplayCheckError> {
+    #[cfg(windows)]
+    let mut shared = snapshot_copy::SharedLeaves::default();
+    copy_entries(
+        from,
+        to,
+        from,
+        copied,
+        progress,
+        #[cfg(windows)]
+        &mut shared,
+    )?;
+    #[cfg(windows)]
+    shared.copy(copied, progress)?;
+    Ok(())
+}
+
+fn copy_entries(
+    from: &Path,
+    to: &Path,
+    root: &Path,
+    copied: &mut u64,
+    progress: &mut dyn FnMut(u64),
+    #[cfg(windows)] shared: &mut snapshot_copy::SharedLeaves,
+) -> Result<(), ReplayCheckError> {
+    #[cfg(windows)]
+    let input = iroha_fs::OwnerDirectory::open(from).map_err(copy_failure(from))?;
+    #[cfg(windows)]
+    let output = iroha_fs::OwnerDirectory::open(to).map_err(copy_failure(to))?;
     for entry in std::fs::read_dir(from).map_err(copy_failure(from))? {
         let entry = entry.map_err(copy_failure(from))?;
         let source = entry.path();
         // The copy takes its own lock when it opens.
-        if root && entry.file_name() == crate::kura::STORE_ROOT_LOCK_FILE_NAME {
+        if from == root && entry.file_name() == crate::kura::STORE_ROOT_LOCK_FILE_NAME {
             continue;
         }
         let target = to.join(entry.file_name());
         let kind = entry.file_type().map_err(copy_failure(&source))?;
         if kind.is_dir() {
-            let permissions = entry
-                .metadata()
-                .map_err(copy_failure(&source))?
-                .permissions();
-            std::fs::create_dir(&target).map_err(copy_failure(&target))?;
-            copy_tree(&source, &target, false, copied, progress)?;
-            std::fs::set_permissions(&target, permissions).map_err(copy_failure(&target))?;
+            #[cfg(windows)]
+            {
+                let child = output
+                    .create_private_child(entry.file_name())
+                    .map_err(copy_failure(&target))?;
+                copy_entries(&source, child.path(), root, copied, progress, shared)?;
+                child.revalidate().map_err(copy_failure(&target))?;
+                continue;
+            }
+            #[cfg(not(windows))]
+            {
+                let permissions = entry
+                    .metadata()
+                    .map_err(copy_failure(&source))?
+                    .permissions();
+                std::fs::create_dir(&target).map_err(copy_failure(&target))?;
+                copy_entries(&source, &target, root, copied, progress)?;
+                std::fs::set_permissions(&target, permissions).map_err(copy_failure(&target))?;
+            }
         } else if kind.is_file() {
-            *copied += std::fs::copy(&source, &target).map_err(copy_failure(&source))?;
+            #[cfg(windows)]
+            if shared
+                .defer(root, &source, &input, &output)
+                .map_err(copy_failure(&source))?
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            let length = copy_private_file(&input, &output, &entry.file_name())
+                .map_err(copy_failure(&source))?;
+            #[cfg(not(windows))]
+            let length = std::fs::copy(&source, &target).map_err(copy_failure(&source))?;
+            *copied += length;
             progress(*copied);
         } else {
             return Err(ReplayCheckError::Copy {
@@ -404,6 +483,47 @@ fn copy_tree(
         }
     }
     Ok(())
+}
+
+/// Ordinary NTFS copies inherit their destination ACL. A Strict reader needs each
+/// journal to have been created private, including files copied from a Fast store.
+#[cfg(windows)]
+fn copy_private_file(
+    input: &iroha_fs::OwnerDirectory,
+    output: &iroha_fs::OwnerDirectory,
+    name: &std::ffi::OsStr,
+) -> io::Result<u64> {
+    let mut source = input
+        .open_regular_optional(name)?
+        .ok_or(io::ErrorKind::NotFound)?;
+    let before = iroha_fs::FileSnapshot::of(&source, false)?;
+    let copied = copy_extent(&mut source, before.local_parts().2, output, name)?;
+    input.require_same_regular_file(name, &source)?;
+    if iroha_fs::FileSnapshot::of(&source, false)? != before || copied != source.metadata()?.len() {
+        return Err(io::Error::other("replay source changed during copy"));
+    }
+    Ok(copied)
+}
+
+#[cfg(windows)]
+fn copy_extent(
+    source: impl io::Read,
+    length: u64,
+    output: &iroha_fs::OwnerDirectory,
+    name: &std::ffi::OsStr,
+) -> io::Result<u64> {
+    let mut slot = None;
+    output.create_private_file_into(name, &mut slot)?;
+    let mut target = slot.ok_or_else(|| io::Error::other("missing replay copy original"))?;
+    // Windows enforces an exclusive lane custody lock even on a read at EOF.
+    // Copy the observed extent. The caller rechecks the retained original.
+    let copied = io::copy(&mut source.take(length), &mut target)?;
+    if copied != length {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    target.sync_all()?;
+    output.require_same_lock(name, &target)?;
+    Ok(copied)
 }
 
 fn copy_failure(path: &Path) -> impl FnOnce(io::Error) -> ReplayCheckError + '_ {
@@ -437,12 +557,40 @@ pub struct ReplayCheckInputs {
 ///
 /// # Errors
 /// See [`ReplayCheckError`]; in particular a State below the configured upgrade checkpoint is
-/// refused before anything executes.
+/// refused before anything executes. A nonempty State must carry a fresh snapshot claim
+/// with a certified successor in the copy. A previous replay's published State is refused.
 pub fn check_replay(
     inputs: ReplayCheckInputs,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<ReplayCheckReport, ReplayCheckError> {
-    check_replay_inner(inputs, progress, &mut |_| {})
+    check_replay_inner(inputs, progress, &mut |_, _| {})
+}
+
+/// Native handshake identities of the actual prepared offline executor. These
+/// are not a validator attestation or evidence of a running process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedReplayIdentity {
+    /// Root instance binding the authenticated network, scope and chain.
+    pub consensus_fingerprint: [u8; 32],
+    /// Signed initial epoch and explicit native consensus settings.
+    pub config_fingerprint: [u8; 32],
+}
+
+/// Run exactly [`check_replay`], retaining the prepared identities only after
+/// successful execution and cold World verification. An empty replay, a
+/// divergence or a missing block can never return an identity.
+///
+/// # Errors
+/// Fails under the same conditions as [`check_replay`].
+pub fn check_replay_with_identity(
+    inputs: ReplayCheckInputs,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(ReplayCheckReport, Option<PreparedReplayIdentity>), ReplayCheckError> {
+    let mut identity = None;
+    let report = check_replay_inner(inputs, progress, &mut |_, prepared| {
+        identity = Some(prepared);
+    })?;
+    Ok((report, identity))
 }
 
 /// The State owned by a completed ordinary replay, never reconstructed from report data.
@@ -462,7 +610,7 @@ pub(crate) fn check_replay_retained(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<MatchedReplay, ReplayCheckError> {
     let mut matched = None;
-    let report = check_replay_inner(inputs, progress, &mut |state| {
+    let report = check_replay_inner(inputs, progress, &mut |state, _| {
         matched = Some(MatchedReplay {
             state: Arc::clone(state),
         });
@@ -473,7 +621,7 @@ pub(crate) fn check_replay_retained(
 fn check_replay_inner(
     inputs: ReplayCheckInputs,
     progress: &mut dyn FnMut(u64, u64),
-    on_matched: &mut dyn FnMut(&Arc<State>),
+    on_matched: &mut dyn FnMut(&Arc<State>, PreparedReplayIdentity),
 ) -> Result<ReplayCheckReport, ReplayCheckError> {
     let ReplayCheckInputs {
         state,
@@ -488,6 +636,14 @@ fn check_replay_inner(
         ));
     }
     let restored = startup::applied_height(&state);
+    if state.network_id_ref().as_bytes()
+        == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
+        && (restored == 0 || kura.taira_origin().is_none())
+    {
+        return Err(ReplayCheckError::Destination(
+            "Taira replay requires its original archive and a restored snapshot",
+        ));
+    }
     if let Some(checkpoint) = kura.history_boundary()
         && restored < checkpoint.height
     {
@@ -502,6 +658,11 @@ fn check_replay_inner(
         ReplayCheckStart::Snapshot(restored)
     };
     let stored = as_height(kura.blocks_count());
+    if restored != 0 && restored >= stored {
+        return Err(ReplayCheckError::Destination(
+            "a snapshot start requires a successor in the copied store",
+        ));
+    }
     if stored == 0 {
         return Ok(ReplayCheckReport {
             start,
@@ -547,8 +708,13 @@ fn check_replay_inner(
             Err(error) => return Err(ReplayCheckError::Start(Box::new(error))),
         }
     } else {
-        prepare_restored(prepare_inputs, restored, isolated)
-            .map_err(|error| ReplayCheckError::Start(Box::new(error)))?
+        let (prepared, _) = prepare_restored(prepare_inputs, restored, isolated)
+            .map_err(|error| ReplayCheckError::Start(Box::new(error)))?;
+        prepared
+    };
+    let identity = PreparedReplayIdentity {
+        consensus_fingerprint: prepared.instance().0,
+        config_fingerprint: prepared.config_fingerprint().into(),
     };
     let Prepared {
         blocks,
@@ -639,7 +805,7 @@ fn check_replay_inner(
         Err(error) => return Err(ReplayCheckError::StateRoot(Box::new(error))),
     };
     if matches!(outcome, ReplayCheckOutcome::Matched) {
-        on_matched(&state);
+        on_matched(&state, identity);
     }
     Ok(ReplayCheckReport {
         start,
@@ -854,5 +1020,9 @@ fn as_height(height: usize) -> u64 {
     u64::try_from(height).expect("block heights fit u64")
 }
 
+#[cfg(test)]
+mod boundary_tests;
+#[cfg(test)]
+mod crash_tests;
 #[cfg(test)]
 mod tests;

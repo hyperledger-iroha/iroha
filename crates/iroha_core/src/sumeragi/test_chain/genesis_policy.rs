@@ -22,7 +22,7 @@ use iroha_primitives::time::TimeSource;
 
 use super::{
     super::{network_topology::Topology, startup},
-    build_genesis,
+    build_genesis_with_policy,
 };
 use crate::{
     block::{BlockValidationError, ValidBlock},
@@ -108,7 +108,7 @@ pub fn staged_genesis_policies(
 /// network. The provisional State and its network identity are discarded; the returned State
 /// belongs to the returned genesis, which [`startup::apply_genesis`] accepts unchanged. The
 /// consensus mode is `NPoS` exactly when the supplied policies include `NPoS` parameters.
-/// The staking policy is explicit author input and is included in the original signed parameters.
+/// Staking and signature admission policies are explicit author inputs to the signed genesis.
 /// State construction never supplies monetary policy authority.
 ///
 /// # Errors
@@ -119,10 +119,14 @@ pub fn signed_genesis_fixture_for_state(
     validators: &[(PeerId, Vec<u8>)],
     instructions: Vec<InstructionBox>,
     genesis_time_ms: u64,
-    policies: (Option<SumeragiNposParameters>, PublicLaneStakingPolicy),
+    policies: (
+        Option<SumeragiNposParameters>,
+        PublicLaneStakingPolicy,
+        iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    ),
     mut configured: impl FnMut(NetworkId) -> State,
 ) -> Result<(SignedBlock, State), String> {
-    let (npos, staking) = policies;
+    let (npos, staking, signing) = policies;
     let staking = Parameter::Custom(
         staking
             .into_custom_parameter()
@@ -133,7 +137,7 @@ pub fn signed_genesis_fixture_for_state(
     } else {
         ConsensusMode::Permissioned
     };
-    let (provisional, manifest) = build_genesis(
+    let (provisional, manifest) = build_genesis_with_policy(
         chain_id,
         genesis_key,
         validators,
@@ -145,6 +149,7 @@ pub fn signed_genesis_fixture_for_state(
         (
             mode.into(),
             iroha_data_model::block::consensus::SumeragiRootScope::Global,
+            signing,
         ),
         (genesis_time_ms, std::num::NonZeroU64::MIN),
     )?;
@@ -273,6 +278,7 @@ mod tests {
                         .parse()
                         .unwrap(),
                 ),
+                super::super::crypto_fixture_policy(),
             ),
             configured,
         )
@@ -349,7 +355,11 @@ mod tests {
             &super::super::fixture_validators(),
             Vec::new(),
             1_000,
-            (None, authored.clone()),
+            (
+                None,
+                authored.clone(),
+                super::super::crypto_fixture_policy(),
+            ),
             configured,
         )
         .unwrap();
@@ -400,7 +410,7 @@ mod tests {
             &[],
             Vec::new(),
             1_000,
-            (None, authored),
+            (None, authored, super::super::crypto_fixture_policy()),
             |_| panic!("invalid authored staking must be rejected before configuring State"),
         )
         .err()

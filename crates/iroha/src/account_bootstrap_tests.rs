@@ -260,12 +260,16 @@ async fn public_capabilities_use_one_bounded_unsigned_request() {
 #[tokio::test]
 async fn faucet_discovery_requires_pinned_network_and_valid_issuance() {
     let _profile = ChainDiscriminantGuard::enter(369);
-    let key = KeyPair::random();
+    // An Ed25519 faucet authority keeps the advertisement, which carries the
+    // authority's key, small.
+    let key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .expect("faucet authority fixture key generation should succeed");
     let policy = AccountFaucetAdvertisement {
         schema_version: 1,
         network_id: network(),
         network_prefix: 369,
         authority: iroha_data_model::account::AccountId::new(key.public_key().clone()),
+        authority_public_key: key.public_key().clone(),
         asset_definition_id: "6TEAJqbb8oEPmLncoNiMRbLEK6tw".parse().unwrap(),
         amount: "10".parse().unwrap(),
     };
@@ -290,6 +294,53 @@ async fn faucet_discovery_requires_pinned_network_and_valid_issuance() {
         b"different genesis",
     )));
     assert!(client.faucet_policy(other, 369).await.is_err());
+    let mut forged = policy.clone();
+    forged.authority_public_key = KeyPair::try_from_seed(vec![0x7f; 32], Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .clone();
+    let forged_client = Client::with_transport(
+        "https://taira.sora.org".parse().unwrap(),
+        Duration::from_secs(5),
+        Arc::new(Transport {
+            requests: Mutex::new(Vec::new()),
+            body: norito::json::to_vec(&forged).unwrap(),
+        }),
+    )
+    .unwrap();
+    let error = forged_client
+        .faucet_policy(network(), 369)
+        .await
+        .expect_err("a forged faucet authority key must not be retained");
+    assert!(
+        error
+            .to_string()
+            .starts_with("faucet policy authority key is invalid: ")
+            && error.to_string().contains("does not match the account"),
+        "{error:#}"
+    );
+    // The key binds before the amount is checked: a forged key with a zero
+    // amount is refused for its key.
+    let mut forged_zero = forged;
+    forged_zero.amount = "0".parse().unwrap();
+    let ordered = Client::with_transport(
+        "https://taira.sora.org".parse().unwrap(),
+        Duration::from_secs(5),
+        Arc::new(Transport {
+            requests: Mutex::new(Vec::new()),
+            body: norito::json::to_vec(&forged_zero).unwrap(),
+        }),
+    )
+    .unwrap()
+    .faucet_policy(network(), 369)
+    .await
+    .expect_err("a forged key with a zero amount must not be retained");
+    assert!(
+        ordered
+            .to_string()
+            .starts_with("faucet policy authority key is invalid: "),
+        "{ordered:#}"
+    );
     let mut bad = policy;
     bad.amount = "0".parse().unwrap();
     let invalid = Client::with_transport(
@@ -351,6 +402,7 @@ async fn faucet_discovery_requires_exact_canonical_v1_fields() {
         network_id: network(),
         network_prefix: 369,
         authority: AccountId::new(first.public_key().clone()),
+        authority_public_key: first.public_key().clone(),
         asset_definition_id: "6TEAJqbb8oEPmLncoNiMRbLEK6tw".parse().unwrap(),
         amount: "25000".parse().unwrap(),
     };
@@ -360,6 +412,7 @@ async fn faucet_discovery_requires_exact_canonical_v1_fields() {
         "network_id",
         "network_prefix",
         "authority",
+        "authority_public_key",
         "asset_definition_id",
         "amount",
     ];
@@ -426,6 +479,12 @@ async fn faucet_discovery_requires_exact_canonical_v1_fields() {
         ),
         ("authority", Value::from(multisig.canonical_i105().unwrap())),
         ("authority", Value::from(1_u64)),
+        (
+            "authority_public_key",
+            norito::json::to_value(second.public_key()).unwrap(),
+        ),
+        ("authority_public_key", Value::from("ed0120")),
+        ("authority_public_key", Value::from(1_u64)),
         ("asset_definition_id", Value::from("xor#universal")),
         (
             "asset_definition_id",

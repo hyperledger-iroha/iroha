@@ -20,17 +20,38 @@ use iroha_data_model::{
 #[error("Parliament G1–G3 due-work observation is unavailable")]
 pub struct DueWorkUnavailable;
 
-/// Read and validate the same committed governance clock policy on every peer.
+/// Read the shared policy for a nonmutating progress observation.
 /// # Errors
-/// Rejects malformed committed policy or a clock relation inconsistent with Sumeragi.
+/// An unreadable observation is unavailable. Consensus execution uses
+/// `checked_clock_parameters` to retain the original retry owner.
 pub fn clock_parameters(
     world: &(impl WorldReadOnly + ?Sized),
 ) -> Result<GovernanceClockParametersV1, &'static str> {
+    checked_clock_parameters(world).map_err(|_| "governance clock policy is unavailable")
+}
+
+/// One canonical policy decoder for the shared cursor, latency and progress observations.
+/// # Errors
+/// Preserves the original local codec refusal. Only an absent policy uses the default.
+pub(crate) fn checked_clock_parameters(
+    world: &(impl WorldReadOnly + ?Sized),
+) -> Result<
+    GovernanceClockParametersV1,
+    crate::execution_attempt::ExecutionAttemptError<InstructionExecutionError>,
+> {
     let parameters = world.parameters();
-    let policy = parameters
+    let policy: GovernanceClockParametersV1 = parameters
         .custom()
         .get(GovernanceClockParametersV1::parameter_id())
-        .map(GovernanceClockParametersV1::from_custom_parameter)
+        .map(|parameter| {
+            if parameter.id() != GovernanceClockParametersV1::parameter_id() {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "invalid governance clock identity".into(),
+                )
+                .into());
+            }
+            crate::runtime::change_set::anonymous::policy(parameter, 256)
+        })
         .transpose()?
         .unwrap_or_default();
     #[cfg(all(test, sumeragi_core_mutation = "HC304"))]
@@ -38,10 +59,12 @@ pub fn clock_parameters(
         governance_block_start_work_units: 64,
         ..policy
     };
-    policy.validate(
-        parameters.sumeragi().max_clock_drift_ms(),
-        parameters.sumeragi().block_cadence_ms.get(),
-    )?;
+    policy
+        .validate(
+            parameters.sumeragi().max_clock_drift_ms(),
+            parameters.sumeragi().block_cadence_ms.get(),
+        )
+        .map_err(|reason| InstructionExecutionError::InvariantViolation(reason.into()))?;
     Ok(policy)
 }
 
@@ -81,10 +104,7 @@ pub fn valid_shape(payload: &TransactionPayload) -> bool {
         return is_standalone(&payload.instructions);
     }
     is_standalone(&payload.instructions)
-        && payload
-            .authority
-            .try_signatory()
-            .is_some_and(|key| key.algorithm() == Algorithm::Ed25519)
+        && payload.authority.single_key_algorithm() == Ok(Algorithm::Ed25519)
         && payload.fee_payment.sponsor_program().is_none()
         && payload.fee_payment.charge_limits().is_empty()
         && payload.fee_payment.gas_limit().is_none()

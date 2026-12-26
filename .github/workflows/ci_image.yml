@@ -59,7 +59,7 @@ jobs:
           python3 -I -S scripts/validate_release_image_bases.py \
             --builder "$candidate" --runtime "$candidate"
           printf 'image=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
-          printf 'Candidate CI image: `%s`\n\nQualify and scan these exact Linux image bytes before updating `IROHA_CI_IMAGE`.\n' \
+          printf '## Candidate CI image\n\n    %s\n\nQualify and scan this exact Linux image before updating IROHA_CI_IMAGE.\n' \
             "$candidate" >> "$GITHUB_STEP_SUMMARY"
 
   image_scan:

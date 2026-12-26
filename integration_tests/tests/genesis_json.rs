@@ -249,7 +249,10 @@ fn genesis_norito_bytes_roundtrip_network() -> Result<()> {
         timeout(sync_timeout, peer.once_block(1))
             .await
             .map_err(|_| eyre!("timed out waiting for genesis block 1"))?;
-        let _blocks: u64 = peer.status().await.unwrap().blocks;
+        let request_timeout = peer.client().client().torii_request_timeout();
+        crate::status_poll::read_once(request_timeout, || peer.status())
+            .await
+            .expect("a peer that applied genesis must serve its status");
         Ok(())
     });
     if let Err(err) = roundtrip_result {

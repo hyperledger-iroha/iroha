@@ -26,14 +26,14 @@ def pool (p : Payload) (genesis : List Item) : Tables :=
   ⟨fun x => if x = g then some cf else none,
     fun x => if x = g ∧ g.protocol ≠ .fcmp then genesis else [],
     fun x => if x = g ∧ g.protocol = .fcmp then genesis else [],
-    fun x => if x = g then [latest] else [], fun x => if x = g then some ⟨latest, 1, none⟩ else none, 10⟩
+    fun x => if x = g then [latest] else [], fun x => if x = g then some ⟨latest, 1, none⟩ else none⟩
 
 def worldOf (t : Tables) : World Submit.State :=
   ⟨⟨fun d => if d = ⟨3⟩ then some ⟨none⟩ else none, fun _ => none, fun _ => 0, fun a => a == ⟨2⟩⟩, govAuthz,
     ⟨submissionState, t, fun _ _ => none,
       ⟨fillNumeric, ⟨fun _ => none⟩,
         ⟨none, none, fun _ => false, fun _ => none, fun _ => none, fun _ => none, fun _ => none⟩,
-        fun _ _ => none, fun _ _ _ => none⟩, 10, 10⟩⟩
+        fun _ _ => none, fun _ _ _ => none⟩⟩⟩
 
 /-- Ciphertext bytes: the four-byte tag then ones. -/
 def blob (tag : String) (size : Nat) : List UInt8 := tag.toUTF8.data.toList ++ List.replicate (size - 4) 1

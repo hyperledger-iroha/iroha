@@ -689,6 +689,17 @@ async fn torii_delegated_reads_reject_online_only_observers() {
     for kind in [
         ToriiProxyRequestKindV1::Read(read.clone()),
         ToriiProxyRequestKindV1::ReadFanout(fanout),
+        ToriiProxyRequestKindV1::HostedHttp(ToriiHostedHttpProxyRequestV1 {
+            service_name: "web_portal".to_owned(),
+            service_version: "2026.02.0".to_owned(),
+            replica_slot: 1,
+            request_path: "/".to_owned(),
+            method: "GET".to_owned(),
+            query_string: None,
+            headers: Vec::new(),
+            body: Vec::new(),
+            remote_ip: None,
+        }),
     ] {
         for sender in [None, Some(observer.clone())] {
             let request = ToriiProxyRequestV1 {

@@ -25,7 +25,7 @@ from iroha_torii_client import (  # noqa: E402
 from iroha_torii_client.mock import ToriiMockServer  # noqa: E402
 from sumeragi_exact_json_test_support import RecordingSession, StubResponse  # noqa: E402
 
-CANONICAL_OWNER = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 GOVERNANCE_NETWORK_ID = canonical_hash(0xA5)
 CANONICAL_LARGE_FRACTION = "18446744073709551616.25"
 
@@ -37,6 +37,7 @@ def _canonical_auth() -> ToriiCanonicalRequestAuth:
         signer=lambda _message: b"\x44" * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="low-python-release-surface-test",
+        public_key=bytes(32),
     )
 
 
@@ -82,7 +83,7 @@ def test_decode_pdp_commitment_header_returns_none_when_missing() -> None:
     assert decode_pdp_commitment_header(None) is None
 
 
-def test_submit_plain_ballot_requires_canonical_lossless_quantity() -> None:
+def test_draft_plain_ballot_requires_canonical_lossless_quantity() -> None:
     session = RecordingSession()
     session.queue(
         StubResponse(
@@ -94,7 +95,7 @@ def test_submit_plain_ballot_requires_canonical_lossless_quantity() -> None:
     )
     client = ToriiClient("http://node.test", session=session)
 
-    client.submit_plain_ballot(
+    client.draft_plain_ballot(
         authority=CANONICAL_OWNER,
         network_id=GOVERNANCE_NETWORK_ID,
         canonical_auth=_canonical_auth(),
@@ -121,7 +122,7 @@ def test_submit_plain_ballot_requires_canonical_lossless_quantity() -> None:
         overflowing,
     ]:
         with pytest.raises(RuntimeError, match="quantity|512-bit"):
-            client.submit_plain_ballot(
+            client.draft_plain_ballot(
                 authority=CANONICAL_OWNER,
                 network_id=GOVERNANCE_NETWORK_ID,
                 canonical_auth=_canonical_auth(),
@@ -137,14 +138,14 @@ def test_submit_plain_ballot_requires_canonical_lossless_quantity() -> None:
     "amount",
     [1, 1.5, "+1", "01", "1.0", "1.2300", " 1", "1 ", "-1", "9" * 155],
 )
-def test_submit_zk_ballot_v1_lock_hints_reject_noncanonical_quantity(
+def test_draft_zk_ballot_v1_lock_hints_reject_noncanonical_quantity(
     amount: Any,
 ) -> None:
     session = RecordingSession()
     client = ToriiClient("http://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="quantity"):
-        client.submit_zk_ballot_v1(
+        client.draft_zk_ballot_v1(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             canonical_auth=_canonical_auth(),
@@ -159,7 +160,7 @@ def test_submit_zk_ballot_v1_lock_hints_reject_noncanonical_quantity(
 
 def test_legacy_zk_ballot_surface_is_absent() -> None:
     assert not hasattr(ToriiClient, "submit_zk_ballot")
-    assert hasattr(ToriiClient, "submit_zk_ballot_v1")
+    assert hasattr(ToriiClient, "draft_zk_ballot_v1")
 
 
 def test_mock_server_accepts_canonical_zk_v1_ballot() -> None:
@@ -183,7 +184,7 @@ def test_mock_server_accepts_canonical_zk_v1_ballot() -> None:
         )
         configured.raise_for_status()
 
-        result = ToriiClient(server.base_url).submit_zk_ballot_v1(
+        result = ToriiClient(server.base_url).draft_zk_ballot_v1(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             canonical_auth=_canonical_auth(),
@@ -235,13 +236,13 @@ def test_mock_server_rejects_retired_legacy_zk_ballot_route() -> None:
         server.stop()
 
 
-def test_submit_zk_ballot_v1_rejects_incomplete_lock_hints() -> None:
+def test_draft_zk_ballot_v1_rejects_incomplete_lock_hints() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"ok": True}))
     client = ToriiClient("http://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="owner, amount, duration_blocks"):
-        client.submit_zk_ballot_v1(
+        client.draft_zk_ballot_v1(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             canonical_auth=_canonical_auth(),
@@ -252,13 +253,13 @@ def test_submit_zk_ballot_v1_rejects_incomplete_lock_hints() -> None:
         )
 
 
-def test_submit_zk_ballot_v1_rejects_noncanonical_owner() -> None:
+def test_draft_zk_ballot_v1_rejects_noncanonical_owner() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"ok": True}))
     client = ToriiClient("http://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="canonical I105 account id"):
-        client.submit_zk_ballot_v1(
+        client.draft_zk_ballot_v1(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             canonical_auth=_canonical_auth(),
@@ -271,12 +272,12 @@ def test_submit_zk_ballot_v1_rejects_noncanonical_owner() -> None:
         )
 
 
-def test_submit_zk_ballot_v1_normalizes_hex_hints() -> None:
+def test_draft_zk_ballot_v1_normalizes_hex_hints() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"drafted": True, "tx_instructions": [{"wire_id": "CastZkBallotV1", "payload_hex": "00"}]}))
     client = ToriiClient("http://node.test", session=session)
 
-    client.submit_zk_ballot_v1(
+    client.draft_zk_ballot_v1(
         authority=CANONICAL_OWNER,
         network_id=GOVERNANCE_NETWORK_ID,
         canonical_auth=_canonical_auth(),
@@ -296,13 +297,13 @@ def test_submit_zk_ballot_v1_normalizes_hex_hints() -> None:
     assert payload["nullifier"] == "bb" * 32
 
 
-def test_submit_zk_ballot_v1_rejects_invalid_hex_hints() -> None:
+def test_draft_zk_ballot_v1_rejects_invalid_hex_hints() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"ok": True}))
     client = ToriiClient("http://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="root_hint"):
-        client.submit_zk_ballot_v1(
+        client.draft_zk_ballot_v1(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             canonical_auth=_canonical_auth(),
@@ -315,7 +316,7 @@ def test_submit_zk_ballot_v1_rejects_invalid_hex_hints() -> None:
 
 def test_subscription_plans_use_the_collection_contract() -> None:
     session = RecordingSession()
-    provider = "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+    provider = "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
     session.queue(StubResponse(payload={
         "items": [{"id": "plan#subs", "provider": provider, "billing": {}, "pricing": {"kind": "fixed"}}],
         "next_cursor": "next-plan", "total": 1,
@@ -351,7 +352,7 @@ def test_create_subscription_plan_posts_payload() -> None:
         authority=CANONICAL_OWNER,
         canonical_auth=_canonical_auth(),
         plan_id="plan#subs",
-        plan={"provider": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"},
+        plan={"provider": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"},
     )
 
     assert result.submitted is False
@@ -360,7 +361,7 @@ def test_create_subscription_plan_posts_payload() -> None:
     assert payload["authority"] == CANONICAL_OWNER
     assert "private_key" not in payload
     assert payload["plan_id"] == "plan#subs"
-    assert payload["plan"]["provider"] == "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+    assert payload["plan"]["provider"] == "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
 
 
 def test_subscriptions_use_flat_collection_rows_and_cursor_paging() -> None:
@@ -440,7 +441,7 @@ def test_get_subscription_encodes_path_and_parses_response() -> None:
             payload={
                 "subscription_id": "sub-1$subscriptions",
                 "subscription": {"status": "active"},
-                "plan": {"provider": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"},
+                "plan": {"provider": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"},
             }
         )
     )

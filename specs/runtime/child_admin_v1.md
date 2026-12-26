@@ -69,11 +69,11 @@ captured obligations, substituted instructions and mixed instruction vectors do
 not receive that authority. Local decoding or unavailable-crypto refusals retain
 their original unfinished-execution cause.
 
-Scheduling freezes the committed notice into the ordinary change-set record and
+Scheduling freezes the signed policy’s notice and support window into the change-set record and
 checks its block delay, declared provenance policy, projected predecessor,
 successor closure, migrations and obligations. Activation still uses the existing
 block-start engine, both committed-time notice bounds, and support from every
-current validator. Rotation invalidates unsubmitted old-policy certificates;
+validator scheduled for the actual activation height. Rotation invalidates unsubmitted old-policy certificates;
 already scheduled changes retain their original approval and may be cancelled.
 Only a still-scheduled local change can be cancelled.
 

@@ -11,6 +11,93 @@ native host even when installed from that tarball. The ISO builder can render
 XML offline with that host; submitting a payment additionally requires its
 runtime signer and Torii endpoint.
 
+## stock_settlement_wallet.mjs
+
+The source-only desktop renderer example connects the isolated SDK approval
+dialog to wallet-owned pending requests. Supply a trusted native bridge and a
+wallet-configured `ToriiBrowserClient` in the same renderer. The bridge reads
+the independent finalized source, verifies the Stock proof and signs only the
+reviewed digest for a current, single-use request. Invoke
+`approvePendingStockRequest` to settle and `approvePendingStockClaim` for a
+separate, full payout to its original owner. No private key enters the
+renderer. See [Desktop wallet integration](../README.md#desktop-wallet-integration)
+for the trust boundary.
+
+After `npm run build:dist`, a browser integration suite can run
+`checkStockWalletRenderer(page)` from [the test helper](../test/helpers/stockWalletBrowser.js)
+with a new Playwright Page and this SDK as the working directory. The fixture
+uses a local bundle, simulated ledger and verifier, and a test-only ML-DSA-65
+signer outside the page. It checks settlement and claim approval, cancellation, expiry and a
+changed wallet connection without contacting a live node.
+
+## stock_connect.mjs
+
+Bundle this source recipe for a modern browser after running `npm run build:dist`.
+It opens a fresh ML-KEM-768 Connect session for exactly one transaction. Supply
+the HTTPS Torii origin, network, session and XOR fee limit from the app's trusted
+configuration and user selection. Keep the wallet URI local because it includes
+a pairing token. Pass an AbortSignal and abort when the selection changes or
+the user leaves. The pairing expires after five minutes.
+
+```js
+import { connectStockSettlementV1, connectStockClaimV1 } from "./stock_connect.mjs";
+
+const pins = {
+  baseUrl: selectedOrigin, networkId: selectedNetworkLiteral,
+  networkPrefix: selectedPrefix, sessionId: selectedSession,
+  xorAssetDefinition: selectedXor, maxFee: "0.25", signal: view.signal,
+};
+const request = await connectStockSettlementV1({
+  ...pins, sessionRecordBytes: archive, settlement: candidate,
+});
+try {
+  showWalletQr(request.walletUri, request.terms);
+  const { signedTransaction, hashHex, authority, expiresAtMs } = await request.sign();
+  showSignedDraft({ signedTransaction, hashHex, authority, expiresAtMs });
+} finally {
+  request.close();
+}
+```
+
+The native SDK can produce `archive` with `canonicalStockSessionV1` and
+`candidate` with `deriveStockSettlementV1`. The browser compares the exact SCP1
+archive commitment, profile and outcome. The wallet independently authenticates
+the finalized session and verifies the result before signing. To claim instead,
+create a fresh request with
+`await connectStockClaimV1({ ...pins, owner, slot, amount })`. Use the original
+owner's exact I105 address, zero-based slot and full remaining decimal amount.
+Any direct ML-DSA-65 account may pay the fee. Set `expectedAuthority` in the
+pins when the payer must be a specific account.
+
+The returned transaction carries a verified ML-DSA-65 signature and a two-minute
+lifetime from construction. The recipe never submits it. Execution remains
+unconfirmed until a finalized receipt for that exact transaction is verified.
+
+## stock_relayer.mjs
+
+The offline `prepareStockRelay` function needs the matching verified native
+host. It converts saved session text directly with Rust, derives the proof
+and outcome, checks independently chosen network and session IDs, and builds
+one unsigned settlement with a 60-second expiry. It takes no keys and performs
+no network calls. The Torii response is a candidate. The wallet must verify
+finality and the selected fee before authorizing the transaction.
+
+```js
+import { NetworkId } from "@iroha/iroha-js";
+import { prepareStockRelay } from "./stock_relayer.mjs";
+
+const draft = prepareStockRelay({
+  recordJson: savedResponseText,
+  networkId: NetworkId.parse(selectedNetwork),
+  networkPrefix: selectedPrefix,
+  sessionId: selectedSession,
+  authority: relayerAccount,
+  xorAssetDefinition: feeAsset,
+  maxFee: reviewedFee,
+  creationTimeMs: Date.now(),
+});
+```
+
 ## batching.mjs
 
 - Shows how to assemble multi-instruction transactions with explicit mint,
@@ -64,7 +151,7 @@ Run with:
 ```bash
 npm install
 TORII_URL=http://127.0.0.1:8080 \
-ACCOUNT_ID=sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB \
+ACCOUNT_ID=soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664 \
 TORII_AUTH_TOKEN=token \
 TORII_ALLOW_INSECURE=1 \
 node ./recipes/nft_account_iteration.mjs
@@ -164,11 +251,22 @@ the latter four are nested inside `nexusSettlement`. Generic supplementary JSON
 remains metadata and cannot replace these terms. `ISO_DRY_RUN=1` only prints XML,
 including when `ISO_SUBMIT=1`; actual submission requires the runtime signer.
 
-Environment variables (in addition to the common `ISO_*` knobs above):
+Use `ISO_KIND` to select `pacs.008` (default) or `pacs.009`. In addition to
+the network, retained intent and signer settings above, supply these fields
+in the config or environment.
 
-- `ISO_DEBTOR_AGENT_BIC` / `ISO_DEBTOR_AGENT_LEI` — optional debtor agent BIC + LEI injected as
-  `DbtrAgt`. Omit to rely on the instigating agent.
-- `ISO_CREDITOR_AGENT_BIC` / `ISO_CREDITOR_AGENT_LEI` — optional creditor agent records (`CdtrAgt`).
+- `ISO_CURRENCY` and `ISO_AMOUNT` specify one payment amount. A JSON
+  `amount` replaces both together and requires a decimal string, for example
+  `{"currency":"USD","value":"1.50"}`. There is no sample amount.
+- `ISO_INSTG_BIC` and `ISO_INSTD_BIC` specify the transfer agents. The
+  application header uses these BICs unless `ISO_FROM_BIC` or `ISO_TO_BIC`
+  specifies a different participant.
+- `ISO_BUSINESS_MESSAGE_ID` sets the application header ID. Use
+  `ISO_BUSINESS_SERVICE` for the rail's `BizSvc` and `ISO_PROFILE` for the
+  signed Torii profile query.
+- Torii submissions require `ISO_SETTLEMENT_DATE`, `ISO_DEBTOR_IBAN` and
+  `ISO_CREDITOR_IBAN`. For `pacs.008`, also supply `ISO_DEBTOR_AGENT_BIC`
+  and `ISO_CREDITOR_AGENT_BIC`. Agent LEIs are optional.
 - `ISO_DEBTOR_NAME`, `ISO_DEBTOR_LEI`, `ISO_DEBTOR_ID`, `ISO_DEBTOR_ID_SCHEME` — emit a debtor
   party (`Dbtr`) with a legal name, optional LEI, and proprietary identifier. Leave unset to skip.
 - `ISO_CREDITOR_*` — mirrors the debtor fields for the creditor party (`Cdtr`).
@@ -176,9 +274,8 @@ Environment variables (in addition to the common `ISO_*` knobs above):
 
 Structured overrides supplied via `ISO_BUILDER_CONFIG` can include the same
 `BuildPacs008Options` / `BuildPacs009Options` fields (agents, parties, accounts,
-purpose codes, supplementary data). The script deep-merges nested objects so
-JSON files can override just a subset of identifiers without rewriting every
-field.
+purpose codes, supplementary data). Agent, party and native settlement fields
+can be supplied individually. Provide each account and amount in full.
 
 ## streaming.mjs
 
@@ -223,8 +320,8 @@ Run with:
 ```bash
 npm install
 TORII_URL=http://localhost:8080 \
-ACCOUNT_ID=sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB \
-NFT_ID=61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D \
+ACCOUNT_ID=soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664 \
+NFT_ID=61CtjvNd9T3THAR65GsMVHr82Bjc#soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8 \
 PAGE_SIZE=25 \
 MAX_ITEMS=100 \
 TORII_ALLOW_INSECURE=1 \

@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
-use syn::{Attribute, Generics, Ident, Lifetime};
+use syn::{Generics, Ident, Lifetime};
 
-use super::has_decode_from_slice_attr;
+use super::ContainerAttr;
 
 pub(super) enum DecodeBody {
     Archived(TokenStream2),
@@ -46,10 +46,10 @@ fn fresh_lifetime(generics: &Generics) -> Lifetime {
 pub(super) fn derive(
     ident: &Ident,
     generics: &Generics,
-    container_attrs: &[Attribute],
+    attrs: &ContainerAttr,
     decode_body: DecodeBody,
 ) -> TokenStream2 {
-    if !has_decode_from_slice_attr(container_attrs) {
+    if !attrs.decode_from_slice {
         return TokenStream2::new();
     }
     let slice_lifetime = fresh_lifetime(generics);
@@ -159,7 +159,7 @@ mod tests {
         let tokens = derive(
             &input.ident,
             &input.generics,
-            &input.attrs,
+            &ContainerAttr::parse(&input.attrs).unwrap(),
             DecodeBody::Archived(body.clone()),
         );
         let emitted: ItemImpl = syn::parse2(tokens.clone()).expect("one valid impl parameter list");
@@ -205,7 +205,7 @@ mod tests {
             derive(
                 &input.ident,
                 &input.generics,
-                &input.attrs,
+                &ContainerAttr::parse(&input.attrs).unwrap(),
                 DecodeBody::Archived(quote!())
             )
             .is_empty()
@@ -217,7 +217,7 @@ mod tests {
         let tokens = derive(
             &input.ident,
             &input.generics,
-            &input.attrs,
+            &ContainerAttr::parse(&input.attrs).unwrap(),
             DecodeBody::Archived(quote! {
                 Ok((Self::checked(), 7))
             }),
@@ -237,7 +237,7 @@ mod tests {
         let tokens = derive(
             &input.ident,
             &input.generics,
-            &input.attrs,
+            &ContainerAttr::parse(&input.attrs).unwrap(),
             DecodeBody::Prefix,
         );
         let source = tokens.to_string();

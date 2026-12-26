@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { AccountAddress } from "../src/address.js";
+import { AccountIdBytes } from "../src/accountIdCommitment.js";
 import { blake2b256 } from "../src/blake2b.js";
 import { NetworkId } from "../src/networkId.js";
 import { assetDefinitionAddressFromUuidBytes } from "../src/norito.js";
@@ -11,7 +12,7 @@ import {
   withNoritoWireLayout,
 } from "../src/noritoValueCodecs.js";
 import {
-  browserSignedTransactionHashHex, browserTransactionPayloadHashHex,
+  _browserSignedTransferTransactionHashHex, browserSignedTransactionHashHex, browserTransactionIntentHashHex, browserTransactionPayloadHashHex,
   buildBrowserTransferPayload, finalizeBrowserSignedTransaction,
   validateBrowserTransferSignable,
 } from "../src/transactionCodec.js";
@@ -50,12 +51,12 @@ function transferInput() {
     assert.equal(transfer.readEnumTag("tag"), 2);
     const fields = decodeStructFields(readNoritoField(transfer, "body"), "transfer", ["source", "quantity", "destination"]);
     const source = decodeStructFields(fields.source, "source", ["owner", "definition", "scope"]);
+    // The destination AccountId is the 50-byte commitment as a byte string
+    // (specs/account_id_commitment.md section 2.3): the layout's count, then the ID.
     const destination = new BufferReader(fields.destination, "destination");
-    assert.equal(destination.readEnumTag("tag"), 0);
-    const key = new BufferReader(readNoritoField(destination, "key"), "key");
-    assert.equal(key.readCount("count"), 33);
-    assert.equal(key.readU8("algorithm"), 0);
-    const destinationKey = Buffer.from(key.readBytes(32, "publicKey"));
+    assert.equal(destination.readCount("count"), 50);
+    const destinationId = Buffer.from(destination.readBytes(50, "id"));
+    assert.equal(destination.offset, fields.destination.length);
     const quantity = decodeStructFields(fields.quantity, "quantity", ["mantissa", "scale"]);
     assert.equal(quantity.scale.readUInt32LE(0), 0);
     assert.equal(quantity.mantissa.readUInt32LE(0), 1);
@@ -68,7 +69,7 @@ function transferInput() {
       metadata: {}, creationTimeMs: current.creation_time_ms,
       ttlMs: current.time_to_live_ms, nonce: current.nonce,
     };
-    return { input, destinationKey };
+    return { input, destinationId };
   });
 }
 
@@ -76,17 +77,18 @@ function transferInput() {
 // This narrow unit-test double supplies only the two fixture-approved identities;
 // every transaction byte and signature is still produced/validated by the real SDK.
 function withFixtureAccountAdmission(t, callback) {
-  const { input, destinationKey } = transferInput();
+  const { input, destinationId } = transferInput();
+  const authorityId = Buffer.from(AccountIdBytes.singleKey("ed25519", publicKey).bytes);
   t.mock.method(AccountAddress, "parseEncoded", (literal, prefix) => {
     assert.equal(prefix, 753);
-    const key = literal === current.authority ? publicKey :
-      literal === input.destinationAccountId ? destinationKey : null;
-    assert.ok(key, "only fixture identities may be admitted by this test double");
+    const id = literal === current.authority ? authorityId :
+      literal === input.destinationAccountId ? destinationId : null;
+    assert.ok(id, "only fixture identities may be admitted by this test double");
     return {
       chainDiscriminant: 753,
       address: {
         toI105: () => literal,
-        controllerInfo: () => ({ tag: 0, curve: 1, publicKey: key }),
+        canonicalBytes: () => Uint8Array.from(id),
       },
     };
   });
@@ -101,9 +103,20 @@ function signable(payload, layout) {
   };
 }
 
+test("unsigned current payloads reproduce the ledger IDs in the Rust fixtures", () => {
+  const fixtures = load("transaction_payloads.json");
+  assert.ok(fixtures.length > 0);
+  for (const entry of fixtures) {
+    const payload = validateNoritoFrame(Buffer.from(entry.payload_base64, "base64")).payload;
+    assert.equal(browserTransactionIntentHashHex(payload, 753), entry.signed_hash, entry.name);
+    assert.notEqual(browserTransactionPayloadHashHex(payload, 753), entry.signed_hash, entry.name);
+  }
+});
+
 test("dense transfer fixture hashes and typed structure validation need no native addon", () => {
   assert.equal(browserTransactionPayloadHashHex(densePayload, 753, denseOptions), dense.signing_hash);
   const expectedIntentHash = markedHash(Buffer.concat([Buffer.of(0), withNoritoWireLayout("dense", () => encodeNoritoField(densePayload))]));
+  assert.equal(browserTransactionIntentHashHex(densePayload, 753, denseOptions), expectedIntentHash.toString("hex"));
   assert.equal(browserSignedTransactionHashHex(denseSigned, 753, denseBareOptions), expectedIntentHash.toString("hex"));
   assert.equal(browserSignedTransactionHashHex(Buffer.concat([Buffer.of(1), currentSigned]), 753), current.signed_hash);
   assert.throws(() => browserSignedTransactionHashHex(denseSigned, 753), /version-1/);
@@ -129,6 +142,39 @@ test("existing transfer builder and external signer reproduce dense fixture with
     assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey, { format: "bare" }).signedTransaction, currentSigned);
     assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey).signedTransaction, Buffer.concat([Buffer.of(1), currentSigned]));
   });
+});
+
+test("single-key witnesses bind both layouts to the payload authority", () => {
+  // AuthorityWitness::Single has a framed Algorithm and raw Vec<u8> key.
+  // The compact prefix is pinned by account/witness/codec_tests.rs.
+  for (const [signed, prefix, algorithmOffset, countOffset, readers] of [
+    [Buffer.concat([Buffer.of(1), currentSigned]), "32000000000400000000282000000000000000", 6, 11, [
+      (bytes) => browserSignedTransactionHashHex(bytes, 753),
+      (bytes) => _browserSignedTransferTransactionHashHex(bytes, 753),
+    ]],
+    [denseSigned, "250001002120", 3, 5, [
+      (bytes) => browserSignedTransactionHashHex(bytes, 753, denseBareOptions),
+    ]],
+  ]) {
+    const witness = Buffer.concat([Buffer.from(prefix, "hex"), publicKey]);
+    const start = signed.length - witness.length;
+    assert.deepEqual(signed.subarray(start), witness);
+    assert.deepEqual(signed.subarray(start - 2, start), Buffer.of(1, 0));
+    for (const read of readers) {
+      assert.equal(read(signed).length, 64);
+      assert.throws(() => read(signed.subarray(0, start)), { code: "malformed_payload" });
+      for (const [offset, code] of [
+        [1, "malformed_signed_transaction"],
+        [algorithmOffset, "malformed_signed_transaction"],
+        [countOffset, "malformed_signed_transaction"],
+        [witness.length - 1, "authority_mismatch"],
+      ]) {
+        const substituted = Buffer.from(signed);
+        substituted[start + offset] ^= 1;
+        assert.throws(() => read(substituted), { name: "BrowserTransactionCodecError", code });
+      }
+    }
+  }
 });
 
 test("dense transaction options, truncation, suffixes, and noncanonical tags fail closed", (t) => {

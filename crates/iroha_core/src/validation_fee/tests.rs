@@ -140,7 +140,7 @@ fn minimal_bound_contract_artifact() -> (
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 1_000,
+        max_cycles: 0,
         abi_version: 1,
     };
     let wrapper_entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
@@ -215,9 +215,9 @@ fn minimal_bound_contract_artifact() -> (
     };
     let mut instructions = Vec::new();
     for _ in &entrypoints {
-        instructions.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+        instructions.extend_from_slice(&crate::ivm_test_support::unit_return());
     }
-    let mut artifact = crate::ivm_test_support::baseline_header(metadata.clone());
+    let mut artifact = metadata.clone().encode();
     artifact.extend_from_slice(&interface.encode_section());
     artifact.extend_from_slice(&instructions);
     let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
@@ -434,11 +434,25 @@ pub fn with_validation_fee_payout_block_at_time(
     timestamp_ms: u64,
     test: impl FnOnce(&mut crate::state::StateBlock<'_>, &AccountId, &[u8], Hash),
 ) {
+    with_validation_fee_payout_block_and_module(height, timestamp_ms, None, test);
+}
+
+/// Select an independent governed addition before opening the signed-root component block.
+pub fn with_validation_fee_payout_block_and_module(
+    height: u64,
+    timestamp_ms: u64,
+    module: Option<&str>,
+    test: impl FnOnce(&mut crate::state::StateBlock<'_>, &AccountId, &[u8], Hash),
+) {
     // Contract reads require immutable scope authenticated by the actual root.
     // The later header remains an isolated component fixture, not certified history.
     let (chain, deployer, code, code_hash) =
         signed_original_fixtures::signed_fee_registry_root_fixture();
     let state = chain.state();
+    if let Some(module) = module {
+        crate::runtime::activate_additions_for_testing(&state.world, module)
+            .expect("selected component module");
+    }
     let header = BlockHeader::new(
         std::num::NonZeroU64::new(height).expect("test height is non-zero"),
         state.view().latest_block_hash(),
@@ -914,17 +928,6 @@ fn treasury_payout_effect_plan_rejects_every_unbound_substitution() {
     let mut split_ordered = canonical_ordered;
     split_ordered[2].0 = other_authority;
     assert_treasury_payout_plan_mismatch(&binding, &split_groups, &split_ordered);
-}
-
-#[test]
-fn opaque_proved_axt_is_rejected_without_represented_payment_legs() {
-    assert_eq!(reject_ivm_proved_completed_axt_effects(0), Ok(()));
-    assert_eq!(
-        reject_ivm_proved_completed_axt_effects(1),
-        Err(ValidationFeeAdmissionError::OpaqueIvmProvedAxtEffects {
-            completed_envelopes: 1
-        })
-    );
 }
 
 use iroha_data_model::governance::types::GovernanceCertificateId;

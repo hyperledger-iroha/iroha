@@ -1014,6 +1014,8 @@ fn sample_inrou_replica_runtime_state() -> SoraInrouReplicaRuntimeStateV1 {
         health_status: SoraServiceHealthStatusV1::Healthy,
         load_factor_bps: 375,
         materialized_bundle_hash: sample_hash(28),
+        process_generation: 2,
+        config_generation: 1,
         reporting_epoch: 1,
         accounted_egress_bytes: 4_096,
         updated_at_ms: 130_000,
@@ -1833,9 +1835,19 @@ fn inrou_v1_norito_records_reject_retired_backend_selector_layouts() {
 }
 #[test]
 fn rollback_provenance_payload_encodes_canonical_tuple() {
-    let encoded =
-        encode_rollback_provenance_payload("web_portal", "1.0.1").expect("encode payload");
-    let expected = norito::to_bytes(&("web_portal", "1.0.1")).expect("encode tuple");
+    let precondition = SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+        SoraServiceExactCurrentRevisionPreconditionV1 {
+            service_version: "1.0.2".to_owned(),
+            service_manifest_hash: sample_hash(1),
+            container_manifest_hash: sample_hash(2),
+            process_generation: 3,
+            config_generation: 4,
+            secret_generation: 5,
+        },
+    );
+    let encoded = encode_rollback_provenance_payload("web_portal", "1.0.1", &precondition)
+        .expect("encode payload");
+    let expected = norito::to_bytes(&("web_portal", "1.0.1", precondition)).expect("encode tuple");
     assert_eq!(encoded, expected);
 }
 #[test]

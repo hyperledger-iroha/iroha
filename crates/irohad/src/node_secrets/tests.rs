@@ -443,6 +443,56 @@ fn onboarding_authority_key_must_match_the_authority() {
     }
 }
 
+#[test]
+fn onboarding_authority_file_must_hold_the_key_that_binds_the_authority() {
+    let fixture = SecretsFixture::new();
+    let key_pair = signer_key(0x4C);
+    let path = fixture.write(
+        NodeSecretFile::OnboardingAuthority,
+        &signer_record(&key_pair),
+    );
+    let mut config = data_dir_config(&fixture);
+    let onboarding = |authority: AccountId| iroha_config::parameters::actual::AccountOnboarding {
+        authority,
+        private_key_file: path.clone(),
+        signer: key_pair.clone(),
+        credentials: Vec::new(),
+        additional_permissions: Vec::new(),
+        fee_sponsor_program_id: None,
+        lease_term_years: std::num::NonZeroU8::new(1).expect("lease term"),
+        auto_renew: None,
+    };
+    config.torii.account_onboarding =
+        Some(onboarding(AccountId::new(key_pair.public_key().clone())));
+    verify_onboarding_authority_key(&fixture.data_dir, &config)
+        .expect("the file holds the authority's key");
+    let mismatch = Some(NodeSecretsErrorV1::BindingMismatch {
+        file: NodeSecretFile::OnboardingAuthority,
+        detail: "the key is not the signatory of torii.account_onboarding.authority",
+    });
+    config.torii.account_onboarding = Some(onboarding(AccountId::new(
+        signer_key(0x4D).public_key().clone(),
+    )));
+    assert_eq!(
+        verify_onboarding_authority_key(&fixture.data_dir, &config).err(),
+        mismatch
+    );
+    config.torii.account_onboarding = Some(onboarding(AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key_pair.public_key().clone(), 1)
+                    .expect("multisig member"),
+            ],
+        )
+        .expect("multisig policy"),
+    )));
+    assert_eq!(
+        verify_onboarding_authority_key(&fixture.data_dir, &config).err(),
+        mismatch
+    );
+}
+
 /// A parsed minimal configuration whose `data_dir` is the fixture.
 fn data_dir_config(fixture: &SecretsFixture) -> Config {
     let mut config = minimal_parser_config();
@@ -460,6 +510,59 @@ fn open_without_data_dir_touches_no_secret() {
             .expect("no data_dir")
             .is_none()
     );
+}
+
+#[test]
+fn taira_observer_and_candidate_share_a_local_peer_identity_without_runtime_signers() {
+    use iroha_config::{
+        node_config::{NodeConfigOptions, NodeFile, open_node_config},
+        sora_profile::SoraProfileSelection,
+    };
+    use iroha_torii_shared::{TAIRA_CHAIN_DISCRIMINANT, TAIRA_CHAIN_ID};
+
+    let fixture = SecretsFixture::new();
+    let peer = KeyPair::from_seed(vec![0x4c; 32], Algorithm::BlsNormal);
+    let record = signer_record(&peer);
+    fixture.write(
+        NodeSecretFile::Validator,
+        record.strip_suffix(b"\n").unwrap(),
+    );
+    for (name, role) in [
+        ("observer", NodeRole::Observer),
+        ("validator", NodeRole::Validator),
+    ] {
+        let mut table = minimal_config_table();
+        for key in [
+            "private_key",
+            "soranet_transport_public_key",
+            "soranet_transport_private_key",
+            "streaming",
+            "trusted_peers_pop",
+        ] {
+            table.remove(key);
+        }
+        table.insert("chain".into(), TAIRA_CHAIN_ID.into());
+        table.insert(
+            "chain_discriminant".into(),
+            i64::from(TAIRA_CHAIN_DISCRIMINANT).into(),
+        );
+        table.insert("data_dir".into(), ".".into());
+        table.insert("public_key".into(), peer.public_key().to_string().into());
+        table.insert("sumeragi".into(), toml::toml! { role = (name) }.into());
+        let path = fixture.data_dir.root().join(format!("{name}.toml"));
+        fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+        let node =
+            open_node_config(NodeFile::Path(path), NodeConfigOptions { sora: true }).unwrap();
+        let selection = SoraProfileSelection::from_reader(node.reader());
+        crate::prepare_config_key_files(node.data_dir().unwrap(), node.local_identities()).unwrap();
+        let mut config = node.read().unwrap().0.parse().unwrap();
+        selection.apply(&mut config);
+        assert_eq!(config.common.key_pair.public_key(), peer.public_key());
+        assert_eq!(crate::sumeragi_node_config(&config, false).role, role);
+        let dependencies = crate::resolve_node_secrets_runtime_deps(&config).unwrap();
+        assert!(dependencies.soracloud_runtime_mutation_signer.is_none());
+        assert!(dependencies.sumeragi_global_beacon_partial_signer.is_none());
+    }
 }
 
 #[test]

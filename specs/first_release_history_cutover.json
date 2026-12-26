@@ -110,6 +110,13 @@
       "covers": "complete-State authentication precedes certified successor replay; final roots, native tip, serialized State and row-proof custody match original execution"
     },
     {
+      "path": "crates/iroha_core/src/state/keyed_state/recovery.rs",
+      "test": "the_first_snapshot_of_a_governed_cutover_restores_only_under_its_successor",
+      "package": "iroha_core",
+      "target": "lib",
+      "covers": "a signed genesis schedules both keyed State steps and all four validators support them by certified transactions; the cutover snapshot restores only under its certified successor, and a snapshot below the cutover requires replay from genesis"
+    },
+    {
       "path": "crates/iroha_core/src/sumeragi/node.rs",
       "test": "idle_chain_never_advances_and_real_work_survives_restart",
       "package": "iroha_core",
@@ -246,7 +253,7 @@
   "pinned_history": {
     "manifest": "fixtures/core/first_release_history/manifest.json",
     "format": "iroha.first_release_history.pinned.v1",
-    "history_sha256": "61150ac3a98554758bc796d305430952d2c3ec66258251330790b3bb8cd2fdf5",
+    "history_sha256": "b3c5265f65befc41a575f885925f8611a0a02fbcccb7b7c21b98290b85d731c2",
     "generator": {
       "path": "crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests.rs",
       "test": "capture_pinned_first_release_history"
@@ -302,6 +309,21 @@
   ],
   "loader_classified_definitions": [
     {
+      "path": "crates/iroha_core/src/kura/taira_history.rs",
+      "name": "verify_taira_migration_snapshot",
+      "classification": "checks the committed height, tip and current snapshot digest against the signed Taira commission without decoding any predecessor bytes"
+    },
+    {
+      "path": "crates/iroha_core/src/kura/taira_history.rs",
+      "name": "verify_taira_migration_source",
+      "classification": "verifies signatures under the authenticated source electorate supplied by the archive walk, without importing State"
+    },
+    {
+      "path": "crates/iroha_core/src/kura/taira_history.rs",
+      "name": "verify_taira_migration_publication",
+      "classification": "checks the commission against an already verified Sumeragi publication without changing block decoding or execution"
+    },
+    {
       "path": "crates/iroha_core/src/kura/bound_progress_and_retained_support.rs",
       "name": "prepend_old_layout",
       "classification": "reads the index image a bound-progress prepend intent recorded before it rewrote the same sidecar; `old` is the pre-mutation state of the current layout during crash recovery, not an earlier layout version"
@@ -310,6 +332,31 @@
       "path": "crates/iroha_core/src/kura/bound_progress_and_retained_support.rs",
       "name": "validate_against_old_layout",
       "classification": "checks an append or prepend intent against the sidecar index it is about to replace; same current layout, no version dispatch"
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_sccp/storage.rs",
+      "name": "MigrationError",
+      "classification": "reports failed source and target codec checks, route mismatches and light client mismatches when staging an explicitly selected SCCP table"
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_settlement.rs",
+      "name": "MigrationError",
+      "classification": "reports key and certificate validation errors and live obligations during a governed private settlement definition change"
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_settlement.rs",
+      "name": "migrate",
+      "classification": "preserves the validated canonical receipt under its bundle key and refuses a live Prepare barrier until drained"
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_soracloud.rs",
+      "name": "MigrationError",
+      "classification": "reports key mismatches, unrepresentable leases and live observations in a governed SoraCloud layout transition"
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_soracloud.rs",
+      "name": "migrate",
+      "classification": "projects an explicitly selected deployment and lease at the original key, rejects suspended leases and requires every live replica observation to be drained"
     }
   ],
   "test_only_references": [],
@@ -994,12 +1041,7 @@
           "artifact": "scripts/ivm_artifacts.tsv",
           "generator": "scripts/regenerate_kotodama_goldens.py",
           "mention": "ivm_artifacts.tsv",
-          "carries": "artifact_map",
-          "carrier_owners": [
-            "default",
-            "kotodama-standard",
-            "kotodama-zk"
-          ]
+          "carries": "artifact_map"
         },
         {
           "artifact": "demo/authority_probe.manifest.json",
@@ -1050,27 +1092,32 @@
         {
           "artifact": "fixtures/kotodama/compact_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/compact_emission/native_pairs.rs",
-          "mention": "capture_actual_compact_emission_native_pairs"
+          "mention": "capture_actual_compact_emission_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "fixtures/kotodama/frame_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/frame_emission/native_pairs.rs",
-          "mention": "capture_actual_frame_emission_native_pairs"
+          "mention": "capture_actual_frame_emission_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "fixtures/kotodama/local_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/local_emission/native_pairs.rs",
-          "mention": "capture_actual_local_emission_native_pairs"
+          "mention": "capture_actual_local_emission_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "fixtures/kotodama/numeric_zero/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/numeric_zero/native_pairs.rs",
-          "mention": "capture_actual_numeric_zero_native_pairs"
+          "mention": "capture_actual_numeric_zero_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "fixtures/kotodama/private_single_use/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/single_use_fixtures.rs",
-          "mention": "capture_private_single_use_native_pairs"
+          "mention": "capture_private_single_use_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "crates/ivm_abi/tests/fixtures/axt_golden.rs",
@@ -1163,6 +1210,161 @@
       ]
     }
   ],
+  "declared_cutovers": [
+    {
+      "id": "account_id_commitment",
+      "date": "2026-12-11",
+      "contract": "specs/account_id_commitment.md",
+      "section": "9.1",
+      "surfaces": [
+        {
+          "surface": "wire",
+          "cutover": "fresh_genesis",
+          "change": "AccountId bytes in every transaction, entrypoint, query and block; the SignedTransaction, SignedQuery and SignedSealedTransactionCommitment layouts carry the controller witness, and a MultisigSignature entry carries a member index into the witness policy and a signature in place of the member key."
+        },
+        {
+          "surface": "state_layout",
+          "cutover": "fresh_genesis",
+          "change": "Every storage, event and instruction definition containing AccountId, including world.accounts, so specs/runtime_baseline_catalog.json is regenerated; the new world.account_controllers; NewAccount; MultisigAccountState and MultisigSpec without stored policy fields."
+        },
+        {
+          "surface": "execution_root",
+          "cutover": "fresh_genesis",
+          "change": "World keys, order and root."
+        },
+        {
+          "surface": "genesis",
+          "cutover": "fresh_genesis",
+          "change": "Signed genesis manifests and profile literals name accounts by their I105 commitment literals."
+        },
+        {
+          "surface": "execution_semantics",
+          "cutover": "fresh_genesis",
+          "change": "Account work geometry in the frozen relations; the per-byte fee basis, payload plus witness; the controller-record gas; the admission order and its multisig member rule; the refusal of implicit protocol and multisig creation and of permissionless multisig registration, the removal of MultisigRegister's foreign-anchor rekey, and the Register<Account> refusal order; the stream-token gateway Check refuses two accounts that share a key in roles() (BindingMismatch) instead of the stateless check (Invalid)."
+        },
+        {
+          "surface": "abi",
+          "cutover": "contract_redeployment",
+          "change": "Pointer-ABI AccountId and AssetId payloads, Kotodama literals and the ACCOUNT_RECOVERY_PROPOSE signature, and so the ABI V1 hash; native bridge ABI 33 to 34. Redeploy contracts under the new ABI at Taira's fresh genesis and any contracts needed for XOR access at Minamoto's adoption."
+        },
+        {
+          "surface": "proof",
+          "cutover": "fresh_genesis_when_stored",
+          "change": "KAGEMUSHA account digests and enrollment originals digests change value with unchanged circuit shapes; FASTPQ public transfer statements and balance keys encode AccountId, so their values change."
+        }
+      ],
+      "change": "AccountId becomes a fixed 50-byte commitment to its controller: a class header (0x04 single key, 0x0C multisig, 0x14 protocol), a curve byte and a BLAKE2b-384 digest. The ID no longer embeds a key or a multisig policy. Transactions, signed queries and sealed commitments carry the controller as a witness bound to the ID, a multisig signature names its signer by an index into the witness policy's members, and a multisig policy has one stored source, world.account_controllers.",
+      "replacement": "Direct. The embedded-controller layout (account headers 0x02 and 0x0A) and every API that derives a controller from an ID (specs/account_id_commitment.md section 4) are deleted, with no decoder, alias, version dispatch or migration shim. The retired-layout decoder exists afterwards only inside Minamoto's one-time adoption import, under predecessor_ names, and is deleted after the adoption (section 9.3.6).",
+      "series": "A declared series of compiling commits, beginning with the one that adds this entry, carries and checks every witness while the ID still embeds its controller; one commit flips the representation; a final commit regenerates the artifacts below, deletes the retired layout and records the regenerated pinned history's history_sha256 (specs/account_id_commitment.md section 9.4). No series commit is deployable to Taira's current chain.",
+      "regenerate": [
+        "fixtures/account/address_vectors.json (format version 2)",
+        "fixtures/account/multisig_wire_v1.json",
+        "fixtures/account/offchain_signing_vectors.json",
+        "SDK fixtures and bindings",
+        "the provider literals of fixtures/oracle/: the price and twitter-follow fixtures by the ignored regenerate_follow_reference_fixtures in crates/iroha_data_model/tests/oracle_reference_fixtures.rs, the social-follow fixtures by hand",
+        "norito.md where it shows account bytes",
+        "schema identities and OpenAPI",
+        "specs/runtime_baseline_catalog.json",
+        "fixtures/core/first_release_history and pinned_history.history_sha256",
+        "deployment genesis files and profile literals",
+        "Kotodama goldens and fixtures",
+        "the ABI V1 hash golden crates/iroha_data_model/tests/fixtures/abi_v1_hash.rs and every carrier of the abi surface (specs/account_id_commitment.md section 6.6), in the series commit that changes the ABI hash (section 9.4, series step 5) rather than in the regeneration commit",
+        "the SCCP vectors of specs/account_id_commitment.md section 6.8",
+        "FASTPQ transfer-statement and balance-key fixtures",
+        "the Core gas goldens: the gas.rs unit tests and crates/iroha_core/tests/isi_gas_fees.rs (the IVM gas schedule hashes bind the opcode table, the formula parameters, the staged phases and the per-syscall metering registry but no argument string, and no metering record changes, so they do not move)",
+        "the re-measured transaction constants",
+        "specs/zk_resource_contract.json for ACCOUNT_FAUCET_POLICY_MAX_BYTES, MAX_TRANSACTION_SIGNER_BYTES and MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES, checked by scripts/check_zk_resource_contract.py",
+        "the retired-layout account literals in crates/iroha_config/src/parameters/defaults.rs: pipeline::GAS_TECH_ACCOUNT_ID, which nexus::fees::FEE_SINK_ACCOUNT_ID reuses, and nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID",
+        "the Lean instruction catalog anchors of changed handlers (scripts/formal/isi_catalog.py)",
+        "specs/sumeragi.md Appendix E",
+        "the pinned frames that specs/account_id_commitment.md section 9.1 lists as failing from a series step until regeneration",
+        "what Taira's fresh genesis also invalidates (specs/account_id_commitment.md section 9.2 inventory)"
+      ],
+      "networks": [
+        {
+          "network": "Taira",
+          "path": "fresh_genesis",
+          "statement": "Taira permits a separately authorized new genesis preserving the full current State and binding the stopped source. Retain the original signed history and checkpoint under their original identity (specs/live_runtime_upgrades.md section 13 and specs/account_id_commitment.md section 9.2)."
+        },
+        {
+          "network": "Minamoto",
+          "path": "foundation_adoption",
+          "statement": "Minamoto adopts the foundation and this layout at one governed checkpoint without a reset. The one-time import preserves XOR balances, access and SORA 2 claim rights. Verify each scoped holding and total exactly, including derived custody, and reconcile verified burns and payment exclusions. The archived release verifies history through the checkpoint. Delete the import after adoption (specs/account_id_commitment.md section 9.3)."
+        }
+      ],
+      "fresh_genesis": true,
+      "fresh_genesis_reason": "The embedded account layout prevented the previous synthetic history from replaying. The current four-validator capture binds a new synthetic genesis and its two successors to the commitment layout.",
+      "pending": [
+        {
+          "field": "retired_identifiers",
+          "set_by": "the commits that delete the section 4 APIs and the embedded layout, each listing what it removed"
+        }
+      ]
+    },
+    {
+      "id": "architecture_review",
+      "date": "2026-12-13",
+      "contract": "specs/first_release_history_cutover.md",
+      "section": "Deliberately incompatible change",
+      "surfaces": [
+        {
+          "surface": "wire",
+          "cutover": "fresh_genesis",
+          "change": "Private settlement registration and finalization payloads and validator support attestations."
+        },
+        {
+          "surface": "state_layout",
+          "cutover": "fresh_genesis",
+          "change": "Private settlement lock keys, prepared barriers and final receipts, and scheduled change-set support windows."
+        },
+        {
+          "surface": "execution_root",
+          "cutover": "fresh_genesis",
+          "change": "The signed execution policy and the changed State tables affect certified roots."
+        },
+        {
+          "surface": "genesis",
+          "cutover": "fresh_genesis",
+          "change": "Bind Parliament TLE limits and the signer-provider policy into the execution policy digest."
+        },
+        {
+          "surface": "execution_semantics",
+          "cutover": "fresh_genesis",
+          "change": "Reserve disjoint spends, append in finalization order and evaluate support against the authenticated activation committee."
+        }
+      ],
+      "replacement": "Replace directly at first release. Preserve selected definitions on governed networks.",
+      "fresh_genesis": true,
+      "fresh_genesis_reason": "The former synthetic history signed a different execution policy. The four-validator capture binds the account commitment, signed policy and new settlement and upgrade layouts in one history."
+    },
+    {
+      "id": "ivm_host_and_certificate_framing",
+      "date": "2026-12-20",
+      "previous_genesis_hash": "6428032e39e6362dbafcf5aca4f0957d2e3f2140d0c25ea5111b1cc4b5ab0237",
+      "contract": "specs/first_release_history_cutover.md",
+      "section": "Deliberately incompatible change",
+      "surfaces": [
+        {
+          "surface": "genesis",
+          "cutover": "fresh_genesis",
+          "change": "Genesis installs the baseline selection containing the single ABI V1 host profile."
+        },
+        {
+          "surface": "execution_root",
+          "cutover": "fresh_genesis",
+          "change": "The selected host definition changes the initial World commitment and the certified results of its successors."
+        },
+        {
+          "surface": "wire",
+          "cutover": "fresh_genesis",
+          "change": "Commit certificate signatures encode a Norito sequence length followed by the exact signature bytes."
+        }
+      ],
+      "replacement": "Capture a signed test genesis and two certified successors from four validators. Live selections and deployment records are unchanged.",
+      "fresh_genesis": true,
+      "fresh_genesis_reason": "The previous synthetic genesis re-executes to a different result and its successor certificates lack the required signature framing."
+    }
+  ],
   "declared_proof_cutovers": [
     {
       "surface": "proof",
@@ -1181,62 +1383,34 @@
         "path": "crates/fastpq_prover/src/backend/transcript_profile/tests.rs",
         "test": "frozen_identity_frame_and_artifact_profile_ids_are_pinned"
       }
+    },
+    {
+      "surface": "proof",
+      "cutover": "fresh_genesis_when_stored",
+      "task": "ZK-AUDIT-37",
+      "change": "Bind the masked four-block split for IPS1 and PQS1 and the actual geometry of APX1. PQA1 carries the new PQS1 proof.",
+      "replacement": "Direct replacement in the new first-release selection. Regenerate verifier and manifest identities.",
+      "fresh_genesis": false,
+      "fresh_genesis_reason": "The proof change alone requires a new history only where earlier proofs or derived State were stored. The combined first-release capture is declared separately.",
+      "golden": {
+        "path": "crates/iroha_core_privacy/src/privacy_engines/quotient_mask_audit.rs",
+        "test": "native_note_profiles_refuse_the_retired_quotient_layout"
+      }
     }
   ],
   "declared_abi_cutover": {
     "surface": "abi",
     "cutover": "contract_redeployment",
-    "abi_hash": "7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7",
+    "abi_hash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
     "golden": {
       "path": "crates/iroha_data_model/tests/fixtures/abi_v1_hash.rs",
       "prefix": "pub const ABI_V1_HASH_GOLDEN: &str =\n    \""
     },
-    "change": "ABI V1 is the interface profile, the frozen baseline engine (specs/runtime/ivm_baseline_and_c10_profiles.md). Its descriptor binds the 49-byte program header with its vector length and required max_cycles, the baseline instruction encodings and fault layout, and the existing compact CS1 callable schema, declared permissions, authenticated native events, typed contract-call records, generation-bound aliases and asset UID, linked-FI and controller-bound escrow operations. The 0xA0 bridge retains tag 1 for SubmitBallot and tag 2 for SubmitPrivacyZkX509CertificateV1. Independently selecting iroha.ivm.runtime_lifecycle.v1 adds the exact runtime-obligation operations at tags 3 and 4 under its own authenticated C10 descriptor; it does not change the baseline hash or permit arbitrary instructions. The C10 48-byte header and encodings are refused under ABI V1. ABI version 1 remains the only version; the frozen baseline descriptor determines this declared hash, the hash the live baseline selection pins.",
-    "redeployment": "Contracts compiled before this surface change carry an obsolete interface or abi_hash and are refused by decoding or admission. Recompile .ko to .to with the current compiler and deploy its manifest. There is no alias for former hashes or compatibility decoder.",
-    "fresh_genesis": false,
-    "fresh_genesis_reason": "The pinned history holds no contract and no runtime-ABI record: none of its frames contains the ABI hash, which the guard re-checks on every run. A history that holds either needs a fresh genesis with this cutover."
+    "change": "ABI V1 binds the 48-byte IVM header, the instruction encodings, 32 registers, ZK tag rules, syscall semantics and pointer types. All compiler captures, ordinary programs and predecoder fixtures carry the same descriptor.",
+    "redeployment": "Recompile contracts with the first-release compiler and publish the resulting bytecode and signed manifests together. Admission refuses any other layout or ABI hash.",
+    "fresh_genesis": true,
+    "fresh_genesis_reason": "The synthetic genesis commits the selected ABI V1 host through the runtime catalog even without a deployed contract or literal ABI hash in the frames."
   },
-  "declared_profile_abi_hashes": [
-    {
-      "profile": "iroha.ivm.c10.v1",
-      "engine": "c10",
-      "abi_hash": "bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd849",
-      "golden": {
-        "path": "crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs",
-        "prefix": "const C10_ABI_V1_HASH_GOLDEN: &str =\n    \""
-      },
-      "change": "C10's own ABI V1 surface (`IvmProfileId::C10_ABI_V1`), the host profile of the release addition iroha.runtime.ivm_c10.v1 (specs/runtime/ivm_baseline_and_c10_profiles.md). Its descriptor binds the 48-byte C10 program header (a max_cycles trace bound only for ZK artifacts), the C10 instruction encodings and the C10 fault layout. No root selects it until a governed change set activates the addition; every live ABI V1 path admits only the frozen baseline (`declared_abi_cutover`). Its carriers are the fixtures whose tests select the C10 target explicitly: the five Kotodama emission captures and the predecoder rows of the artifact map.",
-      "carriers": [
-        {
-          "artifact": "fixtures/kotodama/compact_emission/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "fixtures/kotodama/frame_emission/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "fixtures/kotodama/local_emission/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "fixtures/kotodama/numeric_zero/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "fixtures/kotodama/private_single_use/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "scripts/ivm_artifacts.tsv",
-          "carries": "artifact_map",
-          "carrier_owners": [
-            "predecoder"
-          ]
-        }
-      ]
-    }
-  ],
   "obsolete_history_evidence": {
     "tool": "scripts/first_release_history_evidence.py",
     "tool_test": "pytests/scripts/first_release_history_evidence_test.py",
@@ -1384,7 +1558,7 @@
       "id": "T1-A08",
       "owner": "R.6",
       "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
-      "anchor": "if program_policy.verification_mode == RamLfeVerificationMode::Proof {",
+      "anchor": "if policy.verification_mode == RamLfeVerificationMode::Proof {",
       "summary": "signed-receipt RAM-LFE verification mode is still admitted"
     },
     {
@@ -1407,13 +1581,6 @@
       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader.rs",
       "anchor": "const LEGACY_RNS_LIMBS_V1: usize = 38;",
       "summary": "ZK-AMS MKHE public-polynomial reader still handles the 38-limb release layout"
-    },
-    {
-      "id": "T1-A12",
-      "owner": "outside-zk-plan:consensus",
-      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-      "anchor": "Preserve deterministic lifecycle history for legacy fixture",
-      "summary": "peer unregistration synthesizes a consensus-key record for peers registered without a proof of possession"
     },
     {
       "id": "T1-A13",

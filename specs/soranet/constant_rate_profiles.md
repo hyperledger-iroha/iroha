@@ -22,55 +22,35 @@ normative parameters mandated by SNNet-17B1, the
 tick→bandwidth conversion table used by SDKs, and the CLI interface that operators can call when
 generating configs or status reports.
 
-> **Current relay status:** all relay QUIC endpoint creation is deliberately unreachable in production
-> pending complete qualification of locked quinn-proto 0.11.18. Strict mode is implemented but remains
-> independently gated. The patched receive queue charges payload plus fixed overhead per DATAGRAM entry,
-> including zero-length entries. Configuration and live handshake preflight independently
-> reject strict mode until scheduling, resource bounds and the complete end-to-end path are
-> requalified. The dormant mux carries application/exit, measurement, and VPN bytes with cover in
-> exact 1,024-byte cells and fails closed on transport or scheduling errors; its presence is not an
-> activation claim. Best-effort cover and the authenticated VPN stream remain dormant with the
-> broader QUIC runtime.
+> **Current relay status:** no production relay opens a QUIC endpoint, and strict mode has a
+> separate gate. [Transport qualification](transport_qualification.md) states why each gate exists
+> and which evidence opens it.
 
 ## Preset summary
 
-| Profile | Tick (ms) | Cell (B) | Lanes | Dummy floor | Per-lane wire rate (Mb/s) | Ceiling wire rate (Mb/s) | Ceiling % of uplink | Recommended uplink (Mb/s) | Neighbor cap | Auto-disable trigger (%) |
-|---------|-----------|----------|-------|-------------|-------------------------|------------------------|---------------------|----------------------------|--------------|--------------------------|
-| core    | 5.0       | 1024     | 12    | 4           | 1.64                    | 19.50                  | 65                  | 30.0                       | 8            | 85                       |
-| home    | 10.0      | 1024     | 4     | 2           | 0.82                    | 4.00                   | 40                  | 10.0                       | 2            | 70                       |
-| null    | 20.0      | 1024     | 2     | 1           | 0.41                    | 0.75                   | 15                  | 5.0                        | 1            | 55                       |
+| Profile | Tick (ms) | Cell (B) | Lanes | Per-circuit wire rate (Mb/s) | Ceiling wire rate (Mb/s) | Ceiling % of uplink | Recommended uplink (Mb/s) | Neighbor cap |
+|---------|-----------|----------|-------|------------------------------|--------------------------|---------------------|---------------------------|--------------|
+| core    | 5.0       | 1024     | 12    | 1.64                         | 19.50                    | 65                  | 30.0                      | 8            |
+| home    | 10.0      | 1024     | 4     | 0.82                         | 4.00                     | 40                  | 10.0                      | 2            |
+| null    | 20.0      | 1024     | 2     | 0.41                         | 0.75                     | 15                  | 5.0                       | 1            |
 
 **Definitions**
 
-- **Lanes** – concurrent constant-rate channels the relay may run. Operators MUST cap the number
-  of constant-rate neighbors to the listed value to prevent residential uplinks from starving
-  their priority peers.
-- **Dummy floor** – minimum number of lanes that always transmit dummy traffic to maintain cover.
-  When measured SoraNet demand is lower than this floor, relays still send dummy data at the
-  advertised tick so circuit guards cannot infer usage.
-- **Ceiling wire rate (Mb/s)** – uplink budget dedicated to constant-rate cells after applying the
-  uplink ceiling percentage. Operators should never schedule constant-rate payloads above this
-  budget even if spare bandwidth exists.
-- **Auto-disable trigger** – dequeue-based saturation percentage (averaged over a 60 s window for
-  `core`, 180 s for `home`). When telemetry observes a sustained value at or above the trigger,
-  the relay automatically drops the neighbor cap to the preset dummy floor. Capacity is restored only
-  once saturation falls below the profile’s recovery threshold (75 % for `core`, 60 % for `home`,
-  45 % for `null`), guaranteeing that residential operators cannot oversubscribe their access links
-  indefinitely.
+- **Lanes** – logical streams that one strict circuit may carry at once. Lanes share the cells of
+  their circuit, so more lanes do not raise its rate.
+- **Neighbor cap** – constant-rate circuits that the relay serves at once. A circuit costs the same
+  whether it carries payload or cover, so this cap alone bounds the uplink. All three presets stay
+  below their ceiling with every place taken.
+- **Ceiling wire rate** – share of the recommended uplink reserved for constant-rate cells. It is
+  guidance for sizing a host. The relay does not measure its uplink.
 
-**Null preset usage:** after the Quinn upgrade, operators may use `null` when validating SNNet-17A2 capability negotiation,
-mixed hops, downgrade policies, and the best-effort cover loop without consuming the bandwidth that
-the production profiles require. It does not exercise scheduler-bound application payload, and its
-low lane cap and ceiling make it unsuitable for production privacy guarantees. Limit the preset to
-staging clusters or constrained pilots. While the dependency gate is active, the preset remains
-configuration and requalification material only; relay startup fails before binding a QUIC endpoint.
+**Null preset usage:** `null` serves staging tests of capability negotiation, mixed hops, downgrade
+policy and best-effort cover at little bandwidth. Strict mode requires `core`, so `null` never
+carries strict cells and offers no privacy guarantee.
 
-Relays now enforce the `neighbor_cap` directly during the handshake: once the number of
-constant-rate circuits reaches the preset limit, additional `snnet.constant_rate` sessions are
-rejected with a `constant-rate capacity exceeded` close reason and the rejection is tracked in
-`soranet_handshake_capacity_reject_total`. Operators can monitor the live count via the
-`soranet_constant_rate_active_neighbors` Prometheus gauge, which carries the constant-rate profile
-labels so audits can prove that the cap is being applied correctly.
+The relay applies the neighbor cap during the handshake. Once it serves that many constant-rate
+circuits, it closes a further one with `constant-rate capacity exceeded` and counts it in
+`soranet_handshake_capacity_reject_total`. The cap does not change while the relay runs.
 
 ## Tick → bandwidth cheat sheet
 
@@ -148,19 +128,100 @@ strict scheduler is fixed at the `core` profile's 5 ms tick. Relay validation
 therefore rejects `strict=true` with `home` or `null`; those combinations must
 not be activated until a future version binds the timing profile on the wire.
 
+## Strict V1 delivery and repair
+
+Each tick has one slot, and one slot sends at most one 1,024-byte QUIC DATAGRAM
+in each direction. Only the clock wakes the sender. A slot that the host or the
+path misses is skipped and counted. It is never made up, because a burst would
+mark the moment. Payload therefore changes neither when a cell leaves nor how
+large it is.
+
+**Records.** The client-initiated record context with index `u64::MAX` is
+reserved for these cells. Every transmission, including cover and repair, takes
+the next SNR1 sequence number and nonce of its direction. The sole cell encoding
+is `type=1:u8 || class:u8 || record_len:u16be || SNR1_record || zero_fill`. The
+record authenticates this plaintext, with no trailing bytes, and the outer class
+must match the authenticated one:
+
+```text
+"SNF1" || channel:u8 || class:u8 || flags:u8 || reserved=0:u8 ||
+lane_id:u64be || payload_len:u16be || delivery:u64be ||
+frontier:u64be || seen:u64be || released:u64be || payload
+```
+
+The header takes 50 bytes and leaves 938 bytes for payload. A replayed record is
+ignored. It uses receive pacing capacity but does not extend the silence
+deadline.
+
+**Feedback.** Every cell, cover included, reports what its sender has received.
+`frontier` is the number after the newest record, and zero before the first one.
+Bit `n` of `seen` marks record `frontier - 1 - n`. `released` is the number of
+deliveries that the local consumers have released. Losing one report is
+harmless, since the next one repeats it. A record counts as lost once the peer
+reports one that is at least six numbers newer. A record that at most five newer
+ones overtake costs no repair.
+
+**Repair.** A lost transition is sent again in an ordinary slot, with a fresh
+record number and ahead of new payload. Cover is never repaired. A transition
+that stays unacknowledged for 728 ticks ends the circuit.
+
+**Credit.** Delivery numbers start at one and increase over all payload channels.
+Cover uses zero. A sender may be 128 deliveries ahead of the peer's consumers.
+When a consumer stalls, its credit is not returned and the sender emits cover, so
+backpressure does not show in the schedule. RESET may exceed the window by up to
+16 deliveries. Otherwise a stalled consumer that held the whole window could
+never be cancelled.
+
+**Limits.** The receiver releases transitions in order and exactly once. It
+checks every lane transition of a batch, and reserves room for all of it, before
+it makes the first byte visible. It ends the circuit when:
+
+- no fresh cell has arrived for 200 ticks, which is one second at the `core` tick;
+- cells arrive more than two ticks ahead of the schedule, after allowing for
+  delayed cells inside the silence deadline. The receiver cannot know how late
+  the first cell is, so the same allowance holds from the start;
+- more than 20 % of the records in a window of 2,048 ticks are lost;
+- a record, a lane transition or a delivery number is invalid.
+
+The sender ends the circuit when it could not send for 200 ticks, which is the
+point at which the peer gives up. There is no unscheduled retry and no downgrade
+to best effort.
+
+**Congestion.** Strict circuits ignore congestion signals, since an adaptive
+window would delay cells and mark the times of loss. They use a fixed window that
+covers the longest tolerated silence. The loss limit protects the path instead:
+a circuit whose path cannot carry the rate ends. Path MTU probes and segmentation
+offload are disabled, because a cell fits the smallest QUIC packet and either
+feature would add packets of other sizes.
+
+**Lanes.** The relay runs one worker for each lane that the peer opens. Lane
+identifiers must increase over the circuit and are never reused. Each lane gets
+exactly one answer to its own direction: FIN when the handler has succeeded and
+its output is queued, otherwise RESET. An answer without output carries OPEN too.
+The peer may open another lane once it has seen that answer and has finished its
+own direction. RESET stops the worker even when its handler has stopped reading.
+There is no STOP_SENDING: a side that needs no more input discards it. A frame
+queued for an abandoned lane is dropped, and its RESET leaves before all other
+traffic.
+
+The codec's [unit tests](../../crates/iroha_crypto/src/soranet/constant_rate.rs)
+run both directions in logical ticks over a model link with loss, reordering,
+outages and delay. The relay's
+[transport tests](../../tools/soranet-relay/src/runtime/strict_transport/tests.rs)
+run the slot sender and receiver over real loopback QUIC with a hybrid handshake,
+and discard encrypted packets before Quinn sees them. Both use logical slots and
+fixed faults. [Transport qualification](transport_qualification.md) describes the
+wall-clock measurements, the acceptance criteria and what is still missing.
+Production QUIC and strict negotiation remain disabled.
+
 ## MTU and padding guidance
 
-- A constant-rate QUIC DATAGRAM carries one exact 1,024 B strict cell (up to 970 logical payload
-  bytes after mux, record header, and authentication tag). With QUIC/UDP/IPv6 overhead the packet
-  stays below the IPv6 minimum MTU,
-  comfortably under the 1,280 B IPv6 minimum MTU and the 1,350 B QUIC handshake recommendation.
+- A constant-rate QUIC DATAGRAM carries one exact 1,024 B strict cell (up to 938 logical payload
+  bytes after mux, record header, and authentication tag). With QUIC, UDP and IPv6 overhead the
+  packet stays below the 1,280 B IPv6 minimum MTU.
 - Operators MUST keep `cell_size + framing <= 1,280 B` when tunnels encapsulate the relay traffic
   (WireGuard, IPsec). If overhead pushes the envelope above the MTU the relay must lower its
   cellular padding or enforce per-neighbor DF-bit fragment rejection.
-- `core` profiles SHOULD pin at least four neighbors to constant-rate circuits even when the dummy
-  floor covers idle traffic. `home` profiles MAY limit constant-rate neighbors to regulated or
-  privacy-critical circuits (wallets, aggregator nodes), and MUST assert back-pressure on new
-  neighbors when uplink saturation sits above 70 % for three consecutive telemetry windows.
 - The relay validator now enforces `padding.cell_size <= 1,136 B`
   (1,280 B IPv6 MTU − 48 B UDP/IPv6 headers − 96 B Norito+Noise framing). Any larger value
   triggers a `ConfigError::Padding` during startup so operators cannot accidentally fragment
@@ -195,43 +256,25 @@ not be activated until a future version binds the timing profile on the wire.
   requires the shared `core` 5 ms profile before strict mode can reach dependency qualification.
 - Defaults keep the capability disabled. The current relay and Sora VPN helper reject all QUIC
   endpoint creation before binding pending qualification of locked Quinn 0.11.12 /
-  quinn-proto 0.11.18, so neither best-effort nor strict constant-rate operation is a shipping path.
+  quinn-proto 0.11.19, so neither best-effort nor strict constant-rate operation is a shipping path.
   Complete end-to-end requalification of the patched transport before activating
   either mode; `strict=true` remains an independent startup configuration error until that work is
   complete.
 
-## Telemetry-driven lane management
+## Telemetry
 
-Relays and orchestrators should wire the `soranet_constant_rate_queue_depth`,
-`soranet_constant_rate_saturation_percent`, `soranet_constant_rate_active_neighbors`, and
-`soranet.guard_selection` gauges into their alerting pipelines so the auto-disable triggers are
-auditable. Recommended actions:
+Every series carries the `mode`, `constant_rate_profile` and `constant_rate_neighbors` labels, and
+none identifies a circuit or a peer.
 
-1. Relay metrics now include `constant_rate_profile` and `constant_rate_neighbors` labels on
-   every counter/gauge, and the CLI status/export paths mirror the same metadata so audits can
-   prove which preset was active during an incident.
-2. When the rolling utilisation exceeds the trigger, reduce the configured lane cap in steps of
-   one lane until saturation drops below 60 % (home), 75 % (core), or 45 % (null).
-3. Log every automatic change with the measured utilisation and neighbor list so audits can prove
-   adherence to the SNNet-17B policy.
-4. Track the new cover-traffic gauges and alerts:
-   - `soranet_constant_rate_queue_depth_class{class}` exposes the scheduler's internal per-class
-     queues. The dormant strict implementation binds these to authenticated application queues;
-     the dormant best-effort mode normally leaves them empty.
-     `soranet_constant_rate_queue_depth` remains the aggregate view.
-   - `soranet_constant_rate_low_dummy_events_total` increments whenever the live dummy ratio falls
-     below 20 % in the scheduler loop. With no production payload producer, this ratio should stay
-     at 100 %; a lower value currently indicates test or future scheduler integration.
-   - `soranet_constant_rate_dummy_ratio` reflects cover cells divided by all cells emitted by the
-     DATAGRAM scheduler. Once strict activation is qualified, all post-handshake payload must use
-     that scheduler; current production negotiation cannot enter that mode.
-   - After dependency requalification, best-effort negotiation will run the legacy cover-only
-     DATAGRAM loop. Dashboards must retain the negotiated mode label when interpreting those metrics.
-5. Observability assets: Grafana board `dashboards/grafana/soranet_constant_rate.json` charts
-   queue depth per class, dummy ratio, live neighbor count, and degraded-state markers; the
-   companion alert bundle `dashboards/alerts/soranet_constant_rate_rules.yml` fires when dummy
-   share bottoms out (<20% for 5 m) or backlog exceeds 32 cells. Run these in staging first to
-   validate thresholds before enabling in production.
+| Series | Meaning |
+|--------|---------|
+| `soranet_constant_rate_active_neighbors` | Constant-rate circuits now served, against the neighbor cap. |
+| `soranet_constant_rate_cells_total{kind}` | Cells sent as `payload`, `repair` or `cover`. |
+| `soranet_constant_rate_skipped_slots_total{cause}` | Slots without a cell because the host was `late` or an earlier cell was still `blocked` in Quinn. An observer of the link can see each one. |
+| `soranet_constant_rate_closures_total{reason}` | Strict circuits that ended, by reason. `closed` is the ordinary one. |
 
-These guardrails ensure residential operators do not destabilise their access links while still
-keeping SoraNet the default transport surface for SoraFS traffic.
+The Grafana board `dashboards/grafana/soranet_constant_rate.json` charts them. The rules in
+`dashboards/alerts/soranet_constant_rate_rules.yml` fire when more than 0.1 % of the slots are
+skipped for ten minutes, which is the limit that qualification allows, and when circuits keep
+failing. The split between payload and cover shows how busy the relay is, so treat its metrics
+endpoint as private.

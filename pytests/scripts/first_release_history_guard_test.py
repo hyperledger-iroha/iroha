@@ -188,8 +188,8 @@ ABI_FIXTURE_JSON = "sdk/test/fixtures/artifact.json"
 
 
 def ivm_program(abi_hash: bytes, body: bytes = b"\x00" * 8) -> bytes:
-    """An IVM program image: the fixed 49-byte header ending in the ABI hash, then `body`."""
-    header = b"IVM\0" + bytes([1, 1, 0, 0]) + (1_000_000).to_bytes(8, "little") + b"\x01"
+    """A fixed 48-byte V1 header followed by the executable bytes."""
+    header = b"IVM\0" + bytes([1, 1, 0]) + bytes(8) + b"\x01"
     return header + abi_hash + body
 
 
@@ -251,6 +251,14 @@ def pinned_manifest(frames: tuple[bytes, ...] = FRAMES) -> dict:
         )
     return {
         "format": "iroha.first_release_history.pinned.v1",
+        "chain_id": "test",
+        "observer_checkpoint": {
+            "height": 1,
+            "wire_profile": 2,
+            "block_hash": blocks[0]["block_hash"],
+            "genesis_hash": blocks[0]["block_hash"],
+            "chain_id_hex": b"test".hex(),
+        },
         "blocks": blocks,
         "history_sha256": history.hexdigest(),
     }
@@ -411,7 +419,6 @@ def inventory() -> dict:
             "fresh_genesis": False,
             "fresh_genesis_reason": "the pinned history holds no contract",
         },
-        "declared_profile_abi_hashes": [],
         "obsolete_history_evidence": {
             "tool": "scripts/first_release_history_evidence.py",
             "tool_test": "pytests/scripts/first_release_history_evidence_test.py",
@@ -592,7 +599,7 @@ def test_current_inventory_declares_the_abi_cutover_and_every_carrier() -> None:
     assert errors == []
     declaration = data["declared_abi_cutover"]
     assert (declaration["surface"], declaration["cutover"]) == ("abi", "contract_redeployment")
-    assert declaration["fresh_genesis"] is False
+    assert declaration["fresh_genesis"] is True
     golden = (ROOT / declaration["golden"]["path"]).read_text(encoding="utf-8")
     assert f'{declaration["golden"]["prefix"]}{declaration["abi_hash"]}"' in golden
     surface = next(
@@ -611,8 +618,6 @@ def test_current_inventory_declares_the_abi_cutover_and_every_carrier() -> None:
         f"demo/{name}.manifest.json"
         for name in ("authority_probe", "irohaswap", "ivm_smoke", "prediction_market")
     } | {"crates/iroha/tests/fixtures/contract_code_readback/code_readback.manifest.json"}
-    # The compiler emission captures are C10 fixtures (their tests select the C10 target), so
-    # they stay regeneration targets without carrying the ABI V1 hash.
     captures = {
         f"fixtures/kotodama/{name}/native_v1.tsv"
         for name in (
@@ -623,9 +628,7 @@ def test_current_inventory_declares_the_abi_cutover_and_every_carrier() -> None:
             "private_single_use",
         )
     }
-    assert {path for path, form in forms.items() if form == "ivm_hex_rows"} == set()
-    assert captures <= {target["artifact"] for target in surface["regenerate"]}
-    assert not captures & set(forms)
+    assert {path for path, form in forms.items() if form == "ivm_hex_rows"} == captures
     # The JS fixture states the hash as a base64 program, in its manifest and in its semantics.
     assert forms["javascript/iroha_js/test/fixtures/current_rust_contract_artifact.json"] == [
         "hex",
@@ -636,22 +639,36 @@ def test_current_inventory_declares_the_abi_cutover_and_every_carrier() -> None:
     retired_readback = "crates/iroha/tests/fixtures/contract_code_readback/provenance.json"
     assert retired_readback not in forms
     assert not (ROOT / retired_readback).exists()
-    # Every program of the artifact map's carrier owners carries the declared hash in its
-    # header; the predecoder rows are C10 fixtures of the explicitly selected C10 profile.
-    artifact_map = next(
-        target for target in surface["regenerate"] if target["artifact"] == "scripts/ivm_artifacts.tsv"
-    )
-    assert artifact_map["carrier_owners"] == ["default", "kotodama-standard", "kotodama-zk"]
     raw = bytes.fromhex(declaration["abi_hash"])
     rows = [
         line.split("\t")
         for line in (ROOT / "scripts/ivm_artifacts.tsv").read_text(encoding="utf-8").splitlines()
         if line and not line.startswith("#")
     ]
-    carriers = [row for row in rows if row[0] in artifact_map["carrier_owners"]]
-    assert len(carriers) == 59
-    assert {row[0] for row in rows} - set(artifact_map["carrier_owners"]) == {"predecoder"}
-    assert all(GUARD.ivm_program_abi_hash((ROOT / row[2]).read_bytes()) == raw for row in carriers)
+    assert len(rows) == 61
+    assert {row[0] for row in rows} == {"default", "kotodama-standard", "kotodama-zk", "predecoder"}
+    assert all(GUARD.ivm_program_abi_hash((ROOT / row[2]).read_bytes()) == raw for row in rows)
+
+
+def test_ivm_host_cutover_changes_the_signed_genesis_identity() -> None:
+    data, errors = GUARD.load_inventory(ROOT)
+    assert errors == []
+    cutover = next(
+        entry for entry in data["declared_cutovers"]
+        if entry["id"] == "ivm_host_and_certificate_framing"
+    )
+    assert cutover["fresh_genesis"] is True
+    assert {s["surface"]: s["cutover"] for s in cutover["surfaces"]} == {
+        "genesis": "fresh_genesis",
+        "execution_root": "fresh_genesis",
+        "wire": "fresh_genesis",
+    }
+    manifest = json.loads((ROOT / data["pinned_history"]["manifest"]).read_bytes())
+    genesis = manifest["blocks"][0]
+    assert genesis["height"] == 1
+    # The header hash fixes NetworkId. Replacing only the execution result
+    # changes the frame digest while leaving that identity untouched.
+    assert bytes.fromhex(genesis["block_hash"]) != bytes.fromhex(cutover["previous_genesis_hash"])
 
 
 def test_current_inventory_retired_the_headerless_block_decoder() -> None:
@@ -1402,6 +1419,14 @@ def test_pinned_history_is_bound_to_its_manifest_and_to_the_inventory(tree: Path
         (lambda manifest: manifest["blocks"][1].update(file="../block-2.wire"), "out of order or misnamed"),
         (lambda manifest: manifest["blocks"][1].update(file="block-9.wire"), "pinned frame is missing"),
         (lambda manifest: manifest["blocks"][0].update(bytes=1), "differs from the digest"),
+        (lambda manifest: manifest["blocks"].__setitem__(0, None), "each pinned block"),
+        (lambda manifest: manifest.pop("observer_checkpoint"), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(height=2), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(wire_profile=1), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(wire_profile=2.0), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(block_hash="ab" * 32), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(genesis_hash="ab" * 32), "observer checkpoint"),
+        (lambda manifest: manifest.update(chain_id="another chain"), "observer checkpoint"),
         (lambda manifest: manifest.pop("blocks"), "unreadable pinned history manifest"),
     ],
 )
@@ -1752,58 +1777,55 @@ def test_every_base64_program_of_a_fixture_is_read(tree: Path) -> None:
     assert_single(GUARD.check(tree), ABI_FIXTURE_JSON, "base64 IVM program header does not carry")
 
 
-def test_artifact_map_carrier_owners_exclude_other_engine_rows(tree: Path) -> None:
-    write(tree, C10_PREDECODER_TO, c10_program(C10_RAW))
-    write(tree, ABI_MAP_TSV, ABI_MAP + f"predecoder\t0\t{C10_PREDECODER_TO}\n")
-    # Without `carrier_owners` every row of the map carries the declared hash.
-    assert_single(GUARD.check(tree), C10_PREDECODER_TO, "IVM program header does not carry")
-    owners = lambda names: lambda data: data["incompatible_change_surfaces"][2]["regenerate"][
-        5
-    ].update(carrier_owners=names)
-    edit_inventory(tree, owners(["contract", "default"]))
-    # A row the ABI V1 carrier leaves out carries the declared hash of another engine profile.
-    assert_single(GUARD.check(tree), ABI_MAP_TSV, "rows of owner `predecoder`", "not 0 (none)")
-    declare_c10(tree)
+def test_predecoder_must_use_the_same_abi_and_header_as_every_contract(tree: Path) -> None:
+    path = "fixtures/predecoder.to"
+    program = ivm_program(ABI_RAW)
+    write(tree, ABI_MAP_TSV, ABI_MAP + f"predecoder\t0\t{path}\n")
+    write(tree, path, program)
     assert GUARD.check(tree) == ()
-    # A carrier owner's stale row still fails, and every listed owner must own a row.
-    write(tree, ABI_SAMPLE_TO, ivm_program(OTHER_ABI_RAW))
-    assert_single(GUARD.check(tree), ABI_SAMPLE_TO, "IVM program header does not carry")
-    write(tree, ABI_SAMPLE_TO, ivm_program(ABI_RAW))
-    declare_c10(
-        tree, lambda declaration, data: owners(["contract", "default", "kotodama-zk"])(data)
-    )
-    assert_single(GUARD.check(tree), ABI_MAP_TSV, "carrier owner `kotodama-zk` owns no row")
+    for malformed in (program[:7] + b"\0" + program[7:], ivm_program(OTHER_ABI_RAW)):
+        write(tree, path, malformed)
+        assert_single(GUARD.check(tree), path, "IVM program header does not carry")
 
 
-@pytest.mark.parametrize("carrier_owners", [[], "default", ["default", "default"], ["default", ""], [3]])
-def test_malformed_carrier_owners_fail(tree: Path, carrier_owners) -> None:
-    edit_inventory(
-        tree,
-        lambda data: data["incompatible_change_surfaces"][2]["regenerate"][5].update(
-            carrier_owners=carrier_owners
-        ),
-    )
-    assert_single(GUARD.check(tree), ABI_MAP_TSV, "`carrier_owners` is a non-empty list")
+@pytest.mark.parametrize(
+    "offset,value",
+    [
+        (4, 2),   # unsupported major
+        (5, 0),   # retired minor
+        (6, 2),   # reserved mode
+        (6, 1),   # ZK without a trace bound
+        (7, 1),   # ordinary mode with a trace bound
+        (14, 1),  # the high byte is part of the bound too
+        (15, 2),  # unsupported ABI
+    ],
+)
+def test_current_hash_does_not_admit_an_invalid_program_header(
+    tree: Path, offset: int, value: int
+) -> None:
+    program = bytearray(ivm_program(ABI_RAW))
+    program[offset] = value
+    write(tree, ABI_SAMPLE_TO, bytes(program))
+    assert_single(GUARD.check(tree), ABI_SAMPLE_TO, "IVM program header")
 
 
-def test_carrier_owners_belong_to_an_artifact_map(tree: Path) -> None:
+def test_header_accepts_the_full_unsigned_zk_trace_range() -> None:
+    program = bytearray(ivm_program(ABI_RAW))
+    program[6] = 1
+    for bound in (1, 1 << 63, (1 << 64) - 1):
+        program[7:15] = bound.to_bytes(8, "little")
+        assert GUARD.ivm_program_abi_hash(bytes(program)) == ABI_RAW
+
+
+def test_artifact_map_cannot_exclude_an_owner(tree: Path) -> None:
     edit_inventory(
         tree,
         lambda data: data["incompatible_change_surfaces"][2]["regenerate"][6].update(
             carrier_owners=["default"]
         ),
     )
-    assert_single(GUARD.check(tree), ABI_CAPTURE_TSV, "`carrier_owners` is a non-empty list")
+    assert_single(GUARD.check(tree), ABI_CAPTURE_TSV, "ABI V1 covers every artifact map row")
 
-
-def test_carrier_owners_of_reads_a_list_of_distinct_owner_names() -> None:
-    assert GUARD.carrier_owners_of({}) == ()
-    assert GUARD.carrier_owners_of({"carrier_owners": ["default", "kotodama-zk"]}) == (
-        "default",
-        "kotodama-zk",
-    )
-    for malformed in ([], "default", ["a", "a"], ["a", ""], [3], {"a": 1}):
-        assert GUARD.carrier_owners_of({"carrier_owners": malformed}) is None, malformed
 
 
 def test_carrier_forms_accept_one_form_or_a_list_of_distinct_forms() -> None:
@@ -1947,390 +1969,3 @@ def test_wrapped_hex_carrier_ignores_only_quotes_and_whitespace(tree: Path) -> N
 def test_malformed_abi_cutover_declaration_fails(tree: Path, change, fragment: str) -> None:
     edit_inventory(tree, change)
     assert_any(GUARD.check(tree), fragment)
-
-
-C10_HASH = hashlib.sha256(b"synthetic c10 surface").hexdigest()
-C10_RAW = bytes.fromhex(C10_HASH)
-C10_GOLDEN_RS = "crates/vm/tests/c10_golden.rs"
-C10_GOLDEN_PREFIX = 'const C10_GOLDEN: &str = "'
-C10_CAPTURE_TSV = "fixtures/c10/native_v1.tsv"
-C10_PREDECODER_TO = "fixtures/predecoder/mixed.to"
-
-
-def c10_program(abi_hash: bytes, body: bytes = b"\x00" * 8) -> bytes:
-    """A C10 program image: the fixed 48-byte header (no vector length) ending in the ABI hash."""
-    header = b"IVM\0" + bytes([1, 1, 0]) + (0).to_bytes(8, "little") + b"\x01"
-    return header + abi_hash + body
-
-
-def c10_capture(abi_hash: bytes = C10_RAW) -> str:
-    """A one-row capture of the C10 compiler target."""
-    return capture_row("c10", c10_program(abi_hash, b"CNTR"), c10_program(abi_hash))
-
-
-def declare_c10(tree: Path, change=lambda declaration, data: None) -> None:
-    """Add C10 fixtures to the synthetic tree and declare their profile's ABI hash.
-
-    The capture is a regeneration target of the ABI surface that carries no ABI V1 hash, and the
-    artifact map gains a `predecoder` row of the C10 profile: the ABI V1 map carrier keeps its
-    own owners.
-    """
-    write(tree, C10_GOLDEN_RS, f"//! C10 golden.\n{C10_GOLDEN_PREFIX}{C10_HASH}\";\n")
-    write(tree, C10_CAPTURE_TSV, c10_capture())
-    write(tree, C10_PREDECODER_TO, c10_program(C10_RAW))
-    write(tree, ABI_MAP_TSV, ABI_MAP + f"predecoder\t0\t{C10_PREDECODER_TO}\n")
-
-    def declared(data: dict) -> None:
-        surface = next(
-            entry for entry in data["incompatible_change_surfaces"] if entry["id"] == "abi"
-        )
-        for target in surface["regenerate"]:
-            if target["artifact"] == ABI_MAP_TSV:
-                target["carrier_owners"] = ["contract", "default"]
-        surface["regenerate"].append(
-            {
-                "artifact": C10_CAPTURE_TSV,
-                "generator": ABI_GENERATOR_SH,
-                "mention": "native_v1.tsv",
-            }
-        )
-        declaration = {
-            "profile": "iroha.ivm.c10.v1",
-            "engine": "c10",
-            "abi_hash": C10_HASH,
-            "golden": {"path": C10_GOLDEN_RS, "prefix": C10_GOLDEN_PREFIX},
-            "change": "the C10 surface is a profile of its own",
-            "carriers": [
-                {"artifact": C10_CAPTURE_TSV, "carries": "ivm_hex_rows"},
-                {
-                    "artifact": ABI_MAP_TSV,
-                    "carries": "artifact_map",
-                    "carrier_owners": ["predecoder"],
-                },
-            ],
-        }
-        change(declaration, data)
-        data["declared_profile_abi_hashes"] = [declaration]
-
-    edit_inventory(tree, declared)
-
-
-def test_current_inventory_declares_the_c10_profile_hash_and_its_carriers() -> None:
-    data, errors = GUARD.load_inventory(ROOT)
-    assert errors == []
-    (declaration,) = data["declared_profile_abi_hashes"]
-    assert (declaration["profile"], declaration["engine"]) == ("iroha.ivm.c10.v1", "c10")
-    assert declaration["abi_hash"] != data["declared_abi_cutover"]["abi_hash"]
-    golden = (ROOT / declaration["golden"]["path"]).read_text(encoding="utf-8")
-    assert f'{declaration["golden"]["prefix"]}{declaration["abi_hash"]}"' in golden
-    carriers = {carrier["artifact"]: carrier for carrier in declaration["carriers"]}
-    assert {
-        artifact for artifact, carrier in carriers.items() if carrier["carries"] == "ivm_hex_rows"
-    } == {
-        f"fixtures/kotodama/{name}/native_v1.tsv"
-        for name in (
-            "compact_emission",
-            "frame_emission",
-            "local_emission",
-            "numeric_zero",
-            "private_single_use",
-        )
-    }
-    assert carriers["scripts/ivm_artifacts.tsv"]["carrier_owners"] == ["predecoder"]
-
-
-def test_declared_profile_hash_with_its_carriers_passes(tree: Path) -> None:
-    declare_c10(tree)
-    assert GUARD.check(tree) == ()
-
-
-def test_stale_profile_carrier_fails(tree: Path) -> None:
-    declare_c10(tree)
-    # A capture carrying the ABI V1 hash at the C10 position is stale for the C10 profile.
-    write(tree, C10_CAPTURE_TSV, c10_capture(ABI_RAW))
-    assert_single(
-        GUARD.check(tree),
-        f"{C10_CAPTURE_TSV}:1:",
-        f"IVM program header does not carry the declared ABI hash {C10_HASH}",
-    )
-    write(tree, C10_CAPTURE_TSV, c10_capture())
-    # A C10 program is read at the C10 header position, not the baseline's.
-    write(tree, C10_PREDECODER_TO, ivm_program(C10_RAW))
-    assert_single(GUARD.check(tree), f"{C10_PREDECODER_TO}: IVM program header does not carry")
-    write(tree, C10_PREDECODER_TO, c10_program(C10_RAW))
-    write(tree, C10_GOLDEN_RS, f"{C10_GOLDEN_PREFIX}{OTHER_ABI_HASH}\";\n")
-    assert_single(GUARD.check(tree), C10_GOLDEN_RS, "golden is not the hash")
-
-
-def test_every_artifact_map_row_carries_exactly_one_declared_hash(tree: Path) -> None:
-    # The C10 map carrier claims every row: the ABI V1 rows are claimed twice.
-    declare_c10(tree, lambda declaration, data: declaration["carriers"][1].pop("carrier_owners"))
-    errors = GUARD.check(tree)
-    assert_any(errors, ABI_MAP_TSV, "rows of owner `default`", "not 2")
-    # Without a C10 declaration the predecoder row carries no declared hash.
-    declare_c10(tree, lambda declaration, data: declaration["carriers"].pop())
-    assert_single(GUARD.check(tree), ABI_MAP_TSV, "rows of owner `predecoder`", "not 0 (none)")
-
-
-@pytest.mark.parametrize(
-    "change,fragment",
-    [
-        (lambda declaration, data: declaration.update(engine="c11"), "known header layout"),
-        (lambda declaration, data: declaration.update(engine=["c10"]), "known header layout"),
-        (
-            lambda declaration, data: declaration.update(golden={"path": ["x"], "prefix": "p"}),
-            "`golden` path and prefix",
-        ),
-        (
-            lambda declaration, data: declaration.update(
-                abi_hash=data["declared_abi_cutover"]["abi_hash"]
-            ),
-            "already declares",
-        ),
-        (lambda declaration, data: declaration.update(abi_hash="00"), "64 hex digits"),
-        (lambda declaration, data: declaration.pop("golden"), "`golden` path and prefix"),
-        (lambda declaration, data: declaration.pop("change"), "states the `change`"),
-        (lambda declaration, data: declaration.update(carriers=[]), "lists the `carriers`"),
-        (
-            lambda declaration, data: declaration["carriers"][0].update(carries="base32"),
-            "in known forms",
-        ),
-        (
-            lambda declaration, data: declaration["carriers"][0].update(
-                artifact="fixtures/unlisted.tsv"
-            ),
-            "must be a regeneration target",
-        ),
-    ],
-)
-def test_malformed_profile_hash_declaration_fails(tree: Path, change, fragment: str) -> None:
-    declare_c10(tree, change)
-    assert_any(GUARD.check(tree), fragment)
-
-
-def test_pinned_history_holding_a_profile_hash_fails(tree: Path) -> None:
-    declare_c10(tree)
-    frames = (FRAMES[0], b"\x01c10 deployment under " + C10_RAW)
-    write(tree, f"{PINNED_DIR}/block-2.wire", frames[1])
-    write(tree, f"{PINNED_DIR}/manifest.json", json.dumps(pinned_manifest(frames)))
-
-    def regenerated(declaration: dict, data: dict) -> None:
-        data["pinned_history"].update(history_sha256=pinned_manifest(frames)["history_sha256"])
-
-    declare_c10(tree, regenerated)
-    assert_single(
-        GUARD.check(tree),
-        f"{PINNED_DIR}/manifest.json",
-        "holds the iroha.ivm.c10.v1 ABI hash",
-    )
-
-
-def test_pinned_history_holding_the_abi_hash_needs_a_fresh_genesis(tree: Path) -> None:
-    frames = (FRAMES[0], b"\x01deployment under " + ABI_RAW)
-    write(tree, f"{PINNED_DIR}/block-2.wire", frames[1])
-    write(tree, f"{PINNED_DIR}/manifest.json", json.dumps(pinned_manifest(frames)))
-
-    def regenerated(data: dict) -> None:
-        data["pinned_history"].update(history_sha256=pinned_manifest(frames)["history_sha256"])
-
-    edit_inventory(tree, regenerated)
-    assert_single(
-        GUARD.check(tree),
-        f"{PINNED_DIR}/manifest.json",
-        "the pinned history holds the declared ABI hash",
-        "fresh genesis",
-    )
-
-    def declared(data: dict) -> None:
-        regenerated(data)
-        data["declared_abi_cutover"].update(fresh_genesis=True)
-
-    edit_inventory(tree, declared)
-    assert GUARD.check(tree) == ()
-
-
-@pytest.mark.parametrize(
-    "relative,contents",
-    [
-        ("crates/model/src/codec.rs", "impl DecodeHeaderless for SignedBlock {\n    fn d() {}\n}\n"),
-        ("crates/model/src/codec.rs", "impl v::codec::DecodeHeaderless for crate::b::SignedBlock {}\n"),
-        ("crates/model/src/codec.rs", "impl<'a> DecodeHeaderless<'a>\n    for SignedBlock\n{\n}\n"),
-        ("crates/model/src/codec.rs", "#[cfg(test)]\nimpl DecodeHeaderless for SignedBlock {}\n"),
-        ("crates/model/src/block_tests.rs", "impl DecodeHeaderless for SignedBlock {}\n"),
-        ("integration_tests/tests/decode.rs", "impl DecodeHeaderless for SignedBlock {}\n"),
-    ],
-)
-def test_retired_implementation_written_again_fails(tree: Path, relative: str, contents: str) -> None:
-    write(tree, relative, contents)
-    assert_single(
-        GUARD.check(tree),
-        relative,
-        "retired implementation `DecodeHeaderless for SignedBlock` reappeared",
-    )
-
-
-@pytest.mark.parametrize(
-    "contents",
-    [
-        "impl DecodeHeaderless for SignedTransaction {}\n",
-        "impl EncodeHeaderless for SignedBlock {}\n",
-        "impl DecodeHeaderless for SignedBlockWire {}\n",
-        "impl DecodeHeaderlessProbe for SignedBlock {}\n",
-        "impl<T: DecodeHeaderless> Frame<T> for SignedBlock {}\n",
-        "// impl DecodeHeaderless for SignedBlock {}\n",
-        'const NOTE: &str = "impl DecodeHeaderless for SignedBlock";\n',
-        "fn decode<T: DecodeHeaderless>(bytes: &[u8]) -> SignedBlock {\n    todo(bytes)\n}\n",
-    ],
-)
-def test_other_implementations_and_mentions_are_not_the_retired_one(
-    tree: Path, contents: str
-) -> None:
-    write(tree, "crates/model/src/codec.rs", contents)
-    assert GUARD.check(tree) == ()
-
-
-@pytest.mark.parametrize(
-    "change,fragment",
-    [
-        (lambda data: data.pop("retired_impls"), "`retired_impls` must be a list"),
-        (
-            lambda data: data["retired_impls"][0].update(trait="codec::DecodeHeaderless"),
-            "names a plain trait and a plain type",
-        ),
-        (lambda data: data["retired_impls"][0].pop("type"), "names a plain trait and a plain type"),
-        (lambda data: data["retired_impls"][0].update(retired=""), "states what was retired"),
-    ],
-)
-def test_malformed_retired_implementation_entry_fails(tree: Path, change, fragment: str) -> None:
-    edit_inventory(tree, change)
-    assert_any(GUARD.check(tree), fragment)
-
-
-def test_resolved_or_misowned_open_finding_fails(tree: Path) -> None:
-    edit(tree, PROOF_RS, "    LegacyReplay,\n", "")
-    assert_single(GUARD.check(tree), "open finding T1-A01 no longer matches the source")
-    edit_inventory(tree, lambda data: data["open_findings"][0].update(owner="Z.9"))
-    errors = GUARD.check(tree)
-    assert any("unknown task Z.9" in error for error in errors), errors
-    edit_inventory(
-        tree, lambda data: data["open_findings"][0].update(owner="outside-zk-plan:consensus")
-    )
-    assert_single(GUARD.check(tree), "open finding T1-A01 no longer matches the source")
-
-
-@pytest.mark.parametrize(
-    "change,fragment",
-    [
-        (lambda data: data.update(schema="other"), "schema must be"),
-        (lambda data: data.pop("replay_tests"), "`replay_tests` must be a list"),
-        (lambda data: data.pop("pinned_history"), "`pinned_history` must be a dict"),
-        (
-            lambda data: data.pop("future_checkpoint_rule"),
-            "`future_checkpoint_rule` must be a dict",
-        ),
-        (lambda data: data.pop("test_prerequisites"), "`test_prerequisites` must be a list"),
-        (lambda data: data.update(retired_identifiers=[]), "`retired_identifiers` must not be empty"),
-        (lambda data: data.update(retired_store_artifacts=[]), "`retired_store_artifacts` must not be empty"),
-        (lambda data: data.update(contract="specs/missing.md"), "contract specs/missing.md is missing"),
-        (
-            lambda data: data["retired_identifiers"].append({"identifier": "a|b", "retired": ""}),
-            "is not a plain identifier",
-        ),
-        (lambda data: data["loader_paths"].append("crates/absent"), "has no Rust source"),
-    ],
-)
-def test_malformed_inventory_fails(tree: Path, change, fragment: str) -> None:
-    edit_inventory(tree, change)
-    errors = GUARD.check(tree)
-    assert any(fragment in error for error in errors), errors
-
-
-def test_missing_inventory_fails(tmp_path: Path) -> None:
-    assert_single(GUARD.check(tmp_path), "unreadable inventory")
-
-
-def test_blanking_keeps_layout_and_removes_only_literals_and_comments() -> None:
-    source = (
-        'fn a<\'x>(s: &\'x str) -> char { let _ = "} fn legacy() {"; \'{\' }\n'
-        "// fn legacy_line() {\n"
-        "/* fn outer() { /* fn inner() { */ } */ fn kept() {}\n"
-        'const RAW: &str = r#"fn "legacy_raw"() {"#; const B: &[u8] = b"}";\n'
-        "let escaped = \"\\\"}\\\\\"; let unit = '\\n'; let quote = '\\'';\n"
-    )
-    blanked = GUARD.blank_rust_literals(source)
-    assert len(blanked) == len(source)
-    assert blanked.count("\n") == source.count("\n")
-    assert "legacy" not in blanked
-    assert "fn kept() {}" in blanked
-    assert "fn a<'x>(s: &'x str) -> char {" in blanked
-    assert blanked.count("{") == blanked.count("}") == 2
-
-
-def test_string_literals_are_read_from_code_only() -> None:
-    text = (
-        'fn refuse(name: &str) -> bool {\n    // "commented_out"\n'
-        '    name == "exact" || name.starts_with(r#"raw"prefix"#) || name == "a\\"b" /* "blocked" */\n}\n'
-        'const AFTER: &str = "outside";\n'
-    )
-    source = GUARD.Source(text)
-    span = source.function("refuse")
-    assert span is not None
-    assert source.strings(*span) == ["exact", 'raw"prefix', 'a\\"b']
-    assert source.function("absent") is None
-    assert GUARD.Source("#[cfg(test)]\nfn refuse() {}\n").function("refuse") is None
-
-
-def test_function_attributes_are_read_on_both_sides_of_the_test_attribute() -> None:
-    blanked = GUARD.blank_rust_literals(
-        '#[ignore = "why [x]"]\n/// Doc.\n#[test]\n#[cfg(unix)]\npub(crate) async fn runs() {}\n'
-        "struct Unrelated;\n#[derive(Debug)]\nfn plain() {}\n"
-    )
-    attributes = GUARD.function_attributes(blanked, blanked.index("fn runs"))
-    assert [" ".join(attribute.split())[:8] for attribute in attributes] == [
-        "#[cfg(un",
-        "#[test]",
-        "#[ignore",
-    ]
-    assert len(GUARD.function_attributes(blanked, blanked.index("fn plain"))) == 1
-
-
-def test_test_spans_cover_exactly_the_test_only_items() -> None:
-    source = (
-        "#[cfg(test)]\nuse helper::fixture;\n"
-        "fn production(seed: [u8; 32]) {}\n"
-        "#[cfg(all(test, feature = \"x\"))]\n#[allow(dead_code)]\nfn probe(seed: [u8; 32]) -> u8 {\n    seed[0]\n}\n"
-        "fn also_production() {}\n"
-        "#[tokio::test(flavor = \"multi_thread\")]\nasync fn runs() {}\n"
-        "#[cfg(not(test))]\nfn shipping() {}\n"
-        "#[cfg(test)] mod inline_tests { fn inner() {} }\n"
-        "fn tail() {}\n"
-    )
-    blanked = GUARD.blank_rust_literals(source)
-    spans = GUARD.test_spans(blanked)
-
-    def covered(name: str) -> bool:
-        return GUARD.in_spans(blanked.index(name), spans)
-
-    assert [covered(name) for name in ("fixture", "probe", "runs", "inner")] == [True] * 4
-    assert [
-        covered(name) for name in ("production", "also_production", "shipping", "tail")
-    ] == [False] * 4
-
-
-def test_test_paths_are_recognized() -> None:
-    for relative in (
-        "crates/a/tests/replay.rs",
-        "crates/a/src/kura/tests/01_support.rs",
-        "crates/a/src/kura/lane_geometry_tests/03_gc.rs",
-        "crates/a/src/block/consensus_model_tests.rs",
-        "crates/a/src/block/tests.rs",
-        "crates/a/benches/wire.rs",
-    ):
-        assert GUARD.is_test_path(relative), relative
-    for relative in (
-        "crates/a/src/kura.rs",
-        "crates/a/src/attests.rs",
-        "crates/a/src/latests/mod.rs",
-        "crates/a/src/contests.rs",
-    ):
-        assert not GUARD.is_test_path(relative), relative

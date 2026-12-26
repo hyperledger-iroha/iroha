@@ -82,13 +82,35 @@ theorem one_shot {env a tag small i w w'} (h : (exec env a tag small i).run w = 
     .alreadyExists) (by simp [checks, createChecks])
   exact ⟨by simpa using h₁, rfl, by simpa using h₂⟩
 
+theorem initial_capacity {env who tag small i w w'}
+    (h : (exec env who tag small i).run w = .ok ((), w')) :
+    let a := newAttempt env (target w.fam i).1 (target w.fam i).2 w.fam
+    env.initialFrameBytes a ≤ Capacity.maxBytes ∧ ∃ b, a.reservation = some b ∧ b.room = true :=
+  CreateAttempt.reserved_creation fun g hg => ((ok_iff ..).1 h).1 g (List.mem_append_right _ hg)
+
+theorem retry_inherits {env who tag small predecessor r w w'}
+    (h : (exec env who tag small (.retry predecessor r)).run w = .ok ((), w')) :
+    RetryBudget env r (target w.fam (.retry predecessor r)).2 w.fam w'.fam := by
+  obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
+  have prior := hc ((w.fam.attempts predecessor).isSome, .notFound)
+    (by simp [checks, inputChecks])
+  obtain ⟨old, found⟩ := Option.isSome_iff_exists.mp prior
+  have retry : (target w.fam (.retry predecessor r)).2 ≠ 0 := by simp [target, found]
+  exact retry_budget retry (fun g hg => hc g (List.mem_append_right _ hg))
+    (by simp [after, created, store, target])
+
 isi "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous/runtime_upgrade.rs::impl Execute for CreateAnonymousRuntimeUpgradeAttemptV1", "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(", "crates/iroha_core/src/state/parliament_runtime.rs::pub(crate) fn consume_direct_parliament_runtime(", "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(crate) fn certified_runtime_proposer(", "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous/runtime_upgrade.rs::impl Execute for CreateAnonymousRuntimeUpgradeAttemptV1", "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(", "crates/iroha_core/src/state/parliament_runtime.rs::pub(crate) fn consume_direct_parliament_runtime(", "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(crate) fn certified_runtime_proposer(", "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated(",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_bindings(",
+    "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  invariant := [one_shot]
+  invariant := [one_shot, initial_capacity, retry_inherits]
 
 end CreateRuntimeUpgradeAttempt
 

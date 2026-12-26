@@ -1,12 +1,11 @@
-//! Host interface trait for handling syscalls, with default dummy implementations.
+//! Host interface for handling syscalls and a default host for local execution.
 //!
 //! The default host provides a minimal but functional set of syscalls used by
 //! the tests. It supports heap allocation and retrieval of private inputs so
 //! that zero‑knowledge programs can run without a custom environment.
 //!
-//! The host also exposes basic hardware feature discovery and Merkle-proof
-//! helpers used by some tests.
-use crate::error::{VmDeferral, VmTrap};
+//! The host provides execution summaries and Merkle proofs for memory and registers.
+use crate::error::{VmDeferral, VmTrap, trap_unless_deferred};
 mod stateless_memory;
 mod syscall_context;
 pub use stateless_memory::{
@@ -390,6 +389,20 @@ pub(crate) fn validate_declared_state_map_base(
 mod state_map_key;
 pub(crate) use state_map_key::state_map_key_schema;
 
+/// A null value carries no inner tag to compare. The expected type is still a
+/// complete ABI selector. Zero is the wildcard and exact numeric values have no null.
+pub(crate) fn validate_null_pointer_selector(selector: u64) -> Result<(), VMError> {
+    if selector == 0 {
+        return Ok(());
+    }
+    match u16::try_from(selector).ok().and_then(PointerType::from_u16) {
+        None | Some(PointerType::Int | PointerType::Decimal | PointerType::Quantity) => {
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Bind every scalar or tuple map key to its exact canonical StateValueRecordV1 schema.
 pub(crate) fn validate_declared_state_map_key(
     vm: &dyn crate::host::SyscallContext,
@@ -573,7 +586,7 @@ pub(crate) fn canonical_state_map_key_at(
         default_limits.max_nesting_depth(),
     );
     let paths: Vec<StatePath> = decode_canonical_norito_with_limits(page_payload, page_limits)
-        .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+        .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
     let mut previous: Option<&StatePath> = None;
     for path in &paths {
         validate_state_path(path)?;
@@ -2270,8 +2283,8 @@ impl DefaultHost {
         if tlv.type_id != PointerType::NoritoBytes {
             return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
-        let batch: TransferAssetBatch =
-            decode_canonical_norito(tlv.payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+        let batch: TransferAssetBatch = decode_canonical_norito(tlv.payload)
+            .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         if batch.entries().is_empty() {
             return Err(VMError::Trap(VmTrap::DecodeError));
         }
@@ -2447,18 +2460,9 @@ impl DefaultHost {
         }
     }
     fn execution_summary_gas_quote(vm: &IVM) -> Result<u64, VMError> {
-        // Each engine prices the summary layout it reports.
-        let (payload_len, event_count) = match vm.engine() {
-            crate::IvmEngine::C10 => (
-                crate::execution_summary::ExecutionSummary::encoded_len_v1(),
-                vm.execution_summary_event_count(),
-            ),
-            crate::IvmEngine::Baseline => (
-                crate::execution_summary::BaselineExecutionSummary::encoded_len_v1(),
-                vm.baseline_execution_summary_event_count(),
-            ),
-        };
-        let payload_len = payload_len.map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
+        let event_count = vm.execution_summary_event_count();
+        let payload_len = crate::execution_summary::ExecutionSummary::encoded_len_v1()
+            .map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
         Ok(128_u64
             .saturating_add(event_count.saturating_mul(2))
             .saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX)))
@@ -2524,8 +2528,8 @@ impl DefaultHost {
         if tlv.payload.len() > syscalls::STATE_MAX_PATH_FRAME_BYTES {
             return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
-        let path: StatePath =
-            decode_canonical_norito(tlv.payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+        let path: StatePath = decode_canonical_norito(tlv.payload)
+            .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         validate_state_path(&path)?;
         validate_declared_state_path(vm, &path)?;
         Ok((path, tlv.payload.len()))
@@ -2538,8 +2542,8 @@ impl DefaultHost {
         if tlv.payload.len() > syscalls::STATE_MAX_PATH_FRAME_BYTES {
             return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
-        let path: StatePath =
-            decode_canonical_norito(tlv.payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+        let path: StatePath = decode_canonical_norito(tlv.payload)
+            .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         validate_state_path(&path)?;
         validate_declared_state_scan_path(vm, &path)?;
         Ok((path, tlv.payload.len()))
@@ -3046,7 +3050,7 @@ impl IVMHost for DefaultHost {
                 let key_tlv = Self::expect_tlv(vm, 11, PointerType::NoritoBytes)?;
                 let input_len = base_tlv.payload.len().saturating_add(key_tlv.payload.len());
                 let base: Name = decode_canonical_norito(base_tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
                 let path = canonical_typed_state_map_path(vm, &base, key_tlv.payload)?;
                 let body = encode_canonical_norito(&path)?;
                 let pointer = Self::alloc_norito_bytes_tlv(vm, &body)?;
@@ -3060,7 +3064,7 @@ impl IVMHost for DefaultHost {
                 }
                 let input_len = name_tlv.payload.len();
                 let name: Name = decode_canonical_norito(name_tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
                 let path = StatePath::from(name);
                 validate_state_path(&path)?;
                 let body = encode_canonical_norito(&path)?;
@@ -3144,7 +3148,7 @@ impl IVMHost for DefaultHost {
                     return Err(VMError::Trap(VmTrap::NoritoInvalid));
                 }
                 let base: Name = decode_canonical_norito(base_tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
                 validate_declared_state_map_base(vm, &base)?;
                 let key = canonical_state_map_key_at(page.payload, &base, vm.public_register(12)?)?;
                 if let Some(key) = key.as_deref() {
@@ -3224,17 +3228,7 @@ impl IVMHost for DefaultHost {
             crate::syscalls::SYSCALL_POINTER_FROM_NORITO => {
                 let ptr = vm.public_register(10)?;
                 if ptr == 0 {
-                    let type_id = vm.public_register(11)?;
-                    if [
-                        PointerType::Int,
-                        PointerType::Decimal,
-                        PointerType::Quantity,
-                    ]
-                    .into_iter()
-                    .any(|kind| type_id == u64::from(kind as u16))
-                    {
-                        return Err(VMError::Trap(VmTrap::NoritoInvalid));
-                    }
+                    crate::host::validate_null_pointer_selector(vm.public_register(11)?)?;
                     vm.write_register(10, 0)?;
                     return Ok(Self::pointer_gas(0));
                 }
@@ -3953,32 +3947,15 @@ impl IVMHost for DefaultHost {
                 Ok(gas)
             }
             crate::syscalls::SYSCALL_EXECUTION_SUMMARY => {
-                // Each engine reports its own summary layout.
-                let (payload, event_count) = match vm.engine() {
-                    crate::IvmEngine::C10 => {
-                        let summary = vm.execution_summary()?;
-                        let event_count = summary
-                            .pc_trace_len
-                            .saturating_add(summary.delta_trace_len)
-                            .saturating_add(summary.register_trace_len)
-                            .saturating_add(summary.memory_log_len)
-                            .saturating_add(summary.register_log_len)
-                            .saturating_add(summary.step_log_len);
-                        (encode_canonical_norito(&summary)?, event_count)
-                    }
-                    crate::IvmEngine::Baseline => {
-                        let summary = vm.baseline_execution_summary()?;
-                        let event_count = summary
-                            .pc_trace_len
-                            .saturating_add(summary.delta_trace_len)
-                            .saturating_add(summary.register_trace_len)
-                            .saturating_add(summary.constraint_len)
-                            .saturating_add(summary.memory_log_len)
-                            .saturating_add(summary.register_log_len)
-                            .saturating_add(summary.step_log_len);
-                        (encode_canonical_norito(&summary)?, event_count)
-                    }
-                };
+                let summary = vm.execution_summary()?;
+                let event_count = summary
+                    .pc_trace_len
+                    .saturating_add(summary.delta_trace_len)
+                    .saturating_add(summary.register_trace_len)
+                    .saturating_add(summary.memory_log_len)
+                    .saturating_add(summary.register_log_len)
+                    .saturating_add(summary.step_log_len);
+                let payload = encode_canonical_norito(&summary)?;
                 let ptr = Self::alloc_norito_bytes_tlv(vm, &payload)?;
                 vm.write_register(10, ptr)?;
                 vm.write_register(11, 0)?;
@@ -5050,6 +5027,79 @@ mod tests {
             ),
             "the top-level sequence limit must reject before Vec<StatePath> materialization"
         );
+    }
+    /// Enclosing decode scope that refuses every allocation, standing in for a
+    /// node whose decoder capacity is exhausted.
+    fn exhausted_decode_scope() -> norito::core::DecodeLimits {
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX)
+    }
+    fn assert_decode_deferred(error: &VMError) {
+        assert!(
+            matches!(error, VMError::Deferred(VmDeferral::DecodeDeferred(_))),
+            "local decoder capacity must defer, not trap: {error:?}"
+        );
+        assert_eq!(error.metered_gas(), None);
+        assert_eq!(error.fault_kind(), None);
+    }
+    #[test]
+    fn state_map_key_decoder_defers_local_decode_refusal() {
+        let base: Name = "orders".parse().expect("map base");
+        let paths = vec![canonical_state_map_path(&base, &[0x01]).expect("map path")];
+        let page = encode_canonical_norito(&paths).expect("encode map page");
+        let error = norito::core::with_decode_limits_scope(exhausted_decode_scope(), || {
+            canonical_state_map_key_at(&page, &base, 0)
+        })
+        .unwrap_err();
+        assert_decode_deferred(&error);
+        assert_eq!(
+            canonical_state_map_key_at(&page, &base, 0).expect("decode with capacity"),
+            Some(vec![0x01])
+        );
+    }
+    #[test]
+    fn state_syscalls_defer_local_decode_refusal_without_mutation() {
+        let mut vm = IVM::new(u64::MAX);
+        let mut host = DefaultHost::new();
+        let key: StatePath = "orders/1".parse().expect("state key");
+        let key_ptr = vm
+            .alloc_input_tlv(&test_tlv(
+                PointerType::NoritoBytes,
+                &norito::to_bytes(&key).expect("encode key"),
+            ))
+            .expect("allocate key");
+        let value_ptr = vm
+            .alloc_input_tlv(&test_tlv(PointerType::NoritoBytes, b"value"))
+            .expect("allocate value");
+        let name: Name = "orders".parse().expect("canonical Name");
+        let name_ptr = vm
+            .alloc_input_tlv(&test_tlv(
+                PointerType::Name,
+                &norito::to_bytes(&name).expect("encode Name"),
+            ))
+            .expect("allocate Name");
+        let cases = [
+            (syscalls::SYSCALL_STATE_SET, key_ptr),
+            (syscalls::SYSCALL_STATE_GET, key_ptr),
+            (syscalls::SYSCALL_STATE_PATH_FROM_NAME, name_ptr),
+        ];
+        for (number, pointer) in cases {
+            vm.set_register(10, pointer);
+            vm.set_register(11, value_ptr);
+            let state_before = host.state.clone();
+            let error = norito::core::with_decode_limits_scope(exhausted_decode_scope(), || {
+                host.syscall(number, &mut vm)
+            })
+            .unwrap_err();
+            assert_decode_deferred(&error);
+            assert_eq!((vm.register(10), vm.register(11)), (pointer, value_ptr));
+            assert_eq!(
+                host.state, state_before,
+                "a deferred syscall changes no state"
+            );
+            host.syscall(number, &mut vm)
+                .expect("the same syscall succeeds with decoder capacity");
+        }
+        assert_eq!(host.state.get(&key).map(Vec::as_slice), Some(&b"value"[..]));
     }
     #[test]
     fn debug_log_quote_and_execution_charge_payload_bytes() {
@@ -6520,6 +6570,7 @@ mod tests {
         crate::set_banner_enabled(false);
         for payload_len in [0, 1, 127, 128, 255, 256, 4095] {
             let mut vm = IVM::new(u64::MAX);
+            vm.attach_access_logs();
             let mut host = DefaultHost::new();
             let payload = vec![0x5a; payload_len];
             let pointer = vm

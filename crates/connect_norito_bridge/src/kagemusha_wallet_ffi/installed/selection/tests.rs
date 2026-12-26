@@ -337,8 +337,10 @@ impl BaseFixture {
             .external_transactions()
             .next()
             .unwrap()
-            .authority()
-            .try_signatory()
+            .bound_authority_witness()
+            .expect("the genesis transaction's witness binds its authority")
+            .view()
+            .single_public_key()
             .unwrap()
             .to_string();
         mutate(
@@ -614,8 +616,21 @@ fn genuinely_resigned_application_still_cannot_change_native_genesis_policy_or_a
     assert!(fixture.load().is_err());
 }
 #[test]
+fn genuinely_resigned_application_cannot_pin_a_key_other_than_the_genesis_authority() {
+    let mut fixture = BaseFixture::new();
+    let other = KeyPair::from_seed(vec![0x5a; 32], Algorithm::Ed25519);
+    mutate(
+        native_installation_mut(&mut fixture.app)
+            .get_mut("consensus")
+            .unwrap(),
+        "genesisPublicKey",
+        Value::String(other.public_key().to_string()),
+    );
+    assert!(fixture.load().is_err());
+}
+#[test]
 fn cbsi_consensus_keeps_its_signed_finality_verifier_field() {
-    // Only the BPNG runtime dropped this pin; the CBSI release format is unchanged.
+    // The CBSI release requires its signed verifier field.
     let mut fixture = BaseFixture::new();
     object_mut(
         native_installation_mut(&mut fixture.app)
@@ -1060,7 +1075,40 @@ fn renewed_issuer_original_is_left_to_genuine_intake_and_never_replaced_by_curre
     // actual issuer certificate, retained credential and positive enrolled key.
 }
 
-mod bpng_tests;
+#[test]
+fn cbsi_consensus_keeps_exact_protocol_tags_for_both_genuine_genesis_modes() {
+    for (mode, expected, short, other) in [
+        (
+            SumeragiConsensusMode::Permissioned,
+            "iroha3-consensus::permissioned-sumeragi@v1",
+            "permissioned",
+            "iroha3-consensus::npos-sumeragi@v1",
+        ),
+        (
+            SumeragiConsensusMode::Npos,
+            "iroha3-consensus::npos-sumeragi@v1",
+            "npos",
+            "iroha3-consensus::permissioned-sumeragi@v1",
+        ),
+    ] {
+        let mut fixture = BaseFixture::with_asset_and_mode("7ZepsJTHCVLKsrFFNZGSRGZgvBhv", mode);
+        assert_eq!(
+            native_installation_mut(&mut fixture.app)["consensus"]["mode"].as_str(),
+            Some(expected),
+        );
+        fixture.load().unwrap();
+        for wrong in [short, other] {
+            mutate(
+                native_installation_mut(&mut fixture.app)
+                    .get_mut("consensus")
+                    .unwrap(),
+                "mode",
+                Value::String(wrong.into()),
+            );
+            assert!(fixture.load().is_err(), "CBSI {expected} accepted {wrong}");
+        }
+    }
+}
 
 // Public DATA signatures only; these fixture roots never qualify a physical device.
 const SESSION_ROOT: &[u8] = b"public component root DER placeholder";

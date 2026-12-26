@@ -14,6 +14,7 @@ from iroha_torii_client import ToriiClient
 from iroha_torii_client.governance_proposals import GovernanceProposalKind
 from sumeragi_exact_json_test_support import RecordingSession
 
+TON_NETWORKS = ("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
 NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet")
 SAFE_MAX = (1 << 53) - 1
 # Expected subjects follow the Rust SccpGovernanceActionV1::subject inventory.
@@ -79,7 +80,7 @@ def action_payload(action, name="bsc_mainnet"):
                 "runtime_code_hash": [0] * 32,
             },
         }
-        if name in ("ton_mainnet", "ton_testnet"):
+        if name in TON_NETWORKS:
             deployment = {
                 "family": "ton",
                 "deployment": {
@@ -108,8 +109,8 @@ def action_payload(action, name="bsc_mainnet"):
             "expected": {"expected": "absent", "detail": None},
             "params": {
                 **key,
-                "ws_bound_ms": 0 if name in ("ton_mainnet", "ton_testnet") else 1,
-                "checkpoint_stride": 0 if name in ("ton_mainnet", "ton_testnet") else 1,
+                "ws_bound_ms": 0 if name in TON_NETWORKS else 1,
+                "checkpoint_stride": 0 if name in TON_NETWORKS else 1,
                 "set_retention_ms": 1,
                 "checkpoint_prune_after_ms": 1,
                 **{
@@ -431,6 +432,8 @@ def test_sixteen_distinct_subjects_follow_rust_declaration_order():
         ],
         ("initialize_light_client", ("params", "max_proof_bytes"), 1 << 32),
         ("initialize_light_client", ("params", "set_retention_ms"), SAFE_MAX + 1),
+        # Shorter than the time for which a proof may use a set.
+        ("initialize_light_client", ("params", "ws_bound_ms"), 2),
     ],
 )
 def test_rejects_invalid_static_action_values(action, path, invalid):
@@ -444,11 +447,24 @@ def test_rejects_invalid_static_action_values(action, path, invalid):
         read(value)
 
 
+@pytest.mark.parametrize("action", [a for a in SUBJECTS if a not in ("release_stranded", "set_parameters")])
+def test_kusd_route_has_its_own_subjects_and_no_light_client(action):
+    value = fixture(action, "ton_testnet_kusd")
+    if SUBJECTS[action] == "light_client":
+        with pytest.raises(TypeError, match="its own light client"):
+            read(value)
+        return
+    read(value)
+    value["payload"]["proposal"]["base_revisions"][0]["subject"]["key"] = network("ton_testnet")
+    with pytest.raises(TypeError):
+        read(value)
+
+
 @pytest.mark.parametrize("name", NETWORKS)
 def test_registration_and_light_client_network_boundaries(name):
     value = fixture("register_route", name)
     body = value["payload"]["proposal"]["actions"][0]["payload"]
-    cap = (1 << (96 if name in ("ton_mainnet", "ton_testnet") else 128)) - 1
+    cap = (1 << (96 if name in TON_NETWORKS else 128)) - 1
     body["max_wrapped_supply"] = str(cap)
     body["revision"] = (1 << 32) - 1
     for field in ("generation", "start_height", "until_ms"):
@@ -518,7 +534,8 @@ def test_duplicate_destination_word_is_rejected_across_networks(second_network):
         ("destination_progress_cap_ms", -1),
         ("destination_progress_cap_ms", 2_592_000_001),
         ("outbound_ttl_ms", 86_399_999),
-        ("outbound_ttl_ms", 7_776_000_001),
+        ("outbound_ttl_ms", 2_502_000_001),
+        ("outbound_ttl_ms", 7_776_000_000),
         ("min_outbound_amount", "0"),
         ("min_outbound_amount", "1000000000000001"),
         ("inbound_self_claim_fee", "10000000001"),
@@ -541,6 +558,16 @@ def test_parameter_own_and_joint_bounds(field, invalid):
     read(value)
     value["payload"]["proposal"]["actions"][0]["payload"]["next"][field] = invalid
     with pytest.raises(TypeError):
+        read(value)
+
+
+def test_outbound_ttl_needs_a_heartbeat_and_the_pin_margin():
+    value = fixture("set_parameters")
+    params = value["payload"]["proposal"]["actions"][0]["payload"]["next"]
+    params["outbound_ttl_ms"] = 12 * 86_400_000
+    read(value)
+    params["outbound_ttl_ms"] += 1
+    with pytest.raises(TypeError, match="outbound_ttl_ms"):
         read(value)
 
 

@@ -54,6 +54,11 @@ export interface NexusConnectSession {
 
 export interface NexusApprovedAccount {
   accountId: string;
+  /**
+   * The wallet approval's signing key. It must control `accountId`
+   * (`AccountId::new(key) == accountId`, specs/account_id_commitment.md
+   * section 6.4); an approval that names no key or another key is refused.
+   */
   signingPublicKey: Buffer;
   session: NexusConnectSession;
 }
@@ -120,7 +125,8 @@ export interface NexusSignableTransaction {
 }
 
 export interface NexusTransferDraft {
-  input: Record<string, unknown>;
+  /** Reusable transfer input with the creation time and lifetime used for encoding. */
+  input: NexusTransferInput & { creationTimeMs: number; ttlMs: number };
   signable: NexusSignableTransaction;
 }
 
@@ -249,7 +255,8 @@ export interface NexusTransactionCodec {
 }
 
 export interface NexusToriiClient {
-  submitTransaction(payload: Buffer): Promise<unknown>;
+  /** Resolve with an acknowledgement or receipt. An optional accepted field must be true. */
+  submitTransaction(payload: Buffer, options?: { signal?: AbortSignal }): Promise<unknown>;
   /** Required when finalize options omit `wait` or set it to `true`. */
   waitForTransactionStatus?(
     hashHex: string,
@@ -300,6 +307,7 @@ export class NexusAppClient {
   requestSignature(
     session: NexusConnectSession,
     signable: NexusSignableTransaction,
+    options?: { signal?: AbortSignal },
   ): Promise<{ algorithm: CryptoAlgorithm; signature: Buffer }>;
   finalizeAndSubmit(
     signable: NexusSignableTransaction,

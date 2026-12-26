@@ -9,6 +9,8 @@ use std::{
 };
 use tokio::sync::futures::Notified;
 
+const BINDING: [u8; 32] = [7; 32];
+
 /// A fixed plaintext and authenticated record header, prepared outside timing.
 pub struct RecordFixture {
     crypto: cryptographer::Cryptographer<ChaCha20Poly1305>,
@@ -22,17 +24,78 @@ impl RecordFixture {
         Self {
             crypto: cryptographer::Cryptographer::new(&iroha_crypto::SessionKey::new(vec![19; 32]))
                 .expect("benchmark cipher"),
-            header: Header::request([7; 32], Class::Lane, 1, bytes)
+            header: Header::request(BINDING, Class::Lane, 1, bytes)
                 .expect("nonempty benchmark record")
                 .with_kind(Kind::Data),
             plaintext: vec![0xA5; bytes],
         }
     }
 
-    /// Seal through the same single-buffer implementation used by live sessions.
+    /// Measure sealing a pre-encoded body, including one copy into the record.
     pub fn seal(&self) -> Vec<u8> {
         record::seal_record(&self.crypto, &self.header, &self.plaintext)
             .expect("seal benchmark record")
+    }
+
+    /// Seal, parse and authenticate a Request, returning its declared Data size.
+    pub fn request_roundtrip(&self) -> u64 {
+        let request = self.header.with_kind(Kind::Request);
+        let mut wire = Writing::control(&self.crypto, request)
+            .expect("seal benchmark request")
+            .record;
+        let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        let (encoded, body) = wire[4..].split_at_mut(len);
+        let header = Header::decode(encoded).expect("decode benchmark request");
+        header.check(&BINDING).expect("check benchmark request");
+        assert!(
+            record::open(&self.crypto, encoded, body)
+                .expect("authenticate benchmark request")
+                .is_empty()
+        );
+        assert_eq!(header.kind().unwrap(), Kind::Request);
+        header.plaintext
+    }
+
+    /// Decode and check only the header of a prepared Data record.
+    ///
+    /// # Panics
+    /// Panics if the record prefix or Data header is invalid.
+    pub fn check_data_header(&self, wire: &[u8]) -> u64 {
+        let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        let header = Header::decode(&wire[4..][..len]).expect("decode benchmark Data header");
+        header.check(&BINDING).expect("check benchmark Data header");
+        assert_eq!(header.kind().unwrap(), Kind::Data);
+        header.plaintext
+    }
+
+    /// Authenticate and open a freshly sealed benchmark record in place.
+    ///
+    /// # Panics
+    /// Panics if the input is malformed or fails authentication.
+    pub fn open<'a>(&self, wire: &'a mut [u8]) -> &'a [u8] {
+        let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        let (header, body) = wire[4..].split_at_mut(len);
+        record::open(&self.crypto, header, body).expect("open benchmark record")
+    }
+
+    /// Count and encode a byte vector into the wire buffer, then seal in place.
+    pub fn encode_and_seal(&self) -> Vec<u8> {
+        let length = run::checked_data_message_lengths(&self.plaintext)
+            .expect("count benchmark frame")
+            .payload_frame;
+        run::check_receive_credit_len::<ChaCha20Poly1305>(length, crate::MAX_ENCRYPTED_FRAME_BYTES)
+            .expect("check benchmark frame cap");
+        let request = Header::request(BINDING, Class::Lane, 1, length).expect("benchmark request");
+        record::PreparedRecord::data::<ChaCha20Poly1305>(
+            request,
+            length,
+            &self.plaintext,
+            crate::network::message::Topic::Consensus,
+            record::GossipPath::Unknown,
+        )
+        .expect("encode benchmark frame")
+        .seal(&self.crypto)
+        .expect("seal benchmark frame")
     }
 
     /// Prepare a sealed write outside timing, with a bounded in-memory transport.
@@ -43,6 +106,7 @@ impl RecordFixture {
                 record: self.seal(),
                 offset: 0,
                 class: None,
+                tail: None,
                 ownership: None,
                 _bytes: None,
             },
@@ -212,22 +276,50 @@ impl ReleaseCase<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn request_roundtrip_authenticates_the_declared_size() {
+        for size in [4096, 262_144] {
+            let fixture = RecordFixture::new(size);
+            assert_eq!(fixture.request_roundtrip(), size as u64);
+        }
+    }
+
+    #[test]
+    fn data_header_check_leaves_the_prepared_body_sealed() {
+        let fixture = RecordFixture::new(4096);
+        let mut wire = fixture.seal();
+        assert_eq!(fixture.check_data_header(&wire), 4096);
+        assert_eq!(fixture.open(&mut wire), fixture.plaintext);
+    }
+
     #[tokio::test]
     async fn record_fixture_authenticates_and_drains_complete_and_partial_writes() {
         let fixture = RecordFixture::new(4096);
-        let record = fixture.seal();
-        let header_len = u32::from_be_bytes(record[..4].try_into().unwrap()) as usize;
-        let mut ciphertext = record[4 + header_len..].to_vec();
-        assert_eq!(
-            record::open(&fixture.crypto, &record[4..4 + header_len], &mut ciphertext).unwrap(),
-            fixture.plaintext
-        );
+        let mut record = fixture.seal();
+        assert_eq!(fixture.open(&mut record), fixture.plaintext);
         for max_write in [usize::MAX, 1024] {
             assert_eq!(
                 fixture.prepare_write(max_write).finish().await,
                 (record.len(), record.len().div_ceil(max_write), 1)
             );
         }
+    }
+
+    #[test]
+    fn encoded_record_fixture_seals_the_canonical_vector() {
+        let fixture = RecordFixture::new(4096);
+        let mut wire = fixture.encode_and_seal();
+        let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        let (header, body) = wire[4..].split_at_mut(len);
+        let expected = norito::encode_canonical(&fixture.plaintext).unwrap();
+        assert_eq!(
+            Header::decode(header).unwrap().plaintext,
+            expected.len() as u64
+        );
+        assert_eq!(
+            record::open(&fixture.crypto, header, body).unwrap(),
+            expected.as_slice()
+        );
     }
 
     #[test]

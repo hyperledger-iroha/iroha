@@ -13,6 +13,7 @@ import {
   mkdirSync,
   openSync,
   readSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -503,7 +504,7 @@ export function nativeBuildNamespace({
 }
 
 
-function completedNamespace(namespace, { cargoProfile, platform, repoRoot, sourceState }) {
+function completedNamespace(namespace, { cargoProfile, platform, repoRoot, sourceState, env }) {
   const completedPath = join(namespace, "completed.json");
   const completed = JSON.parse(readUtf8RegularFile(completedPath,
     "Completed native namespace", 16 * 1024));
@@ -545,7 +546,7 @@ function completedNamespace(namespace, { cargoProfile, platform, repoRoot, sourc
     throw new Error("Completed Cargo compiler stream changed.");
   }
   const local = verifyCargoDependencyArtifacts(compilerLog.bytes, {
-    repoRoot: receipt.repo_root, targetRoot: target,
+    repoRoot: receipt.repo_root, targetRoot: target, env,
   });
   const expectedFiles = [...new Set(local.flatMap(({ filenames }) => filenames))].sort();
   if (!exactStringArray(receipt.local_files.map(({ path }) => path), expectedFiles)) {
@@ -570,14 +571,14 @@ export function nativeBuildOutputPath(options) {
   const namespace = nativeBuildNamespace({ ...options, repoRoot, sourceState });
   return completedNamespace(namespace, {
     cargoProfile: options.cargoProfile, platform: options.platform ?? process.platform,
-    repoRoot, sourceState,
+    repoRoot, sourceState, env: options.env ?? process.env,
   }).nativePath;
 }
 
-function selectBuildAttempt(namespace, { cargoProfile, platform, repoRoot, sourceState, newAttemptId }) {
+function selectBuildAttempt(namespace, { cargoProfile, platform, repoRoot, sourceState, newAttemptId, env }) {
   let previous;
   try {
-    previous = completedNamespace(namespace, { cargoProfile, platform, repoRoot, sourceState });
+    previous = completedNamespace(namespace, { cargoProfile, platform, repoRoot, sourceState, env });
   } catch (error) {
     // Retain incomplete/corrupt attempts. Only a successfully authenticated
     // receipt allows local Cargo cache reuse; a retry starts a fresh directory.
@@ -813,10 +814,57 @@ function verifyCargoArtifactMessages(
   return artifact;
 }
 
+// ci/privacy_sdk_cargo_lockfile.sh provisions exactly one registry link in
+// the private Cargo home. Match its directory and link state formats before
+// translating that prefix. Every component below the cache must remain real.
+function authenticatedCargoRegistry(env, root) {
+  const home = env.IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME;
+  if (home === undefined) return undefined;
+  if (env.CARGO_HOME !== home || !isAbsolute(home) || resolve(home) !== home ||
+      realpathSync(home) !== home || isPathInside(root, home)) {
+    throw new Error("Cargo home differs from the authenticated directory.");
+  }
+  const directory = lstatSync(home, { bigint: true });
+  if (!directory.isDirectory() ||
+      [directory.dev, directory.ino, directory.mode & 0o7777n, directory.uid, directory.gid]
+        .join(":") !== env.IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE) {
+    throw new Error("Authenticated Cargo home directory identity changed.");
+  }
+  const link = join(home, "registry");
+  const target = readlinkSync(link);
+  if (!isAbsolute(target) || realpathSync(link) !== target || isPathInside(root, target)) {
+    throw new Error("Cargo registry target must be a canonical external directory.");
+  }
+  const cache = lstatSync(target, { bigint: true });
+  const stat = lstatSync(link, { bigint: true });
+  const mode = (file) => "0o" + (file.mode & 0o7777n).toString(8);
+  const state = ["present", stat.dev, stat.ino, mode(stat), stat.uid, stat.gid,
+    stat.size, stat.mtimeNs, stat.ctimeNs, createHash("sha256").update(target).digest("hex"),
+    cache.dev, cache.ino, mode(cache), cache.uid, cache.gid].join(":");
+  if (!cache.isDirectory() || !stat.isSymbolicLink() || readlinkSync(link) !== target ||
+      state !== env.IROHA_PRIVACY_AUTHENTICATED_CARGO_REGISTRY_LINK_STATE) {
+    throw new Error("Authenticated Cargo registry link identity changed.");
+  }
+  return { link, target };
+}
+
+function cargoDependencyInput(path, label, registry) {
+  if (registry && typeof path === "string" && resolve(path) === path &&
+      path.startsWith(join(registry.link, "src") + sep)) {
+    const expected = join(registry.target, relative(registry.link, path));
+    if (realpathSync(path) !== expected) {
+      throw new Error(label + " must match the authenticated registry path.");
+    }
+    return canonicalRegularFile(expected, label);
+  }
+  return canonicalRegularFile(path, label);
+}
+
 /** Validate the complete local dependency closure reported by Cargo. */
-export function verifyCargoDependencyArtifacts(stdout, { repoRoot, targetRoot, nativePath }) {
+export function verifyCargoDependencyArtifacts(stdout, { repoRoot, targetRoot, nativePath, env = {} }) {
   const root = canonicalRepoRoot(repoRoot);
   const target = realpathSync(targetRoot);
+  const registry = authenticatedCargoRegistry(env, root);
   const local = [];
   for (const artifact of parseCargoMessages(stdout)) {
     if (artifact.reason !== "compiler-artifact") continue;
@@ -824,8 +872,9 @@ export function verifyCargoDependencyArtifacts(stdout, { repoRoot, targetRoot, n
         !/^(?:path|registry|git)\+/u.test(artifact.package_id)) {
       throw new Error("Cargo dependency has an unsupported package identity.");
     }
-    const manifest = canonicalRegularFile(artifact.manifest_path, "Cargo dependency manifest");
-    const source = canonicalRegularFile(artifact.target?.src_path, "Cargo dependency source");
+    const cache = artifact.package_id.startsWith("registry+") ? registry : undefined;
+    const manifest = cargoDependencyInput(artifact.manifest_path, "Cargo dependency manifest", cache);
+    const source = cargoDependencyInput(artifact.target?.src_path, "Cargo dependency source", cache);
     if (!Array.isArray(artifact.filenames) || artifact.filenames.length === 0 ||
         typeof artifact.fresh !== "boolean") {
       throw new Error("Cargo dependency has no exact artifact files or freshness state.");
@@ -851,6 +900,7 @@ export function verifyCargoDependencyArtifacts(stdout, { repoRoot, targetRoot, n
     }
     local.push(artifact);
   }
+  if (registry) authenticatedCargoRegistry(env, root);
   if (local.length === 0) throw new Error("Cargo reported no authenticated local dependencies.");
   return local;
 }
@@ -1273,7 +1323,7 @@ export function runNativeBuild({
   });
   const namespace = canonicalDirectory(namespacePath, "Native build namespace", { create: true });
   const attempt = selectBuildAttempt(namespacePath, {
-    cargoProfile, platform, repoRoot: root, sourceState: sourceBefore, newAttemptId,
+    cargoProfile, platform, repoRoot: root, sourceState: sourceBefore, newAttemptId, env,
   });
   const sourceTarget = canonicalDirectory(attempt.target, "Native build source target directory");
   const nativePath = join(attempt.target, cargoProfile, nativeFilename(platform));
@@ -1370,6 +1420,7 @@ export function runNativeBuild({
   const localArtifacts = verifyCargoDependencyArtifacts(build.stdout, {
     repoRoot: root,
     targetRoot: sourceTarget.canonicalPath,
+    env,
     nativePath,
   });
   for (const dependency of localArtifacts.filter(({ fresh }) => fresh)) {

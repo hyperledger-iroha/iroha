@@ -113,15 +113,8 @@ impl Program {
         first_pc.checked_add(u32::try_from(bytes.len()).ok()?)?;
         let words = code_words::CodeWords::new(bytes)?;
         for instruction in words.iter().copied() {
-            if role(instruction) == Some(Role::Literal)
-                && contract
-                    .scalar_literal(
-                        u16::try_from(wide::literal_index(instruction))
-                            .expect("bounded circuit index"),
-                    )
-                    .is_none()
-            {
-                return None;
+            if role(instruction) == Some(Role::Literal) {
+                literal_value(&contract, instruction)?;
             }
         }
         let callables = super::callable_lookup::Callables::new(&contract, first_pc, &words)?;
@@ -260,6 +253,18 @@ enum Role {
     Branch,
     Jump,
 }
+
+// The fetched opcode determines the descriptor kind. Never take a literal
+// address or scalar coefficient from the witness or a packet observation.
+fn literal_value(contract: &PreparedContract, instruction: u32) -> Option<u64> {
+    let index = u16::try_from(wide::literal_index(instruction)).ok()?;
+    match wide::opcode(instruction) {
+        wide::memory::LDLIT => contract.pointer_literal_address(index),
+        wide::memory::LDI64 => contract.scalar_literal(index),
+        _ => None,
+    }
+}
+
 fn role(instruction: u32) -> Option<Role> {
     match wide::opcode(instruction) {
         wide::control::JALS => Some(Role::Child),
@@ -275,7 +280,7 @@ fn role(instruction: u32) -> Option<Role> {
         }
         wide::memory::STORE64 => Some(Role::Store),
         wide::memory::LOAD64 => Some(Role::Load),
-        wide::memory::LDI64 => Some(Role::Literal),
+        wide::memory::LDI64 | wide::memory::LDLIT => Some(Role::Literal),
         _ if scalar::is_branch(instruction) => Some(Role::Branch),
         _ if scalar::is_supported(instruction) => Some(Role::Scalar),
         _ => None,
@@ -515,7 +520,7 @@ fn append_control_residues<'a>(
             out.push(p[port][offset + i].sub(limb(row, word, i)));
         }
         // Native base cost: two for CALL/RETURN/direct jumps, three for
-        // LOAD64/STORE64, one for LDI64 and every scalar or branch.
+        // LOAD64/STORE64, one for either literal load and the base scalar or branch.
         // Comparisons/rotates/MEAN add one, multiply adds two, bit counts/ISQRT
         // add five, ordinary division adds nine and DIV_CEIL adds eleven.
         // GCD uses twelve gas/cycles, DIV_CEIL twelve cycles, ISQRT six and

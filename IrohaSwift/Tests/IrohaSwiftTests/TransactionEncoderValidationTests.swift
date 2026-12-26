@@ -39,13 +39,16 @@ final class TransactionEncoderValidationTests: XCTestCase {
             privateKey: Data(repeating: 0x31, count: 32)
         )
         let authority = try AccountAddress
-            .fromAccount(publicKey: signingKey.publicKey())
+            .fromAccount(publicKey: signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let destinationSigningKey = try SigningKey.ed25519(
             privateKey: Data(repeating: 0x32, count: 32)
         )
         let destination = try AccountAddress
-            .fromAccount(publicKey: destinationSigningKey.publicKey())
+            .fromAccount(
+                publicKey: destinationSigningKey.publicKey(),
+                algorithm: destinationSigningKey.algorithm.wireName
+            )
             .toI105(networkPrefix: TairaTestnetProfile.i105Discriminant)
         let transfer = TransferRequest(
             networkId: TestNetworkIds.canonical,

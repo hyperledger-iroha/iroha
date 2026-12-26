@@ -1,7 +1,8 @@
 import Iroha.Isi.Account.CodeUpload
 
 /-! Ordered chunk reassembly and exact byte registration. A retry without a descriptor revalidates
-already registered bytes and leaves any unrelated staging records alone. -/
+already registered bytes and leaves any unrelated staging records alone. The model describes
+completed attempts. A local allocation refusal during reassembly defers the attempt. -/
 namespace Iroha.Isi.Account.Code.Finalize
 
 def assembled (s : State) (a : AccountId) (k : Artifact) (d : Descriptor) : Bytes :=
@@ -18,10 +19,9 @@ def checks (a : AccountId) (k : Artifact) (d : Descriptor) (w : World State) : C
         verifyBytesChecks s k (old.getD [])
     else
       let code := assembled s a k d
-      [(decide (d.size ≤ s.reserveCapacity), Err.arithmetic)] ++
-        (List.range d.count).flatMap (fun i =>
-          let chunk := s.chunks a k i
-          (chunk.isSome, .notFound) :: chunkChecks s d i (chunk.getD [])) ++
+      (List.range d.count).flatMap (fun i =>
+        let chunk := s.chunks a k i
+        (chunk.isSome, .notFound) :: chunkChecks s d i (chunk.getD [])) ++
         [(code.length == d.size, Err.policy)] ++ verifyBytesChecks s k code
 
 def afterState (s : State) (a : AccountId) (k : Artifact) (d : Descriptor) : State :=
@@ -43,6 +43,13 @@ theorem authority (a k d w t) (h : (exec a k d).run w = .ok ((),t)) :
   simp only [checks, List.cons_append, List.all_cons, Bool.and_eq_true] at hc
   exact hc.1
 
+/-- Both a first finalization and an idempotent retry preserve the execution marker. -/
+theorem preserves_execution_marker (a k d w t) (h : (exec a k d).run w = .ok ((),t)) :
+    t.fam.c10Marked = w.fam.c10Marked := by
+  obtain ⟨_,rfl⟩ := (ok_iff ..).mp h
+  unfold afterState
+  split <;> rfl
+
 theorem staging_consumed (a k d w t) (h : (exec a k d).run w = .ok ((),t))
     (staged : ((w.fam.descriptors a).get? k).isSome) :
     ∀ i, t.fam.chunks a k i = none := by
@@ -58,11 +65,11 @@ isi "iroha.instruction.v1::smart_contract_code::FinalizeSmartContractCodeUpload"
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn register_verified_contract_code_bytes(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn clear_contract_code_upload(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(",
-    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_cycle_ceiling_for("]
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  invariant := [staging_consumed]
+  invariant := [staging_consumed, preserves_execution_marker]
 
 end Iroha.Isi.Account.Code.Finalize

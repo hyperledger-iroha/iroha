@@ -8,11 +8,12 @@ import Sumeragi.CompiledTcVerifierProgram
 The normal-return projection of the reviewed MIR of `Core::on_verified_tc(tc, justify)`
 (`machine/timeout.rs`) as the ordered effects of one call:
 
-1. bb0–bb5: `Core.high_tc = Some(tc.clone())` when `high_tc.is_none_or(|x| tc.view > x.view)`
+1. bb0–bb1, bb3: `tc.view.checked_add(1)`; on `None` (`tc.view = u64::MAX`) the call drops
+   `tc` and returns with no other effect (`finite`);
+2. bb2, bb4–bb8: `Core.high_tc = Some(tc.clone())` when `high_tc.is_none_or(|x| tc.view > x.view)`
    (`CompiledLearnProgram.newerTc`; the newer test `>` is read from the MIR);
-2. bb7–bb9: `on_qc(qc, PqcVia::Tc)` on `tc.high_pqc`, if it is `Some(qc)`;
-3. bb10–bb11, bb13: `tc.view.checked_add(1)`; on `None` the call drops `tc` and returns;
-4. bb12, bb14: `tc.view ≥ Core.view` and `!Core.awaiting` (the test `≥` is read from
+3. bb10–bb12: `on_qc(qc, PqcVia::Tc)` on `tc.high_pqc`, if it is `Some(qc)`;
+4. bb13–bb14: `tc.view ≥ Core.view` and `!Core.awaiting` (the test `≥` is read from
    the MIR); with the checked sum this is `CompiledViewInvariantProgram.tcNext`;
 5. bb15–bb24: the forward branch, `send(member_key(leader), WireMessage::Tc(tc))` when the next
    view's leader is another member with a key and `justify` is false; `my_index`,
@@ -21,9 +22,9 @@ The normal-return projection of the reviewed MIR of `Core::on_verified_tc(tc, ju
 6. bb25: `advance_to(next, true)` (its guard `≤` is read from the MIR,
    `CompiledViewInvariantProgram.advanceView`).
 
-`tc` is the parameter `_2`, never assigned or mutably borrowed; each read of `tc.view` (bb1,
-bb10, bb12) and `tc.high_pqc` (bb7) is of it. `on_qc` on the TC route returns before any call
-that changes the view or the awaiting flag, so `Core.view` and `Core.awaiting` read at bb12
+`tc` is the parameter `_2`, never assigned or mutably borrowed; each read of `tc.view` (bb0,
+bb4, bb13) and `tc.high_pqc` (bb10) is of it. `on_qc` on the TC route returns before any call
+that changes the view or the awaiting flag, so `Core.view` and `Core.awaiting` read at bb13
 and bb14 are those at entry. Results of calls and reads of `Core` fields are the observations
 in `Call`. Trusted: `u64::checked_add` is `Some` of the sum exactly when it is below `2^64`. -/
 namespace Sumeragi.CompiledVerifiedTcProgram
@@ -34,9 +35,9 @@ open SigningRefinement (View)
 structure Call where
   tc : CompiledTcVerifierProgram.TimeoutCert
   justify : Bool
-  /-- `Core.high_tc` mapped to its view, read at bb0. -/
+  /-- `Core.high_tc` mapped to its view, read at bb2. -/
   highTc : Option UInt64
-  /-- `Core.view`, read at bb12. -/
+  /-- `Core.view`, read at bb13. -/
   view : UInt64
   /-- `Core.awaiting`, read at bb14. -/
   awaiting : Bool
@@ -48,9 +49,9 @@ structure Call where
 
 /-- What one call does, in order. -/
 inductive Effect where
-  /-- `Core.high_tc = Some(tc.clone())` (bb5). -/
+  /-- `Core.high_tc = Some(tc.clone())` (bb8). -/
   | storeTc
-  /-- `on_qc(qc, PqcVia::Tc)` (bb9). -/
+  /-- `on_qc(qc, PqcVia::Tc)` (bb12). -/
   | onQc (qc : CompiledVerifierProgram.Qc)
   /-- `send(to, WireMessage::Tc(tc))` (bb23). -/
   | send
@@ -58,29 +59,34 @@ inductive Effect where
   | advance (w : View)
   deriving DecidableEq
 
-/-- The high-TC guard (bb0–bb2). -/
+/-- `checked_add(tc.view, 1)` is `Some` (bb0–bb1); on `None` the call returns at bb3. -/
+def finite (c : Call) : Bool := decide (c.tc.view.toNat + 1 < 2 ^ 64)
+
+/-- The high-TC guard (bb2, bb4–bb5). -/
 def stores (c : Call) : Bool := CompiledLearnProgram.newerTc c.highTc c.tc.view
 
-/-- The argument of `advance_to(_, true)`, if the call reaches it: `checked_add(tc.view, 1)`
-(bb10–bb11; `None` returns at bb13), then the guard (bb12, bb14). -/
+/-- The argument of `advance_to(_, true)`, if the call reaches it: the checked sum of bb0–bb1,
+then the guard (bb13–bb14). -/
 def next (c : Call) : Option View :=
   CompiledViewInvariantProgram.tcNext c.tc.view.toFin c.view.toFin c.awaiting
 
 /-- The forward test (bb15–bb21). -/
 def forwards (c : Call) : Bool := c.otherLeader && !c.justify && c.leaderKey
 
-/-- **The call's effects, in order.** -/
+/-- **The call's effects, in order.** None when `tc.view + 1` overflows. -/
 def effects (c : Call) : List Effect :=
-  (if stores c then [.storeTc] else []) ++
-  (match c.tc.highPqc with
-   | some qc => [.onQc qc]
-   | none => []) ++
-  (match next c with
-   | some w => (if forwards c then [.send] else []) ++ [.advance w]
-   | none => [])
+  if finite c then
+    (if stores c then [.storeTc] else []) ++
+    (match c.tc.highPqc with
+     | some qc => [.onQc qc]
+     | none => []) ++
+    (match next c with
+     | some w => (if forwards c then [.send] else []) ++ [.advance w]
+     | none => [])
+  else []
 
 /-- `Core.high_tc` (as its view) after the call. -/
-def highTcAfter (c : Call) : Option UInt64 := if stores c then some c.tc.view else c.highTc
+def highTcAfter (c : Call) : Option UInt64 := if finite c && stores c then some c.tc.view else c.highTc
 
 /-- Every call site of `on_verified_tc` with its constant `justify` argument. -/
 def callers : List (String × Bool) := [("check_justify", true), ("try_form_tc", false), ("on_tc", false)]

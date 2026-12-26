@@ -5,7 +5,10 @@
 //! provider Serving, full managed bootstrap, or cold-package release qualification.
 
 use super::*;
-use iroha_config::node_config::{NodeConfigOptions, NodeFile, open_node_config};
+use iroha_config::{
+    node_config::{NodeConfigOptions, NodeFile, open_node_config},
+    parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+};
 use iroha_core::{
     query::stream_token_custody::read_stream_token_custody_control_at_v1,
     queue::Queue,
@@ -126,7 +129,7 @@ impl Generated {
         let config = first.unwrap();
         assert_eq!(
             config.pipeline.ivm_execution_max_bytes,
-            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES
+            IVM_EXECUTION_MAX_BYTES
         );
         let storage_root = config.torii.sorafs_storage.data_dir.clone();
         let genesis = iroha_genesis::validate_prepared_genesis_bundle(
@@ -156,11 +159,11 @@ impl Generated {
         assert_eq!(chain.network_id(), manager.network_id);
         assert_eq!(
             chain.state().ivm_execution_budget().limit_bytes(),
-            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES
+            IVM_EXECUTION_MAX_BYTES
         );
         assert_eq!(
             chain.state().ivm_execution_budget().limit_bytes(),
-            1024 * 1024 * 1024
+            2 * 1024 * 1024 * 1024
         );
         drop(ports);
         Self {
@@ -191,6 +194,10 @@ impl Generated {
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(
+                self.manager_key.public_key(),
+            )
+            .unwrap(),
             header.creation_time_ms,
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original native quote time"),
@@ -213,8 +220,7 @@ impl Generated {
         let manifest = self.prepared.stream_token_authorities().unwrap().unwrap();
         let provider = &manifest.providers[usize::from(slot)];
         let account = &provider.authority(role).unwrap().account;
-        let public = account.try_signatory().unwrap();
-        load_bound_software_key_v1(
+        load_account_bound_software_key_v1(
             &self
                 .prepared
                 .context
@@ -226,7 +232,7 @@ impl Generated {
                 .join("providers")
                 .join(slot.to_string())
                 .join(role.credential_filename()),
-            public,
+            account,
         )
         .unwrap()
     }
@@ -382,6 +388,8 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
     fixture.wait_for_real_clock();
     let state = Arc::clone(fixture.chain.state());
     let budget = state.ivm_execution_budget();
+    let original_limit = budget.limit_bytes();
+    assert_eq!(original_limit, IVM_EXECUTION_MAX_BYTES);
     let plans = fixture.prepared.provider_service_plans().unwrap().unwrap();
     let provider_listeners = plans.each_ref().map(|plan| {
         let url: reqwest::Url = plan.https_origin().parse().unwrap();
@@ -462,7 +470,7 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
     for (index, plan) in plans.iter().enumerate() {
         fixture.refresh_adverts(&cache);
         let current = discovery(plan.provider_id()).expect(
-            "stock current callback must fit the original 1 GiB pool and verify native authority",
+            "stock current callback must fit the original IVM pool and verify native authority",
         );
         originals[index].authenticate_current(&current).unwrap();
         assert_eq!(
@@ -470,7 +478,7 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
             &policies[index].binding.public_key
         );
         assert_eq!(current.token_key_revision(), 1);
-        assert_eq!(budget.limit_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(budget.limit_bytes(), original_limit);
     }
     // The advert check sees the original transport used for the first provider request.
     // A refusal must perform no provider I/O or second native discovery.
@@ -661,5 +669,5 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
     let (retained_plan, retained_car) = seed.read_staged_car(&receipt, &commitment).unwrap();
     assert_eq!(retained_plan, plan);
     assert_eq!(retained_car, car);
-    assert_eq!(budget.limit_bytes(), 1024 * 1024 * 1024);
+    assert_eq!(budget.limit_bytes(), original_limit);
 }

@@ -8,8 +8,8 @@ variable {P : Type}
 inductive RDecision where
   | refuse (e : Err)
   | hold (r : Reason) (new : Option AccountId)
-  | release (a : AccountId) (new : Option AccountId)
-  | strand
+  | release (a : AccountId) (new : Option AccountId) (amount : Nat)
+  | strand (amount : Nat)
   deriving DecidableEq
 
 def isEscrow (s : State P) (a : AccountId) : Bool := s.routes.any (fun e => e.2.escrow == a)
@@ -29,34 +29,41 @@ def decideRefund (e : Env P) (s : State P) (l : Ledger) (i : Nat) (may : Bool) :
       match earlyHold s o.network o.revision x with
       | some r => .hold r none
       | none =>
-        if x.liability < o.amount then .hold .shortfall none
-        else if isEscrow s o.sender then .strand
-        else match e.classifyAccount s.pol l o.sender with
-          | none => .refuse .policy
-          | some .uncreditable => .strand
-          | some (.creditable a reg) =>
-            if may = false then .hold .refundDeferred none
-            else if (e.refused s.pol l t.escrow [(a, o.amount)]).isSome then
-              .hold .creditRefused (if reg then none else some a)
-            else .release a (if reg then none else some a)
+        let due := match s.refundShortfall (o.network, o.revision) with
+          | none => some o.amount
+          | some (b, d) => payout b d o.amount x.liability
+        match due with
+        | none => .refuse .malformed
+        | some q =>
+          if x.liability < q then .hold .shortfall none
+          else if q == 0 || isEscrow s o.sender then .strand q
+          else match e.classifyRefundSender s.pol l o.sender with
+            | none => .refuse .policy
+            | some .uncreditable => .strand q
+            | some (.creditable a reg) =>
+              if may = false then .hold .refundDeferred none
+              else if (e.refused s.pol l t.escrow [(a, q)]).isSome then
+                .hold .creditRefused (if reg then none else some a)
+              else .release a (if reg then none else some a) q
     | _, _ => .refuse .notFound
 
 def setOut (s : State P) (i : Nat) (o : OutRec) (st : OutStatus) : State P :=
   { s with outbound := put s.outbound i (some { o with status := st }) }
 
 /-- The refund leaves `Pending`: liability, counters and the pending refund amount follow. -/
-def closeRefund (s : State P) (o : OutRec) : State P :=
+def closeRefund (s : State P) (o : OutRec) (q : Nat) : State P :=
   let k := (o.network, o.revision)
-  let t := debit s o.network o.revision o.amount
-  { t with pendingOut := put t.pendingOut k (t.pendingOut k - 1)
-           refunds := put t.refunds k (t.refunds k - o.amount) }
+  let t := debit s o.network o.revision q
+  reserveResidual { t with
+    pendingOut := put t.pendingOut k (t.pendingOut k - 1)
+    refunds := put t.refunds k (t.refunds k - o.amount) } o.network o.revision
 
 def refundAfter (i : Nat) (o : OutRec) (d : RDecision) (s : State P) : State P :=
   match d with
   | .refuse _ => s
   | .hold r _ => setOut s i o (.voided (some r))
-  | .release .. => setOut (closeRefund s o) i o .refunded
-  | .strand => setOut (closeRefund (strand s o.network o.amount) o) i o .stranded
+  | .release _ _ q => setOut (closeRefund s o q) i o .refunded
+  | .strand q => setOut (closeRefund (strand s o.network q) o q) i o .stranded
 
 def refundChecks (o : OutRec) (d : RDecision) (s : State P) : List (Bool × Err) :=
   let k := (o.network, o.revision)
@@ -64,16 +71,16 @@ def refundChecks (o : OutRec) (d : RDecision) (s : State P) : List (Bool × Err)
   | .refuse x => [(false, x)]
   | .hold .. => []
   | .release .. => [(decide (1 ≤ s.pendingOut k ∧ o.amount ≤ s.refunds k), .arithmetic)]
-  | .strand => [(decide (1 ≤ s.pendingOut k ∧ o.amount ≤ s.refunds k), .arithmetic),
-      ((s.routes.get o.network).any (fun t => decide (t.stranded + o.amount ≤ u128Max)), .arithmetic)]
+  | .strand q => [(decide (1 ≤ s.pendingOut k ∧ o.amount ≤ s.refunds k), .arithmetic),
+      ((s.routes.get o.network).any (fun t => decide (t.stranded + q ≤ u128Max)), .arithmetic)]
 
 def refundNew : RDecision → List AccountId
   | .hold _ (some a) => [a]
-  | .release _ (some a) => [a]
+  | .release _ (some a) _ => [a]
   | _ => []
 
-def refundPay (o : OutRec) : RDecision → List (AccountId × Nat)
-  | .release a _ => [(a, o.amount)]
+def refundPay : RDecision → List (AccountId × Nat)
+  | .release a _ q => [(a, q)]
   | _ => []
 
 /-- `refund`; returns whether value left escrow and whether anything changed. -/
@@ -83,7 +90,7 @@ def refund (e : Env P) (i : Nat) (may : Bool) : Prog (State P) (Bool × Bool) :=
   let d := decideRefund e w.fam w.ledger i may
   checkAll (refundChecks o d w.fam)
   register (refundNew d)
-  payAll e (((w.fam.routes.get o.network).map Route.escrow).getD ⟨0⟩) (refundPay o d)
+  payAll e o.network (((w.fam.routes.get o.network).map Route.escrow).getD ⟨0⟩) (refundPay d)
   modifyFam (refundAfter i o d)
   pure (match d with
     | .hold r new => (false, o.status != .voided (some r) || new.isSome)
@@ -94,7 +101,7 @@ def Refunded (e : Env P) (i : Nat) (may : Bool) (w w' : World (State P)) (b : Bo
   ∃ o, w.fam.outbound i = some o ∧
     let d := decideRefund e w.fam w.ledger i may
     (∀ g ∈ refundChecks o d w.fam, g.1 = true) ∧
-    (∃ p l, PaidAll e w.authz (((w.fam.routes.get o.network).map Route.escrow).getD ⟨0⟩) (refundPay o d)
+    (∃ p l, PaidAll e w.authz o.network (((w.fam.routes.get o.network).map Route.escrow).getD ⟨0⟩) (refundPay d)
         w.fam.pol (withAccounts w.ledger (refundNew d)) p l ∧
       w' = ⟨l, w.authz, refundAfter i o d { w.fam with pol := p }⟩) ∧
     b = (match d with
@@ -145,13 +152,13 @@ theorem refunded_record {e : Env P} {i : Nat} {may : Bool} {w w' : World (State 
   cases hd : decideRefund e w.fam w.ledger i may with
   | refuse x => rw [hd] at hc; exact absurd (hc (false, x) (by simp [refundChecks])) (by simp)
   | hold r new => exact ⟨o, .voided (some r), ho, hp, rfl, Nat.le_refl 1, rfl⟩
-  | release a new =>
+  | release a new q =>
     refine ⟨o, .refunded, ho, hp, ?_, by decide, ?_⟩
-    · simp only [refundAfter, setOut, closeRefund, debit, setRev_outbound]
-    · simp only [refundAfter, setOut, closeRefund, debit, setRev_inbound]
-  | strand =>
+    · simp only [refundAfter, setOut, closeRefund, reserveResidual, debit, setRev_outbound]
+    · simp only [refundAfter, setOut, closeRefund, reserveResidual, debit, setRev_inbound]
+  | strand q =>
     refine ⟨o, .stranded, ho, hp, ?_, by decide, ?_⟩
-    · simp only [refundAfter, setOut, closeRefund, debit, setRev_outbound, strand_outbound]
-    · simp only [refundAfter, setOut, closeRefund, debit, setRev_inbound, strand_inbound]
+    · simp only [refundAfter, setOut, closeRefund, reserveResidual, debit, setRev_outbound, strand_outbound]
+    · simp only [refundAfter, setOut, closeRefund, reserveResidual, debit, setRev_inbound, strand_inbound]
 
 end Iroha.Isi.Governance.Sccp

@@ -1520,42 +1520,77 @@ fn dependent_test_fixture_mints_opaque_tenures_and_delivery_ordinals() {
         "the fixed-width source projection must retain opaque actor ownership"
     );
 }
+// Reconstruct the full documented preimage independently of the sealed
+// projections, so cached identity cannot hide a substituted tuple.
+fn fresh_route_hash(route: &NetworkReplyRoute) -> Hash {
+    let actor = (Arc::as_ptr(&route.tenure.owner) as usize as u128).to_le_bytes();
+    let tenure = (Arc::as_ptr(&route.tenure) as usize as u128).to_le_bytes();
+    let connection = route.tenure.connection_ordinal.to_le_bytes();
+    let delivery = route.delivery_ordinal.to_le_bytes();
+    let capacity = u64::try_from(route.tenure.source_capacity)
+        .unwrap()
+        .to_le_bytes();
+    let source = route.tenure.delivery_peer.encode();
+    let target = route.semantic_target.encode();
+    let source_hash = Hash::new_from_chunks(&[
+        b"iroha:p2p:reply-source-process-local-identity:v1\n",
+        &actor,
+        &source,
+    ]);
+    assert_eq!(
+        route.source_key().process_local_identity_hash(),
+        source_hash
+    );
+    let hash = Hash::new_from_chunks(&[
+        b"iroha:p2p:reply-route-process-local-identity:v1\n",
+        &actor,
+        &tenure,
+        &connection,
+        &delivery,
+        &capacity,
+        &source,
+        &target,
+    ]);
+    assert_eq!(route.process_local_identity_hash(), hash);
+    hash
+}
+
+#[test]
+fn reply_route_reuses_only_the_authenticated_source_across_deliveries() {
+    let owner = Arc::new(());
+    let source = random_peer_id();
+    let target = random_peer_id();
+    let tenure = test_reply_tenure(&owner, source.clone(), 31, 9);
+    assert!(tenure.source_identity.get().is_none());
+    let direct = NetworkReplyRoute::new(source.clone(), Arc::clone(&tenure), 0);
+    let encoded = tenure.source_identity.get().unwrap().0.as_ptr();
+    let later = NetworkReplyRoute::new(source.clone(), Arc::clone(&tenure), 1);
+    let relayed = NetworkReplyRoute::new(target, Arc::clone(&tenure), 2);
+    assert_eq!(encoded, tenure.source_identity.get().unwrap().0.as_ptr());
+    for route in [&later, &relayed] {
+        assert!(Arc::ptr_eq(
+            &direct.source_key.identity,
+            &route.source_key.identity
+        ));
+        assert!(!Arc::ptr_eq(
+            &direct.delivery_binding,
+            &route.delivery_binding
+        ));
+        assert_ne!(fresh_route_hash(&direct), fresh_route_hash(route));
+    }
+
+    let next = test_reply_tenure(&owner, source.clone(), 32, 10);
+    let reconnect = NetworkReplyRoute::new(source, next, 3);
+    assert_eq!(direct.source_key(), reconnect.source_key());
+    assert!(!Arc::ptr_eq(
+        &direct.source_key.identity,
+        &reconnect.source_key.identity
+    ));
+    assert_ne!(fresh_route_hash(&direct), fresh_route_hash(&reconnect));
+}
+
 #[test]
 fn reply_route_history_projection_tracks_live_and_retired_transitions() {
-    // Reconstruct the full documented preimage independently of the sealed
-    // projections, so cached identity cannot hide a substituted tuple.
-    fn fresh_route_hash(route: &NetworkReplyRoute) -> Hash {
-        let actor = (Arc::as_ptr(&route.tenure.owner) as usize as u128).to_le_bytes();
-        let tenure = (Arc::as_ptr(&route.tenure) as usize as u128).to_le_bytes();
-        let connection = route.tenure.connection_ordinal.to_le_bytes();
-        let delivery = route.delivery_ordinal.to_le_bytes();
-        let capacity = u64::try_from(route.tenure.source_capacity)
-            .unwrap()
-            .to_le_bytes();
-        let source = route.tenure.delivery_peer.encode();
-        let target = route.semantic_target.encode();
-        let source_hash = Hash::new_from_chunks(&[
-            b"iroha:p2p:reply-source-process-local-identity:v1\n",
-            &actor,
-            &source,
-        ]);
-        assert_eq!(
-            route.source_key().process_local_identity_hash(),
-            source_hash
-        );
-        let hash = Hash::new_from_chunks(&[
-            b"iroha:p2p:reply-route-process-local-identity:v1\n",
-            &actor,
-            &tenure,
-            &connection,
-            &delivery,
-            &capacity,
-            &source,
-            &target,
-        ]);
-        assert_eq!(route.process_local_identity_hash(), hash);
-        hash
-    }
     fn exact_history(routes: &NetworkReplyRoutes) -> Hash {
         let mut bytes = b"iroha:p2p:reply-route-history-process-local:v1\n".to_vec();
         bytes.extend_from_slice(&(Arc::as_ptr(&routes.owner) as usize as u128).to_le_bytes());
@@ -3071,6 +3106,7 @@ fn test_reply_tenure(
         owner: Arc::clone(owner),
         _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
         delivery_peer,
+        source_identity: OnceLock::new(),
         connection_id,
         connection_ordinal,
         source_capacity: 8,
@@ -3856,6 +3892,7 @@ async fn duplicate_configured_termination_does_not_advance_backoff_or_metrics() 
         owner: Arc::clone(&network.reply_route_owner),
         _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
         delivery_peer: peer.id().clone(),
+        source_identity: OnceLock::new(),
         connection_id: conn_id,
         connection_ordinal: 0,
         source_capacity: 8,
@@ -4631,7 +4668,7 @@ fn public_observer_is_rejected_before_source_authority_and_admitted_after_explic
         proto_version: 1,
         consensus_fingerprint: [0; 32],
         config: crate::ConsensusConfigCaps {
-            execution_policy_hash: [0; 32],
+            execution_policy_hash: [7; 32],
             nexus_policy_digest: [0; 32],
             native_config_fingerprint: [0; 32],
             host_profiles: crate::HostProfileSet::default(),
@@ -4779,7 +4816,7 @@ fn accepted_public_observer_churn_does_not_expand_consensus_or_metadata_state() 
         proto_version: 1,
         consensus_fingerprint: [0; 32],
         config: crate::ConsensusConfigCaps {
-            execution_policy_hash: [0; 32],
+            execution_policy_hash: [7; 32],
             nexus_policy_digest: [0; 32],
             native_config_fingerprint: [0; 32],
             host_profiles: crate::HostProfileSet::default(),
@@ -5186,6 +5223,7 @@ fn blocked_a_to_b_drains_old_route_and_suppresses_obsolete_reconnect() {
         owner: Arc::clone(&network.reply_route_owner),
         _source_credits: old_credits,
         delivery_peer: old_source.id().clone(),
+        source_identity: OnceLock::new(),
         connection_id: old_conn_id,
         connection_ordinal: 0,
         source_capacity: 1,
@@ -5391,6 +5429,7 @@ fn configured_hub_handoff_waits_for_retained_old_source_and_commits_on_reconnect
         owner: Arc::clone(&network.reply_route_owner),
         _source_credits: hub_a_credits,
         delivery_peer: hub_a.id().clone(),
+        source_identity: OnceLock::new(),
         connection_id: hub_a_conn_id,
         connection_ordinal: 0,
         source_capacity: 1,
@@ -10683,6 +10722,143 @@ fn clear_low_buckets_removes_entries() {
         !network.low_bytes_buckets.contains_key(&peer_id),
         "per-peer byte bucket should be removed"
     );
+}
+#[test]
+fn ready_subscriber_reuses_storage_without_allocating_a_backlog() {
+    let_test_network!(network, DeferredProgressMsg);
+    let peer = test_peer(socket_addr!(127.0.0.1:2128));
+    let (tx, mut rx) = mpsc::channel(1);
+    network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
+    let storage = network.subscribers_to_peers_messages.as_ptr();
+    for payload in [
+        DeferredProgressMsg::Safety(1),
+        DeferredProgressMsg::Lane(2),
+        DeferredProgressMsg::Chunk(3),
+        DeferredProgressMsg::BlockSync(4),
+    ] {
+        network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), payload, 1));
+        assert_eq!(rx.try_recv().unwrap().payload, payload);
+        assert_eq!(network.subscribers_to_peers_messages.as_ptr(), storage);
+        let subscriber = &network.subscribers_to_peers_messages[0];
+        assert_eq!(subscriber.safety_pending_by_peer.capacity(), 0);
+        assert_eq!(subscriber.progress_pending_by_peer.capacity(), 0);
+        assert_eq!(subscriber.safety_pending_order.capacity(), 0);
+        assert_eq!(subscriber.progress_pending_order.capacity(), 0);
+    }
+}
+#[test]
+fn full_subscriber_retries_preserve_safety_and_progress_turns() {
+    use DeferredProgressMsg::{Chunk, Lane, Safety};
+    let_test_network!(network, DeferredProgressMsg);
+    let peer = test_peer(socket_addr!(127.0.0.1:2129));
+    let (tx, mut rx) = mpsc::channel(1);
+    network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
+    for payload in [Lane(0), Safety(1), Safety(2), Chunk(3), Chunk(4), Lane(5)] {
+        network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), payload, 1));
+    }
+    let storage = network.subscribers_to_peers_messages.as_ptr();
+    for expected in [Lane(0), Safety(1), Chunk(3), Safety(2), Lane(5), Chunk(4)] {
+        // A full-channel retry must leave the next source and class untouched.
+        network.flush_safety_subscribers();
+        assert_eq!(network.subscribers_to_peers_messages.as_ptr(), storage);
+        assert_eq!(rx.try_recv().unwrap().payload, expected);
+        network.flush_safety_subscribers();
+    }
+    let subscriber = &network.subscribers_to_peers_messages[0];
+    assert!(!subscriber.has_reliable_pending());
+    assert!(subscriber.safety_pending_by_peer.is_empty());
+    assert!(subscriber.progress_pending_by_peer.is_empty());
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+}
+#[test]
+fn closed_subscriber_recovers_fresh_reliable_delivery_with_its_byte_lease() {
+    let_test_network!(network, DeferredProgressMsg);
+    let peer = test_peer(socket_addr!(127.0.0.1:2130));
+    let source = random_peer_id();
+    let (tx, rx) = mpsc::channel(1);
+    network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
+    drop(rx);
+    let budget = SharedByteBudget::new(1, 0).unwrap();
+    let msg = PeerMessage::new_dispatch_retained_for_test(
+        peer,
+        DeferredProgressMsg::Safety(8),
+        1,
+        Arc::clone(&budget),
+    );
+    network.dispatch_to_subscribers_from(msg, source.clone());
+    assert!(network.subscribers_to_peers_messages.is_empty());
+    assert_eq!(network.unrouted_reliable_deliveries.len(), 1);
+    assert_eq!(
+        network.unrouted_reliable_deliveries[0].admission_peer_id,
+        source
+    );
+    assert_eq!(budget.retained_total(), 1);
+    let (tx, mut rx) = mpsc::channel(1);
+    network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
+    assert_eq!(
+        rx.try_recv().unwrap().payload,
+        DeferredProgressMsg::Safety(8)
+    );
+    assert_eq!(budget.retained_total(), 0);
+    assert!(network.unrouted_reliable_deliveries.is_empty());
+}
+#[test]
+fn best_effort_subscribers_keep_the_original_for_the_last_matching_receiver() {
+    let_test_network!(network, TopicMsg);
+    let peer = test_peer(socket_addr!(127.0.0.1:2131));
+    let (first, mut first_rx) = mpsc::channel(1);
+    let (other, mut other_rx) = mpsc::channel(1);
+    let (last, mut last_rx) = mpsc::channel(1);
+    for (tx, topic) in [
+        (first, message::Topic::PeerGossip),
+        (other, message::Topic::TrustGossip),
+        (last, message::Topic::PeerGossip),
+    ] {
+        network.subscribe_to_peers_messages(Subscriber::new(
+            tx,
+            SubscriberFilter::topics([topic]),
+            1,
+        ));
+    }
+    for limit in [1, 2] {
+        let budget = SharedByteBudget::new(limit, 0).unwrap();
+        network.dispatch_to_subscribers(PeerMessage::new_dispatch_retained_for_test(
+            peer.clone(),
+            TopicMsg::Peer,
+            1,
+            Arc::clone(&budget),
+        ));
+        assert_eq!(budget.retained_total(), limit);
+        assert_eq!(first_rx.try_recv().is_ok(), limit == 2);
+        assert!(matches!(other_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(
+            last_rx.try_recv().unwrap().payload,
+            TopicMsg::Peer
+        ));
+        assert_eq!(budget.retained_total(), 0);
+    }
+}
+#[test]
+fn best_effort_arrival_recovers_a_closed_mixed_subscribers_reliable_backlog() {
+    let_test_network!(network, RouteMsg);
+    let peer = test_peer(socket_addr!(127.0.0.1:2132));
+    let (tx, rx) = mpsc::channel(1);
+    network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
+    network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), RouteMsg::Control, 1));
+    network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), RouteMsg::Lane, 1));
+    drop(rx);
+    // Closure is first observed by best-effort dispatch, before the actor's next flush.
+    network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), RouteMsg::Control, 1));
+    assert!(network.subscribers_to_peers_messages.is_empty());
+    assert_eq!(network.unrouted_reliable_deliveries.len(), 1);
+    assert_eq!(
+        &network.unrouted_reliable_deliveries[0].admission_peer_id,
+        peer.id()
+    );
+    let (tx, mut rx) = mpsc::channel(2);
+    network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 2));
+    assert_eq!(rx.try_recv().unwrap().payload, RouteMsg::Lane);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 }
 #[test]
 fn reliable_subscriber_is_single_consumer_under_clone_budget_pressure() {

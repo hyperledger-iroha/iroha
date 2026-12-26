@@ -109,7 +109,7 @@ theorem enacted_schedule {p c before after cs proposed notice}
     Parliament.certificateOK p.emergency p.evidence = true ∧
     Enactment.eligible c.toContext p.certificate before = true ∧
     before.record = none ∧ p.expected = none ∧ cs.root = .universal ∧ cs.network = c.network ∧
-    c.global = true ∧ after.record = some (Enactment.scheduled c.atPass cs proposed notice) ∧
+    c.global = true ∧ after.record = some (Enactment.scheduled c.atPass cs proposed notice (c.supportWindow cs)) ∧
     after.receipt = some ⟨p.attempt, c.atPass, .enacted⟩ := by
   obtain ⟨_, ok, ex⟩ := certificate_checks run
   obtain ⟨eligible, v, r, prep, _, _, _, rfl⟩ := Enactment.committed_iff.mp ex
@@ -136,7 +136,7 @@ current validator. Its notices are the ones frozen in the original proposal. -/
 theorem certified_activation {p c before after cs proposed notice votes block store checks next}
     (action : p.action = .schedule cs proposed notice)
     (run : enactCertified p c before = some after) (enacted : after.terminal = some .enacted)
-    (signed : Recorded (Enactment.scheduled c.atPass cs proposed notice) votes)
+    (signed : Recorded (Enactment.scheduled c.atPass cs proposed notice (c.supportWindow cs)) votes)
     (activate : activateScheduled after votes block store checks = some (.activated, next)) :
     Parliament.ApprovalRule .policy p.emergency p.evidence.policy.tally ∧
     (Parliament.narrowMargin p.evidence.policy.tally = true →
@@ -145,20 +145,22 @@ theorem certified_activation {p c before after cs proposed notice votes block st
     Enactment.authorized c.toContext p.purpose = true ∧ Enactment.due p.certificate.closed c.atPass p.delay = true ∧
     c.selected = true ∧ c.global = true ∧ after.receipt = some ⟨p.attempt, c.atPass, .enacted⟩ ∧
     cs.root = .universal ∧ cs.network = c.network ∧ store.selection = cs.predecessor ∧
-    next.selection = cs.successor ∧ cs.effective = block.height ∧
+    next.selection = cs.successor ∧ cs.effective ≤ block.height ∧
+    block.height < Upgrade.windowEnd (Enactment.scheduled c.atPass cs proposed notice (c.supportWindow cs)) ∧
     Iroha.Isi.Runtime.satAdd proposed notice.ms ≤ block.nowMs ∧
     Iroha.Isi.Runtime.satAdd c.atPass.time notice.cushion ≤ block.nowMs ∧
-    ∃ d, block.digest = some d ∧ ∀ v ∈ block.committee, ∃ a ∈ votes,
-      Upgrade.Counted block.verify v cs.id block.height d a ∧ BoundTo a cs := by
+    ∀ v ∈ block.committee, ∃ a ∈ votes,
+      Upgrade.Counted block.verify v cs.id block.height a ∧ BoundTo a cs := by
   obtain ⟨ok, el, _, _, root, network, global, row, receipt⟩ := enacted_schedule action run enacted
   simp only [Enactment.eligible, Bool.and_eq_true] at el
   simp only [activateScheduled, row] at activate
   obtain ⟨applied, rfl⟩ := Upgrade.activated_iff.mp activate
-  obtain ⟨d, hd, all⟩ := applied.authority.allValidators
+  have all := applied.authority.allValidators
   refine ⟨((Parliament.certificate_iff ..).mp ok).2.1,
     Parliament.certificate_narrow_needs_confirmation ok, el.1.1.2, el.1.2, el.2, global, receipt,
-    root, network, applied.predecessor, rfl, applied.authority.effective, applied.authority.proposalNotice,
-    applied.authority.approvalNotice, d, hd, ?_⟩
+    root, network, applied.predecessor, rfl, applied.authority.started, applied.authority.inWindow,
+    applied.authority.proposalNotice,
+    applied.authority.approvalNotice, ?_⟩
   intro v member
   obtain ⟨a, ha, counted⟩ := all v member
   exact ⟨a, ha, counted, recorded_binding signed a ha⟩

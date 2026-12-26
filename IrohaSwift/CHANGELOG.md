@@ -4,6 +4,44 @@ All notable changes to `IrohaSwift` are documented in this file.
 
 ## [Unreleased]
 
+- Methods that only return an unsigned governance draft now say so. `submitGovernancePlainBallot`,
+  `submitGovernanceZkBallotV1`, `submitGovernanceZkBallotProofV1` and
+  `submitGovernanceDeployContractProposal` are `draftGovernancePlainBallot`,
+  `draftGovernanceZkBallotV1`, `draftGovernanceZkBallotProofV1` and
+  `draftGovernanceDeployContractProposal`. The old names are gone.
+
+- Petal Stream format 6 (`0x60`) places a checked beacon in a rotating field
+  sector on every frame. Receivers can synchronize with the rings obscured,
+  including in mirrored captures. `PetalScanOutcome.phase` reports acquisition,
+  progress, stalls and verified completion along with camera guidance. The
+  card keeps its layout and adds pink blossom details and ice-blue accents.
+  Automatic playback opens at up to 12 fps and continues at up to 10 fps
+  for recovery. Every fourth card gets an extra 1/60 s across both passes
+  to help slow cameras avoid transitions. An explicit frame rate stays fixed.
+  Spare lit petals add up to 16 Reed–Solomon parity bytes per turn lane.
+  The band reader can recover uncertain katakana from all 16 template scores
+  using a verified polarity lane. Both paths retain the original CRC checks.
+
+- Account ID cutover (`specs/account_id_commitment.md` phase 3): `AccountAddress` wraps the
+  50-byte `AccountIdBytes` (`idBytes`, `accountClass`, `singleKeyAlgorithm`). The embedded
+  controller layout is gone with `ControllerPayload`, `singleControllerInfo()`,
+  `multisigPolicyInfo()` and the controller payload codecs; the Norito `AccountId` is the
+  `Vec<u8>` of the 50 ID bytes (`noritoAccountIdPayload(layout:)`), and the KAGEMUSHA account
+  original is its 98-byte frame with flags `0x00`. Parsing and I105/hex text are pure Swift;
+  `fromAccount` and `MultisigPolicyBuilder` admit keys through
+  `connect_norito_account_public_key_admit_v1`. Every signer key is bound to its account by
+  commitment (`AccountIdCodec.binds`); Nexus, SoraFS reputation, privacy X.509, KAGEMUSHA
+  enrollment, faucet policy and the fee-sponsor validator no longer read a key from an ID.
+  Musubi account order is ID byte order. The contract subject is the protocol account
+  `iroha:contract-subject:v1` over the literal. The CTAP2 policy encoding stays until phase 4.
+
+- 2026-12-10: `AccountIdBytes`, `AccountIdCommitment` and `AccountIdCommitmentMember` compute the
+  50-byte account ID commitments of `specs/account_id_commitment.md` (single key, multisig and
+  protocol preimages, BLAKE2b-384 with personalization `iroha:acct:id:v1`), parse IDs with the
+  section 2.3 checks and `ERR_*` codes, and read and write their canonical hex and I105 forms
+  with the section 2.4 text rules (the 16,384-symbol payload bound and the readings of a numeric
+  sentinel). `Blake2b.hash384(_:personal:)` provides the digest.
+
 - 2026-11-17: Dense instruction bodies are typed. The native bridge's
   `connect_norito_transcode_instruction_v1` decodes a dense envelope's bare payload into the frame
   of the instruction its wire ID registers and transcodes frames into dense payloads, so a dense

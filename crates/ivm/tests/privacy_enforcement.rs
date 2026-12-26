@@ -614,7 +614,7 @@ fn compiled_secret_commitment_executes_end_to_end() {
     let artifact = kotodama_lang::compiler::Compiler::new_with_options(
         kotodama_lang::compiler::CompilerOptions {
             force_zk: true,
-            ..kotodama_lang::compiler::CompilerOptions::c10()
+            ..kotodama_lang::compiler::CompilerOptions::default()
         },
     )
     .compile_source(source)
@@ -660,7 +660,7 @@ fn typed_int_decimal_and_quantity_commitments_execute_and_bind_nominal_kind() {
         kotodama_lang::compiler::Compiler::new_with_options(
             kotodama_lang::compiler::CompilerOptions {
                 force_zk: true,
-                ..kotodama_lang::compiler::CompilerOptions::c10()
+                ..kotodama_lang::compiler::CompilerOptions::default()
             },
         )
         .compile_source(&source)
@@ -971,6 +971,7 @@ fn disabling_zk_mode_scrubs_private_stack_spills() {
 fn disabling_zk_mode_discards_private_trace_and_write_history() {
     const PRIVATE_VALUE: u64 = 0xCAFE_BABE_DEAD_BEEF;
     let mut vm = IVM::new(u64::MAX);
+    vm.attach_access_logs();
     vm.set_zk_trace_enabled(true);
     vm.set_trace_mode(ivm::TraceMode::DeltaRegisters);
     vm.load_program(&private_store_then(encoding::wide::encode_halt()))

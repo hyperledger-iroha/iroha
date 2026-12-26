@@ -102,6 +102,7 @@ def _auth(messages: List[bytes]) -> ToriiCanonicalRequestAuth:
         signer=signer,
         timestamp_ms=TIMESTAMP_MS,
         nonce=NONCE,
+        public_key=bytes(32),
     )
 
 

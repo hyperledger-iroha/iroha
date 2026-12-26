@@ -13,6 +13,14 @@ use color_eyre::eyre::{Result, eyre};
     target_os = "redox"
 ))]
 use std::path::Path;
+#[cfg(any(
+    windows,
+    all(
+        unix,
+        not(any(target_os = "espidf", target_os = "horizon", target_os = "redox"))
+    )
+))]
+const MAX_PRIVATE_FILE_BYTES: u64 = 1024 * 1024;
 #[cfg(all(test, unix))]
 /// Creates a named pipe for Unix special-file regression tests.
 #[allow(
@@ -41,6 +49,7 @@ pub fn create_fifo_for_test(path: &std::path::Path, mode: libc::mode_t) -> std::
     not(any(target_os = "espidf", target_os = "horizon", target_os = "redox"))
 ))]
 mod unix {
+    use super::MAX_PRIVATE_FILE_BYTES;
     use color_eyre::eyre::{Result, WrapErr as _, eyre};
     use rand::{TryRng as _, rngs::SysRng};
     use rustix::fs::{
@@ -59,7 +68,6 @@ mod unix {
     const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
     const PRIVATE_FILE_MODE: u32 = 0o600;
     const PRIVATE_EXECUTABLE_FILE_MODE: u32 = 0o700;
-    const MAX_PRIVATE_FILE_BYTES: u64 = 1024 * 1024;
     const MAX_PRIVATE_ROOT_COMPONENTS: usize = 64;
     const MAX_PRIVATE_TREE_DEPTH: usize = 64;
     const MAX_PRIVATE_TREE_ENTRIES: usize = 16_384;
@@ -1196,19 +1204,51 @@ pub use unix::{
     harden_private_tree_with_owner_executables, prepare_empty_private_directory, read_private_file,
     write_private_file_atomic,
 };
+/// Open an empty owner-private directory. Never repair an existing inherited ACL.
+#[cfg(windows)]
+pub fn prepare_empty_private_directory(path: &Path) -> Result<std::path::PathBuf> {
+    let root = iroha_fs::PrivateDirectory::open_or_create(path)?;
+    if !root.entries(1)?.is_empty() {
+        return Err(eyre!("private output directory must be empty"));
+    }
+    Ok(root.path().to_owned())
+}
+
+/// Stage a bounded private file and publish without replacing an existing name.
+#[cfg(windows)]
+pub fn write_private_file_atomic(path: &Path, raw: &[u8]) -> Result<()> {
+    if raw.is_empty() || raw.len() > MAX_PRIVATE_FILE_BYTES as usize {
+        return Err(eyre!(
+            "private file payload must be within 1..={MAX_PRIVATE_FILE_BYTES} bytes"
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("private output path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| eyre!("private output path has no name"))?;
+    iroha_fs::PrivateDirectory::open(parent)?.write_atomic(
+        name,
+        raw,
+        iroha_fs::PublishMode::CreateNew,
+    )?;
+    Ok(())
+}
+
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
 ))]
 fn unsupported<T>() -> Result<T> {
     Err(eyre!(
-        "owner-only private artifact operations require a supported Unix platform"
+        "owner-only private artifact operations require Windows or a supported Unix platform"
     ))
 }
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
@@ -1217,7 +1257,7 @@ pub fn prepare_empty_private_directory(_path: &Path) -> Result<std::path::PathBu
     unsupported()
 }
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
@@ -1229,7 +1269,7 @@ pub fn harden_private_tree_with_owner_executables(
     unsupported()
 }
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
@@ -1237,14 +1277,110 @@ pub fn harden_private_tree_with_owner_executables(
 pub fn write_private_file_atomic(_path: &Path, _raw: &[u8]) -> Result<()> {
     unsupported()
 }
+/// Read a nonempty, bounded, single-link private file under retained NTFS custody.
+#[cfg(windows)]
+pub fn read_private_file(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = iroha_fs::read_private(path, MAX_PRIVATE_FILE_BYTES as usize)?;
+    if bytes.is_empty() {
+        return Err(eyre!("private file must not be empty"));
+    }
+    // Transfer the allocation directly to the signing caller's zeroizing owner.
+    Ok(std::mem::take(&mut *bytes))
+}
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
 ))]
 pub fn read_private_file(_path: &Path) -> Result<Vec<u8>> {
     unsupported()
+}
+
+#[cfg(all(windows, test))]
+mod windows_tests {
+    use super::*;
+    use iroha_fs::{PrivateDirectory, PublishMode, RetainedFile};
+    use std::{fs, io::Write as _, process::Command};
+
+    #[test]
+    fn native_private_outputs_are_bounded_and_never_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = prepare_empty_private_directory(&temp.path().join("private")).unwrap();
+        let path = root.join("client.toml");
+        assert!(write_private_file_atomic(&path, b"").is_err());
+        assert!(
+            write_private_file_atomic(&path, &vec![0; MAX_PRIVATE_FILE_BYTES as usize + 1])
+                .is_err()
+        );
+        write_private_file_atomic(&path, b"original").unwrap();
+        assert!(prepare_empty_private_directory(&root).is_err());
+        assert!(write_private_file_atomic(&path, b"changed").is_err());
+        assert_eq!(read_private_file(&path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn private_reader_enforces_both_size_bounds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
+        let path = root.path().join("input");
+        let mut bytes = vec![0xa5; MAX_PRIVATE_FILE_BYTES as usize];
+        root.write_atomic("input", &bytes, PublishMode::CreateNew)
+            .unwrap();
+        assert_eq!(read_private_file(&path).unwrap(), bytes);
+        bytes.push(0);
+        root.write_atomic("input", &bytes, PublishMode::Replace)
+            .unwrap();
+        assert!(read_private_file(&path).is_err());
+        root.write_atomic("input", b"", PublishMode::Replace)
+            .unwrap();
+        assert!(read_private_file(&path).is_err());
+    }
+
+    #[test]
+    fn private_reader_refuses_live_writers_shared_files_and_indirect_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
+        let path = root.path().join("input");
+        let mut writer = RetainedFile::create_new_private(&path).unwrap();
+        writer.file_mut().write_all(b"fixture\n").unwrap();
+        assert!(read_private_file(&path).is_err());
+        drop(writer);
+        assert_eq!(read_private_file(&path).unwrap(), b"fixture\n");
+        assert!(read_private_file(root.path()).is_err());
+        assert!(read_private_file(&root.path().join("../private/input")).is_err());
+        let alias = root.path().join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(read_private_file(&path).is_err());
+        assert!(read_private_file(&alias).is_err());
+        fs::remove_file(alias).unwrap();
+        assert_eq!(read_private_file(&path).unwrap(), b"fixture\n");
+    }
+
+    #[test]
+    fn private_reader_refuses_a_dacl_granting_everyone_read_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
+        let path = root.path().join("input");
+        root.write_atomic("input", b"fixture", PublishMode::CreateNew)
+            .unwrap();
+        assert_eq!(read_private_file(&path).unwrap(), b"fixture");
+        let grant = Command::new("icacls.exe")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "fixture DACL mutation failed");
+        assert_eq!(
+            iroha_fs::read_regular(&path, 16).unwrap().as_slice(),
+            b"fixture"
+        );
+        assert!(read_private_file(&path).is_err());
+        assert!(
+            RetainedFile::open_private(&path).is_err(),
+            "must not repair the DACL"
+        );
+    }
 }
 
 /// Whether two metadata snapshots describe the same unchanged regular-file inode.

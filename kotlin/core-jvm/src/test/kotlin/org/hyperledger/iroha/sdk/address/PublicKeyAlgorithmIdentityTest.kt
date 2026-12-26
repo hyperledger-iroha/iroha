@@ -40,29 +40,28 @@ class PublicKeyAlgorithmIdentityTest {
     }
 
     @Test
-    fun canonicalPrefixesAdmitEveryRustSingleKeyFixtureAndRejectDifferentAlgorithms() {
+    fun accountIdsAdmitEveryRustSingleKeyFixtureAndRejectDifferentAlgorithms() {
         for ((curve, algorithm) in algorithms) {
-            val canonical = if (curve == 16) {
-                // Curve 16 uses the FIPS 204 fixture and the canonical extended-length single-key header.
+            val key = if (curve == 16) {
+                // Curve 16 uses the FIPS 204 fixture.
                 val file = generateSequence(File(".").canonicalFile) { it.parentFile }
                     .map { File(it, "crates/soranet_pq/tests/fixtures/pq_vectors.json") }.first(File::isFile)
                 val corpus = JsonParser.parse(file.readText(Charsets.UTF_8)) as Map<*, *>
                 val vector = (corpus["mldsa"] as List<*>).map { it as Map<*, *> }.single { it["suite"] == "mldsa87" }
-                val key = NativeAccountFixtures.bytes(vector["public_key"] as String)
-                assertEquals(2_592, key.size)
-                byteArrayOf(2, 2, 16, 0x0a, 0x20) + key
+                NativeAccountFixtures.bytes(vector["public_key"] as String).also { assertEquals(2_592, it.size) }
             } else if (curve == 17) {
                 val fixture = generateSequence(File(".").canonicalFile) { it.parentFile }
                     .map { File(it, "crates/iroha_aigis/tests/fixtures/empty-context.bin") }.first(File::isFile)
-                val key = fixture.readBytes().copyOfRange(0, 1_312)
-                byteArrayOf(2, 2, 17, 0x05, 0x20) + key
+                fixture.readBytes().copyOfRange(0, 1_312)
             } else {
-                val vector = NativeAccountFixtures.positives.single { it["name"] == algorithm }
-                NativeAccountFixtures.bytes(vector["canonical_address_hex"] as String)
+                NativeAccountFixtures.singleKey(algorithm)
             }
             // Successful fixture admission requires the real native owner; missing JNI must fail.
-            val single = assertNotNull(AccountAddress.fromCanonicalBytes(canonical).singleKeyPayload(), algorithm)
-            assertEquals(curve, single.curveId, algorithm)
+            val address = AccountAddress.fromAccount(key, algorithm)
+            assertEquals(curve, address.idBytes.curveId, algorithm)
+            assertEquals(algorithm, AccountIdCodec.singleKeyAlgorithm(address), algorithm)
+            assertContentEquals(AccountIdBytes.singleKey(algorithm, key).bytes, address.canonicalBytes, algorithm)
+            val single = SingleKeyPayload(curve, key)
             val encoded = encodePublicKeyMultihash(curve, single.publicKey)
             if (curve == 16) {
                 assertEquals("9224a014", encoded.take(8))

@@ -141,9 +141,9 @@ class RegisterTimeTriggerInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RegisterTimeTriggerInstruction {
-            val triggerId = requireArg(arguments, "trigger")
-            val authority = requireArg(arguments, "authority")
-            val startMs = parsePositiveLong(requireArg(arguments, "start_ms"), "start_ms")
+            val triggerId = arguments.requiredArgument("trigger")
+            val authority = arguments.requiredArgument("authority")
+            val startMs = parsePositiveLong(arguments.requiredArgument("start_ms"), "start_ms")
             val instructions = TriggerInstructionUtils.parseInstructions(arguments)
             val metadata = TriggerInstructionUtils.extractMetadata(arguments)
             val periodMs = arguments["period_ms"]?.let { parsePositiveLong(it, "period_ms") }
@@ -158,12 +158,6 @@ class RegisterTimeTriggerInstruction private constructor(
                 metadata = metadata,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun parsePositiveLong(value: String, field: String): Long = try {

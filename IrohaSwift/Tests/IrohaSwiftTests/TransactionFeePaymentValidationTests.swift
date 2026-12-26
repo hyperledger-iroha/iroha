@@ -3,7 +3,7 @@ import XCTest
 
 final class TransactionFeePaymentValidationTests: XCTestCase {
     private let sponsor =
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
     private let assetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
 
     private func chargeLimits() throws -> [FeeChargeLimit] {
@@ -57,7 +57,7 @@ final class TransactionFeePaymentValidationTests: XCTestCase {
         var program = CompactNoritoWriter()
         program.writeField(
             try exactCanonicalToriiAccountAddress(sponsor).address
-                .compactNoritoAccountControllerPayload()
+                .noritoAccountIdPayload()
         )
         program.writeField(CompactNorito.encodeString(name))
         var sponsored = CompactNoritoWriter()

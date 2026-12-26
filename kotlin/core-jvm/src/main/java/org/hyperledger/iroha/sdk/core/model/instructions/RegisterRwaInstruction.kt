@@ -18,7 +18,7 @@ class RegisterRwaInstruction private constructor(
     override val kind: InstructionKind = InstructionKind.CUSTOM
 
     constructor(rwaJson: String) : this(
-        rwaJson = validated(rwaJson, "rwaJson"),
+        rwaJson = requireNonBlankInstructionValue(rwaJson, "rwaJson"),
         arguments = linkedMapOf(
             "action" to ACTION,
             "rwa" to rwaJson,
@@ -36,22 +36,11 @@ class RegisterRwaInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RegisterRwaInstruction {
-            val rwaJson = require(arguments, "rwa")
+            val rwaJson = arguments.requiredArgument("rwa")
             return RegisterRwaInstruction(
                 rwaJson = rwaJson,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
         }
     }
 }

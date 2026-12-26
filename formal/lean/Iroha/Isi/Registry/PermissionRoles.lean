@@ -25,6 +25,12 @@ theorem authority {who : AccountId} {r : RoleId} {p : Perm} {w w' : World State}
         delegated w who (Fee.normalizeRoleToken p) rule ⟨exchange true,none⟩ = .ok true :=
   content_authority h
 
+theorem service_excluded {who : AccountId} {r : RoleId} {p : Perm} {w w' : World State}
+    (h : (exec who r p).run w = .ok ((),w')) : w.fam.special.serviceScoped p = false := by
+  have guard := native_of_ok (c := .content true r p) h (!w.fam.special.serviceScoped p,.policy)
+    (by simp [Cmd.native, Reads.noRole])
+  simpa using guard
+
 theorem preserves {who : AccountId} {r : RoleId} {p : Perm} {w w' : World State}
     (h : (exec who r p).run w = .ok ((),w')) (live : LiveMembership w.authz) :
     LiveMembership w'.authz := live_preserved (c := .content true r p) h live
@@ -57,6 +63,8 @@ isi "iroha.grant" / "RolePermission" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_permission_or_role_mutation(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn accounts_with_role(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a,",
     "crates/iroha_data_model/src/role.rs::pub fn add_permission_with_epoch(",
@@ -118,7 +126,7 @@ isi "iroha.grant" / "RolePermission" where
   model := exec
   characterization := [characterization]
   effects := [within]
-  authority := [authority]
+  authority := [authority, service_excluded]
   invariant := [preserves]
   property := [scope_effect, exact_content]
 
@@ -177,6 +185,8 @@ isi "iroha.revoke" / "RolePermission" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_permission_or_role_mutation(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn initial_permission_revocation_allowed(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn accounts_with_role(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a,",
     "crates/iroha_data_model/src/role.rs::pub fn add_permission_with_epoch(",
@@ -251,6 +261,21 @@ theorem authority {who : AccountId} {r : RoleId} {a : AccountId} {ps : List Perm
         delegated w who (Fee.normalizeRoleToken p) rule ⟨.register,none⟩ = .ok true) :=
   register_authority h
 
+theorem service_excluded {who : AccountId} {r : RoleId} {a : AccountId} {ps : List Perm}
+    {w w' : World State} (h : (exec who r a ps).run w = .ok ((),w')) :
+    ∀ p ∈ (w'.authz.rolePerms r).getD [], w.fam.special.serviceScoped p = false := by
+  intro p hp
+  obtain ⟨_, rfl⟩ := (exec_ok ..).1 h
+  have mem : p ∈ w.fam.names.ordered (ps.map Fee.normalizeRoleToken).eraseDups := by
+    simpa [Cmd.after, setMember, setContents] using hp
+  have check : (!w.fam.special.serviceScoped p, Err.policy) ∈
+      (w.fam.names.ordered (ps.map Fee.normalizeRoleToken).eraseDups).flatMap
+        (fun q => w.fam.reads.noRole w.fam.special q ++ serviceGuard w.fam (protectedName q)) :=
+    List.mem_flatMap.mpr ⟨p, mem, by simp [Reads.noRole]⟩
+  have guard := native_of_ok (c := .register r a ps) h (!w.fam.special.serviceScoped p,.policy)
+    (by simp only [Cmd.native, List.mem_append, check, or_true, true_or])
+  simpa using guard
+
 theorem preserves {who : AccountId} {r : RoleId} {a : AccountId} {ps : List Perm} {w w' : World State}
     (h : (exec who r a ps).run w = .ok ((),w')) (live : LiveMembership w.authz) :
     LiveMembership w'.authz := live_preserved (c := .register r a ps) h live
@@ -279,6 +304,8 @@ isi "iroha.register" / "Role" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_domain(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for Grant<RoleId, Account>",
     "crates/iroha_data_model/src/role.rs::pub fn ensure_permission_epochs(",
@@ -342,7 +369,7 @@ isi "iroha.register" / "Role" where
   model := exec
   characterization := [characterization]
   effects := [within]
-  authority := [authority]
+  authority := [authority, service_excluded]
   invariant := [preserves]
   property := [scope_effect]
 

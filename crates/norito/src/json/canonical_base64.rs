@@ -1,26 +1,17 @@
-//! Allocation-bounded canonical-Norito base64 JSON strings.
+//! Streaming padded base64 JSON strings for bytes, bare payloads and Norito frames.
+
 use super::{BoundedJsonError, JsonWriteSink, bounded::UnboundedJsonSink};
 use crate::core::{NoritoSerialize, write_canonical_to_writer};
 use std::io::{self, Write};
+
 const STANDARD_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-/// Run a checked JSON writer against an ordinary string destination.
-///
-/// Manual serializers use this to share one direct implementation between
-/// bounded and legacy output without materializing an intermediate [`super::Value`].
-#[doc(hidden)]
-pub fn write_with_unbounded_sink(
-    output: &mut String,
-    write: impl FnOnce(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
-) {
-    let mut sink = UnboundedJsonSink::new(output);
-    write(&mut sink).expect("checked JSON serialization must accept an unbounded sink");
-}
+
 struct Base64Writer<'a> {
     output: &'a mut dyn JsonWriteSink,
     carry: [u8; 3],
     carry_len: usize,
-    sink_error: Option<BoundedJsonError>,
+    refusal: Option<BoundedJsonError>,
 }
 impl<'a> Base64Writer<'a> {
     fn new(output: &'a mut dyn JsonWriteSink) -> Self {
@@ -28,31 +19,20 @@ impl<'a> Base64Writer<'a> {
             output,
             carry: [0; 3],
             carry_len: 0,
-            sink_error: None,
+            refusal: None,
         }
     }
-    fn sink_failure(&mut self, error: BoundedJsonError) -> io::Error {
-        self.sink_error = Some(error);
-        io::Error::other("bounded JSON sink rejected streamed base64")
+    // A short final block is zero-filled before extracting its six-bit digits.
+    #[inline]
+    fn emit_block(&mut self, [a, b, c]: [u8; 3], len: usize) -> Result<(), BoundedJsonError> {
+        let bits = u32::from_be_bytes([0, a, b, c]);
+        let digit = |shift: u32| char::from(STANDARD_ALPHABET[((bits >> shift) & 63) as usize]);
+        self.output.push(digit(18))?;
+        self.output.push(digit(12))?;
+        self.output.push(if len >= 2 { digit(6) } else { '=' })?;
+        self.output.push(if len == 3 { digit(0) } else { '=' })
     }
-    fn push(&mut self, byte: u8) -> io::Result<()> {
-        if self.sink_error.is_some() {
-            return Err(io::Error::other(
-                "bounded JSON sink already rejected streamed base64",
-            ));
-        }
-        match self.output.push(char::from(byte)) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.sink_failure(error)),
-        }
-    }
-    fn emit_full_block(&mut self, block: [u8; 3]) -> io::Result<()> {
-        self.push(STANDARD_ALPHABET[usize::from(block[0] >> 2)])?;
-        self.push(STANDARD_ALPHABET[usize::from(((block[0] & 0x03) << 4) | (block[1] >> 4))])?;
-        self.push(STANDARD_ALPHABET[usize::from(((block[1] & 0x0f) << 2) | (block[2] >> 6))])?;
-        self.push(STANDARD_ALPHABET[usize::from(block[2] & 0x3f)])
-    }
-    fn write_bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    fn write_bytes(&mut self, mut bytes: &[u8]) -> Result<(), BoundedJsonError> {
         if self.carry_len != 0 {
             let take = (3 - self.carry_len).min(bytes.len());
             self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&bytes[..take]);
@@ -61,80 +41,69 @@ impl<'a> Base64Writer<'a> {
             if self.carry_len != 3 {
                 return Ok(());
             }
-            self.emit_full_block(self.carry)?;
+            self.emit_block(self.carry, 3)?;
             self.carry_len = 0;
         }
         let (chunks, remainder) = bytes.as_chunks::<3>();
         for chunk in chunks {
-            self.emit_full_block(*chunk)?;
+            self.emit_block(*chunk, 3)?;
         }
         self.carry[..remainder.len()].copy_from_slice(remainder);
         self.carry_len = remainder.len();
         Ok(())
     }
-    fn finish(&mut self) -> Result<(), BoundedJsonError> {
-        let result = match self.carry_len {
-            0 => Ok(()),
-            1 => {
-                let first = self.carry[0];
-                self.push(STANDARD_ALPHABET[usize::from(first >> 2)])
-                    .and_then(|()| self.push(STANDARD_ALPHABET[usize::from((first & 0x03) << 4)]))
-                    .and_then(|()| self.push(b'='))
-                    .and_then(|()| self.push(b'='))
-            }
-            2 => {
-                let first = self.carry[0];
-                let second = self.carry[1];
-                self.push(STANDARD_ALPHABET[usize::from(first >> 2)])
-                    .and_then(|()| {
-                        self.push(
-                            STANDARD_ALPHABET[usize::from(((first & 0x03) << 4) | (second >> 4))],
-                        )
-                    })
-                    .and_then(|()| self.push(STANDARD_ALPHABET[usize::from((second & 0x0f) << 2)]))
-                    .and_then(|()| self.push(b'='))
-            }
-            _ => unreachable!("base64 carry is always shorter than one block"),
-        };
-        self.carry_len = 0;
-        result.map_err(|_| {
-            self.sink_error
-                .clone()
-                .unwrap_or(BoundedJsonError::LengthMismatch)
-        })
-    }
-    fn sink_error(&self) -> Option<BoundedJsonError> {
-        self.sink_error.clone()
+    fn finish(mut self) -> Result<(), BoundedJsonError> {
+        if self.carry_len != 0 {
+            self.carry[self.carry_len..].fill(0);
+            self.emit_block(self.carry, self.carry_len)?;
+        }
+        Ok(())
     }
 }
+
 impl Write for Base64Writer<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.write_bytes(bytes)?;
+        if self.refusal.is_some() {
+            return Err(io::Error::other(
+                "bounded JSON sink already rejected streamed base64",
+            ));
+        }
+        if let Err(error) = self.write_bytes(bytes) {
+            self.refusal = Some(error);
+            return Err(io::Error::other(
+                "bounded JSON sink rejected streamed base64",
+            ));
+        }
         Ok(bytes.len())
     }
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.write_bytes(bytes)
-    }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
+
+fn write_base64_string<T, E>(
+    output: &mut dyn JsonWriteSink,
+    write: impl FnOnce(&mut Base64Writer<'_>) -> Result<T, E>,
+) -> Result<(), BoundedJsonError> {
+    output.push('"')?;
+    let mut writer = Base64Writer::new(output);
+    let result = write(&mut writer);
+    // A serializer can swallow an I/O error. Never pad or close a refused stream.
+    if let Some(error) = writer.refusal {
+        return Err(error);
+    }
+    result.map_err(|_| BoundedJsonError::LengthMismatch)?;
+    writer.finish()?;
+    output.push('"')
+}
+
 /// Stream bytes as one padded standard-base64 JSON string.
 pub fn write_base64_json_to(
     bytes: &[u8],
     output: &mut dyn JsonWriteSink,
 ) -> Result<(), BoundedJsonError> {
-    output.push('"')?;
-    {
-        let mut base64 = Base64Writer::new(output);
-        if base64.write_all(bytes).is_err() {
-            return Err(base64
-                .sink_error()
-                .unwrap_or(BoundedJsonError::LengthMismatch));
-        }
-        base64.finish()?;
-    }
-    output.push('"')
+    write_base64_string(output, |writer| writer.write_all(bytes))
 }
 /// Unbounded-destination counterpart of [`write_base64_json_to`].
 pub fn write_base64_json(bytes: &[u8], output: &mut String) {
@@ -149,17 +118,9 @@ pub fn write_bare_norito_base64_json_to<T: NoritoSerialize>(
     value: &T,
     output: &mut dyn JsonWriteSink,
 ) -> Result<(), BoundedJsonError> {
-    output.push('"')?;
-    {
-        let mut base64 = Base64Writer::new(output);
-        if crate::codec::encode_adaptive_into(value, &mut base64).is_err() {
-            return Err(base64
-                .sink_error()
-                .unwrap_or(BoundedJsonError::LengthMismatch));
-        }
-        base64.finish()?;
-    }
-    output.push('"')
+    write_base64_string(output, |writer| {
+        crate::codec::encode_adaptive_into(value, writer)
+    })
 }
 /// Unbounded-destination counterpart of [`write_bare_norito_base64_json_to`].
 pub fn write_bare_norito_base64_json<T: NoritoSerialize>(value: &T, output: &mut String) {
@@ -176,17 +137,7 @@ pub fn write_canonical_base64_json_to<T: NoritoSerialize>(
     value: &T,
     output: &mut dyn JsonWriteSink,
 ) -> Result<(), BoundedJsonError> {
-    output.push('"')?;
-    {
-        let mut base64 = Base64Writer::new(output);
-        if write_canonical_to_writer(value, &mut base64).is_err() {
-            return Err(base64
-                .sink_error()
-                .unwrap_or(BoundedJsonError::LengthMismatch));
-        }
-        base64.finish()?;
-    }
-    output.push('"')
+    write_base64_string(output, |writer| write_canonical_to_writer(value, writer))
 }
 /// Stream a Norito frame using the active layout flags as padded base64 JSON.
 ///
@@ -197,17 +148,9 @@ pub fn write_frame_base64_json_to<T: NoritoSerialize>(
     value: &T,
     output: &mut dyn JsonWriteSink,
 ) -> Result<(), BoundedJsonError> {
-    output.push('"')?;
-    {
-        let mut base64 = Base64Writer::new(output);
-        if crate::core::write_frame_to_writer(value, &mut base64).is_err() {
-            return Err(base64
-                .sink_error()
-                .unwrap_or(BoundedJsonError::LengthMismatch));
-        }
-        base64.finish()?;
-    }
-    output.push('"')
+    write_base64_string(output, |writer| {
+        crate::core::write_frame_to_writer(value, writer)
+    })
 }
 /// Unbounded-destination counterpart of [`write_canonical_base64_json_to`].
 ///
@@ -240,6 +183,8 @@ mod tests {
             assert_eq!(encode_chunks(b"f", chunk), "Zg==");
             assert_eq!(encode_chunks(b"fo", chunk), "Zm8=");
             assert_eq!(encode_chunks(b"foo", chunk), "Zm9v");
+            assert_eq!(encode_chunks(b"foob", chunk), "Zm9vYg==");
+            assert_eq!(encode_chunks(b"fooba", chunk), "Zm9vYmE=");
             assert_eq!(encode_chunks(b"foobar", chunk), "Zm9vYmFy");
         }
     }
@@ -257,6 +202,48 @@ mod tests {
             super::super::to_json_bounded(&CanonicalBase64(&value), expected.len() - 1),
             Err(BoundedJsonError::BodyTooLarge)
         );
+    }
+    #[test]
+    fn bare_base64_stops_even_when_the_serializer_ignores_a_refusal() {
+        struct IgnoreError(usize);
+        impl crate::NoritoSchema for IgnoreError {
+            fn nominal_name() -> String {
+                "test.IgnoreError".into()
+            }
+        }
+        impl crate::SerializePayload for IgnoreError {
+            fn serialize(&self, out: &mut crate::Encoder<'_>) -> Result<(), crate::Error> {
+                // Continue writing after the first block's refusal.
+                for chunk in b"abcdef".chunks(self.0) {
+                    let _ = out.write_all(chunk);
+                }
+                Ok(())
+            }
+        }
+
+        struct RefuseSecond(usize);
+        impl JsonWriteSink for RefuseSecond {
+            fn push(&mut self, _: char) -> Result<(), BoundedJsonError> {
+                self.0 += 1;
+                if self.0 == 2 {
+                    return Err(BoundedJsonError::AllocationFailed);
+                }
+                Ok(())
+            }
+            fn push_str(&mut self, _: &str) -> Result<(), BoundedJsonError> {
+                unreachable!("base64 emits one character at a time")
+            }
+        }
+
+        // Complete the first block both from the carry and from a single write.
+        for chunk in 1..=3 {
+            let mut sink = RefuseSecond(0);
+            assert_eq!(
+                write_bare_norito_base64_json_to(&IgnoreError(chunk), &mut sink),
+                Err(BoundedJsonError::AllocationFailed)
+            );
+            assert_eq!(sink.0, 2);
+        }
     }
     #[test]
     fn bare_norito_base64_json_matches_buffered_encode() {

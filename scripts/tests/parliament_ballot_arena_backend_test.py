@@ -60,8 +60,6 @@ def test_vector_schedule_rejects_invalid_inputs():
     for size, align in ((0, 1), (1, 3), (True, 1)):
         with pytest.raises(ValueError):
             MODULE._alloc("x", size, align, "test")
-    with pytest.raises(ValueError):
-        MODULE._provider_repeat("x", 2, 1, False, "test", "test")
 
 
 @pytest.mark.parametrize("row,suffix,expected_bytes", [("candidate", "f", 84304), ("comparator", "s", 83704)])
@@ -108,55 +106,26 @@ def test_profile_descriptor_growth_matches_independent_serialization():
 
 @pytest.mark.parametrize("row,tau,leaves,width_reg,width_vote", [
     ("candidate", 33, 6400, 4490, 6698), ("comparator", 22, 61440, 4495, 6703)])
-def test_dimensions_and_provider_loop_counts(row, tau, leaves, width_reg, width_vote):
+def test_dimensions_and_requests_that_no_challenge_changes(row, tau, leaves, width_reg, width_vote):
     d = MODULE.dimensions(row)
     assert d["tau"] == tau and d["leaves"] == leaves
     assert d["width"] == width_reg
     assert MODULE.dimensions(row, "vote")["width"] == width_vote
-    trace = MODULE.backend_trace(row, "vote")
-    repeats = [e for e in trace if e["op"] == "repeat_restoring"]
-    assert len(repeats) == tau + 2
-    assert sum(e["min"] for e in repeats) == 2 * (leaves - tau)
-    assert sum(e["max"] for e in repeats) == 3 * leaves - 2 * tau - 1
-    for event in repeats:
-        assert event["body"][0]["size"] == 960
-        assert event["body"][0]["align"] == 8
-        assert walk(event["body"])[-1] == {}
-
-
-def test_internal_node_interval_contains_every_small_tree_hidden_pattern():
-    # Independently mark complete-tree ancestors for every nonempty leaf subset.
-    # Loop guard can vary with the challenge; each selected internal node emits
-    # one isolated provider lifetime. Its count is always within [0,L-1].
-    for leaves in (2, 4, 8):
-        counts = set()
-        for pattern in itertools.product((False, True), repeat=leaves):
-            if not any(pattern):
-                continue
-            marks = [False] * (2 * leaves - 1)
-            marks[leaves - 1:] = pattern
-            for parent in range(leaves - 2, -1, -1):
-                marks[parent] = marks[2 * parent + 1] or marks[2 * parent + 2]
-            counts.add(sum(not marks[i] for i in range(leaves - 1)))
-        assert min(counts) == 0
-        assert max(counts) <= leaves - 1
+    # The cipher keys live on the stack and one fold workspace serves all instances, so no loop allocates.
+    for role, width in (("registration", width_reg), ("vote", width_vote)):
+        trace = MODULE.backend_trace(row, role)
+        assert {event["op"] for event in trace} == {"alloc", "free"}
+        sizes = [event["size"] for event in trace if event["op"] == "alloc"]
+        for size in (4 * width, (max(d["depths"]) - 2) * width, sum(d["depths"]) * width):
+            assert sizes.count(size) == 1
 
 
 @pytest.mark.parametrize("row", MODULE.ROWS)
 @pytest.mark.parametrize("role", MODULE.WITNESS_BITS)
-@pytest.mark.parametrize("accel", (False, True))
-def test_all_role_traces_balance_and_acceleration_changes_only_alignment(row, role, accel):
-    trace = MODULE.backend_trace(row, role, 1000, accel, prefix="owned")
+def test_every_role_releases_what_it_requests(row, role):
+    trace = MODULE.backend_trace(row, role, 1000, prefix="owned")
     assert walk(trace)[-1] == {}
     assert all(event["id"].startswith("owned.") for event in trace)
-    for event in trace:
-        if event["op"] == "repeat_restoring":
-            assert event["body"][0]["align"] == (16 if accel else 8)
-    other = MODULE.backend_trace(row, role, 1000, not accel, prefix="owned")
-    for one, two in zip(trace, other, strict=True):
-        if one["op"] == "repeat_restoring":
-            one["body"][0]["align"] = two["body"][0]["align"]
-        assert one == two
 
 
 def test_vote_size_only_changes_products_and_every_admitted_size_is_finite():
@@ -170,32 +139,58 @@ def test_vote_size_only_changes_products_and_every_admitted_size_is_finite():
             assert len(changed) == 1
             assert changed[0][1]["id"] == "backend.relation.products"
             assert changed[0][1]["size"] == 40 * seats
-    for row, role, seats, accel in (("unknown", "vote", 3, False), ("candidate", "bad", 3, False),
-                                   ("candidate", "vote", 2, False), ("candidate", "vote", 1001, False),
-                                   ("candidate", "vote", 3, 1)):
+    for row, role, seats in (("unknown", "vote", 3), ("candidate", "bad", 3),
+                             ("candidate", "vote", 2), ("candidate", "vote", 1001)):
         with pytest.raises(ValueError):
-            MODULE.backend_trace(row, role, seats, accel)
+            MODULE.backend_trace(row, role, seats)
 
 
 def test_critical_order_and_drop_lifetimes_are_preserved():
     trace = MODULE.backend_trace("candidate", "vote", 1000)
     position = {(e["op"], e["id"]): i for i, e in enumerate(trace)}
-    assert position["alloc", "backend.lifted"] < position["free", "backend.columns"] < position["alloc", "backend.q"]
-    assert position["free", "backend.mask.gate"] < position["free", "backend.mask.tree"] < position["alloc", "backend.lifted"]
+    # The rows are written straight from the columns, which stay alive until the reconstruction returns.
+    assert position["alloc", "backend.q"] < position["alloc", "backend.lift.tables"] < position["free", "backend.columns"]
+    assert position["free", "backend.columns"] < position["alloc", "backend.relation.products"]
+    assert position["free", "backend.mask.gate"] < position["free", "backend.mask.tree"] < position["alloc", "backend.q"]
+    assert position["free", "backend.fold.stack"] < position["alloc", "backend.commitment"]
     assert position["alloc", "backend.commitment"] < position["free", "backend.bavc.offsets"]
     assert position["alloc", "backend.bavc.offsets"] < position["alloc", "backend.bavc.hidden"] < position["free", "backend.bavc.keys"]
     assert position["alloc", "backend.coefficients.1"] < position["free", "backend.coefficients.0"]
     scratch_frees = [e["id"].rsplit(".", 1)[1] for e in trace if e["op"] == "free" and ".relation." in e["id"]]
-    assert scratch_frees == ["state", "theta", "parity", "column", "source", "products"]
+    assert scratch_frees == ["sums", "selected", "state", "theta", "parity", "column", "source", "products"]
     assert [e["id"] for e in trace[-5:]] == [f"backend.{n}" for n in ("commitment", "hidden", "delta", "q", "q_masks")]
+
+
+def test_every_trace_reference_names_an_existing_function():
+    names = {event["source"] for row in MODULE.ROWS for role in MODULE.WITNESS_BITS
+             for event in MODULE.backend_trace(row, role) if event["op"] == "alloc"}
+    assert len(names) > 15
+    for name in names:
+        path, function = name.split(" ")
+        # A last-component search. The module path in the file and the impl block stay for the reader.
+        source = (MODULE.ROOT / path).read_text()
+        assert re.search(rf"\bfn {re.escape(function.rsplit('::', 1)[-1])}\b", source), name
 
 
 def test_source_pin_checks_current_reviewed_code_and_refuses_missing_scope(tmp_path):
     inventory = MODULE.source_inventory()
     assert inventory["aggregate_sha256"] == MODULE.REVIEWED_SOURCE_SHA256
-    assert len(inventory["files"]) == 85
+    assert len(inventory["files"]) == 87
+    assert "crates/iroha_zkp_vole/src/field/accel.rs" in inventory["files"]
     with pytest.raises(ValueError, match="source drift"):
         MODULE.source_inventory(tmp_path)
+
+
+def test_accelerated_field_drift_invalidates_arena_trace(monkeypatch):
+    read = Path.read_bytes
+    accel = MODULE.ROOT / "crates/iroha_zkp_vole/src/field/accel.rs"
+
+    def changed(path):
+        return read(path) + (b"\n" if path == accel else b"")
+
+    monkeypatch.setattr(Path, "read_bytes", changed)
+    with pytest.raises(ValueError, match="source drift"):
+        MODULE.source_inventory()
 
 
 def test_rustdoc_extraction_omits_line_numbers_but_preserves_code():
@@ -215,7 +210,7 @@ def test_metadata_does_not_promote_source_model_to_runtime_certificate():
     assert "not Rust ABI promises" in assumptions["layout_obligation"]
 
 
-def test_current_allocation_sources_and_provider_receipt_are_retained(tmp_path):
+def test_current_allocation_sources_are_retained(tmp_path):
     review_root = MODULE.ROOT / "docs/validation/parliament_ballot_arena_current_20261104"
     review = json.loads((review_root / "source-review.json").read_text())
     assert review["profile_qualified"] is False
@@ -231,11 +226,3 @@ def test_current_allocation_sources_and_provider_receipt_are_retained(tmp_path):
     changed.write_text(changed.read_text().replace("self.alloc(new_layout)", "self.alloc(layout)"))
     with pytest.raises(ValueError, match="allocation source changed"):
         MODULE.rust_source_inventory(tmp_path)
-    assumptions = MODULE.trace_assumptions()
-    provider = MODULE.ROOT / assumptions["provider_receipt"]
-    assert hashlib.sha256(provider.read_bytes()).hexdigest() == assumptions["provider_receipt_sha256"]
-    targets = json.loads(provider.read_text())["targets"]
-    assert len(targets) == 8
-    for target in targets:
-        assert target["bytes"] == {"SOFT_SIZE": 960, "AUTO_SIZE": 960, "SOFT_ALIGN": 8,
-                                   "AUTO_ALIGN": 8 if target["mode"] == "portable" else 16}

@@ -171,6 +171,45 @@ impl StateTransaction<'_, '_> {
         self.prepare_parameter_change_with_events(next, None, None, EventSequence::NativeFxPair)
     }
 
+    /// The escrow and the slash sink are registered and may receive the staking currency.
+    fn check_staking_custody_accounts(
+        &self,
+        policy: &iroha_data_model::block::consensus::PublicLaneStakingPolicy,
+    ) -> Result<(), ParameterChangeError> {
+        for account in [
+            &policy.stake_escrow_account_id,
+            &policy.slash_sink_account_id,
+        ] {
+            if self.world.accounts.get(account).is_none() {
+                return Err(ParameterChangeError::Invalid(
+                    "staking policy names an unregistered escrow or slash sink",
+                ));
+            }
+            super::asset_uid_enrollment::require_active_beneficial_with_owner(
+                &*self.world,
+                &iroha_data_model::asset::AssetId::new(
+                    policy.stake_asset_id.clone(),
+                    account.clone(),
+                ),
+                Some(&*self.world),
+            )
+            .map_err(|_| {
+                // A refused local read is no verdict on the policy. The transaction already
+                // retains the first refusal, so the reason given here does not replace it.
+                if self.is_execution_deferred() {
+                    ParameterChangeError::Deferred(
+                        ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
+                    )
+                } else {
+                    ParameterChangeError::Invalid(
+                        "staking policy names custody without an enabled enrollment",
+                    )
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     fn prepare_parameter_change_with_events(
         &self,
         next: &Parameter,
@@ -183,7 +222,134 @@ impl StateTransaction<'_, '_> {
         let parameters = ParameterIngressAttemptError::observe(|| {
             current.prepare_parameter_with_cadence(next, cadence, pool)
         })?;
+        {
+            use super::WorldReadOnly;
+            use crate::governance::parliament_anonymous::{
+                ballot_capacity, world_pass::AnonymousPassWorldErrorV1 as PassError,
+            };
+            use iroha_data_model::parameter::{
+                BlockParameter, ParliamentBallotParametersV1, SumeragiParameter,
+            };
+
+            // Genesis assembles the initial signed inputs in either order. After
+            // genesis the prepared graph must preserve a qualified SCCP service.
+            if !self._curr_block.is_genesis() {
+                use crate::{
+                    execution_attempt::ExecutionAttemptError,
+                    governance::parliament_anonymous::schedule::latency,
+                };
+                latency::preserve_sccp_service(
+                    &*self.world, next, parameters.successor(), self.block_height(),
+                )
+                .map_err(|error| match error {
+                    ExecutionAttemptError::Deferred(original) => ParameterChangeError::Deferred(original),
+                    ExecutionAttemptError::Rejected(_) => ParameterChangeError::Invalid(
+                        "parameter change would invalidate qualified SCCP attempt service or hold coverage",
+                    ),
+                })?;
+            }
+
+            // Genesis may install a signed cadence after the ballot policy. In either
+            // order, check the exact successor graph before preparing its notification.
+            let changes_limits = cadence.is_some()
+                || matches!(
+                    next,
+                    Parameter::Block(
+                        BlockParameter::MaxTransactions(_)
+                            | BlockParameter::FastpqSource(_)
+                            | BlockParameter::ExecutionOutput(_)
+                    ) | Parameter::Sumeragi(SumeragiParameter::MaxBlockBytes(_))
+                );
+            if matches!(next, Parameter::Custom(custom)
+                if custom.id().name().as_ref() == ParliamentBallotParametersV1::PARAMETER_ID_STR)
+                || (changes_limits
+                    && (current
+                        .custom()
+                        .contains_key(ParliamentBallotParametersV1::parameter_id())
+                        || crate::runtime::parliament_anonymous_installed(
+                            self.world.runtime_selection(),
+                        )
+                        .map_err(|_| {
+                            ParameterChangeError::Deferred(
+                                ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+                            )
+                        })?))
+            {
+                let height = self.block_height();
+                let next_bytes = height
+                    .checked_add(1)
+                    .filter(|_| height > 1)
+                    .and_then(|next| self.world.consensus_schedule().get(next))
+                    .map(|slot| slot.params().max_block_bytes);
+                ballot_capacity::validated_successor(
+                    &*self.world,
+                    parameters.successor(),
+                    next_bytes,
+                )
+                .map_err(|error| match error {
+                    PassError::Execution(original) => ParameterChangeError::Deferred(original),
+                    PassError::Policy(reason) => ParameterChangeError::Invalid(reason),
+                    _ => ParameterChangeError::Deferred(
+                        ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+                    ),
+                })?;
+            }
+        }
         if let Parameter::Custom(custom) = next {
+            use iroha_data_model::sumeragi::epoch::ValidatorVotingUpgradeV1;
+            // The authenticated genesis reader selects the only allowed value.
+            // Never publish an instruction that appears to switch this policy.
+            if custom.id().name().as_ref() == "sumeragi_pq_beacon"
+                && (!self._curr_block.is_genesis() || custom.payload().get() != r#""v1""#)
+            {
+                return Err(ParameterChangeError::Invalid(
+                    "the PQ epoch beacon can only be selected by signed genesis",
+                ));
+            }
+            if custom.id().name().as_ref() == ValidatorVotingUpgradeV1::PARAMETER_ID_STR {
+                use super::WorldReadOnly as _;
+                use crate::execution_attempt::ExecutionAttemptError;
+                if self._curr_block.is_genesis() {
+                    return Err(ParameterChangeError::Invalid(
+                        "voting upgrades require an existing NPoS chain",
+                    ));
+                }
+                let invalid = || {
+                    ParameterChangeError::Invalid(
+                        "invalid, late or overlapping NPoS voting upgrade",
+                    )
+                };
+                let classify = |error| match error {
+                    ExecutionAttemptError::Deferred(reason) => {
+                        ParameterChangeError::Deferred(reason)
+                    }
+                    ExecutionAttemptError::Rejected(_) => invalid(),
+                };
+                let plan = norito::core::classify_decode_attempt(|| {
+                    ValidatorVotingUpgradeV1::from_custom_parameter(custom)
+                })
+                .map_err(|error| {
+                    classify(crate::execution_attempt::canonical_decode_attempt_error(
+                        error,
+                        |error| error.into_error().to_string(),
+                    ))
+                })?;
+                let previous = if cfg!(all(test, sumeragi_core_mutation = "HC1014")) {
+                    None
+                } else {
+                    super::validator_committee::voting_upgrade(&*self.world).map_err(classify)?
+                };
+                let scheduled = self
+                    .world
+                    .consensus_schedule()
+                    .ready(self.block_height())
+                    .map_err(|_| invalid())?;
+                if scheduled.epoch.network_id != *self.network_id() {
+                    return Err(invalid());
+                }
+                plan.validate_publication(&scheduled.epoch, previous)
+                    .map_err(|_| invalid())?;
+            }
             if custom.id().name().as_ref()
                 == iroha_data_model::zk_validity_policy::ZkValidityPolicyV1::PARAMETER_ID_STR
             {
@@ -216,7 +382,7 @@ impl StateTransaction<'_, '_> {
                             "root fee successor is absent",
                         ))?;
                 proposed.validate_for_scope(&scope)?;
-                if !self._curr_block.is_genesis()
+                if !crate::executor::is_initial_genesis_context(self)
                     && !cfg!(all(test, sumeragi_core_mutation = "HC399"))
                     && let Some(original) = current.root_fees()
                     && (original.fee_asset_id != proposed.fee_asset_id
@@ -244,6 +410,11 @@ impl StateTransaction<'_, '_> {
                     self.network_id(),
                     policy,
                 )?;
+                // Signed genesis may set the policy before it registers these accounts. Later,
+                // a sink that cannot receive a due slash would stop every proposer.
+                if !crate::executor::is_initial_genesis_context(self) {
+                    self.check_staking_custody_accounts(policy)?;
+                }
             }
         }
         let event = ParameterIngressAttemptError::observe(|| {

@@ -121,7 +121,7 @@ fn admit(
     change: &ChangeSetV1,
     notice: RuntimeNoticeV1,
     state: &StateTransaction<'_, '_>,
-) -> Attempt<ChangeSetId> {
+) -> Attempt<(ChangeSetId, bool)> {
     if change.network != state.network_id || change.root != RootScopeV1::Universal {
         return Err(invalid("runtime proposal names another network or non-universal root").into());
     }
@@ -209,7 +209,7 @@ fn admit(
         )
         .map_err(invalid)?;
     }
-    Ok(identity)
+    Ok((identity, spartan_cutover(&meets, &applied, &lookup)))
 }
 
 fn check_provenance(
@@ -253,13 +253,9 @@ fn check_provenance(
     Ok(())
 }
 
-/// Derive and freeze the original notice/time; release endorsements are always checked.
-pub(crate) fn admit_proposal(
-    action: &RuntimeUpgradeActionV1,
-    provenance: &[ChangeSetEndorsementV1],
-    state: &StateTransaction<'_, '_>,
-) -> Attempt<(RuntimeNoticeV1, u64)> {
-    require_global(state)?;
+/// Decode the committed policy independently for admission and for scheduling, retaining
+/// the original codec refusal in either phase.
+pub(super) fn upgrade_policy(state: &StateTransaction<'_, '_>) -> Attempt<RuntimeUpgradePolicyV1> {
     let custom = state.world.parameters().custom();
     let notice: RuntimeUpgradePolicyV1 = policy(
         custom
@@ -268,6 +264,18 @@ pub(crate) fn admit_proposal(
         RuntimeUpgradePolicyV1::MAX_PAYLOAD_BYTES,
     )?;
     notice.validate().map_err(invalid)?;
+    Ok(notice)
+}
+
+/// Derive and freeze the original notice/time; release endorsements are always checked.
+pub(crate) fn admit_proposal(
+    action: &RuntimeUpgradeActionV1,
+    provenance: &[ChangeSetEndorsementV1],
+    state: &StateTransaction<'_, '_>,
+) -> Attempt<(RuntimeNoticeV1, u64)> {
+    require_global(state)?;
+    let custom = state.world.parameters().custom();
+    let notice = upgrade_policy(state)?;
     let provenance_policy: Option<RuntimeProvenancePolicyV1> = custom
         .get(RuntimeProvenancePolicyV1::parameter_id())
         .map(|value| policy(value, RuntimeProvenancePolicyV1::MAX_PAYLOAD_BYTES))
@@ -293,7 +301,15 @@ pub(crate) fn admit_proposal(
     let required = match action {
         RuntimeUpgradeActionV1::Schedule(change) => {
             let required = notice_for(&notice, change);
-            admit(change, required, state)?;
+            let (_, spartan) = admit(change, required, state)?;
+            checked_support_window(
+                change,
+                if spartan {
+                    NonZeroU64::MIN
+                } else {
+                    notice.support_window_blocks
+                },
+            )?;
             required
         }
         RuntimeUpgradeActionV1::Cancel(change) => {
@@ -438,13 +454,21 @@ pub(crate) fn enact(
     let now_ms = block_ms(state);
     let event = match &proposal.action {
         RuntimeUpgradeActionV1::Schedule(change) => {
-            let id = admit(
+            let (id, spartan) = admit(
                 change,
                 RuntimeNoticeV1 {
                     blocks: 1,
                     ..proposal.notice
                 },
                 state,
+            )?;
+            let support_window_blocks = checked_support_window(
+                change,
+                if spartan {
+                    NonZeroU64::MIN
+                } else {
+                    upgrade_policy(state)?.support_window_blocks
+                },
             )?;
             if state.world.runtime_change_sets.get(&id).is_some() {
                 return Err(invalid("change set already recorded").into());
@@ -458,6 +482,7 @@ pub(crate) fn enact(
                     approved_height: height,
                     approved_ms: now_ms,
                     notice: proposal.notice,
+                    support_window_blocks,
                     attestations: Vec::new(),
                 },
             );

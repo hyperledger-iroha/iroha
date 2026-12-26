@@ -30,6 +30,7 @@ use super::{
         MAX_TAIRA_ACCOUNT_BYTES, TON_AMOUNT_BOUND, TON_HASH_CHUNK_HASHES, TON_KEY_CHUNK_KEYS,
         TON_SNAKE_CHUNK_BYTES,
     },
+    network::tag,
 };
 
 /// Maximum data bits of one cell.
@@ -50,19 +51,19 @@ pub const fn locked_code_refs() -> [SccpTonCodeRefV1; 3] {
     [
         SccpTonCodeRefV1 {
             hash: [
-                0xf0, 0x18, 0x4d, 0x73, 0xe7, 0xda, 0x6e, 0x89, 0xb3, 0xfd, 0x0c, 0xc2, 0x5a, 0xdf,
-                0xcf, 0x22, 0x9d, 0x84, 0x7f, 0x21, 0x90, 0x02, 0x2a, 0xb0, 0x9d, 0xdd, 0x7b, 0x76,
-                0xed, 0x21, 0x16, 0xde,
+                0x71, 0x00, 0x5d, 0xc1, 0x6f, 0x05, 0x29, 0xa1, 0x15, 0xb8, 0x19, 0xdd, 0xb9, 0x4f,
+                0x9a, 0x1a, 0x9c, 0x12, 0x30, 0x0f, 0x81, 0xdc, 0x3a, 0xf2, 0x25, 0xa4, 0x23, 0x5d,
+                0x1a, 0x6f, 0x61, 0x48,
             ],
-            depth: 15,
+            depth: 18,
         },
         SccpTonCodeRefV1 {
             hash: [
-                0x49, 0x7b, 0x86, 0xd4, 0x37, 0x82, 0xbe, 0xc7, 0xc0, 0x4c, 0xef, 0x6d, 0xe1, 0xa5,
-                0xe3, 0x12, 0xf9, 0x6b, 0x58, 0xef, 0x8b, 0x69, 0xd6, 0x54, 0x35, 0xf1, 0x2f, 0xc2,
-                0x49, 0xe4, 0x50, 0xfd,
+                0xff, 0x6c, 0x12, 0x31, 0xd7, 0xa5, 0x59, 0x7a, 0x09, 0x33, 0x2e, 0x33, 0x13, 0xa4,
+                0x32, 0x34, 0x30, 0xa0, 0x54, 0x8f, 0xde, 0x4b, 0x71, 0x81, 0x4c, 0xe0, 0xb9, 0xae,
+                0x5f, 0xcb, 0x4d, 0xd8,
             ],
-            depth: 9,
+            depth: 12,
         },
         SccpTonCodeRefV1 {
             hash: [
@@ -660,7 +661,8 @@ pub fn hash_chunks(hashes: &[[u8; 32]]) -> Result<Option<Cell>, TonCellError> {
 /// Inputs of the canonical minter initial data for a deployment pinned to one generation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TonMinterInitV1 {
-    /// TON deployment network bound into this minter address.
+    /// TON profile whose tag is bound into this minter address (§5.3.1): it fixes the chain,
+    /// the route and the token.
     pub network: SccpNetworkV1,
     /// Live Taira `NetworkId` bytes.
     pub taira_network_id: [u8; 32],
@@ -766,12 +768,11 @@ fn minter_initial_data_with_code(
         .store_uint(u128::from(init.pin.until_ms), 64)?;
     let initial_pin = initial_pin.build();
     let mut config = CellBuilder::new();
-    let global_id = init
-        .network
-        .ton_global_id()
-        .ok_or(TonCellError::BadConfig)?;
+    if !init.network.is_ton() {
+        return Err(TonCellError::BadConfig);
+    }
     config
-        .store_bytes(&global_id.to_be_bytes())?
+        .store_uint(u128::from(tag(init.network)), 8)?
         .store_bytes(&init.taira_network_id)?
         .store_bytes(&init.consensus_instance)?
         .store_uint(u128::from(init.route_revision), 32)?
@@ -1284,7 +1285,7 @@ mod tests {
         let initial = &vector["initial_data"];
         let children = &vector["children"];
         let data = minter_initial_data(&init).unwrap();
-        assert_eq!(data.config.bit_len(), 644);
+        assert_eq!(data.config.bit_len(), 620);
         assert_eq!(
             hex(data.config.hash()),
             fixture_text(&initial["config"], "hash")
@@ -1435,7 +1436,7 @@ mod tests {
         let wallet_code = fixture_code(&fixture, "wallet");
         let bucket_code = fixture_code(&fixture, "bucket");
         let vectors = fixture["vectors"].as_array().expect("vectors");
-        assert_eq!(vectors.len(), 3);
+        assert_eq!(vectors.len(), 4);
         for vector in vectors {
             let init = fixture_init(&fixture, vector);
             let label = fixture_text(vector, "label");

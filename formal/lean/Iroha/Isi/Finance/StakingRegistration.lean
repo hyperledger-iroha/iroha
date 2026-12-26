@@ -16,12 +16,10 @@ structure CandidateAdmission where
   activation : Nat
   prepared : Option ConsensusKey
 
-def bootstrap (s : State) := s.genesis && s.emptyBlockHashes
-
-def validateRewardsRegistry (s : State) (l : Ledger) : Except Err Unit := do
-  let r := s.rewards
-  let _ ← Oracle.Fee.active r.feeCodec r.feeState l (fun d => !s.globalDefinition d) s.height.toUInt64
-  return ()
+/-- Original genesis may register the initial validators immediately. Every later
+registration uses the earliest unfrozen election after its own key becomes ready. -/
+def scheduledEligibility (s : State) (x : Registration) (ready : Nat) : Except Err Nat :=
+  if bootstrap s then pure s.height else eligibleHeight s x.key.1 ready (some x.peer)
 
 def capacity (s : State) (l : Ledger) (k : VKey) : Except Err Unit := do
   validateRewardsRegistry s l
@@ -62,15 +60,18 @@ def registrationDelta (s : State) (l : Ledger) (auth : Authz) (a : AccountId)
     (x : Registration) (ca : Option CandidateAdmission) : Except Err RegistrationEffect := do
   let h ← match ca with
     | some c => pure c.activation
-    | none => if bootstrap s then pure s.height else eligibleHeight s x.key.1 s.height
+    | none => scheduledEligibility s x s.height
   match ca.bind (·.prepared) with
   | some p => check (p.publicKey == x.peer && p.id.1 == roleFor x.key.1 && p.expiry.isNone && p.live h)
   | none => peerRegistered s x.key.1 x.peer h
   check (x.amount > 0)
-  let m ← s.monetary.read
-  check (x.amount >= m.minimum)
+  let _ ← delegationTerms s x.metadata
   let m ← s.monetary.read
   networkAsset s l m.asset
+  rewardIdentity s l x.stakeAccount
+  if x.key.1 == 0 then check (x.amount >= (← admissionPolicy s).minSelf)
+  let m ← s.monetary.read
+  check (x.amount >= m.minimum)
   let sp ← get (l.spec m.asset)
   check (sp.admits x.amount) .spec
   registrationRows s x
@@ -98,14 +99,13 @@ def publishRegistration (s : State) (x : Registration) (ca : Option CandidateAdm
   let rows := ((x.key,r.validator)::(s.validators.filter (·.1 != x.key))).mergeSort
     fun (k,_) (j,_) => k.1 < j.1 || (k.1 == j.1 && k.2.id <= j.2.id)
   let k : ShareKey := (x.key.1,x.key.2,x.stakeAccount)
-  publishPeer (storeShare {s with validators := rows} k ⟨k,x.amount,[],0⟩) ca
+  publishPeer (storeShare {s with validators := rows} k ⟨k,x.amount,[],0,[(r.validator.activation,x.amount)]⟩) ca
 
 def registerWith (a : AccountId) (x : Registration) (ca : Option CandidateAdmission) : Prog State Unit := do
   common x.key.1
   let w ← view
   require (bootstrap w.fam || a == x.key.2) .unauthorized
   require (x.stakeAccount == x.key.2) .unauthorized
-  require (rewardId w.fam x.key.2) .malformed
   let _ ← readResult (capacity w.fam w.ledger x.key)
   let s ← readResult (lifecycle w.fam)
   setFam s
@@ -116,7 +116,7 @@ def registerWith (a : AccountId) (x : Registration) (ca : Option CandidateAdmiss
 def RegistrationGuards (a : AccountId) (x : Registration) (ca : Option CandidateAdmission)
     (w w' : World State) : Prop :=
   eligibleLane w.fam x.key.1 ∧ (bootstrap w.fam ∨ a = x.key.2) ∧ x.stakeAccount = x.key.2 ∧
-  rewardId w.fam x.key.2 ∧ capacity w.fam w.ledger x.key = .ok () ∧ ∃ s r m,
+  capacity w.fam w.ledger x.key = .ok () ∧ ∃ s r m,
     lifecycle w.fam = .ok s ∧ registrationDelta s w.ledger w.authz a x ca = .ok r ∧
     (transfer .deposit a x.key r.src r.dst x.amount [x.stakeAccount.id] (bootstrap w.fam)).run
       {w with fam := s} = .ok ((),m) ∧ w' = {m with fam := publishRegistration m.fam x ca r}
@@ -141,13 +141,41 @@ theorem registerValidator_authority (a x) {w v : World State}
     (bootstrap w.fam ∨ a = x.key.2) ∧ x.stakeAccount = x.key.2 :=
   ⟨((registerValidator_ok ..).mp h).2.1,((registerValidator_ok ..).mp h).2.2.1⟩
 
+theorem registrationDelta_identity {s : State} {l : Ledger} {z : Authz} {a : AccountId}
+    {x : Registration} {ca : Option CandidateAdmission} {r : RegistrationEffect}
+    (h : registrationDelta s l z a x ca = .ok r) : rewardIdentity s l x.stakeAccount = .ok () := by
+  cases hr : rewardIdentity s l x.stakeAccount with
+  | ok => rfl
+  | error e =>
+    simp only [registrationDelta, hr, bind, Except.bind] at h
+    repeat' first | contradiction | split at h
+
+/-- A validator registers only under the current owner of its reward identity. -/
+theorem registerValidator_identity (a x) {w v : World State}
+    (h : (registerValidator a x).run w = .ok ((),v)) :
+    ∃ s, lifecycle w.fam = .ok s ∧ rewardIdentity s w.ledger x.key.2 = .ok () := by
+  obtain ⟨_,_,same,_,s,_,_,hs,hd,_⟩ := (registerValidator_ok ..).mp h
+  exact ⟨s,hs,same ▸ registrationDelta_identity hd⟩
+
 theorem registerValidator_conservation (a x) {w v : World State}
     (h : (registerValidator a x).run w = .ok ((),v)) : v.ledger.supply = w.ledger.supply :=
   (registerValidator_within ..).supply_eq rfl rfl rfl h
 
 isi "iroha.instruction.v1::staking::RegisterPublicLaneValidator" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for RegisterPublicLaneValidator",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn validator_eligibility_height(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn stake_context(",
+    "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub fn ensure_current_owner(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_registration_minimum(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admission_policy(",
+    "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_peer_binding_authority(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn scheduled_validator_eligibility_height(",
     "crates/iroha_core/src/validation_fee_rewards/exposure.rs::pub fn ensure_validator_capacity(",
@@ -158,5 +186,6 @@ isi "iroha.instruction.v1::staking::RegisterPublicLaneValidator" where
   effects := [registerValidator_within]
   authority := [registerValidator_authority]
   conservation := [registerValidator_conservation]
+  invariant := [registerValidator_identity]
 
 end Iroha.Isi.Finance.Staking

@@ -9,8 +9,10 @@ mod bond_instructions;
 mod error;
 mod escrow_instructions;
 mod game_instructions;
+mod governance_instructions;
 mod json_u64;
 mod kaigi;
+mod kaigi_session_instructions;
 mod lifecycle_instructions;
 mod log_instruction;
 mod manifest;
@@ -42,6 +44,7 @@ use iroha_data_model::account::NewAccount;
 use iroha_data_model::account::address::AccountAddress;
 use iroha_data_model::account::address::AccountAddressError;
 use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+use iroha_data_model::account::curve::CurveId;
 use iroha_data_model::{
     asset::{
         AssetDefinitionAlias, AssetTransferAvailability, AssetTransferControlWindow,
@@ -57,9 +60,10 @@ use iroha_data_model::{
         Burn, BurnBox, CreateKaigi, CustomInstruction, EndKaigi, ExecuteTrigger, Grant, GrantBox,
         Instruction as InstructionTrait, InstructionBox, JoinKaigi, LeaveKaigi, Mint, MintBox,
         RecordKaigiUsage, Register, RegisterBox, RegisterDataspaceAssetDefinition,
-        RegisterKaigiRelay, RegisterPeerWithPop, RemoveKeyValue, ReportKaigiRelayHealth,
-        SetAssetDefinitionAlias, SetKaigiRelayManifest, SetKeyValue, SetKeyValueBox, SetParameter,
-        Transfer, TransferAssetBatch, TransferBox, Unregister, UnregisterBox, UnregisterKaigiRelay,
+        RegisterKaigiRelay, RegisterPeerWithPop, RemoveKeyValue, RemoveKeyValueBox,
+        ReportKaigiRelayHealth, SetAssetDefinitionAlias, SetKaigiRelayManifest, SetKeyValue,
+        SetKeyValueBox, SetParameter, Transfer, TransferAssetBatch, TransferBox, Unregister,
+        UnregisterBox, UnregisterKaigiRelay,
         asset_transfer_control::{
             SetAssetTransferAvailability, SetAssetTransferBlacklist, SetAssetTransferControl,
         },
@@ -198,6 +202,25 @@ pub fn account_address_render(
         canonical_hex,
         i105,
     })
+}
+
+/// Admit one account controller key without building an account.
+///
+/// `curve_id` is the account curve identifier and `key` the algorithm's
+/// canonical public-key bytes. The check is [`CurveId::admit_public_key`], the
+/// one account construction performs on its key
+/// (`specs/account_id_commitment.md` section 6.7).
+///
+/// # Errors
+///
+/// Returns the account-address error code and diagnostic for an unassigned or
+/// unimplemented curve or bytes that are not a valid key of its algorithm.
+pub fn account_public_key_admit(curve_id: u8, key: &[u8]) -> CodecResult<()> {
+    CurveId::try_from(curve_id)
+        .map_err(AccountAddressError::from)
+        .and_then(|curve| curve.admit_public_key(key))
+        .map(|_| ())
+        .map_err(|error| account_address_err(&error))
 }
 
 /// Admit a JavaScript numeric network prefix without truncation or integer wrapping.
@@ -1307,6 +1330,28 @@ where
 /// Returns an error when the value is not an instruction object, names an unsupported
 /// instruction, or violates the strict contract of the named instruction.
 pub fn value_to_instruction(value: json::Value) -> CodecResult<InstructionBox> {
+    // Validate metadata envelopes before another instruction key can consume
+    // a mixed object and hide a subscription revision or trigger binding.
+    if let json::Value::Object(fields) = &value {
+        if let Some(variants) = fields.get("RemoveKeyValue") {
+            require_exact_json_fields(fields, &["RemoveKeyValue"], "RemoveKeyValue envelope")?;
+            return remove_key_value_from_json(variants);
+        }
+        if let Some(json::Value::Object(variants)) = fields.get("SetKeyValue")
+            && variants.contains_key("Trigger")
+        {
+            require_exact_json_fields(fields, &["SetKeyValue"], "SetKeyValue envelope")?;
+            require_exact_json_fields(variants, &["Trigger"], "SetKeyValue")?;
+            let payload = &variants["Trigger"];
+            exact_json_object_fields(payload, &["object", "key", "value"], "SetKeyValue.Trigger")?;
+            return Ok(SetKeyValue::trigger(
+                strict_typed_instruction(&payload["object"], "SetKeyValue.Trigger.object")?,
+                strict_typed_instruction(&payload["key"], "SetKeyValue.Trigger.key")?,
+                strict_typed_instruction::<Json>(&payload["value"], "SetKeyValue.Trigger.value")?,
+            )
+            .into());
+        }
+    }
     if let Some(instruction) = log_instruction::from_json(&value) {
         return instruction;
     }
@@ -1358,6 +1403,12 @@ pub fn value_to_instruction(value: json::Value) -> CodecResult<InstructionBox> {
     if let Some(instruction) = staking_instructions::from_json(&value) {
         return instruction;
     }
+    if let Some(instruction) = governance_instructions::from_json(&value) {
+        return instruction;
+    }
+    if let Some(instruction) = kaigi_session_instructions::from_json(&value) {
+        return instruction;
+    }
     if let Some(instruction) = activation_instructions::from_json(&value) {
         return instruction;
     }
@@ -1400,11 +1451,19 @@ pub fn value_to_instruction(value: json::Value) -> CodecResult<InstructionBox> {
             || retail_daily_limit_instructions::is_retail_instruction(&instruction)
             || repo_instructions::is_repo_instruction(&instruction)
             || bond_instructions::is_bond_instruction(&instruction)
-            || escrow_instructions::is_conditional_escrow_instruction(&instruction)
+            || escrow_instructions::is_escrow_instruction(&instruction)
             || game_instructions::is_game_instruction(&instruction)
             || verifying_key_instructions::is_verifying_key_instruction(&instruction)
             || lifecycle_instructions::is_lifecycle_instruction(&instruction)
             || alias_setup_instruction::is_alias_setup_instruction(&instruction)
+            || matches!(
+                instruction.as_any().downcast_ref::<RemoveKeyValueBox>(),
+                Some(RemoveKeyValueBox::Nft(_) | RemoveKeyValueBox::Trigger(_))
+            )
+            || matches!(
+                instruction.as_any().downcast_ref::<SetKeyValueBox>(),
+                Some(SetKeyValueBox::Trigger(_))
+            )
             || staking_instructions::is_staking_instruction(&instruction)
             || instruction.as_any().is::<CancelSmartContractCodeUpload>()
             || instruction.as_any().is::<RegisterSmartContractCode>()
@@ -1578,7 +1637,7 @@ fn ledger_instruction_from_envelope(map: &mut json::Map) -> Option<CodecResult<I
     None
 }
 
-/// RWA instructions, with account and NFT `SetKeyValue` kept at its fixed precedence.
+/// RWA instructions and the remaining `SetKeyValue` variants.
 fn rwa_instruction_from_envelope(map: &mut json::Map) -> Option<CodecResult<InstructionBox>> {
     if let Some(json::Value::Object(fields)) = map.remove("RegisterRwa") {
         return Some(register_rwa_from_json(fields));
@@ -2786,8 +2845,40 @@ fn set_key_value_from_json(mut variants: json::Map) -> CodecResult<InstructionBo
     }
     Err(CodecError::new(
         CodecErrorKind::InvalidArgument,
-        "SetKeyValue currently supports the Account, Nft and AssetDefinition variants",
+        "SetKeyValue currently supports the Account, Nft, AssetDefinition and Trigger variants",
     ))
+}
+
+/// Admit exactly one NFT or trigger metadata removal.
+fn remove_key_value_from_json(variants: &json::Value) -> CodecResult<InstructionBox> {
+    let Some((variant, payload)) = variants
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.iter().next())
+    else {
+        return Err(CodecError::new(
+            CodecErrorKind::InvalidArgument,
+            "RemoveKeyValue must contain exactly one variant",
+        ));
+    };
+    exact_json_object_fields(payload, &["object", "key"], "RemoveKeyValue")?;
+    let key: Name = strict_typed_instruction(&payload["key"], "RemoveKeyValue.key")?;
+    match variant.as_str() {
+        "Nft" => Ok(RemoveKeyValue::nft(
+            strict_typed_instruction(&payload["object"], "RemoveKeyValue.Nft.object")?,
+            key,
+        )
+        .into()),
+        "Trigger" => Ok(RemoveKeyValue::trigger(
+            strict_typed_instruction(&payload["object"], "RemoveKeyValue.Trigger.object")?,
+            key,
+        )
+        .into()),
+        _ => Err(CodecError::new(
+            CodecErrorKind::InvalidArgument,
+            "RemoveKeyValue supports only the Nft and Trigger variants",
+        )),
+    }
 }
 
 /// Admit the strict `RemoveRwaKeyValue` instruction payload.
@@ -3660,6 +3751,12 @@ pub fn instruction_to_json_value(instruction: &InstructionBox) -> CodecResult<js
     if let Some(value) = staking_instructions::to_json(instruction) {
         return value;
     }
+    if let Some(value) = governance_instructions::to_json(instruction) {
+        return value;
+    }
+    if let Some(value) = kaigi_session_instructions::to_json(instruction) {
+        return value;
+    }
     if let Some(value) = activation_instructions::to_json(instruction) {
         return value;
     }
@@ -3761,6 +3858,7 @@ fn ledger_instruction_to_json(
         .or_else(|| render_variants_as(instruction, burn_box_to_json))
         .or_else(|| render_variants_as(instruction, grant_box_to_json))
         .or_else(|| render_variants_as(instruction, set_key_value_box_to_json))
+        .or_else(|| render_variants_as(instruction, remove_key_value_box_to_json))
         .or_else(|| render_infallible_as(instruction, set_asset_definition_alias_to_json))
         .or_else(|| render_as(instruction, execute_trigger_to_json))
 }
@@ -4322,6 +4420,12 @@ fn grant_box_to_json(grant_box: &GrantBox) -> CodecResult<Option<json::Value>> {
 
 /// Render the `SetKeyValueBox` variants that have a strict JSON contract.
 fn set_key_value_box_to_json(set_key_value: &SetKeyValueBox) -> CodecResult<Option<json::Value>> {
+    if let SetKeyValueBox::Trigger(set) = set_key_value {
+        return Ok(Some(instruction_envelope(
+            "SetKeyValue",
+            instruction_envelope("Trigger", json::to_value(set).map_err(codec_error)?),
+        )));
+    }
     if let SetKeyValueBox::Account(set) = set_key_value {
         let mut fields = json::Map::new();
         fields.insert(
@@ -4383,6 +4487,19 @@ fn set_key_value_box_to_json(set_key_value: &SetKeyValueBox) -> CodecResult<Opti
         return Ok(Some(json::Value::Object(outer)));
     }
     Ok(None)
+}
+
+/// Render NFT and trigger metadata removals using the model's object and key.
+fn remove_key_value_box_to_json(remove: &RemoveKeyValueBox) -> CodecResult<Option<json::Value>> {
+    let (variant, payload) = match remove {
+        RemoveKeyValueBox::Nft(remove) => ("Nft", json::to_value(remove)),
+        RemoveKeyValueBox::Trigger(remove) => ("Trigger", json::to_value(remove)),
+        _ => return Ok(None),
+    };
+    Ok(Some(instruction_envelope(
+        "RemoveKeyValue",
+        instruction_envelope(variant, payload.map_err(codec_error)?),
+    )))
 }
 
 /// Render a direct-dataspace registration without narrowing its dataspace ID.

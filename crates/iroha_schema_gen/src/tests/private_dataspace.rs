@@ -1,5 +1,5 @@
 //! Exact private-root registration and compact-anchor schemas are public protocol roots.
-use super::{IntoSchema, find_missing_schema_references};
+use super::{IntoSchema, assert_exported};
 use iroha_data_model::{
     block::consensus::SumeragiRootScope,
     private_dataspace::{
@@ -27,20 +27,10 @@ fn private_dataspace_export_contains_complete_registered_schema_closure() {
         &mut expected,
     );
     iroha_data_model::smart_contract::ContractArtifactId::update_schema_map(&mut expected);
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted private-root descriptor: {}",
-            descriptor.type_name,
-        );
-    }
+    assert_exported(&expected);
     assert!(expected.contains_key::<SumeragiRootScope>());
     assert!(expected.contains_key::<PrivateDataspaceRegistration>());
     assert!(expected.contains_key::<PrivateDataspaceCursor>());
-    assert!(find_missing_schema_references(&expected).is_empty());
 }
 
 #[test]
@@ -49,20 +39,19 @@ fn provider_discovery_export_contains_the_exact_current_state_schema_closure() {
         discovery::ProviderDiscoveryProofV1, history::AdmissionHistoryRecordV1,
     };
     let mut expected = ProviderDiscoveryProofV1::schema();
+    let Some(iroha_schema::Metadata::Struct(fields)) = expected.get::<ProviderDiscoveryProofV1>()
+    else {
+        panic!("provider discovery must expose its named native fields");
+    };
+    assert_eq!(fields.declarations[2].name, "council_history");
+    assert_eq!(
+        fields.declarations[2].ty,
+        std::any::TypeId::of::<Vec<Vec<u8>>>()
+    );
     AdmissionHistoryRecordV1::update_schema_map(&mut expected);
     iroha_data_model::sorafs::provider_admission::discovery::account_read::RegisteredAccountReadV1::update_schema_map(&mut expected);
     iroha_data_model::sorafs::stream_token_custody::history::StreamTokenCustodyControlIndexV1::update_schema_map(&mut expected);
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted provider discovery descriptor: {}",
-            descriptor.type_name
-        );
-    }
-    assert!(find_missing_schema_references(&expected).is_empty());
+    assert_exported(&expected);
 }
 
 #[test]
@@ -71,19 +60,9 @@ fn independent_custody_export_contains_presence_and_absence_schema_closure() {
         StreamTokenCustodyProofV1, StreamTokenCustodyRecordProofV1,
     };
     let expected = StreamTokenCustodyProofV1::schema();
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted independent custody descriptor: {}",
-            descriptor.type_name,
-        );
-    }
+    assert_exported(&expected);
     assert!(expected.contains_key::<Option<StreamTokenCustodyRecordProofV1>>());
     assert!(expected.contains_key::<StreamTokenCustodyRecordProofV1>());
-    assert!(find_missing_schema_references(&expected).is_empty());
 }
 
 #[test]
@@ -99,15 +78,5 @@ fn reserve_account_export_contains_exact_independent_projection_schema_closure()
     iroha_data_model::sorafs::pricing::ProviderCreditRecord::update_schema_map(&mut expected);
     iroha_data_model::sorafs::capacity::CapacityDeclarationRecord::update_schema_map(&mut expected);
     iroha_data_model::sorafs::pricing::PricingScheduleRecord::update_schema_map(&mut expected);
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted reserve account descriptor: {}",
-            descriptor.type_name
-        );
-    }
-    assert!(find_missing_schema_references(&expected).is_empty());
+    assert_exported(&expected);
 }

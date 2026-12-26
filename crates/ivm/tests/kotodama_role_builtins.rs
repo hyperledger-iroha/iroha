@@ -5,7 +5,8 @@ use ivm::{
     mock_wsv::{MockWorldStateView, PermissionToken, WsvHost},
 };
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
-const TEST_ACCOUNT_LITERAL: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+const TEST_ACCOUNT_LITERAL: &str =
+    "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const TEST_CALLER_PUBLIC_KEY: &str =
     "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
 fn literal_account() -> ivm::mock_wsv::AccountId {
@@ -34,7 +35,7 @@ fn kotodama_create_and_grant_role_enables_mint() {
         }
         }
     "#;
-    let compiler = KotodamaCompiler::new_c10();
+    let compiler = KotodamaCompiler::new();
     let prog = compiler.compile_source(src).expect("compile");
     let caller = literal_account();
     let mut wsv = MockWorldStateView::new();
@@ -65,12 +66,12 @@ fn kotodama_grant_role_accepts_runtime_account_argument() {
 
         kotoage fn main() authorize(ManageRoles) {
           ledger::role::register(role: Name::parse("minter"), permissions: Json::parse("{\"perms\":[\"mint_asset:62Fk4FPcMuLvW5QjDGNF2a4jAmjM\"]}"));
-          let who = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
+          let who = AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ");
           grant_it(who: who);
         }
         }
     "#;
-    let compiler = KotodamaCompiler::new_c10();
+    let compiler = KotodamaCompiler::new();
     let prog = compiler.compile_source(src).expect("compile");
     let caller = public_key_account();
     let mut wsv = MockWorldStateView::new();
@@ -100,12 +101,12 @@ fn kotodama_grant_permission_accepts_runtime_account_argument() {
         }
 
         kotoage fn main() authorize(ManagePermissions) {
-          let who = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
+          let who = AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ");
           grant_it(who: who);
         }
         }
     "#;
-    let compiler = KotodamaCompiler::new_c10();
+    let compiler = KotodamaCompiler::new();
     let prog = compiler.compile_source(src).expect("compile");
     let caller = public_key_account();
     let mut wsv = MockWorldStateView::new();
@@ -129,12 +130,12 @@ fn kotodama_runtime_account_argument_survives_syscall_before_grant_permission() 
         }
 
         kotoage fn main() authorize(ManagePermissions) {
-          let who = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
+          let who = AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ");
           grant_it(who: who);
         }
         }
     "#;
-    let compiler = KotodamaCompiler::new_c10();
+    let compiler = KotodamaCompiler::new();
     let prog = compiler.compile_source(src).expect("compile");
     let caller = public_key_account();
     let mut wsv = MockWorldStateView::new();
@@ -154,12 +155,12 @@ fn kotodama_authority_matches_domainless_account_literal() {
     let src = r#"
         seiyaku AuthorityIdentity {
         view fn main() authorize(anyone) -> bool {
-          let who = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
+          let who = AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ");
           return context::authority() == who;
         }
         }
     "#;
-    let compiler = KotodamaCompiler::new_c10();
+    let compiler = KotodamaCompiler::new();
     let prog = compiler.compile_source(src).expect("compile");
     let caller = literal_account();
     let wsv = MockWorldStateView::new();

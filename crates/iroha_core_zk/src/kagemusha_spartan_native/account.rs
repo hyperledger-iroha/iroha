@@ -40,6 +40,9 @@ pub(super) struct AccountAdmission {
     enrollment_result: Option<Vec<u8>>,
     credential: native::Credential,
     account: AccountId,
+    // Bound to `account` by the first begin (`specs/account_id_commitment.md` section 6.5);
+    // a retried begin and every authorization must present this key.
+    account_public_key: iroha_crypto::PublicKey,
     slot: Slot,
     marker_file_digest: [u8; 32],
     // Zero means nonce generation did not complete. The selected source remains pinned.
@@ -63,6 +66,15 @@ fn original_error(error: intake::Error) -> ProviderError {
         _ => rejected("future original account admission"),
     }
 }
+/// The section 6.5 account-key checks for a Spartan call; a refusal is the intake's existing
+/// `Error::Authority("existing single Ed25519 account")`, mapped as every account refusal is.
+fn bound_account_key(
+    account: &AccountId,
+    account_public_key: &[u8; 32],
+) -> Result<iroha_crypto::PublicKey, ProviderError> {
+    intake::bind_account_key_bytes(account, account_public_key)
+        .map_err(|_| original_error(intake::Error::Authority("existing single Ed25519 account")))
+}
 fn same_credential(a: &native::Credential, b: &native::Credential) -> bool {
     a.body == b.body && a.signature == b.signature
 }
@@ -70,18 +82,28 @@ fn same_credential(a: &native::Credential, b: &native::Credential) -> bool {
 impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRuntime<F, P, S> {
     /// Authenticate original credential/certificate/account/asset frames and derive one
     /// fresh challenge from the actual enrolled slot and current selected marker.
+    /// `account_public_key` is the account's 32-byte Ed25519 key: it passes the section 6.5
+    /// checks against the decoded account before any source is selected, and is retained
+    /// for [`Self::authorize_account`].
     /// Ordinary refusal retains any already issued challenge and selected source.
     ///
     /// # Errors
-    /// Rejects foreign originals, unproven custody, an ambiguous slot or unavailable key.
+    /// Rejects foreign originals, an account key that fails the section 6.5 checks or, on a
+    /// retry, differs from the retained key, unproven custody, an ambiguous slot or
+    /// unavailable key.
     pub fn begin_account(
         &mut self,
         credential: &[u8],
         certificate: &[u8],
         account: &[u8],
+        account_public_key: &[u8; 32],
         asset: &[u8],
     ) -> Result<[u8; 32], ProviderError> {
-        self.begin_account_from([credential, certificate, account, asset], None)
+        self.begin_account_from(
+            [credential, certificate, account, asset],
+            account_public_key,
+            None,
+        )
     }
 
     /// Begin the same account admission from one complete E6 delivery and the existing
@@ -109,6 +131,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         &mut self,
         result: &[u8],
         account: &[u8],
+        account_public_key: &[u8; 32],
         asset: &[u8],
         selected_issuer: &KagemushaWalletSignerCertificateV1,
     ) -> Result<[u8; 32], ProviderError> {
@@ -147,6 +170,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
                 account,
                 asset,
             ],
+            account_public_key,
             Some(EnrollmentResult {
                 original: result,
                 result: &decoded,
@@ -158,6 +182,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     fn begin_account_from(
         &mut self,
         originals: [&[u8]; 4],
+        account_public_key: &[u8; 32],
         enrollment: Option<EnrollmentResult<'_>>,
     ) -> Result<[u8; 32], ProviderError> {
         let [credential, certificate, account, asset] = originals;
@@ -171,6 +196,9 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
             return Err(rejected("future account original bounds"));
         }
         if let Some(held) = &self.account {
+            // A retry runs the section 6.5 checks on the key it presents, then must present
+            // the retained key with the retained originals.
+            let key = bound_account_key(&held.account, account_public_key)?;
             if held
                 .originals
                 .iter()
@@ -178,6 +206,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
                 .any(|(a, b)| a.as_slice() != b)
                 || held.enrollment_result.as_deref()
                     != enrollment.as_ref().map(|offered| offered.original)
+                || key != held.account_public_key
             {
                 return Err(rejected("retained future account originals changed"));
             }
@@ -191,6 +220,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
                 .map_err(provider_error)?;
             let account = intake::account(account, credential.body[98..130].try_into().unwrap())
                 .map_err(original_error)?;
+            let account_public_key = bound_account_key(&account, account_public_key)?;
             intake::asset_scope(asset, credential.body[34..66].try_into().unwrap())
                 .map_err(original_error)?;
             let (slot, marker, access) = self.select_account_source(&credential)?;
@@ -206,6 +236,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
                     &credential,
                     offered,
                     &account,
+                    &account_public_key,
                     asset,
                 )?;
             }
@@ -214,6 +245,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
                 enrollment_result: enrollment.as_ref().map(|offered| offered.original.to_vec()),
                 credential,
                 account,
+                account_public_key,
                 slot,
                 marker_file_digest,
                 challenge: [0; 32],
@@ -266,10 +298,18 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     /// Authorize the same existing Ed25519 account and recheck the exact source
     /// and positive hardware key. A proven loss of both Released completion copies
     /// permits only ownerless exact historical output reads on the pinned marker.
+    /// `account_public_key` passes the section 6.5 checks and must be the key begin
+    /// retained before the signature is verified under it.
     ///
     /// # Errors
-    /// Refusal preserves the original challenge, source pin and provider owner.
-    pub fn authorize_account(&mut self, signature: &[u8]) -> Result<[u8; 32], ProviderError> {
+    /// Refuses a key that fails the section 6.5 checks or differs from the retained key, and
+    /// an invalid signature. Refusal preserves the original challenge, source pin and
+    /// provider owner.
+    pub fn authorize_account(
+        &mut self,
+        account_public_key: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<[u8; 32], ProviderError> {
         let held = self
             .account
             .as_ref()
@@ -277,8 +317,14 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         if held.challenge == [0; 32] {
             return Err(rejected("future account challenge missing"));
         }
-        intake::authorize_account(&held.account, &held.challenge, signature)
-            .map_err(original_error)?;
+        intake::authorize_account(
+            &held.account,
+            &held.account_public_key,
+            account_public_key,
+            &held.challenge,
+            signature,
+        )
+        .map_err(original_error)?;
         if held.authorized {
             return Ok(held.slot.0);
         }
@@ -302,6 +348,104 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
             .as_ref()
             .filter(|held| held.authorized && &held.slot == slot)
             .ok_or_else(|| rejected("future account authorization required"))
+    }
+
+    /// Bind the secondary key to precisely the locally admitted credential. An
+    /// enrollment renewal invalidates the pin, even if the wallet ID survives.
+    fn require_pq_original(&self, slot: &Slot, original: &[u8]) -> Result<(), ProviderError> {
+        self.require_account(slot, None)?;
+        if self.admitted_account(slot)?.originals[0] != original {
+            return Err(rejected("Spartan PQ local credential"));
+        }
+        Ok(())
+    }
+
+    /// Verify a Payment against the original request in this account's protected
+    /// storage. The completed quote by itself omits the opening's companions.
+    /// A receiver additionally needs the payment-specific released CreditStatus.
+    ///
+    /// # Errors
+    /// Returns an error on missing history, changed originals or failed native verification.
+    pub fn verify_pq_payment_origin(
+        &mut self,
+        slot: &Slot,
+        origin: pq::PaymentOrigin,
+        request: &[u8],
+        payment: &[u8],
+    ) -> Result<native::VerifiedIncomingPayment, ProviderError> {
+        self.require_account(slot, None)?;
+        let original = match origin {
+            pq::PaymentOrigin::Send(operation) => {
+                let wallet = self.authorized_wallet_id(slot)?;
+                let (capsule, retained) = self.provider.retained_transition(slot, &operation)?;
+                if capsule.wallet() != &wallet
+                    || capsule.kind() != 3
+                    || capsule.operation_id() != &operation
+                    || retained.record.wallet() != &wallet
+                    || retained.record.output_part(1).map_err(provider_error)? != payment
+                {
+                    return Err(rejected("Spartan PQ released Send"));
+                }
+                let (prepared, _) = self.verify_retained_release(slot, &capsule, &retained)?;
+                self.retained_send_request(slot, &prepared)?
+                    .ok_or_else(|| rejected("Spartan PQ missing Send Request"))?
+            }
+            pq::PaymentOrigin::Request(id) => self.issued_request_wire(slot, &id)?,
+        };
+        if original != request {
+            return Err(rejected("Spartan PQ recovered Request"));
+        }
+        self.verify_payment(payment).map_err(provider_error)
+    }
+
+    /// Authenticate the receiver's additional ML-DSA signature and the normal
+    /// signed open Request before handing the same bytes to Send preparation.
+    /// The resulting review still requires the original debit confirmation.
+    ///
+    /// # Errors
+    /// Rejects foreign pins, changed originals or any normal Send refusal.
+    pub fn prepare_pq_send(
+        &mut self,
+        slot: &Slot,
+        pins: &pq::Pins<'_>,
+        request: &[u8],
+        signature: &[u8],
+    ) -> Result<PreparedReview, ProviderError> {
+        self.require_pq_original(slot, pins.payer_credential())?;
+        pq::verify_request(&self.parameters, pins, request, signature).map_err(provider_error)?;
+        self.wallet_prepare_send(slot, request).map(PreparedReview)
+    }
+
+    /// Verify both ML-DSA endorsements, the exact durable Request and the
+    /// installed proof before allowing a normal Receive review or recovery.
+    ///
+    /// # Errors
+    /// Rejects a foreign or stale pin, mismatched Request, invalid signature,
+    /// invalid proof, or any ordinary account, policy or custody refusal.
+    pub fn prepare_pq_receive(
+        &mut self,
+        slot: &Slot,
+        pins: &pq::Pins<'_>,
+        request_id: &[u8; 32],
+        request: (&[u8], &[u8]),
+        payment: (&[u8], &[u8]),
+    ) -> Result<PreparedReview, ProviderError> {
+        self.require_pq_original(slot, pins.receiver_credential())?;
+        if *request_id == [0; 32] || self.issued_request_wire(slot, request_id)? != request.0 {
+            return Err(rejected("Spartan PQ hosted Request"));
+        }
+        let verified = pq::verify_payment_with_engine(
+            &self.engine,
+            &self.parameters,
+            pins,
+            request.0,
+            request.1,
+            payment.0,
+            payment.1,
+        )
+        .map_err(provider_error)?;
+        self.wallet_prepare_receive(slot, request_id, verified.exact_bytes())
+            .map(PreparedReview)
     }
 
     pub(super) fn require_account(
@@ -338,7 +482,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn reviewed_asset_scale(
         &self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        ReviewCapsule(capsule): &ReviewCapsule,
     ) -> Result<u8, ProviderError> {
         self.require_account_wallet(capsule.wallet())?;
         self.account_asset_scale(slot, capsule.asset())
@@ -426,6 +570,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         credential: &native::Credential,
         offered: &EnrollmentResult<'_>,
         account: &AccountId,
+        account_public_key: &iroha_crypto::PublicKey,
         asset: &[u8],
     ) -> Result<(), ProviderError> {
         let fields = credential.enrollment_fields().map_err(provider_error)?;
@@ -442,6 +587,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         let window = intent.dates.issued_at_ms..intent.dates.expires_at_ms;
         if request.body.challenge != intent.challenge
             || request.body.account != *account
+            || request.body.account_public_key != *account_public_key
             || norito::encode_canonical(&request.body.asset)
                 .ok()
                 .as_deref()

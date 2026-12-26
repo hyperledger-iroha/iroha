@@ -123,6 +123,11 @@ pub(super) struct ArtifactRead {
 }
 
 impl ArtifactRead {
+    /// Identify the admitted descriptor without reopening its name.
+    pub(super) fn file_identity(&self) -> io::Result<iroha_fs::FileIdentity> {
+        iroha_fs::FileIdentity::of(&self.file)
+    }
+
     /// Open a regular bounded artifact. Only a missing path is `None`; malformed files,
     /// permission errors, and allocation failures must never masquerade as absence.
     #[cfg(not(windows))]

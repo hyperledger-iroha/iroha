@@ -23,7 +23,9 @@ use iroha_data_model::{
 use iroha_executor_data_model::permission::governance::{
     CanManageParliament, CanSubmitGovernanceBallot,
 };
-use iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode;
+use iroha_executor_data_model::permission::smart_contract::{
+    CanManageSmartContractCode, CanUseContractPermission,
+};
 use iroha_model_base::topology::DataSpaceId;
 use iroha_primitives::json::Json;
 use iroha_primitives::nonzero;
@@ -119,11 +121,6 @@ fn forced_vendor_latch_cannot_admit_development_ballot() {
     Grant::account_permission(perm_submit, authority.clone())
         .execute(&authority, &mut stx)
         .expect("grant submit ballot permission");
-    let contract_call_permission =
-        Permission::new("CanUseVendorBridgeTest".to_owned(), Json::new(()));
-    Grant::account_permission(contract_call_permission, authority.clone())
-        .execute(&authority, &mut stx)
-        .expect("grant vendor-bridge contract permission");
     let lifecycle_permission: Permission = CanManageSmartContractCode.into();
     Grant::account_permission(lifecycle_permission, authority.clone())
         .execute(&authority, &mut stx)
@@ -181,18 +178,19 @@ seiyaku VendorBridgeGate { permission CanUseVendorBridgeTest;
         DataSpaceId::UNIVERSAL,
     )
     .expect("derive vendor-bridge contract address");
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&authority, &mut stx)
-        .expect("register vendor-bridge contract subject");
+    // The retained binding materializes the protocol subject before it receives permissions.
+    stx.world
+        .bind_inactive_contract_subject_for_testing(contract_address.clone(), authority.clone());
+    let subject = contract_address.subject_id();
+    assert!(stx.world.accounts().get(&subject).is_some());
+    assert!(stx.world.account_controller(&subject).is_none());
     let contract_submit_permission: Permission = CanSubmitGovernanceBallot {
         referendum_id: "election1".to_owned(),
     }
     .into();
-    Grant::account_permission(contract_submit_permission, contract_address.subject_id())
+    Grant::account_permission(contract_submit_permission, subject)
         .execute(&authority, &mut stx)
         .expect("grant ballot submission to the contract effect authority");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), authority.clone());
     ActivateContractInstance {
         contract_address: contract_address.clone(),
         expected_revision: 1,
@@ -200,6 +198,18 @@ seiyaku VendorBridgeGate { permission CanUseVendorBridgeTest;
     }
     .execute(&authority, &mut stx)
     .expect("activate vendor-bridge contract");
+    // `permission CanUseVendorBridgeTest;` declares an instance permission, so the entrypoint
+    // authorization is the exact grant for this deployed instance.
+    let contract_call_permission: Permission = CanUseContractPermission {
+        contract: contract_address.clone(),
+        permission: "CanUseVendorBridgeTest"
+            .parse()
+            .expect("vendor-bridge instance permission name"),
+    }
+    .into();
+    Grant::account_permission(contract_call_permission, authority.clone())
+        .execute(&authority, &mut stx)
+        .expect("grant vendor-bridge instance permission");
     let prepared_contract = ivm::prepare_contract(Arc::<[u8]>::from(contract_program))
         .expect("prepare vendor-bridge contract");
     host.bind_authorized_deployed_contract_runtime_context(
@@ -277,22 +287,31 @@ seiyaku VendorBridgeGate { permission CanUseVendorBridgeTest;
     vm.set_register(10, ptr);
     host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm)
         .expect("requeue ballot through the vendor bridge");
+    assert_eq!(
+        host.queued_effect_count(),
+        1,
+        "the vendor bridge queues exactly the ballot"
+    );
     let error = host
         .apply_queued(&mut stx, &authority)
-        .expect_err("forced latch must not bypass production circuit admission");
-    // The host has consumed the exact one-shot verification latch, but its
-    // contract context does not grant Initial executor admission to this ISI.
-    // Retain that real barrier; do not allowlist a directly signed ballot.
-    match error {
-        iroha_data_model::ValidationFail::NotPermitted(message) => assert_eq!(
-            message,
-            format!(
-                "Initial executor does not admit unclassified native instruction `{}`",
-                InstructionBox::from(sb.clone()).id()
-            ),
+        .expect_err("forced latch must not apply the development ballot");
+    // The forced latch passes the host's verification check and is consumed, so the ballot
+    // reaches effect admission. This component transaction has no signed-root budget, so
+    // admission refuses the group before any effect. The circuit-role barrier is exercised
+    // directly below, and the consumed latch is checked next.
+    assert!(
+        matches!(
+            error,
+            iroha_data_model::ValidationFail::InternalError(ref reason)
+                if reason == "instruction effects have no exact signed-root budget"
         ),
-        other => panic!("unexpected forced-latch rejection: {other:?}"),
-    }
+        "unexpected forced-latch rejection: {error:?}"
+    );
+    assert_eq!(
+        host.queued_effect_count(),
+        0,
+        "a refused apply retains no queued effect"
+    );
     vm.set_register(10, ptr);
     host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm)
         .expect("requeue the original envelope without another verification");

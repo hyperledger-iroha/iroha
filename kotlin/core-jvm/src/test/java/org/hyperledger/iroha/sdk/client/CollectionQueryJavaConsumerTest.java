@@ -5,6 +5,7 @@ package org.hyperledger.iroha.sdk.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -20,11 +21,15 @@ import java.util.concurrent.CompletionException;
 import org.hyperledger.iroha.sdk.client.collections.AccountAssetRow;
 import org.hyperledger.iroha.sdk.client.collections.DomainRow;
 import org.hyperledger.iroha.sdk.client.collections.PagedResults;
+import org.hyperledger.iroha.sdk.client.collections.SubscriptionPlanRow;
+import org.hyperledger.iroha.sdk.client.collections.SubscriptionRow;
 import org.hyperledger.iroha.sdk.client.collections.TransactionRow;
 import org.hyperledger.iroha.sdk.client.stream.EventFields;
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest;
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse;
 import org.hyperledger.iroha.sdk.json.Json;
+import org.hyperledger.iroha.sdk.nexus.UaidManifestRecord;
+import org.hyperledger.iroha.sdk.nexus.UaidManifestStatus;
 import org.hyperledger.iroha.sdk.query.Filter;
 import org.hyperledger.iroha.sdk.query.ListQuery;
 import org.hyperledger.iroha.sdk.query.ListQueryException;
@@ -83,6 +88,51 @@ final class CollectionQueryJavaConsumerTest {
 
     final AccountAssetRow balance = client.accountAssets("a@w").fetchAll().get().get(0);
     assertEquals(new BigDecimal("0.000000001"), balance.quantity);
+  }
+
+  @Test
+  void javaReadsSubscriptionsPlansAndManifests() throws Exception {
+    final String uaid = "uaid:" + String.join("", java.util.Collections.nCopies(32, "ab"));
+    final Scripted executor = new Scripted(Arrays.asList(
+        "{\"items\":[{\"id\":\"aws_compute#commerce\",\"provider\":\"alice\",\"billing\":"
+            + "{\"bill_for\":{\"kind\":\"previous_period\",\"value\":null}}}],\"next_cursor\":null}",
+        "{\"items\":[{\"id\":\"sub-1$subscriptions\",\"status\":\"active\",\"plan_id\":\"aws_compute#commerce\","
+            + "\"next_charge_ms\":1700000000000,\"invoice\":{\"bill_for\":{\"kind\":\"previous_period\","
+            + "\"value\":null},\"amount\":\"120\"},\"plan\":null}],\"next_cursor\":null}",
+        "{\"items\":[{\"dataspace_id\":9,\"dataspace_alias\":\"pilot\",\"manifest_hash\":\""
+            + uaid.substring("uaid:".length()) + "\",\"status\":\"Revoked\",\"lifecycle\":{\"activated_epoch\":10,"
+            + "\"expired_epoch\":null,\"revocation\":{\"epoch\":15,\"reason\":\"policy\"}},\"accounts\":[\"alice\"],"
+            + "\"manifest\":{\"version\":1,\"uaid\":\"" + uaid + "\",\"dataspace\":9,\"issued_ms\":100,"
+            + "\"activation_epoch\":10,\"entries\":[]}}],\"next_cursor\":null}"));
+    final HttpClientTransport client = new HttpClientTransport(
+        executor, ClientConfig.builder().setBaseUri(URI.create("https://torii.example")).build());
+
+    final SubscriptionPlanRow plan = client.subscriptionPlans().fetchAll().get().get(0);
+    assertEquals("aws_compute#commerce", plan.id);
+    assertEquals("alice", plan.provider);
+    assertEquals(
+        "{\"bill_for\":{\"kind\":\"previous_period\",\"value\":null}}", plan.billing.toJsonString());
+    final SubscriptionRow subscription = client.subscriptions()
+        .fetchAll(ListQuery.builder().filter(Filter.field("status").eq("active")).build()).get().get(0);
+    assertEquals("sub-1$subscriptions", subscription.id);
+    assertEquals("active", subscription.status);
+    assertEquals(Long.valueOf(1_700_000_000_000L), subscription.nextChargeMs);
+    assertEquals(
+        "{\"bill_for\":{\"kind\":\"previous_period\",\"value\":null},\"amount\":\"120\"}",
+        subscription.invoice.toJsonString());
+    final UaidManifestRecord manifest = client.uaidManifests(uaid).fetchAll().get().get(0);
+    assertEquals(9L, manifest.dataspaceId);
+    assertEquals("pilot", manifest.dataspaceAlias);
+    assertEquals(uaid.substring("uaid:".length()), manifest.manifestHash);
+    assertEquals(UaidManifestStatus.REVOKED, manifest.status);
+    assertEquals(Long.valueOf(10L), manifest.lifecycle.activatedEpoch);
+    assertNull(manifest.lifecycle.expiredEpoch);
+    assertEquals(15L, manifest.lifecycle.revocation.epoch);
+    assertEquals("policy", manifest.lifecycle.revocation.reason);
+    assertEquals(Arrays.asList("alice"), manifest.accounts);
+    assertTrue(manifest.manifestJson.contains("\"version\":1"));
+    assertEquals(1L, manifest.manifestAsMap().get("version"));
+    assertEquals(9L, manifest.manifestAsMap().get("dataspace"));
   }
 
   @Test

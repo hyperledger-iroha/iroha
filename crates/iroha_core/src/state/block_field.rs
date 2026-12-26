@@ -4,6 +4,7 @@
 //! can borrow only the original Block; publication requires a private transition
 //! of this owner after the aggregate has accepted the complete result.
 
+use iroha_world_tables::PublishTable;
 use mv::{BlockCapture, BlockPublication, BlockRetirement, CaptureCleanup, Key, Value};
 use norito::json;
 use std::ops::{Deref, DerefMut};
@@ -126,6 +127,9 @@ enum Phase<B, P, C, F, R, S, T, U> {
 /// Freezing retains the original private generations in this same inline field;
 /// it creates no view, wrapper allocation or substitute execution authority.
 /// Its enclosing original shell must cover this complete type before execution.
+// Every child borrow checks release and execution phase. Keep them together
+// ahead of the much larger publication and resumption cleanup slots.
+#[repr(C)]
 pub struct BlockField<
     B,
     P = <B as OriginalPublicationBlock>::Publication,
@@ -150,8 +154,8 @@ pub struct BlockField<
     S: mv::BlockSuspension<Block = B, Suspended = T>,
     U: mv::BlockResumption<Block = B, Suspended = T>,
 {
-    phase: Option<Phase<B, P, C, F, R, S, T, U>>,
     released: bool,
+    phase: Option<Phase<B, P, C, F, R, S, T, U>>,
     // Normal recovery restores Frozen above while retaining the actual attempt
     // cleanup here until every sibling and enclosing fence has unlocked.
     retry_cleanup: Option<P>,
@@ -204,7 +208,7 @@ impl<B: OriginalPublicationBlock> BlockField<B> {
         }
     }
 
-    pub(crate) fn prepare_publication(&mut self) {
+    fn begin_attached_publication(&mut self) -> &mut B::Publication {
         assert!(!self.released, "field was terminally released");
         assert!(
             matches!(self.phase, Some(Phase::Executing(_))),
@@ -218,15 +222,38 @@ impl<B: OriginalPublicationBlock> BlockField<B> {
         let Some(Phase::Publishing(slot)) = self.phase.as_mut() else {
             unreachable!("original publication phase")
         };
-        slot.prepare_publication();
+        slot
     }
 
-    pub(crate) fn publish_prepared(&mut self) {
+    pub(crate) fn prepare_publication(&mut self) {
+        self.begin_attached_publication().prepare_publication();
+    }
+
+    fn publication_slot_mut(&mut self) -> &mut B::Publication {
         assert!(!self.released, "field was terminally released");
         let Some(Phase::Publishing(slot)) = self.phase.as_mut() else {
             panic!("original field was not prepared")
         };
-        slot.publish_prepared();
+        slot
+    }
+
+    pub(crate) fn publish_prepared(&mut self) {
+        self.publication_slot_mut().publish_prepared();
+    }
+}
+
+// Keep phase checks, original payloads and all release custody in this field.
+// Only the physical MV operation on the borrowed slot crosses the crate boundary.
+impl<B: OriginalPublicationBlock> BlockField<B>
+where
+    B::Publication: PublishTable,
+{
+    pub(super) fn prepare_attached_table(&mut self) {
+        self.begin_attached_publication().prepare_attached_table();
+    }
+
+    pub(super) fn publish_table(&mut self) {
+        self.publication_slot_mut().publish_table();
     }
 }
 

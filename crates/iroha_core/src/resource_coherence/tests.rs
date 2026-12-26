@@ -7,9 +7,10 @@ use iroha_data_model::{
     account::Account,
     isi::{InstructionBox, Log, SetParameter, privacy::SchedulePrivacyConsensusPolicyUpdateV1},
     parameter::{
-        Parameter,
+        ExecutionOutputPolicyV1, Parameter,
+        execution_output::ExecutedWireCoherenceError,
         system::{
-            SumeragiConsensusMode, SumeragiParameter, TransactionParameter,
+            BlockParameter, SumeragiConsensusMode, SumeragiParameter, TransactionParameter,
             resource_coherence::{
                 MAX_TRANSACTION_SIGNER_BYTES, MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES,
                 ResourceCoherenceError, maximal_action_transaction_bytes,
@@ -93,17 +94,27 @@ fn set_caps(world: &World, transaction: u64, block: u32) {
     parameters.commit();
 }
 
-fn set_signatures(world: &World, signatures: u64) {
+fn set_transaction(world: &World, parameter: TransactionParameter) {
     let mut parameters = crate::state::parameter_cell_block_for_testing(world).unwrap();
     crate::state::set_parameter_cell_for_testing(
         &mut parameters,
-        Parameter::Transaction(TransactionParameter::MaxSignatures(
-            NonZeroU64::new(signatures).unwrap(),
-        )),
+        Parameter::Transaction(parameter),
         world.sccp_committee_generations.allocation_budget(),
     )
     .unwrap();
     parameters.commit();
+}
+
+fn set_signatures(world: &World, signatures: u64) {
+    set_transaction(
+        world,
+        TransactionParameter::MaxSignatures(NonZeroU64::new(signatures).unwrap()),
+    );
+}
+
+/// Cap the aggregate raw attachment bytes that admission accepts.
+fn expansion(bytes: u32) -> TransactionParameter {
+    TransactionParameter::MaxDecompressedBytes(NonZeroU64::new(bytes.into()).unwrap())
 }
 
 /// The largest privacy action whose required context at the default signature cap fits
@@ -132,6 +143,23 @@ fn set_privacy(world: &World, policy: PrivacyConsensusPolicyV1) {
 }
 
 fn scheduled_world(caps: [u32; 3]) -> World {
+    let world = scheduled_world_without_staking(caps);
+    set_staking_policy(&world);
+    world
+}
+
+fn set_staking_policy(world: &World) {
+    let mut parameters = crate::state::parameter_cell_block_for_testing(world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        crate::sumeragi::test_chain::authored_staking_fixture_parameter(),
+        world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+}
+
+fn scheduled_world_without_staking(caps: [u32; 3]) -> World {
     let signed = crate::sumeragi::epoch::tests::genesis_fixture(
         SumeragiConsensusMode::Permissioned,
         10,
@@ -167,6 +195,28 @@ fn scheduled_world(caps: [u32; 3]) -> World {
 }
 
 #[test]
+fn staking_successor_requires_the_original_policy_even_without_positions() {
+    let world = scheduled_world_without_staking([16 * MIB; 3]);
+    validate_restored_policy(&world.view(), 0).unwrap();
+    for height in [1, 2] {
+        assert_eq!(
+            validate_restored_policy(&world.view(), height),
+            Err(PolicyCoherenceError::MissingStakingPolicy),
+            "a restored positive height must carry its own staking policy"
+        );
+    }
+    assert_eq!(
+        validate_final_policy(&world.view(), 1),
+        Err(PolicyCoherenceError::MissingStakingPolicy)
+    );
+    set_staking_policy(&world);
+    validate_final_policy(&world.view(), 1).unwrap();
+    for height in [1, 2] {
+        validate_restored_policy(&world.view(), height).unwrap();
+    }
+}
+
+#[test]
 fn original_successor_slots_control_final_candidates_and_restores() {
     let world = scheduled_world([16 * MIB; 3]);
     validate_final_policy(&world.view(), 2).unwrap();
@@ -189,6 +239,85 @@ fn original_successor_slots_control_final_candidates_and_restores() {
             }
         ))
     ));
+}
+
+fn set_output(world: &World, policy: ExecutionOutputPolicyV1) {
+    let mut parameters = crate::state::parameter_cell_block_for_testing(world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        Parameter::Block(BlockParameter::ExecutionOutput(policy)),
+        world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+}
+
+/// The bootstrap output profile whose executed-wire limit exactly holds a `block` cap.
+fn exact_output(block: u32) -> ExecutionOutputPolicyV1 {
+    let bootstrap = ExecutionOutputPolicyV1::bootstrap();
+    ExecutionOutputPolicyV1 {
+        max_executed_wire_bytes: u64::from(block)
+            + bootstrap.max_total_output_bytes
+            + bootstrap.executed_reserve_bytes(),
+        ..bootstrap
+    }
+}
+
+#[test]
+fn successor_block_caps_must_fit_the_executed_wire_limit() {
+    let world = scheduled_world([16 * MIB; 3]);
+    set_output(&world, exact_output(16 * MIB));
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
+    let short = ExecutionOutputPolicyV1 {
+        max_executed_wire_bytes: exact_output(16 * MIB).max_executed_wire_bytes - 1,
+        ..exact_output(16 * MIB)
+    };
+    set_output(&world, short);
+    let refused = PolicyCoherenceError::ExecutedWire {
+        height: 3,
+        error: ExecutedWireCoherenceError {
+            max_block_bytes: 16 * MIB,
+            max_total_output_bytes: short.max_total_output_bytes,
+            reserve_bytes: short.executed_reserve_bytes(),
+            max_executed_wire_bytes: short.max_executed_wire_bytes,
+        },
+    };
+    assert_eq!(validate_final_policy(&world.view(), 2), Err(refused));
+    assert_eq!(validate_restored_policy(&world.view(), 2), Err(refused));
+
+    // A governed cap change is checked at the height it applies, not only the next one.
+    // Lower privacy limits admit a block cap below the 16 MiB transport limit.
+    let world = scheduled_world([16 * MIB, 15 * MIB, 16 * MIB]);
+    set_privacy(
+        &world,
+        PrivacyConsensusPolicyV1 {
+            current_limits: lower_limits(6 * MIB, 7 * MIB),
+            pending_update: None,
+        },
+    );
+    set_output(&world, exact_output(15 * MIB));
+    for refused in [
+        validate_final_policy(&world.view(), 2),
+        validate_restored_policy(&world.view(), 2),
+    ] {
+        assert!(
+            matches!(
+                refused,
+                Err(PolicyCoherenceError::ExecutedWire {
+                    height: 4,
+                    error: ExecutedWireCoherenceError {
+                        max_block_bytes,
+                        ..
+                    },
+                }) if max_block_bytes == 16 * MIB
+            ),
+            "{refused:?}"
+        );
+    }
+    set_output(&world, exact_output(16 * MIB));
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
 }
 
 #[test]
@@ -214,6 +343,7 @@ fn missing_authenticated_successor_never_uses_local_or_default_caps() {
 #[test]
 fn lower_genesis_caps_require_privacy_tightening_at_height_two() {
     let world = World::new();
+    set_staking_policy(&world);
     set_caps(&world, u64::from(7 * MIB), 8 * MIB);
     let mut policy = PrivacyConsensusPolicyV1 {
         current_limits: PrivacyConsensusLimitsV1::taira_default(),
@@ -467,6 +597,50 @@ fn internal_pipeline_candidate_rolls_back_incoherent_policy_before_publication()
 }
 
 #[test]
+fn final_and_restored_policies_reserve_the_signed_x509_context_at_the_same_height() {
+    // The ceiling-proof fixture charges the 827-byte request and 9 MiB proof.
+    // Its complete signed frame also needs the X.509 attachment descriptor.
+    // Keep these boundaries independent of the production sizing function.
+    let world = scheduled_world([16 * MIB; 3]);
+    let limits = PrivacyConsensusLimitsV1 {
+        max_action_bytes: 9_438_011,
+        max_privacy_bytes_per_transaction: 9_438_011,
+        ..PrivacyConsensusLimitsV1::taira_default()
+    };
+    let required = 9_638_360;
+    let mut policy = PrivacyConsensusPolicyV1 {
+        current_limits: limits,
+        pending_update: None,
+    };
+    for height in [3, 10] {
+        if height == 10 {
+            policy.current_limits.max_action_bytes -= 1;
+            policy.pending_update = Some(PrivacyConsensusPolicyUpdateV1 {
+                scheduled_at_height: 2,
+                effective_at_height: height,
+                next_limits: limits,
+            });
+        }
+        set_privacy(&world, policy);
+        set_caps(&world, required, 16 * MIB);
+        validate_final_policy(&world.view(), 2).unwrap();
+        validate_restored_policy(&world.view(), 2).unwrap();
+        set_caps(&world, required - 1, 16 * MIB);
+        let expected = PolicyCoherenceError::Effective(SuccessorResourceCoherenceError::AtHeight {
+            effective_height: height,
+            error: ResourceCoherenceError::PrivacyActionContextExceedsTransaction {
+                max_action_bytes: limits.max_action_bytes,
+                max_signatures: 16,
+                required_transaction_bytes: required,
+                max_transaction_bytes: required - 1,
+            },
+        });
+        assert_eq!(validate_final_policy(&world.view(), 2), Err(expected));
+        assert_eq!(validate_restored_policy(&world.view(), 2), Err(expected));
+    }
+}
+
+#[test]
 fn restore_checks_the_action_context_at_exact_and_one_over_signature_caps() {
     let world = scheduled_world([16 * MIB; 3]);
     let limits = PrivacyConsensusLimitsV1::taira_default();
@@ -572,6 +746,71 @@ fn governance_checks_the_action_context_at_exact_and_one_over_signature_caps() {
     validate_restored_policy(chain.state().view().world(), 2).unwrap();
 }
 
+/// Admission counts raw attachment bytes against this cap, so a lower value would refuse
+/// proofs that the committed privacy profile still permits.
+#[test]
+fn final_and_restored_policies_admit_every_permitted_attachment() {
+    let world = scheduled_world([16 * MIB; 3]);
+    let proof = PrivacyConsensusLimitsV1::taira_default().max_proof_bytes_per_action;
+    set_transaction(&world, expansion(proof));
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
+    set_transaction(&world, expansion(proof - 1));
+    let expected = PolicyCoherenceError::Effective(SuccessorResourceCoherenceError::AtHeight {
+        effective_height: 3,
+        error: ResourceCoherenceError::PrivacyAttachmentExceedsExpansion {
+            max_attachment_bytes: proof,
+            max_decompressed_bytes: u64::from(proof - 1),
+        },
+    });
+    assert_eq!(validate_final_policy(&world.view(), 2), Err(expected));
+    assert_eq!(validate_restored_policy(&world.view(), 2), Err(expected));
+}
+
+#[test]
+fn genesis_and_governance_admit_every_permitted_attachment() {
+    // Height two applies the genesis tightening to a 6 MiB action and proof.
+    let config = |bytes| {
+        let mut config = genesis_config(Some(2));
+        config
+            .genesis_parameters
+            .push(Parameter::Transaction(expansion(bytes)));
+        config
+    };
+    let error = CertifiedTestChain::start(config(6 * MIB - 1))
+        .expect_err("genesis cannot strand a permitted attachment");
+    let diagnostic = format!("{error:?}");
+    assert!(
+        diagnostic.contains("incoherent resource policy at height 2")
+            && diagnostic.contains("exceeds attachment expansion cap 6291455"),
+        "{diagnostic}"
+    );
+    assert_eq!(error.state.view().height(), 0);
+
+    let mut chain = CertifiedTestChain::start(config(7 * MIB)).unwrap();
+    let set = |bytes| -> InstructionBox {
+        SetParameter::new(Parameter::Transaction(expansion(bytes))).into()
+    };
+    let exact = chain.sign(&ALICE_KEYPAIR, [set(6 * MIB)], 1);
+    let below = chain.sign(&ALICE_KEYPAIR, [set(6 * MIB - 1)], 2);
+    assert_eq!(chain.commit(vec![exact, below]), vec![true, false]);
+    let view = chain.state().view();
+    assert_eq!(
+        view.world()
+            .parameters()
+            .transaction()
+            .max_decompressed_bytes()
+            .get(),
+        u64::from(6 * MIB),
+        "the refused proposal changes nothing"
+    );
+    let failure = format!("{:?}", chain.committed(2).block().output_error(1));
+    assert!(
+        failure.contains("exceeds attachment expansion cap 6291455"),
+        "{failure}"
+    );
+}
+
 #[test]
 fn later_privacy_increase_is_checked_by_final_candidates_and_restores() {
     let world = scheduled_world([8 * MIB; 3]);
@@ -609,6 +848,55 @@ fn later_privacy_increase_is_checked_by_final_candidates_and_restores() {
     validate_final_policy(&world.view(), 2).unwrap();
     validate_restored_policy(&world.view(), 2).unwrap();
     assert_eq!(*world.view().privacy_consensus_policy(), policy);
+}
+
+#[test]
+fn later_private_carrier_increase_is_checked_by_final_candidates_and_restores() {
+    use iroha_data_model::privacy::{PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1};
+
+    // With no staged locks and no general privacy update, only the private
+    // extension introduces a boundary beyond the two scheduled block caps.
+    let world = scheduled_world([4 * MIB; 3]);
+    set_privacy(
+        &world,
+        PrivacyConsensusPolicyV1 {
+            current_limits: lower_limits(2 * MIB, 3 * MIB),
+            pending_update: None,
+        },
+    );
+    let mut policy = PrivateSettlementPolicyV1::protocol_default();
+    policy.current_limits.max_carrier_bytes = u64::from(2 * MIB);
+    let mut next_limits = policy.current_limits;
+    next_limits.max_carrier_bytes = u64::from(3 * MIB);
+    let effective_height = 3 + policy.current_limits.max_expiry_blocks;
+    policy.pending_update = Some(PrivateSettlementPolicyUpdateV1 {
+        scheduled_at_height: 2,
+        effective_at_height: effective_height,
+        next_limits,
+    });
+    let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        Parameter::Custom(policy.to_custom_parameter().unwrap()),
+        world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+
+    let required = next_limits.max_carrier_bytes;
+    set_caps(&world, required, 4 * MIB);
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
+    set_caps(&world, required - 1, 4 * MIB);
+    let expected = PolicyCoherenceError::Effective(SuccessorResourceCoherenceError::AtHeight {
+        effective_height,
+        error: ResourceCoherenceError::PrivateSettlementCarrierExceedsTransaction {
+            max_carrier_bytes: required,
+            max_transaction_bytes: required - 1,
+        },
+    });
+    assert_eq!(validate_final_policy(&world.view(), 2), Err(expected));
+    assert_eq!(validate_restored_policy(&world.view(), 2), Err(expected));
 }
 
 #[test]
@@ -709,7 +997,7 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
     use iroha_data_model::{
         account::{AccountId, MultisigMember, MultisigPolicy},
         isi::private_settlement::AbortAtomicPrivateSettlementV1,
-        nexus::PrivateSettlementAbortReasonV1,
+        nexus::{AtomicPrivateSettlementV1, PrivateSettlementAbortReasonV1},
         transaction::TransactionBuilder,
     };
     let mut config = genesis_config(Some(2));
@@ -744,6 +1032,14 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
         &mut original_private.private_settlement_staged_locks,
     );
     std::mem::swap(
+        &mut config.world.private_settlement_lock_counts,
+        &mut original_private.private_settlement_lock_counts,
+    );
+    std::mem::swap(
+        &mut config.world.private_settlement_lock_expiries,
+        &mut original_private.private_settlement_lock_expiries,
+    );
+    std::mem::swap(
         &mut config.world.private_settlement_receipts,
         &mut original_private.private_settlement_receipts,
     );
@@ -764,17 +1060,32 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
     let keys: Vec<_> = (0..3)
         .map(|i| KeyPair::from_seed(vec![0x72 + i; 32], Algorithm::Ed25519))
         .collect();
-    let sponsor = AccountId::new_multisig(
-        MultisigPolicy::new(
-            2,
-            keys.iter()
-                .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
-                .collect(),
-        )
-        .unwrap(),
+    let sponsor_policy = MultisigPolicy::new(
+        2,
+        keys.iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let sponsor = AccountId::new_multisig(sponsor_policy.clone());
+    // The manifest carries the multisig sponsor's policy with the sponsor
+    // (`specs/account_id_commitment.md` section 6.2); `new` sets the pair, and the carrier
+    // binding below refuses a multisig sponsor without it.
+    let original = bundle.manifest;
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        original.version,
+        original.network_id,
+        original.bundle_id,
+        original.authority_context_height,
+        original.expiry_height,
+        sponsor.clone(),
+        Some(sponsor_policy.clone()),
+        original.public_fee_intent,
+        original.fee_intent_digest,
+        original.reimbursement_terms_commitment,
+        original.reimbursement_leg_ordinal,
+        original.legs,
     );
-    let mut manifest = bundle.manifest;
-    manifest.sponsor = sponsor.clone();
     manifest.bundle_id = manifest.computed_bundle_id().unwrap();
     let cleanup = TransactionBuilder::new(
         manifest.network_id,
@@ -785,7 +1096,10 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
         manifest,
         PrivateSettlementAbortReasonV1::Expired,
     )])
-    .sign_multisig(keys[..2].iter().map(iroha_crypto::KeyPair::private_key));
+    .sign_multisig_with_policy(
+        &sponsor_policy,
+        keys[..2].iter().map(iroha_crypto::KeyPair::private_key),
+    );
     cleanup.verify_signature().unwrap();
     assert_eq!(cleanup.signature_count(), 2);
     let update = chain.sign(
@@ -936,6 +1250,14 @@ fn native_cleanup_reservation_uses_only_the_matching_cuts_outstanding_locks() {
         &mut world.private_settlement_staged_locks,
         &mut prepared.private_settlement_staged_locks,
     );
+    std::mem::swap(
+        &mut world.private_settlement_lock_counts,
+        &mut prepared.private_settlement_lock_counts,
+    );
+    std::mem::swap(
+        &mut world.private_settlement_lock_expiries,
+        &mut prepared.private_settlement_lock_expiries,
+    );
     for result in [
         validate_final_policy(&world.view(), 2),
         validate_restored_policy(&world.view(), 2),
@@ -965,4 +1287,50 @@ fn native_cleanup_reservation_uses_only_the_matching_cuts_outstanding_locks() {
             ))
         ));
     }
+}
+
+/// R3 t3 through a parameter change (`specs/account_id_commitment.md` section 7.1): a
+/// governance transaction lowering `max_tx_bytes` one byte under `MAX_TX_BYTES_FLOOR_V1`
+/// is rejected by the final policy check and leaves the cap, while the same change to the
+/// floor itself commits in the same block. Each change tightens privacy alongside, so the
+/// floor is the only rule the first one breaks.
+#[test]
+fn governance_cannot_lower_the_transaction_cap_below_the_floor() {
+    use iroha_data_model::parameter::system::MAX_TX_BYTES_FLOOR_V1;
+    let floor = u32::try_from(MAX_TX_BYTES_FLOOR_V1).unwrap();
+    let mut chain = CertifiedTestChain::start(genesis_config(Some(2))).unwrap();
+    let change = |cap: u32| -> Vec<InstructionBox> {
+        vec![
+            SetParameter::new(Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                NonZeroU64::new(u64::from(cap)).unwrap(),
+            )))
+            .into(),
+            SchedulePrivacyConsensusPolicyUpdateV1::new(
+                3,
+                lower_limits(exact_action(cap), 6 * MIB),
+            )
+            .into(),
+        ]
+    };
+    let below = chain.sign(&ALICE_KEYPAIR, change(floor - 1), 1);
+    let at = chain.sign(&ALICE_KEYPAIR, change(floor), 2);
+    assert_eq!(chain.commit(vec![below, at]), vec![false, true]);
+    let error = format!("{:?}", chain.committed(2).block().output_error(0));
+    assert!(
+        error.contains("incoherent final resource policy")
+            && error.contains("transaction cap 1048575 is below the floor 1048576"),
+        "{error}"
+    );
+    assert_eq!(
+        chain
+            .state()
+            .view()
+            .world()
+            .parameters()
+            .transaction()
+            .max_tx_bytes()
+            .get(),
+        MAX_TX_BYTES_FLOOR_V1
+    );
+    validate_restored_policy(chain.state().view().world(), 2).unwrap();
 }

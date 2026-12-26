@@ -1,5 +1,5 @@
 //! Incremental reads of granted ciphertext and fixed control records.
-use super::super::tests::{crypto, peer, pool};
+use super::super::tests::{crypto, peer, pool, pool_with_maximum};
 use super::*;
 use futures::FutureExt as _;
 use iroha_crypto::encryption::ChaCha20Poly1305;
@@ -19,6 +19,186 @@ fn reader_accepts_only_alignment_funded_by_the_envelope() {
         Reading::new(1, MAX_CRYPTO_OVERHEAD + 1),
         Err(Error::Format)
     ));
+}
+
+#[tokio::test]
+async fn buffered_records_take_one_prefixed_header_read_and_one_body_read_each() {
+    struct Input<'a> {
+        bytes: &'a [u8],
+        reads: Vec<usize>,
+    }
+    impl AsyncRead for Input<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.reads.push(buf.remaining());
+            std::pin::Pin::new(&mut self.bytes).poll_read(cx, buf)
+        }
+    }
+
+    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let mut reading = Reading::new(8, overhead).unwrap();
+    let binding = Binding {
+        incoming: [1; 32],
+        outgoing: [2; 32],
+    };
+    let cipher = crypto();
+    let plaintext = [0x31; 4096];
+    let pool = pool_with_maximum(3, plaintext.len());
+    let mut ledger = Ledger::new(pool.bind(peer(41).id()).unwrap());
+    let request = Header::request(binding.incoming, Class::Low, 1, plaintext.len()).unwrap();
+    ledger.request(request).unwrap();
+    let data = ledger.next_grant().unwrap().unwrap().with_kind(Kind::Data);
+    let ping = Header::ping(binding.incoming, 1).unwrap();
+    let mut wire = record::seal_record(&cipher, &data, &plaintext).unwrap();
+    let next = record::seal_record(&cipher, &ping, &[]).unwrap();
+    wire.extend_from_slice(&next);
+    let mut input = Input {
+        bytes: &wire,
+        reads: Vec::new(),
+    };
+    for (header, body) in [(data, plaintext.len() + overhead), (ping, overhead)] {
+        assert!(
+            reading
+                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+                .await
+                .unwrap()
+        );
+        assert_eq!(reading.parsed, Some(header));
+        assert_eq!(input.reads, [4 + header.bytes().unwrap().len(), body]);
+        if header == data {
+            assert_eq!(input.bytes, next.as_slice());
+        }
+        input.reads.clear();
+        reading.reset();
+    }
+    assert!(input.bytes.is_empty());
+}
+
+#[tokio::test]
+async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_end() {
+    const CHUNK: usize = 512;
+    struct Fragmented<'a> {
+        bytes: &'a [u8],
+        polls: usize,
+    }
+    impl AsyncRead for Fragmented<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.polls += 1;
+            // One header, four ready body fragments, one more, then a stall.
+            if self.polls == 7 {
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            let n = CHUNK.min(buf.remaining()).min(self.bytes.len());
+            buf.put_slice(&self.bytes[..n]);
+            self.bytes = &self.bytes[n..];
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let mut reading = Reading::new(8, overhead).unwrap();
+    let binding = Binding {
+        incoming: [1; 32],
+        outgoing: [2; 32],
+    };
+    let cipher = crypto();
+    let plaintext = vec![0x31; CHUNK * 8];
+    let pool = pool_with_maximum(3, plaintext.len());
+    let mut ledger = Ledger::new(pool.bind(peer(41).id()).unwrap());
+    let request = Header::request(binding.incoming, Class::Low, 1, plaintext.len()).unwrap();
+    ledger.request(request).unwrap();
+    let data = ledger.next_grant().unwrap().unwrap().with_kind(Kind::Data);
+    let mut wire = record::seal_record(&cipher, &data, &plaintext).unwrap();
+    let next =
+        record::seal_record(&cipher, &Header::ping(binding.incoming, 1).unwrap(), &[]).unwrap();
+    wire.extend_from_slice(&next);
+    let mut input = Fragmented {
+        bytes: &wire,
+        polls: 0,
+    };
+    for (polls, chunks) in [(5, 4), (7, 5)] {
+        let complete = reading
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .now_or_never()
+            .expect("a partial read must return control to the writer")
+            .unwrap();
+        assert!(!complete);
+        assert_eq!(input.polls, polls);
+        assert_eq!(reading.body.len() - reading.body_start, chunks * CHUNK);
+        assert!(reading.reservation.is_some());
+        assert!(ledger.requests[Class::Low.index()].is_empty());
+    }
+    assert!(
+        reading
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .await
+            .unwrap()
+    );
+    assert_eq!(input.bytes, next);
+    let opened = record::open(
+        &cipher,
+        &data.bytes().unwrap(),
+        &mut reading.body[reading.body_start..],
+    )
+    .unwrap();
+    assert_eq!(opened, plaintext);
+}
+
+#[tokio::test]
+async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
+    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let mut ledger = Ledger::new(pool(3).bind(peer(42).id()).unwrap());
+    let binding = Binding {
+        incoming: [1; 32],
+        outgoing: [2; 32],
+    };
+    let canonical = u32::try_from(Header::layout().unwrap().frame_len()).unwrap();
+    let ping = Header::ping(binding.incoming, 1).unwrap();
+    let mut buffered = record::seal_record(&crypto(), &ping, &[]).unwrap();
+    for length in [0, canonical - 1, canonical + 1, u32::MAX] {
+        let prefix = length.to_be_bytes();
+        // Even when the entire canonical record is already buffered, the
+        // advertised length must match before consuming any sealed bytes.
+        buffered[..4].copy_from_slice(&prefix);
+        let mut input = buffered.as_slice();
+        let mut reading = Reading::new(8, overhead).unwrap();
+        assert!(matches!(
+            reading
+                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+                .await,
+            Err(Error::Format)
+        ));
+        assert_eq!(input.len(), overhead);
+        assert_eq!(reading.body.capacity(), 0);
+        for split in 0..4 {
+            let mut reading = Reading::new(8, overhead).unwrap();
+            let (mut first, mut last) = prefix.split_at(split);
+            if split > 0 {
+                assert!(
+                    !reading
+                        .advance::<ChaCha20Poly1305>(&mut first, &mut ledger, &binding)
+                        .await
+                        .unwrap()
+                );
+            }
+            assert!(matches!(
+                reading
+                    .advance::<ChaCha20Poly1305>(&mut last, &mut ledger, &binding)
+                    .await,
+                Err(Error::Format)
+            ));
+            assert!(last.is_empty());
+            assert_eq!(reading.body.capacity(), 0);
+        }
+    }
 }
 
 #[tokio::test]
@@ -68,7 +248,11 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
             .is_none()
     );
     assert_eq!(reading.body.capacity(), 0);
-    assert!(ledger.grants[Class::Payload.index()].is_some());
+    assert!(
+        ledger.requests[Class::Payload.index()][0]
+            .reservation
+            .is_some()
+    );
     writer.write_all(&header[5..]).await.unwrap();
 
     // Cancel when the buffered header has spent its grant but no body has arrived.
@@ -123,7 +307,7 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     assert!(
         record::open(
             &cipher,
-            &reading.header[..reading.header_len],
+            &reading.prefixed_header[4..reading.header_read],
             &mut reading.body[reading.body_start..]
         )
         .unwrap()
@@ -161,10 +345,9 @@ async fn data_without_an_exact_grant_is_refused_before_body_allocation() {
         record::encrypted_len::<ChaCha20Poly1305>(payload.len()).unwrap()
     );
     assert_eq!(reading.body.capacity(), 0);
-    assert_eq!(
-        ledger.grants[Class::Lane.index()].as_ref().unwrap().header,
-        grant
-    );
+    let head = &ledger.requests[Class::Lane.index()][0];
+    assert_eq!(head.header.with_kind(Kind::Grant), grant);
+    assert!(head.reservation.is_some());
 }
 
 #[tokio::test]

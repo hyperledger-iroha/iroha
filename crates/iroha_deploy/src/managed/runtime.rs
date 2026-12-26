@@ -95,7 +95,7 @@ pub fn run_worker(
 ) -> Result<()> {
     let started = Instant::now();
     transport::supported()?;
-    if startup_timeout.is_zero() || startup_timeout > WORKER_STARTUP_MAXIMUM {
+    if startup_timeout.is_zero() || startup_timeout > MAX_LOCALNET_STARTUP_TIMEOUT {
         return Err(Error::Invalid(
             "worker timeout is outside its bounded startup contract".into(),
         ));
@@ -522,11 +522,16 @@ pub fn run_worker(
             {
                 let next = (|| -> Result<_> {
                     let (selection, turn) = observation.begin(slot, Arc::clone(&cancelled))?;
-                    let live = processes.gateways()?;
+                    let gateways = processes.defer_gateways()?;
                     let selected = prepared.clone();
                     let (sender, receiver) = mpsc::sync_channel(1);
                     processes.spawn_refresh(move || {
-                        let result = maintenance::refresh(&selected, selection, live, &turn);
+                        // Authentication can touch every launch file. Keep it off the
+                        // control listener and charge it to this same maintenance turn.
+                        turn.progress.enter(progress::Phase::GatewayValidation);
+                        let result = turn.call(|_| gateways.open()).and_then(|live| {
+                            maintenance::refresh(&selected, selection, live, &turn)
+                        });
                         if let Err(failure) = &result {
                             use std::io::Write as _;
                             // Retain the closed phase and physical budget of a refused turn.

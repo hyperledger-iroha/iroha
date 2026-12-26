@@ -2630,6 +2630,28 @@ mod tests {
         assert!(negotiation.warnings.is_empty());
     }
     #[test]
+    fn suite_lists_match_when_their_first_choice_is_the_same() {
+        let [nk3, nk2] = [
+            HandshakeSuite::Nk3PqForwardSecure,
+            HandshakeSuite::Nk2Hybrid,
+        ];
+        let client = parse_capabilities(&suite_list_tlv(true, &[nk3, nk2])).expect("client");
+        for (offered, matches) in [
+            (&[nk3, nk2][..], true),
+            (&[nk3][..], true),
+            (&[nk2, nk3][..], false),
+            (&[nk2][..], false),
+        ] {
+            let relay = parse_capabilities(&suite_list_tlv(true, offered)).expect("relay");
+            assert_eq!(
+                diff_capabilities(&client, &relay).is_empty(),
+                matches,
+                "{offered:?}"
+            );
+        }
+        assert_eq!(diff_capabilities(&client, &[]).len(), 1, "an omitted list");
+    }
+    #[test]
     fn suite_negotiation_warns_on_downgrade() {
         let client = suite_list_tlv(
             true,
@@ -3780,48 +3802,51 @@ mod tests {
             Ok(_) => panic!("expected downgrade when constant-rate is missing"),
         }
     }
+    /// The relay does not insist that a client names the commitment, so this check is what binds the
+    /// relay to its certified descriptor. Each suite has a parser of its own.
     #[test]
     fn client_handle_relay_hello_rejects_descriptor_commit_mismatch() {
         let defaults = RuntimeParams::soranet_defaults();
-        let mut rng_client = StdRng::seed_from_u64(5);
-        let (client_hello, client_state) =
-            build_client_hello(&defaults, &mut rng_client).expect("client hello");
-        let mut altered_descriptor = *defaults
-            .descriptor_commit
-            .first()
-            .expect("non-empty descriptor");
-        altered_descriptor ^= 0xFF;
-        let mut bad_descriptor = defaults.descriptor_commit.to_vec();
-        bad_descriptor[0] = altered_descriptor;
-        let bad_params = RuntimeParams {
-            descriptor_commit: &bad_descriptor,
-            client_capabilities: defaults.client_capabilities,
-            relay_capabilities: defaults.relay_capabilities,
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            transport_alpn: defaults.transport_alpn,
-            tls_server_name: defaults.tls_server_name,
-            resume_hash: defaults.resume_hash,
-        };
-        let relay_keys = checked_random_keypair();
-        let mut rng_relay = StdRng::seed_from_u64(6);
-        let (relay_hello, _relay_session) =
-            process_client_hello(&client_hello, &bad_params, &relay_keys, &mut rng_relay)
-                .expect("relay hello");
-        match client_handle_relay_hello(
-            client_state,
-            &relay_hello,
-            &relay_keys.verifier(),
-            &defaults,
-        ) {
-            Err(HarnessError::Validation(message)) => {
-                assert!(
-                    message.contains("descriptor"),
-                    "expected descriptor mismatch message, got {message}"
-                );
+        let mut other_descriptor = defaults.descriptor_commit.to_vec();
+        other_descriptor[0] ^= 0xFF;
+        for (seed, suite) in [
+            (5_u64, HandshakeSuite::Nk2Hybrid),
+            (7_u64, HandshakeSuite::Nk3PqForwardSecure),
+        ] {
+            let client_capabilities =
+                capabilities_with_suites(defaults.client_capabilities, &[suite], false);
+            let relay_capabilities =
+                capabilities_with_suites(defaults.relay_capabilities, &[suite], false);
+            let client_params = RuntimeParams {
+                client_capabilities: &client_capabilities,
+                relay_capabilities: &relay_capabilities,
+                ..defaults.clone()
+            };
+            let relay_params = RuntimeParams {
+                descriptor_commit: &other_descriptor,
+                ..client_params.clone()
+            };
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (client_hello, client_state) =
+                build_client_hello(&client_params, &mut rng).expect("client hello");
+            let relay_keys = checked_random_keypair();
+            let (relay_hello, relay_session) =
+                process_client_hello(&client_hello, &relay_params, &relay_keys, &mut rng)
+                    .expect("relay hello");
+            assert_eq!(relay_session.handshake_suite, suite);
+            match client_handle_relay_hello(
+                client_state,
+                &relay_hello,
+                &relay_keys.verifier(),
+                &client_params,
+            ) {
+                Err(HarnessError::Validation(message)) => assert!(
+                    message.contains("relay descriptor commitment mismatch"),
+                    "{suite:?}: {message}"
+                ),
+                Err(err) => panic!("{suite:?}: expected descriptor mismatch, got {err:?}"),
+                Ok(_) => panic!("{suite:?}: expected descriptor mismatch, got Ok"),
             }
-            Err(err) => panic!("expected descriptor mismatch, got {err:?}"),
-            Ok(_) => panic!("expected descriptor mismatch, got Ok"),
         }
     }
     include!("handshake/resumption_and_simulation_tests.rs");

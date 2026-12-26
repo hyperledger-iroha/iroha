@@ -364,6 +364,7 @@ impl IVM {
             && !matches!(
                 opcode,
                 wide::memory::LDI64
+                    | wide::memory::LDLIT
                     | wide::memory::LOAD64
                     | wide::memory::STORE64
                     | wide::control::JALR
@@ -443,13 +444,16 @@ impl IVM {
             true,
             [self.gas_remaining, self.gas_remaining - cost],
         );
-        let destination =
-            if scalar.is_some() || matches!(opcode, wide::memory::LDI64 | wide::memory::LOAD64) {
-                let index = wide::rd(instruction);
-                Some((index, self.registers.get(index), self.registers.tag(index)))
-            } else {
-                None
-            };
+        let destination = if scalar.is_some()
+            || matches!(
+                opcode,
+                wide::memory::LDI64 | wide::memory::LDLIT | wide::memory::LOAD64
+            ) {
+            let index = wide::rd(instruction);
+            Some((index, self.registers.get(index), self.registers.tag(index)))
+        } else {
+            None
+        };
         let read = |recorder: &mut Recorder, offset, index| {
             let value = self.registers.get(index);
             let tag = self.registers.tag(index);

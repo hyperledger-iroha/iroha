@@ -1321,6 +1321,16 @@ pub struct ReplicationOrderRecord {
     pub status: ReplicationOrderStatus,
 }
 impl ReplicationOrderRecord {
+    /// Check the revision of a completion already retained in a finalized order.
+    /// Automatic replacements preserve earlier acknowledgements for unchanged providers.
+    /// A new acknowledgement must always match the current revision exactly.
+    #[must_use]
+    pub fn accepts_retained_revision(&self, revision: u64) -> bool {
+        revision != 0
+            && (revision == self.assignment_revision
+                || (self.order_id.is_auto() && revision < self.assignment_revision))
+    }
+
     /// Return the completion recorded for `provider_id`, if any.
     #[must_use]
     pub fn provider_completion(
@@ -1675,6 +1685,14 @@ mod tests {
         };
         assert!(record.status.is_pending());
         assert_eq!(record.canonical_order, payload);
+        let mut revised = record.clone();
+        revised.assignment_revision = 2;
+        assert!(!revised.accepts_retained_revision(1));
+        revised.order_id = derive_sorafs_auto_replication_order_id_v1(&record.manifest_digest);
+        assert!(revised.accepts_retained_revision(1));
+        assert!(revised.accepts_retained_revision(2));
+        assert!(!revised.accepts_retained_revision(0));
+        assert!(!revised.accepts_retained_revision(3));
         let provider_id = ProviderId::new([0x66; 32]);
         let completed_by = record.issued_by.clone();
         record

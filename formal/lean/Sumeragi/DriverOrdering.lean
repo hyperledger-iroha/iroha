@@ -87,7 +87,7 @@ theorem barrierOrder {stored s} (path : Reached stored s) :
     obtain ⟨x, _, same⟩ := Option.map_eq_some_iff.mp pair
     cases same
     exact Nat.le_refl _
-  | body _ _ _ _ ih | prune _ _ _ ih => exact widen ih (Nat.le_succ _)
+  | body _ _ _ _ ih | prune _ _ _ ih | release _ _ _ _ ih => exact widen ih (Nat.le_succ _)
   | offer _ a ih => exact offer ih a
   | @poll s prior now ih =>
     have shape := (DriverPersistence.next_shape s.writes now).2
@@ -257,6 +257,7 @@ private theorem forgetStore {s stored} (h : Reached stored s) : Reached (fun _ =
   | record _ _ _ room ih => exact .record ih _ _ room
   | body _ _ _ room ih => exact .body ih _ _ room
   | prune _ _ room ih => exact .prune ih _ room
+  | release _ _ _ room ih => exact .release ih _ _ room
   | offer _ a ih => exact .offer ih a
   | poll _ now ih => exact .poll ih now
   | ok _ seq auth ih => exact .ok ih seq (by simp)

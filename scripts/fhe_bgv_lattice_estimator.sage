@@ -112,9 +112,9 @@
 # calls of this script with `LWE.estimate` on a small parameter set.
 #
 # Cost models: RC.BDGL16 (classical), RC.ADPS16 (classical) and ADPS16 in
-# quantum mode. The C.3 parameter screen requires at least 128 classical bits
-# under both classical models across the Q and QP exposures. The cost summary
-# applies this rule to the raw record and reports quantum costs separately.
+# quantum mode. The C.3 screen requires at least 128 bits under all three
+# models across both Q and QP exposures. The cost summary rejects any shortfall
+# and treats incomplete coverage without a known shortfall as inconclusive.
 #
 # Not covered: the circular-security (key-dependent message) assumption of
 # publishing encryptions of s^2 and s(X^k) under s; any use of the ring

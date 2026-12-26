@@ -496,22 +496,35 @@ fn real_business_rejection_wins_after_oversized_callback_and_discards_capture() 
     }
 }
 
+/// Alice's first signed input reserves the missing controller record separately
+/// from its instruction or VM work (`specs/account_id_commitment.md` section 7.1, write 3).
+fn alice_controller_record_gas(world: &impl WorldReadOnly) -> u64 {
+    assert!(world.account_controller(&ALICE_ID).is_none());
+    crate::gas::account_controller_record_gas(
+        &iroha_data_model::account::AccountController::single(ALICE_KEYPAIR.public_key().clone()),
+    )
+}
+
 #[test]
 fn block_gas_admission_rejects_before_business_or_transaction_gas() {
     let state = fixture(65_536, Some(1024));
+    let body = vec![ExecuteTrigger::new("network_callback".parse().unwrap()).into()];
+    let gas = crate::gas::meter_instructions(&body, &state.zk_snapshot().gas)
+        .expect("gas quote must complete for this fixture");
     let source = carrier(
         &state,
         vec![input(
             &state,
-            vec![ExecuteTrigger::new("network_callback".parse().unwrap()).into()],
+            body,
             FeePaymentIntent::authority(vec![], None),
             false,
         )],
     );
     let (mut block, _recording) = recorded_network_block(&state, &source);
-    // ExecuteTrigger is rejected by the real pre-body gas admission guard.
-    // This does not exercise the owner's final post-success gas fallback.
-    block.gas_limit_per_block = 1;
+    // Admit the controller reservation, then reject ExecuteTrigger itself at
+    // the pre-body gas guard, one unit short of the direct instruction cost.
+    assert!(gas > alice_controller_record_gas(&block.world));
+    block.gas_limit_per_block = gas - 1;
     let fragments = block.committed_fragment_count();
     execute(&mut block, &source).unwrap();
     assert!(
@@ -689,6 +702,86 @@ mod quarantine;
 
 #[path = "output_network_ballot_tests.rs"]
 mod ballots;
+
+#[test]
+fn frozen_fraud_local_refusal_leaves_no_network_admission() {
+    let state = fixture(65_536, None);
+    let policy = iroha_data_model::fraud::FraudAdmissionPolicyV1 {
+        enabled: true,
+        required_minimum_band: Some(iroha_data_model::fraud::FraudRiskBandV1::Medium),
+        ..iroha_data_model::fraud::FraudAdmissionPolicyV1::protocol_default()
+    };
+    let mut parameters = state.world.block();
+    parameters
+        .set_parameter_for_testing(Parameter::Custom(policy.into_custom_parameter()))
+        .unwrap();
+    parameters.commit();
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    metadata.insert("fraud_assessment_band".parse().unwrap(), Json::new("high"));
+    metadata.insert(
+        "fraud_assessment_tenant".parse().unwrap(),
+        Json::new("tenant-eu"),
+    );
+    metadata.insert(
+        "fraud_assessment_score_bps".parse().unwrap(),
+        Json::new(650_u64),
+    );
+    let mut builder = TransactionBuilder::new(
+        state.network_id,
+        ALICE_ID.clone(),
+        FeePaymentIntent::authority(vec![], None),
+    );
+    builder.set_creation_time(output_fixture_input_time(&state));
+    let signed = builder
+        .with_instructions([Log::new(Level::INFO, "fraud".into())])
+        .with_metadata(metadata)
+        .sign(ALICE_KEYPAIR.private_key());
+    let source = carrier(&state, vec![TransactionEntrypoint::External(signed)]);
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    // Pay for the whole first admission, including the depth walk, and no second parse.
+    let budget =
+        |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX);
+    let first = norito::with_decode_limits_scope(budget(usize::MAX), || {
+        let parameters = block.world.parameters.get();
+        crate::tx::AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+            source.network_entrypoint_at(0).unwrap(),
+            &state.network_id,
+            parameters.sumeragi().max_clock_drift(),
+            parameters.transaction(),
+            block.crypto_admission_policy().unwrap(),
+            source.header().creation_time(),
+            None,
+        )
+        .expect("first admission completes");
+        usize::MAX
+            - norito::core::active_decode_limits_remaining()
+                .unwrap()
+                .max_total_allocated_bytes()
+    });
+    assert!(first > 0);
+    block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let result = block.produce_ordinary_execution_outputs(&source, |producer| {
+        let result = norito::with_decode_limits_scope(budget(first), || {
+            producer.execute_network_sources(None)
+        });
+        assert!(
+            producer.network_sources.is_none(),
+            "cannot freeze an unfinished fraud read"
+        );
+        result?;
+        finish_empty_internal(producer)
+    });
+    assert!(
+        matches!(&result, Err(ExecutionOutputAttemptError::Deferred(original))
+        if original.decode_refusal().is_some()),
+        "{result:?}"
+    );
+    drop(block);
+    drop(_recording);
+    let (mut retry, _recording) = recorded_network_block(&state, &source);
+    execute(&mut retry, &source).unwrap();
+    assert!(network_row(&retry, 0).result.is_ok());
+}
 
 #[test]
 fn frozen_fraud_admission_refuses_before_business_work_and_permission_preserves_execution() {
@@ -925,11 +1018,12 @@ fn local_refusal_after_native_work_restores_direct_transaction_and_witness() {
     let state = fixture(65_536, None);
     let id: TriggerId = "direct_deferred_callback".parse().unwrap();
     let key: Name = "deferred_native_write".parse().unwrap();
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     {
         let (mut setup, _setup_recording) = output_fixture_setup(&state);
         let mut tx = setup.transaction_for_callback_testing();

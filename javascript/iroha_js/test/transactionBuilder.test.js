@@ -28,9 +28,10 @@ import {
   buildTransferAssetInstruction,
 } from "../src/instructionBuilders.js";
 import { AccountAddress } from "../src/address.js";
+import { normalizeCompilerResult } from "../src/kotodamaCompiler/normalize.js";
 import { ToriiClient } from "../src/toriiClient.js";
 import { NetworkId } from "../src/networkId.js";
-import { makeNativeTest } from "./helpers/native.js";
+import { makeNativeTest, nativeBinding } from "./helpers/native.js";
 
 const AUTHORITY_PUBLIC_KEY_HEX =
   "CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
@@ -55,13 +56,6 @@ const IVM_AUTHORITY_FEE_PAYMENT = Object.freeze({
   chargeLimits: Object.freeze([]),
   gasLimit: 1_000,
 });
-const ZK_IVM_BYTECODE_BASE64 = Buffer.from([
-  0x49, 0x56, 0x4d, 0x00,
-  0x01, 0x01, 0x01, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x01,
-  ...Array(32).fill(0),
-]).toString("base64");
 const RELAY_PUBLIC_KEY_HEX =
   "641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201";
 const RELAY_ACCOUNT_ID = i105FromEd25519PublicKeyHex(RELAY_PUBLIC_KEY_HEX);
@@ -80,6 +74,16 @@ const ASSET_ID_INPUT = CANONICAL_ASSET_ID_INPUT;
 const RWA_ID =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$commodities.sora";
 const test = makeNativeTest(baseTest);
+
+async function zkIvmBytecodeBase64() {
+  const result = normalizeCompilerResult(await nativeBinding.compileKotodama({
+    artifacts: [],
+    source: "seiyaku Demo { view fn ping() authorize(anyone) -> int { return 1; } }",
+    zk: true,
+  }));
+  assert.equal(result.ok, true);
+  return Buffer.from(result.output.artifactBytes).toString("base64");
+}
 
 function acceptedAuthorityFeeQuote(payload, intent = payload.fee_payment) {
   assert.equal(intent.payer, "authority");
@@ -645,6 +649,9 @@ test("quoteAndSignTransaction performs the guided exact-payload flow", async () 
   );
   assert.equal(calls[0][0], "quote");
   assert.equal(calls[0][2].canonicalAuth.accountId, AUTHORITY_ID_INPUT);
+  // The quote bills the signer's single-key witness (spec section 5.8).
+  assert.equal(calls[0][2].authorityWitness.kind, "Single");
+  assert.match(calls[0][2].authorityWitness.payload, /^ed0120[0-9A-F]{64}$/u);
   assert.equal(calls[1][0], "sign");
   assert.deepEqual(Buffer.from(calls[1][1]), NETWORK_ID_BYTES);
   assert.equal(calls[1][2], JSON.stringify(payload));
@@ -713,6 +720,9 @@ baseTest("quoteAndSignTransaction applies requested fee headroom after quoting",
   );
   assert.equal(calls[0][0], "quote");
   assert.equal(calls[0][2].canonicalAuth.accountId, AUTHORITY_ID_INPUT);
+  // The quote bills the signer's single-key witness (spec section 5.8).
+  assert.equal(calls[0][2].authorityWitness.kind, "Single");
+  assert.match(calls[0][2].authorityWitness.payload, /^ed0120[0-9A-F]{64}$/u);
   assert.equal(calls[1][0], "sign");
   assert.deepEqual(Buffer.from(calls[1][1]), NETWORK_ID_BYTES);
   assert.equal(calls[1][2], JSON.stringify(payload));
@@ -932,7 +942,7 @@ test("buildRegisterPinManifestTransaction quotes and signs exactly one instructi
 
 });
 
-test("proved-IVM quote draft preserves the proof attachment through signing", () => {
+test("proved-IVM quote draft preserves the proof attachment through signing", async () => {
   const payload = {
     domain: { kind: "network", value: NETWORK_ID.literal },
     authority: AUTHORITY_ID,
@@ -941,7 +951,7 @@ test("proved-IVM quote draft preserves the proof attachment through signing", ()
       value: { charge_limits: [], gas_limit: 5000 },
     },
   };
-  const proved = { bytecode: "TlJUMAAAAA==", overlay: [] };
+  const proved = { bytecode: await zkIvmBytecodeBase64(), overlay: [] };
   const attachment = {
     backend: "pipa-r/pasta",
     proof: { backend: "pipa-r/pasta", bytes: [1, 2, 3] },
@@ -989,6 +999,7 @@ test("proved-IVM quote draft preserves the proof attachment through signing", ()
     },
   );
   assert.equal(calls[0][0], "draft");
+  assert.deepEqual(JSON.parse(calls[0][3]), proved);
   assert.equal(calls[1][0], "sign");
   assert.deepEqual(Buffer.from(calls[1][1]), NETWORK_ID_BYTES);
   assert.equal(calls[1][2], JSON.stringify(payload));
@@ -1127,14 +1138,14 @@ test("buildTransaction rejects empty instruction arrays", () => {
   );
 });
 
- test("buildIvmProvedTransaction normalizes proved executable and attachment", () => {
+test("buildIvmProvedTransaction normalizes proved executable and attachment", async () => {
   const captures = [];
   const fakeResult = {
     signed_transaction: Buffer.from([0x03, 0x04]),
     hash: Buffer.alloc(32, 0xbb),
   };
   const proved = {
-    bytecode: ZK_IVM_BYTECODE_BASE64,
+    bytecode: await zkIvmBytecodeBase64(),
     overlay: [],
     events_commitment: normalizedHashHex(Buffer.alloc(32, 0x01)),
     gas_policy_commitment: normalizedHashHex(Buffer.alloc(32, 0x02)),

@@ -262,6 +262,109 @@ fn applied_newest_tag_survives_and_sibling_reuse_follows_actual_child_reclamatio
 }
 
 #[test]
+fn prepaid_reserved_apply_keeps_only_untouched_generation_advances() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let mut f = fixture();
+    let before = identity(&f.cursor);
+    let child = without_allocations(|| CursorCheckpoint::new_deferred(&mut f.cursor).unwrap());
+    without_allocations(|| child.apply_reserved());
+    let applied = identity(&f.cursor);
+    assert_eq!(applied.txid, before.txid + 1);
+    assert_eq!(applied.root, before.root);
+    assert_eq!(applied.first, before.first);
+    assert_eq!(applied.last, before.last);
+    let mut child = CursorCheckpoint::new_deferred(&mut f.cursor).unwrap();
+    insert_with_growth(&mut child, &f.policy, 1, 8);
+    assert!(catch_unwind(AssertUnwindSafe(|| child.apply_reserved())).is_err());
+    assert_eq!(identity(&f.cursor), applied);
+    let mut child = CursorCheckpoint::new_deferred(&mut f.cursor).unwrap();
+    drop(child.checkpoint().unwrap());
+    assert!(catch_unwind(AssertUnwindSafe(|| child.apply_reserved())).is_err());
+    assert_eq!(identity(&f.cursor), applied);
+    finish(f);
+}
+
+#[test]
+fn prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership() {
+    fn open(cursor: &mut Cursor, sparse: bool) -> Option<Checkpoint<'_>> {
+        if sparse {
+            CursorCheckpoint::new_deferred(cursor)
+        } else {
+            cursor.checkpoint()
+        }
+    }
+    // Compare both variants on distinct original graphs. Each abort must
+    // restore its own physical pointers as well as its values and tags.
+    for sparse in [false, true] {
+        let mut f = fixture();
+        let original = identity(&f.cursor);
+        let checkpoint = without_allocations(|| open(&mut f.cursor, sparse).unwrap());
+        assert_eq!(checkpoint.saved.is_none(), sparse);
+        assert!(!checkpoint.is_deferred());
+        assert_eq!(checkpoint.as_ref().txid, original.txid + 1);
+        assert_eq!(checkpoint.get_before(&0), Some(&100));
+        without_allocations(|| drop(checkpoint));
+        assert_eq!(identity(&f.cursor), original);
+
+        let checkpoint = without_allocations(|| open(&mut f.cursor, sparse).unwrap());
+        without_allocations(|| drop(checkpoint.apply_retaining()));
+        let applied = identity(&f.cursor);
+        assert_eq!(applied.txid, original.txid + 1);
+        assert_eq!(applied.root, original.root);
+        assert_eq!(applied.first, original.first);
+        assert_eq!(applied.last, original.last);
+        let cut = allocation_count(&f.policy);
+        let mut outer = without_allocations(|| open(&mut f.cursor, sparse).unwrap());
+        let mut inner = without_allocations(|| outer.checkpoint().unwrap());
+        assert_eq!(inner.as_ref().txid, applied.txid + 2);
+        insert_with_growth(&mut inner, &f.policy, 1, 8);
+        without_allocations(|| inner.apply());
+        assert_eq!(outer.as_ref().search(&1), Some(&101));
+        assert_eq!(outer.get_before(&1), None);
+        insert_with_growth(&mut outer, &f.policy, 2, 16);
+        without_allocations(|| drop(outer));
+        assert_eq!(identity(&f.cursor), applied);
+        assert_reclaimed(cut, allocation_count(&f.policy));
+
+        let mut sibling = without_allocations(|| open(&mut f.cursor, sparse).unwrap());
+        insert_with_growth(&mut sibling, &f.policy, 3, 8);
+        assert_eq!(sibling.as_ref().txid, applied.txid + 1);
+        assert_eq!(sibling.get_before(&3), None);
+        without_allocations(|| sibling.apply());
+        assert_eq!(f.cursor.txid, applied.txid + 1);
+        assert_eq!(f.cursor.search(&3), Some(&103));
+        assert!(f.cursor.verify());
+        finish(f);
+    }
+}
+
+#[test]
+fn prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan() {
+    let mut f = fixture();
+    let original_tag = f.cursor.txid;
+    let last = (TXID_MASK >> TXID_SHF) - 1;
+    for tag in [last, last + 1, u64::MAX] {
+        f.cursor.txid = tag;
+        let before = identity(&f.cursor);
+        without_allocations(|| {
+            assert!(CursorCheckpoint::new_deferred(&mut f.cursor).is_none());
+            assert!(f.cursor.checkpoint().is_none());
+        });
+        assert_eq!(identity(&f.cursor), before);
+    }
+    f.cursor.txid = last - 1;
+    let before = identity(&f.cursor);
+    let mut outer = without_allocations(|| CursorCheckpoint::new_deferred(&mut f.cursor).unwrap());
+    assert_eq!(outer.as_ref().txid, last);
+    without_allocations(|| assert!(outer.checkpoint().is_none()));
+    assert_eq!(outer.get_before(&0), Some(&100));
+    without_allocations(|| drop(outer));
+    assert_eq!(identity(&f.cursor), before);
+    f.cursor.txid = original_tag;
+    finish(f);
+}
+
+#[test]
 fn exhausted_private_tag_refuses_without_allocating_or_changing_any_owner() {
     let mut fixture = fixture();
     let original_tag = fixture.cursor.txid;
@@ -550,7 +653,7 @@ fn untracked_checkpoint_retains_only_live_rollback_metadata() {
     );
     assert_eq!(
         size_of::<Checkpoint<'_>>(),
-        size_of::<Original>() + 2 * size_of::<usize>()
+        size_of::<Original>() + size_of::<usize>()
     );
     assert_eq!(
         size_of::<BptreeMapCheckpoint<'_, usize, usize>>(),
@@ -561,6 +664,17 @@ fn untracked_checkpoint_retains_only_live_rollback_metadata() {
         size_of::<CheckpointBuffers<usize, usize, Prepaid<ScalarPolicy>>>(),
         2 * size_of::<Option<Tracking>>()
     );
+}
+
+#[test]
+fn generation_successor_matches_checked_arithmetic_at_both_bounds() {
+    let limit = TXID_MASK >> TXID_SHF;
+    for txid in [0, 1, limit - 2, limit - 1, limit, limit + 1, u64::MAX] {
+        assert_eq!(
+            checked_next_generation(txid),
+            txid.checked_add(1).filter(|next| *next < limit)
+        );
+    }
 }
 
 #[test]
@@ -629,6 +743,10 @@ fn untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer(
     assert_eq!(snapshot(&cursor), before);
     let checkpoint = without_allocations(|| CursorCheckpoint::new_deferred(&mut cursor)).unwrap();
     let retained = without_allocations(|| checkpoint.apply_retaining());
+    #[expect(
+        clippy::drop_non_drop,
+        reason = "Untracked retains no displaced allocation (`RetainedBuffer<T> = ()`), so this release is empty; it stays inside the allocation guard like every other release in this test"
+    )]
     without_allocations(|| drop(retained));
     assert_eq!(snapshot(&cursor), before);
     let checkpoint = without_allocations(|| CursorCheckpoint::new_deferred(&mut cursor)).unwrap();

@@ -52,7 +52,6 @@ impl ReleaseCatalog {
                 reference_closure: reference_closure(),
             },
             None,
-            None,
             // Only the family's own handlers touch its tables.
             false,
         )?;
@@ -246,8 +245,8 @@ pub(crate) mod tests {
         (catalog, id)
     }
 
-    /// Taira's selection after its certified Time and Ironwood activation over the SoraFS
-    /// repair, and every definition such a chain has published.
+    /// Compose the candidate's Time and Ironwood activation over a synthetic
+    /// SoraFS repair, retaining all published definitions.
     fn taira_like(
         catalog: &ReleaseCatalog,
     ) -> (
@@ -281,46 +280,58 @@ pub(crate) mod tests {
         (applied.selection, published)
     }
 
-    /// Taira's last certified selection: release R's keyed cutover after Time and Ironwood,
-    /// then the certified scoped-read permission, with everything such a chain published.
-    pub(crate) fn taira_scoped(
+    /// Replay the candidate's keyed and scoped transitions with its published definitions.
+    /// A compiled catalog cannot authorize a deployed selection.
+    pub(crate) fn candidate_scoped(
         catalog: &ReleaseCatalog,
     ) -> (
         RootSelectionV1,
+        RootSelectionV1,
         BTreeMap<DefinitionId, DefinitionDescriptorV1>,
     ) {
-        use crate::runtime::{keyed_state::next_change_set, state_scope_permission};
-        let (activated, mut published) = taira_like(catalog);
-        let adoption =
-            next_change_set(network(), &catalog.baseline, &published, 3, [1; 32]).unwrap();
-        let [SelectionTransitionV1::SetKernel(kernel)] = adoption.transitions.as_slice() else {
-            panic!("expected R's kernel")
-        };
-        let mut predecessor = activated;
-        predecessor.kernel = *kernel;
-        for descriptor in adoption.publish {
-            published.insert(descriptor.id().unwrap(), descriptor);
+        use crate::runtime::{keyed_state, state_scope_permission};
+        let (mut keyed, mut published) = taira_like(catalog);
+        for height in [101, 102] {
+            let applied =
+                keyed_state::next_change_set(network(), &keyed, &published, height, [1; 32])
+                    .unwrap()
+                    .apply(&keyed, &published)
+                    .unwrap();
+            published.extend(applied.published);
+            keyed = applied.selection;
         }
-        let keyed = next_change_set(network(), &predecessor, &published, 4, [1; 32])
-            .unwrap()
-            .apply(&predecessor, &published)
-            .unwrap();
-        assert_eq!(
-            keyed.selection.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::KEYED_PREDECESSOR
-        );
-        published.extend(keyed.published);
+        keyed.check_closure(&published).unwrap();
+        assert!(keyed_state::selected(&keyed));
+        assert!(!state_scope_permission::selected(&keyed));
         let scoped =
-            state_scope_permission::activation(&keyed.selection, &published, network(), 5, [1; 32])
+            state_scope_permission::activation(&keyed, &published, network(), 103, [1; 32])
                 .unwrap()
-                .apply(&keyed.selection, &published)
+                .apply(&keyed, &published)
                 .unwrap();
         published.extend(scoped.published);
-        assert_eq!(
-            scoped.selection.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
-        );
-        (scoped.selection, published)
+        scoped.selection.check_closure(&published).unwrap();
+        assert!(catalog.unsupported(&scoped.selection).is_none());
+        let mut expected = keyed.clone();
+        expected
+            .active
+            .push(iroha_data_model::runtime::taira_read_scope::SCOPED_PERMISSION);
+        expected.active.sort_unstable();
+        assert_eq!(scoped.selection, expected);
+        (keyed, scoped.selection, published)
+    }
+
+    #[test]
+    fn candidate_selections_are_distinct_from_the_certified_taira_pair() {
+        use crate::runtime::catalog::tests::{CANDIDATE_KEYED, CANDIDATE_SCOPED};
+        use iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR};
+
+        let (keyed, scoped, _) = candidate_scoped(release_catalog().unwrap());
+        let keyed_id = keyed.id().unwrap();
+        let scoped_id = scoped.id().unwrap();
+        assert_eq!(keyed_id.to_string(), CANDIDATE_KEYED);
+        assert_eq!(scoped_id.to_string(), CANDIDATE_SCOPED);
+        assert_ne!(keyed_id, KEYED_PREDECESSOR);
+        assert_ne!(scoped_id, SCOPED_SUCCESSOR);
     }
 
     fn timed_ovn_interfaces(selection: &RootSelectionV1) -> Vec<DefinitionId> {
@@ -594,29 +605,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parliament_registration_preserves_historical_foundation_and_taira_owners() {
+    fn parliament_registration_preserves_the_candidate_foundation_and_scoped_owners() {
         let catalog = release_catalog().expect("release catalog");
-        let (scoped, _) = taira_scoped(catalog);
-        // Independent pre-bootstrap pins from the frozen foundation catalog and the
-        // Python verifier's Time/Ironwood pair (both in 5574f0e0bc).
+        let (_, scoped, _) = candidate_scoped(catalog);
+        // Baseline selection and implementation from runtime_baseline_catalog.json.
+        // The merged lifecycle verifier independently checks the second owner.
         assert_eq!(
             hex::encode(catalog.baseline.id().unwrap().0),
-            "56c2328657d63a48e18c7d1bac5ae8f2406e6e71249a630ece7b504d0f9cd491"
+            "65da3500a8b7d850c0f6b302c592c29ae86e731cd244356bbacf5261539af291"
         );
         for (selection, pinned) in [
             (
                 &catalog.baseline,
-                "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1",
+                "0626be0b2c5b186b2a58d7ec114efb88c4882fa00659a0b7d472ca31fc633e37",
             ),
             (
                 &scoped,
-                "f861394da1e3999ba3efe89ed1ec226a1b2cf97ce713434872de3e16c079fac5",
+                "195ebc2c41c7fa9f9bf38d4e7c9bad8a39ac3e6f435e35ea0e16ea5885cf22f7",
             ),
         ] {
             let owner = selection
                 .bindings
                 .first()
-                .expect("historical bindings")
+                .expect("candidate bindings")
                 .implementation;
             assert_eq!(hex::encode(owner.0), pinned);
             assert!(
@@ -630,9 +641,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn taira_s_scoped_keyed_selection_activates_the_family_then_still_drafts_spartan() {
+    fn the_candidate_scoped_keyed_selection_activates_the_family_then_still_drafts_spartan() {
         let catalog = release_catalog().expect("release catalog");
-        let (previous, published) = taira_scoped(catalog);
+        let (_, previous, published) = candidate_scoped(catalog);
         assert!(crate::runtime::keyed_state::selected(&previous));
         let (successor, definitions) = activate_family(catalog, &previous, &published, 300);
         assert!(crate::runtime::keyed_state::selected(&successor));
@@ -656,9 +667,64 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn node_draft_uses_definitions_published_but_inactive_at_the_taira_cut() {
+    fn scoped_parliament_root_can_select_c10_and_kernel_lifecycle_in_either_order() {
         let catalog = release_catalog().unwrap();
-        let (previous, published) = taira_scoped(catalog);
+        let (_, scoped, published) = candidate_scoped(catalog);
+        let (parliament, definitions) = activate_family(catalog, &scoped, &published, 300);
+        let c10 = additions::IVM_C10.module;
+        let kernel = additions::RUNTIME_LIFECYCLE.module;
+        let bridge = additions::CONTRACT_LIFECYCLE.module;
+        let mut results = Vec::new();
+        for modules in [[c10, kernel, bridge], [kernel, bridge, c10]] {
+            let mut current = parliament.clone();
+            let mut known = definitions.clone();
+            assert!(!ivm_c10::selected(&current));
+            assert!(!crate::runtime::migration::lifecycle_installed(&current));
+            assert!(
+                catalog
+                    .activation(bridge, &current, &known, network(), 350, [1; 32])
+                    .is_err()
+            );
+            for (index, module) in modules.into_iter().enumerate() {
+                let height = 400 + index as u64 * 100;
+                let change = catalog
+                    .activation(module, &current, &known, network(), height, [1; 32])
+                    .unwrap_or_else(|error| panic!("{module}: {error}"));
+                assert_eq!(change.root, RootScopeV1::Universal);
+                assert_eq!(change.predecessor, current.id().unwrap());
+                let applied = change.apply(&current, &known).unwrap();
+                for (id, descriptor) in applied.published {
+                    assert_eq!(descriptor, catalog.definitions[&id]);
+                    assert!(known.insert(id, descriptor).is_none());
+                }
+                let next = applied.selection;
+                next.check_closure(&known).unwrap();
+                ivm_c10::validate_transition(&current, &next).unwrap();
+                require_production_support(&next).unwrap();
+                assert_eq!(catalog.unsupported(&next), None);
+                assert_eq!(next.restrictions, parliament.restrictions);
+                assert_eq!(next.kernel, scoped.kernel);
+                assert_eq!(next.commitment_profile, scoped.commitment_profile);
+                assert_eq!(ivm_c10::selected(&next), modules[..=index].contains(&c10));
+                assert_eq!(
+                    crate::runtime::migration::lifecycle_installed(&next),
+                    modules[..=index].contains(&kernel)
+                );
+                eprintln!(
+                    "N14_DRAFT root=universal module={module} predecessor={} successor={}",
+                    change.predecessor, change.successor
+                );
+                current = next;
+            }
+            results.push(current);
+        }
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
+    fn node_draft_uses_definitions_published_but_inactive_at_the_scoped_cut() {
+        let catalog = release_catalog().unwrap();
+        let (_, previous, published) = candidate_scoped(catalog);
         let mut world = World::new();
         world.runtime_selection = mv::cell::Cell::new(previous);
         for (id, definition) in published {

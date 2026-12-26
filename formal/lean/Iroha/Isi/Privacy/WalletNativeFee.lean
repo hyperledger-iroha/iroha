@@ -3,7 +3,11 @@ import Iroha.Isi.Privacy.WalletNativePayout
 /-! `ClaimFee` relays a committed Payment and pays the fee of its credit to the beneficiary that
 the receiver's signed fee schedule fixes. The receiver's Request and the payer's credential come
 from the ledger's own records, by the digests the Payment binds. Anybody may relay a claim. The
-successor dispatch does not exclude it once Spartan programs exist. -/
+successor dispatch does not exclude it once Spartan programs exist.
+
+The stored redemption rows (outstanding principal, positive count and payout attribution) are not
+part of the model state. On a producer that indexes them, `redemption.rs::stage` can refuse a claim
+that this model accepts. -/
 namespace Iroha.Isi.Privacy.Wallet.Native.Fees
 open WorldChecks
 
@@ -225,6 +229,9 @@ isi "iroha.kagemusha.wallet.ledger.v1" / "ClaimFee" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn dispatch_spartan_ledger(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn change(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn validate_index_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub fn pay_fee(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::fn prior_payout(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn fee_inputs(",

@@ -2,7 +2,9 @@ package org.hyperledger.iroha.sdk.client
 
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
+import java.util.Base64
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
+import org.hyperledger.iroha.sdk.norito.SchemaHash
 
 /** One canonical native instruction returned by a Parliament draft route. */
 data class ParliamentInstructionDraftV1(
@@ -303,6 +305,93 @@ object ParliamentApiV1 {
     @JvmStatic
     fun attemptReadPath(governanceAttemptId: String): String =
         ATTEMPT_READ_PATH.replace("{governance_attempt_id}", canonicalId(governanceAttemptId))
+
+    /** The signed interfaces only. Anonymous ballot submission has its own client. */
+    enum class AnonymousDraft(val family: String, suffix: String, schema: String) {
+        ATTEMPT("attempts", "anonymous.attempt.create", "CreateAnonymousParliamentAttemptV1"),
+        TRANSITION("transitions", "anonymous.transition.submit", "SubmitAnonymousParliamentTransitionV1"),
+        CREDENTIAL("credentials", "credential.register", "RegisterParliamentCredentialV1");
+
+        val path = "/v1/gov/anonymous-parliament/$family/draft"
+        val wireId = "iroha.governance.parliament.$suffix.v1"
+        internal val typeName = "iroha_data_model::governance::anonymous_ballot::$schema"
+    }
+
+    /** Validate local wallet material before signing the HTTP request. */
+    internal fun checkAnonymousDraft(kind: AnonymousDraft, body: ByteArray, frame: ByteArray): ParliamentInstructionDraftV1 {
+        require(body.size <= MAX_STATE_BYTES && frame.size <= if (kind == AnonymousDraft.CREDENTIAL) 164 * 1024 else MAX_STATE_BYTES)
+        val decoded = NoritoHeader.decode(frame, SchemaHash.hash16(kind.typeName))
+        require(decoded.header.flags == NoritoHeader.COMPACT_LEN && decoded.header.compression == NoritoHeader.COMPRESSION_NONE)
+        require(decoded.payload.isNotEmpty() && frame.size == NoritoHeader.HEADER_LENGTH + decoded.payload.size)
+        decoded.header.validateChecksum(decoded.payload)
+        when (kind) {
+            AnonymousDraft.ATTEMPT -> {
+                val request = exactRoot(body, setOf("proposal", "attempt_sequence"), "attempt")
+                u32Int(request["attempt_sequence"], "attempt_sequence", 0, MAX_GOVERNANCE_ATTEMPT_RETRIES)
+                val proposal = objectValue(request["proposal"], "proposal")
+                require(proposal["kind"] != "RuntimeUpgrade") {
+                    "Runtime proposals require their original signed runtime creator"
+                }
+                Proposal.fromJson(encode(proposal))
+            }
+            AnonymousDraft.TRANSITION -> {
+                val request = exactRoot(body, setOf("governance_attempt_id", "transition"), "transition")
+                id(request, "governance_attempt_id")
+                val action = objectValue(request["transition"], "transition")
+                val fields = when (action["transition"]) {
+                    "RegisterInitialSortition", "RegisterSortitionRetry", "CloseQualificationEarly" -> emptySet()
+                    "ClosePhaseEarly" -> setOf("body_instance_id", "phase")
+                    "RecordInvitationResponse" -> setOf("election_attempt_id", "body", "decision")
+                    "RecordAttemptAbsence" -> setOf("body_instance_id", "assignment_id")
+                    "EndorsePublicFinding" -> setOf("body_instance_id", "result_root")
+                    "EscalateRisk" -> setOf("target")
+                    else -> throw IllegalArgumentException("Unknown or consensus-owned anonymous Parliament transition")
+                }
+                if (fields.isEmpty()) {
+                    require(action.keys == setOf("transition", "payload") && action["payload"] == null)
+                } else {
+                    require(action.keys == setOf("transition", "payload"))
+                    val payload = exactObject(action["payload"], fields, "transition payload")
+                    for (field in fields.filter { it.endsWith("_id") }) id(payload, field)
+                    fun unit(field: String, tag: String, allowed: Set<String>): String {
+                        val unit = exactObject(payload[field], setOf(tag, "details"), field)
+                        val value = unit[tag] as? String
+                        require(unit["details"] == null && value != null && value in allowed)
+                        return value
+                    }
+                    if ("phase" in fields) unit("phase", "phase", DELIBERATION_PHASES - setOf("Reflection", "Vote"))
+                    if ("result_root" in fields) byteArray32(payload["result_root"], "result_root")
+                    if ("target" in fields) unit("target", "tier", setOf("Routine", "Standard", "Constitutional", "Emergency"))
+                    if ("decision" in fields) {
+                        val decision = unit("decision", "decision", setOf("Accept", "Decline"))
+                        val bodyName = payload["body"] as? String
+                        require(bodyName != null && bodyName in BODIES && !(bodyName in PRIVATE_BODIES && decision == "Accept"))
+                    }
+                }
+            }
+            AnonymousDraft.CREDENTIAL -> {
+                val request = exactRoot(body, setOf("governance_attempt_id", "election_attempt_id", "registration"), "credential")
+                id(request, "governance_attempt_id")
+                id(request, "election_attempt_id")
+                val registration = exactObject(request["registration"], setOf("commitment", "authorization", "proof"), "registration")
+                require(canonicalHex(registration["commitment"], "commitment", false).length == 256)
+                require(canonicalHex(registration["authorization"], "authorization", false).length == 128)
+                val proof = registration["proof"] as? String
+                require(proof != null && proof.length == 213_532)
+                val bytes = Base64.getDecoder().decode(proof)
+                require(bytes.size == 160_148 && Base64.getEncoder().encodeToString(bytes) == proof)
+            }
+        }
+        return ParliamentInstructionDraftV1(kind.wireId, AnonymousBallotApiV1.lowerHex(frame))
+    }
+
+    internal fun verifyAnonymousDraftResponse(bytes: ByteArray, expected: ParliamentInstructionDraftV1): ParliamentInstructionDraftV1 {
+        val root = exactRoot(bytes, setOf("wire_id", "payload_hex"), "anonymous Parliament draft")
+        require(root["wire_id"] == expected.wireId && root["payload_hex"] == expected.payloadHex) {
+            "Anonymous Parliament draft differs from the local instruction"
+        }
+        return expected
+    }
 
     /** Build the exact V1 attempt-draft JSON envelope without reflection. */
     @JvmStatic

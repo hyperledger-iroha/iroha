@@ -5,7 +5,7 @@
 //! establish. It is intentionally conservative; production operators should
 //! tune the limits via configuration once traffic characteristics are known.
 use crate::{
-    canonical_remote_ip,
+    client_network,
     config::{CONGESTION_MAX_ACTIVE_CIRCUITS_V1, CongestionConfig},
 };
 use std::{
@@ -81,7 +81,7 @@ impl CongestionInner {
                 limit: self.limits.max_active_circuits,
             });
         }
-        let client = canonical_remote_ip(remote);
+        let client = client_network(remote.ip());
         if !guard.clients.contains_key(&client) {
             if guard.clients.len() >= self.limits.max_active_circuits {
                 // Cooldown history must not consume the entire live circuit
@@ -135,7 +135,9 @@ impl CongestionInner {
             .checked_duration_since(entry.last_attempt)
             .unwrap_or_default();
         if since_last < self.cooldown {
-            entry.last_attempt = now;
+            // The cooldown starts at the last admission. A rejected retry
+            // cannot push it forward for unrelated clients behind the same NAT
+            // or rewind it if an earlier timestamp reaches the mutex late.
             return Err(CongestionError::HandshakeCooldown {
                 cooldown_millis: self.limits.handshake_cooldown_millis,
                 observed_gap_millis: since_last.as_millis() as u64,
@@ -162,7 +164,7 @@ impl CongestionInner {
                 error.into_inner()
             }
         };
-        let client = canonical_remote_ip(remote);
+        let client = client_network(remote.ip());
         let released = if let Some(entry) = guard.clients.get_mut(&client) {
             let released = entry.active > 0;
             if entry.active > 0 {
@@ -309,6 +311,24 @@ mod tests {
         assert!(state.clients.contains_key(&overflow.ip()));
     }
     #[test]
+    fn hosts_of_one_ipv6_network_share_the_client_limit() {
+        let controller = controller(8);
+        let now = Instant::now();
+        let at = |address: &str, millis| {
+            let remote = SocketAddr::new(address.parse().expect("address"), 10_040);
+            controller.reserve(remote, now + Duration::from_millis(millis))
+        };
+        let first = at("2001:db8:1:2::1", 0).expect("first circuit");
+        let _second = at("2001:db8:1:2::2", 2).expect("second circuit");
+        assert!(matches!(
+            at("2001:db8:1:2:ffff::3", 4),
+            Err(CongestionError::TooManyCircuits { limit: 2 })
+        ));
+        let _other = at("2001:db8:1:3::1", 4).expect("another network");
+        drop(first);
+        let _third = at("2001:db8:1:2:ffff::3", 6).expect("a released circuit frees its share");
+    }
+    #[test]
     fn inactive_cooldown_saturation_admits_an_unseen_client() {
         let controller = controller(2);
         let now = Instant::now();
@@ -367,6 +387,29 @@ mod tests {
         let state = controller.inner.state.lock().expect("congestion state");
         assert_eq!(state.active_circuits, 1);
         assert_eq!(state.clients.len(), 1);
+    }
+    #[test]
+    fn rejected_nat_retries_do_not_move_the_cooldown_boundary() {
+        let controller = controller(4);
+        let address = SocketAddr::from(([192, 0, 2, 2], 9000));
+        let start = Instant::now() + Duration::from_millis(1);
+        drop(controller.reserve(address, start).unwrap());
+        for at in [
+            start - Duration::from_micros(500),
+            start + Duration::from_micros(600),
+            start + Duration::from_micros(800),
+            start + Duration::from_micros(999),
+        ] {
+            let mut rotated = address;
+            rotated.set_port(9001);
+            assert!(matches!(
+                controller.reserve(rotated, at),
+                Err(CongestionError::HandshakeCooldown { .. })
+            ));
+        }
+        let _admitted = controller
+            .reserve(address, start + Duration::from_millis(1))
+            .unwrap();
     }
     #[test]
     fn source_port_rotation_does_not_bypass_client_limits() {

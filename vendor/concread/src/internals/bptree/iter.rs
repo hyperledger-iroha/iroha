@@ -371,8 +371,8 @@ where
 
 impl<K: Clone + Ord + Debug, V: Clone, C> Iter<'_, K, V, C> {
     pub(crate) fn new(root: *mut Node<K, V, C>, length: usize) -> Self {
-        let bounds: (Bound<K>, Bound<K>) = (Bound::Unbounded, Bound::Unbounded);
-        let iter = RangeIter::new(root, bounds, length);
+        // A full scan needs no owned key bounds or endpoint searches.
+        let iter = RangeIter::new::<_, K>(root, .., length);
         Iter {
             iter,
             remaining: length,
@@ -907,6 +907,37 @@ mod tests {
             assert_eq!(iter.next(), None);
             assert_eq!(iter.next_back(), None);
         });
+    }
+
+    #[test]
+    fn full_scan_matches_unbounded_owned_keys_without_allocating() {
+        use super::super::node::allocation_tests::without_allocations;
+
+        for size in [0, 1, L_CAPACITY, L_CAPACITY + 1, L_CAPACITY * 16 + 3] {
+            let map: crate::bptree::BptreeMap<String, String> = (0..size)
+                .map(|key| (format!("key{key:04}"), format!("value{key:04}")))
+                .collect();
+            let read = map.read();
+            without_allocations(|| {
+                let mut full = read.iter();
+                let mut bounded = read.range((Bound::<String>::Unbounded, Unbounded));
+                for step in 0..size {
+                    assert_eq!(full.len(), size - step);
+                    let (actual, expected) = if step % 3 == 1 {
+                        (full.next_back(), bounded.next_back())
+                    } else {
+                        (full.next(), bounded.next())
+                    };
+                    assert!(actual.is_some());
+                    assert_eq!(actual, expected);
+                }
+                assert_eq!(full.len(), 0);
+                assert_eq!(full.next(), None);
+                assert_eq!(full.next_back(), None);
+                assert_eq!(bounded.next(), None);
+                assert_eq!(bounded.next_back(), None);
+            });
+        }
     }
 
     #[test]

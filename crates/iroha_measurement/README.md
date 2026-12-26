@@ -6,6 +6,11 @@ and data-model crates: its only dependencies are `iroha_allocation`, the Norito
 codec and native operating-system APIs (`libc` on Unix, `windows-sys` on Windows),
 and `tests/layering.rs` fails if that changes.
 
+The Unix recorder uses the clock and resource APIs exposed by `libc` without
+requesting extra features. Enabling its defaults here would change the
+transitive dependencies of PLONK tests and recompile the proof library's
+crypto dependencies after a development build.
+
 ## Measurements never affect validity
 
 Nothing in this crate may be consulted by validation code. Validity, gas,

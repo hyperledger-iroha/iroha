@@ -7,16 +7,18 @@
 
 use super::{
     BlockingClient, BuildError, LightClientReplayV1, SccpLcConsensusSetV1, SccpLightClientV1,
-    SccpNetworkV1, origin,
+    SccpNetworkV1, flows, origin, ton_history,
 };
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, WrapErr as _, ensure, eyre};
+use iroha::data_model::sccp::deployment::{SccpTonCodeRefV1, SccpTonDeploymentV1};
 use iroha_sccp::{
     api::{SccpControlProofBundleV1, SccpMessageProofBundleV1, SccpRotationV1},
+    ton_watch::{self, Cursor, TerminalEvent, TerminalObservation},
     v1::{
         committee::{CommitteeStateV1, committee_root, is_valid_committee_size},
         destination::DestinationFlavor,
         proof::DestinationV1,
-        ton_cell::Cell,
+        ton_cell::{Cell, bucket_account_id},
     },
 };
 use iroha_sccp_rpc::{
@@ -30,13 +32,26 @@ use iroha_sccp_wallet::pure::{
     ton::{
         SEND_MODE_PAY_FEES_SEPARATELY_IGNORE_ERRORS, TonAccountV1, TonWalletKeyV1, TvmIntV1,
         TvmStackValueV1, checkpoint_body, finalize_body, get_method_id, internal_message,
-        parse_stack, quote_with_margin, stack_of_uints, wallet_v5_transfer, wallet_v5r1_id,
+        message_value, parse_stack, quote_with_margin, stack_of_uints, wallet_v5_transfer,
+        wallet_v5r1_id,
     },
 };
 use std::collections::BTreeMap;
 
 /// Lifetime of a wallet external message (seconds).
 const EXTERNAL_LIFETIME_S: u32 = 120;
+/// Time after which the messages that an accepted envelope caused have been delivered, unless
+/// the network is severely congested (seconds). TON guarantees no bound.
+const DELIVERY_S: u32 = 600;
+/// How long a refusal may look for the transaction that it names.
+const LOOKUP: std::time::Duration = std::time::Duration::from_mins(1);
+/// What the wallet keeps for its own execution when it signs (nanotons).
+const WALLET_GAS_RESERVE: u128 = 10_000_000;
+/// Forwarding price of one message byte (nanotons), rounded up: the basechain takes 400 per
+/// bit and 40,000 per cell of up to 127 bytes (configuration parameter 25).
+const FORWARD_PRICE_PER_BYTE: u128 = 4_000;
+/// One consumption bucket holds the flags of `2^9` outbound nonces (§5.3.3).
+const BUCKET_SHIFT: u32 = 9;
 
 /// Configured liteservers and deadlines, with an optional explicit list override.
 pub(super) fn connect_config(
@@ -45,7 +60,7 @@ pub(super) fn connect_config(
     liteservers: &str,
 ) -> Result<LiteClient> {
     let servers = if liteservers.trim().is_empty() {
-        let entries = match network {
+        let entries = match network.source_chain() {
             SccpNetworkV1::TonMainnet => &config.endpoints.ton_liteservers,
             SccpNetworkV1::TonTestnet => &config.endpoints.ton_testnet_liteservers,
             _ => return Err(eyre!("expected a TON profile")),
@@ -246,7 +261,7 @@ impl TonWallet {
         lite: &LiteClient,
         messages: &[(iroha_sccp::v1::ton_cell::Cell, u8)],
     ) -> Result<Vec<u8>> {
-        let (seqno, valid_until) = wallet_coordinates(lite, &self.address)?;
+        let (seqno, valid_until) = wallet_coordinates(lite, &self.address, messages)?;
         let boc = wallet_v5_transfer(
             &self.address,
             wallet_v5r1_id(lite.network()).ok_or_else(|| eyre!("expected a TON profile"))?,
@@ -260,15 +275,67 @@ impl TonWallet {
     }
 }
 
-fn wallet_coordinates(lite: &LiteClient, address: &TonAccountV1) -> Result<(u32, u32)> {
+/// The sequence and deadline of the next wallet message, once the wallet can pay for `messages`.
+fn wallet_coordinates(
+    lite: &LiteClient,
+    address: &TonAccountV1,
+    messages: &[(Cell, u8)],
+) -> Result<(u32, u32)> {
     let block = last_block(lite)?;
-    let seqno = wallet_seqno_at(lite, block, address)?;
     let now = u32::try_from(block_time_ms(lite, block)? / 1000)?;
+    require_current(now, super::wall_clock_ms() / 1000)?;
+    let account = AccountId {
+        workchain: 0,
+        address: *address,
+    };
+    let state = lite
+        .get_account_state(block, account)
+        .wrap_err("wallet account")?;
+    let balance = ton_watch::account_balance(lite.network(), &state.proof, address)
+        .ok_or_else(|| eyre!("the wallet balance is unavailable"))?;
+    require_funds(balance, messages)?;
+    let seqno = wallet_seqno_at(lite, block, address)?;
     Ok((
         seqno,
         now.checked_add(EXTERNAL_LIFETIME_S)
             .ok_or_else(|| eyre!("wallet message deadline overflows"))?,
     ))
+}
+
+/// Refuse a newest block whose time (seconds) is half a message lifetime from this computer's
+/// clock. The deadline comes from the block: one from the past leaves the message little or no
+/// time, and one from the future would keep it valid, and its step open, for longer.
+fn require_current(block_s: u32, clock_s: u64) -> Result<()> {
+    ensure!(
+        u64::from(block_s).abs_diff(clock_s) < u64::from(EXTERNAL_LIFETIME_S / 2),
+        "the newest TON block has time {block_s}, but this computer's clock says {clock_s}; \
+         check the clock, or use another liteserver"
+    );
+    Ok(())
+}
+
+/// Refuse messages that the wallet cannot pay for. It would accept the envelope and use its
+/// sequence, but skip each transfer beyond its balance, and an unsent burn has no proof.
+fn require_funds(balance: u128, messages: &[(Cell, u8)]) -> Result<()> {
+    let mut value = 0_u128;
+    let mut bytes = 0_u128;
+    for (message, _) in messages {
+        value = value.saturating_add(message_value(message)?);
+        bytes = bytes.saturating_add(message.to_boc()?.len() as u128);
+    }
+    // The wallet pays to import its own envelope, which contains the messages, and to send them.
+    let fees = WALLET_GAS_RESERVE.saturating_add(2 * bytes * FORWARD_PRICE_PER_BYTE);
+    let required = value.saturating_add(fees);
+    ensure!(
+        balance >= required,
+        "the TON wallet holds {} TON and needs {}: {} to attach, of which the unused part \
+         returns, and {} for its fees",
+        ton_text(balance),
+        ton_text(required),
+        ton_text(value),
+        ton_text(fees)
+    );
+    Ok(())
 }
 
 fn wallet_seqno_at(lite: &LiteClient, block: BlockIdExt, address: &TonAccountV1) -> Result<u32> {
@@ -285,6 +352,7 @@ fn wallet_seqno_at(lite: &LiteClient, block: BlockIdExt, address: &TonAccountV1)
 pub(super) struct WalletRetirement {
     wallet: String,
     original_seqno: u32,
+    original_valid_until: u32,
     verified: iroha_sccp::light_client::ton::wallet_state::VerifiedTonWalletStateV1,
     proof: iroha_sccp::light_client::ton::wallet_state::TonAccountStateProofV1,
     light_client: SccpLightClientV1,
@@ -293,8 +361,21 @@ pub(super) struct WalletRetirement {
 }
 
 impl WalletRetirement {
-    pub(super) fn retired(&self) -> bool {
+    /// The wallet has accepted a message with the original's sequence.
+    pub(super) const fn retired(&self) -> bool {
         self.verified.seqno() > self.original_seqno
+    }
+
+    /// The wallet has not accepted the original and never will: every later block is past its
+    /// deadline.
+    pub(super) const fn lapsed(&self) -> bool {
+        !self.retired() && self.verified.as_of_s() >= self.original_valid_until
+    }
+
+    /// The wallet used the original's sequence long enough ago for the effects to be visible.
+    pub(super) const fn delivered(&self) -> bool {
+        self.retired()
+            && self.verified.as_of_s() >= self.original_valid_until.saturating_add(DELIVERY_S)
     }
 }
 
@@ -321,10 +402,13 @@ pub(super) fn account_state_evidence(
     let client = bounded_client.as_ref().unwrap_or(client);
     let profiles = origin.light_client_profiles(client)?;
     let network = lite.network();
-    let light_client = client.sccp().light_client(network)?.light_client;
+    let light_client = client
+        .sccp()
+        .light_client(network.source_chain())?
+        .light_client;
     let newest = client
         .sccp()
-        .light_client_sets(network)?
+        .light_client_sets(network.source_chain())?
         .into_iter()
         .find(|set| set.set_id == light_client.head.latest_set_id)
         .ok_or_else(|| eyre!("the original TON signing set is unavailable"))?;
@@ -345,13 +429,16 @@ pub(super) fn account_state_evidence(
     .with_budget(lite.budget().clone());
     let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
         *profiles
-            .ton_for(network)
+            .ton_for(network.source_chain())
             .ok_or_else(|| eyre!("missing TON profile"))?,
         proof_lite,
     );
     let proof = match builder.account_state_proof(account, &replay, now) {
         Ok(proof) => proof,
-        Err(BuildError::Unavailable(_)) => return Ok(None),
+        // The liteservers have no proof under the stored epoch yet; the caller asks again.
+        Err(BuildError::Unavailable(_) | BuildError::NotServed(_) | BuildError::Lite(_)) => {
+            return Ok(None);
+        }
         Err(error) => return Err(error.into()),
     };
     Ok(Some(AuthenticatedAccountEvidence {
@@ -380,7 +467,7 @@ pub(super) fn wallet_retirement(
     let verified = verify_wallet_state(
         evidence
             .profiles
-            .ton_for(lite.network())
+            .ton_for(lite.network().source_chain())
             .ok_or_else(|| eyre!("missing TON profile"))?,
         evidence.replay.state(),
         &evidence.proof,
@@ -391,6 +478,7 @@ pub(super) fn wallet_retirement(
     Ok(Some(WalletRetirement {
         wallet: hex::encode(envelope.wallet),
         original_seqno: envelope.seqno,
+        original_valid_until: envelope.valid_until,
         verified,
         proof: evidence.proof,
         light_client: evidence.light_client,
@@ -405,7 +493,7 @@ pub(super) fn unsigned_wallet_request(
     wallet: &TonAccountV1,
     messages: &[(Cell, u8)],
 ) -> Result<Cell> {
-    let (seqno, valid_until) = wallet_coordinates(lite, wallet)?;
+    let (seqno, valid_until) = wallet_coordinates(lite, wallet, messages)?;
     Ok(iroha_sccp_wallet::pure::ton::wallet_v5_unsigned_request(
         wallet_v5r1_id(lite.network()).ok_or_else(|| eyre!("expected a TON profile"))?,
         seqno,
@@ -435,41 +523,107 @@ pub(super) struct TonDestination {
     config: iroha_sccp_wallet::config::SccpClientConfig,
     liteservers: String,
     minter: TonAccountV1,
+    bucket_code: SccpTonCodeRefV1,
     destination: DestinationV1,
 }
 
-#[derive(norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
-#[norito(deny_unknown_fields)]
-struct HistoryProgress {
-    account: [u8; 32],
-    lt: u64,
-    hash: [u8; 32],
+/// The settlement that a finalize or a void of one outbound message aims at.
+#[derive(Clone, Copy)]
+pub(super) struct SettlementIntent {
+    /// The Taira message.
+    pub(super) message_id: [u8; 32],
+    /// Its outbound nonce.
+    pub(super) nonce: u64,
+    /// Aim at a void, of any kind and by any sender, instead of the mint.
+    pub(super) void: bool,
 }
 
-fn history_start(
-    step: &iroha_sccp_wallet::journal::SccpJournalStep,
-    account: [u8; 32],
-    head: iroha_sccp::ton_watch::Cursor,
-) -> Result<iroha_sccp::ton_watch::Cursor> {
-    let cursor = step
-        .discovery::<HistoryProgress>()?
-        .filter(|hint| hint.account == account && hint.lt != 0 && hint.hash != [0; 32])
-        .map_or(head, |hint| iroha_sccp::ton_watch::Cursor {
-            lt: hint.lt,
-            hash: hint.hash,
-        });
-    history_next(step, account, Some(cursor))?;
-    Ok(cursor)
+impl SettlementIntent {
+    /// Whether `event` settled the nonce, and then whether it settled it as intended. A settled
+    /// nonce never settles again.
+    fn settled_by(&self, event: &TerminalEvent) -> Option<bool> {
+        settles(event, self.nonce).then(|| match *event {
+            TerminalEvent::Finalized { message_id, .. } => {
+                !self.void && message_id == self.message_id
+            }
+            TerminalEvent::Voided { message_id, .. } => {
+                self.void && [self.message_id, [0; 32]].contains(&message_id)
+            }
+        })
+    }
 }
 
-fn history_next(
-    step: &iroha_sccp_wallet::journal::SccpJournalStep,
-    account: [u8; 32],
-    cursor: Option<iroha_sccp::ton_watch::Cursor>,
-) -> Result<()> {
-    let (lt, hash) = cursor.map_or((0, [0; 32]), |cursor| (cursor.lt, cursor.hash));
-    step.save_discovery(&HistoryProgress { account, lt, hash })?;
-    Ok(())
+/// Whether `event` settled the outbound `nonce`, by a mint or a void.
+fn settles(event: &TerminalEvent, nonce: u64) -> bool {
+    match *event {
+        TerminalEvent::Finalized { nonce: minted, .. } => minted == nonce,
+        TerminalEvent::Voided {
+            first_nonce, count, ..
+        } => nonce
+            .checked_sub(first_nonce)
+            .is_some_and(|offset| offset < u64::from(count)),
+    }
+}
+
+/// An event of the minter, in the form that the other commands take.
+#[derive(norito::derive::JsonSerialize)]
+struct EventLocator {
+    message_id: String,
+    /// Transaction as `LT:HASH`.
+    transaction: String,
+    /// Index of the event among the transaction's external messages.
+    message_index: u16,
+}
+
+impl EventLocator {
+    fn new(message_id: [u8; 32], transaction: Cursor, message_index: u16) -> Self {
+        Self {
+            message_id: hex::encode(message_id),
+            transaction: format!("{}:{}", transaction.lt, hex::encode(transaction.hash)),
+            message_index,
+        }
+    }
+}
+
+/// Why nothing is left to send for a settled `nonce`, and what follows from its settlement.
+fn settled_refusal(nonce: u64, settlement: Option<&TerminalObservation>) -> eyre::Report {
+    let at = |event: &TerminalObservation| {
+        let hash = hex::encode(event.transaction.hash);
+        (
+            format!("{}:{hash}", event.transaction.lt),
+            event.message_index,
+        )
+    };
+    match settlement {
+        Some(found) if matches!(found.event, TerminalEvent::Voided { .. }) => {
+            let (transaction, index) = at(found);
+            eyre!(
+                "nonce {nonce} is already voided on the destination. Refund the message with \
+                 `iroha sccp refund --tx-hash {transaction} --event-index {index}`"
+            )
+        }
+        Some(found) => eyre!(
+            "nonce {nonce} is already finalized on the destination, in transaction {}; nothing \
+             is left to do",
+            at(found).0
+        ),
+        None => eyre!(
+            "nonce {nonce} is already settled on the destination, but no liteserver showed its \
+             transaction in time. Look for it among the transactions of the minter. If it is a \
+             void, refund the message with `iroha sccp refund --tx-hash LT:HASH`"
+        ),
+    }
+}
+
+/// A stale liteserver may have answered the checks before an envelope was signed (seconds).
+const HISTORY_SLACK_S: u32 = 600;
+
+/// Earliest block time (seconds) at which the retained envelope can have had an effect.
+fn effect_start_s(step: &iroha_sccp_wallet::journal::SccpJournalStep) -> Result<u32> {
+    let envelope = iroha_sccp_wallet::pure::ton::wallet_v5_envelope(&step.record().submission)?;
+    Ok(envelope
+        .valid_until
+        .saturating_sub(EXTERNAL_LIFETIME_S + HISTORY_SLACK_S))
 }
 
 impl TonDestination {
@@ -490,16 +644,121 @@ impl TonDestination {
     pub(super) fn connect(
         config: &iroha_sccp_wallet::config::SccpClientConfig,
         liteservers: &str,
-        minter: TonAccountV1,
+        deployment: &SccpTonDeploymentV1,
         destination: DestinationV1,
     ) -> Result<Self> {
         Ok(Self {
             lite: connect_config(destination.network, config, liteservers)?,
             config: config.clone(),
             liteservers: liteservers.to_owned(),
-            minter,
+            minter: deployment.master_account,
+            bucket_code: deployment.bucket_code,
             destination,
         })
+    }
+
+    /// Whether the minter has consumed `nonce`: its message was finalized or voided, or its mint
+    /// waits in the minter's recovery book.
+    fn is_consumed(&self, nonce: u64) -> Result<bool> {
+        let at = last_block(&self.lite)?;
+        let index = nonce >> BUCKET_SHIFT;
+        let read = |account: &TonAccountV1, method: &str, args: &[u64]| {
+            integer_stack(run_stack_at(&self.lite, at, account, method, args)?)
+        };
+        // A bucket accepts nothing before the minter activated it, and may not exist yet.
+        if index >= activated_buckets(&read(&self.minter, "get_sccp_recovery_state", &[])?)? {
+            return Ok(false);
+        }
+        let bucket = bucket_account_id(&self.minter, index, self.bucket_code)?;
+        let flag = read(&bucket, "is_consumed", &[nonce])?;
+        ensure!(flag.len() == 1, "bucket reply has extra fields");
+        bool_at(&flag, 0)
+    }
+
+    /// The minter as liteservers address it.
+    const fn account(&self) -> AccountId {
+        AccountId {
+            workchain: 0,
+            address: self.minter,
+        }
+    }
+
+    /// The newest transaction of the minter that the preferred liteserver has.
+    fn newest_transaction(&self) -> Result<Cursor> {
+        let state = self
+            .lite
+            .get_account_state(last_block(&self.lite)?, self.account())
+            .wrap_err("minter account")?;
+        ton_watch::account_cursor(self.lite.network(), &state.proof, &self.minter)
+            .ok_or_else(|| eyre!("the minter's newest transaction is unavailable"))
+    }
+
+    /// Find the settlement of the consumed `nonce`, newest transactions first, for at most
+    /// [`LOOKUP`]. It only guides the operator: Taira verifies a proof of it.
+    fn find_settlement(&self, nonce: u64) -> Result<Option<TerminalObservation>> {
+        let _time = self.lite.budget().start(LOOKUP);
+        let mut next = Some(self.newest_transaction()?);
+        while let Some(cursor) = next {
+            let page = self
+                .lite
+                .get_transactions(16, self.account(), cursor.lt, cursor.hash)?;
+            let mut found = None;
+            let read = ton_watch::terminal_events(
+                &page.transactions,
+                &self.minter,
+                cursor,
+                None,
+                |event| {
+                    if settles(&event.event, nonce) {
+                        found = Some(event);
+                    }
+                    true
+                },
+            )?;
+            if found.is_some() {
+                return Ok(found);
+            }
+            next = read.next;
+        }
+        Ok(None)
+    }
+
+    /// Refuse to work on a nonce that is consumed already. Its bucket would reject the message
+    /// without an event, so the attempt could only cost fees.
+    pub(super) fn require_open(
+        &self,
+        client: &iroha::blocking::Client,
+        original: &origin::AuthenticatedOrigin,
+        nonce: u64,
+    ) -> Result<()> {
+        if !self.is_consumed(nonce)? {
+            return Ok(());
+        }
+        let book = self.unsettled(client, original, (nonce, 0));
+        if let flows::TonEffect::Open(reason) = book.effect {
+            return Err(eyre!(
+                "nonce {nonce} is consumed on the destination, but not settled as far as known: \
+                 {reason}"
+            ));
+        }
+        let settlement = self.find_settlement(nonce).unwrap_or_default();
+        Err(settled_refusal(nonce, settlement.as_ref()))
+    }
+
+    fn unsettled(
+        &self,
+        client: &iroha::blocking::Client,
+        original: &origin::AuthenticatedOrigin,
+        (nonce, since_s): (u64, u32),
+    ) -> super::ton_state::BookEntry {
+        super::ton_state::unsettled(
+            client,
+            original,
+            &self.lite,
+            self.minter,
+            self.destination.route_revision,
+            (nonce, since_s),
+        )
     }
 
     /// The liteserver client.
@@ -778,6 +1037,13 @@ fn bool_at(values: &[Option<TvmIntV1>], index: usize) -> Result<bool> {
         Err(eyre!("noncanonical TVM boolean"))
     }
 }
+/// Balance in a TEP-74 `get_wallet_data` reply: balance, owner, minter and wallet code.
+fn jetton_balance(stack: &[TvmStackValueV1]) -> Result<u128> {
+    match stack {
+        [TvmStackValueV1::Integer(balance), _, _, _] => ton_coins(*balance),
+        _ => Err(eyre!("get_wallet_data returned another reply")),
+    }
+}
 fn ton_coins(value: TvmIntV1) -> Result<u128> {
     let bytes = value.to_u256().ok_or_else(|| eyre!("negative TON Coins"))?;
     ensure!(bytes[..17] == [0; 17], "value exceeds TON Coins");
@@ -911,13 +1177,12 @@ fn parse_observation(
 
 #[cfg(test)]
 pub(super) fn test_wallet_retirement(observed_seqno: u32) -> WalletRetirement {
-    tests::retirement(observed_seqno)
+    tests::retirement(observed_seqno, tests::WALLET_STATE_S + 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sccp::flows;
 
     #[test]
     fn nanotons_print_as_exact_decimal_ton() {
@@ -926,7 +1191,27 @@ mod tests {
         assert_eq!(ton_text(19_426_242_067), "19.426242067");
     }
 
-    pub(super) fn retirement(observed_seqno: u32) -> WalletRetirement {
+    #[test]
+    fn burn_checks_the_balance_of_an_exact_wallet_reply() {
+        let reply = |balance| {
+            vec![
+                balance,
+                TvmStackValueV1::Null,
+                TvmStackValueV1::Null,
+                TvmStackValueV1::Null,
+            ]
+        };
+        let units = |value| TvmStackValueV1::Integer(uint(value));
+        assert_eq!(jetton_balance(&reply(units(15))).unwrap(), 15);
+        assert!(jetton_balance(&reply(TvmStackValueV1::Null)).is_err());
+        assert!(jetton_balance(&reply(units(15))[..3]).is_err());
+        assert!(jetton_balance(&[]).is_err());
+    }
+
+    /// Block time of the wallet state that [`retirement`] proves.
+    pub(super) const WALLET_STATE_S: u32 = 1_790_000_000;
+
+    pub(super) fn retirement(observed_seqno: u32, valid_until: u32) -> WalletRetirement {
         use iroha_data_model::sccp::light_client::{
             SccpLcInitExpectationV1, SccpLightClientParamsV1,
         };
@@ -939,7 +1224,7 @@ mod tests {
         };
         let chain = SyntheticTonChainV1::new([71; 32]);
         let profiles = SccpChainProfilesV1::genesis();
-        let time = 1_790_000_000;
+        let time = WALLET_STATE_S;
         let now = u64::from(time) * 1000 + 60_000;
         let network = SccpNetworkV1::TonMainnet;
         let mut state = SccpLcMemoryStateV1::new();
@@ -978,6 +1263,7 @@ mod tests {
         WalletRetirement {
             wallet: hex::encode([9; 32]),
             original_seqno: 7,
+            original_valid_until: valid_until,
             verified,
             proof,
             light_client: initial.light_client,
@@ -988,6 +1274,7 @@ mod tests {
 
     #[test]
     fn terminal_and_maintenance_evidence_both_require_original_wallet_retirement() {
+        use flows::TonEffect::{Absent, Applied, Open};
         use iroha_sccp_wallet::journal::{SccpEvidenceItemV1, SccpStepOutcomeKindV1};
         let effect = || {
             vec![SccpEvidenceItemV1 {
@@ -1000,30 +1287,49 @@ mod tests {
             SccpStepOutcomeKindV1::Superseded,
         ] {
             for seqno in [6, 7] {
-                assert!(
-                    flows::retired_ton_outcome(Some(effect()), kind, [3; 32], || {
-                        Ok(Some(retirement(seqno)))
+                let observe = |valid_until| {
+                    flows::ton_outcome(Applied(effect()), kind, [3; 32], true, || {
+                        Ok(Some(retirement(seqno, valid_until)))
                     })
                     .unwrap()
-                    .is_none(),
+                };
+                assert!(
+                    observe(WALLET_STATE_S + 1).is_none(),
                     "even an exact terminal effect must leave a live wallet envelope pending"
                 );
+                // Another relayer's effect counts once the wallet can only refuse the original.
+                let lapsed = observe(WALLET_STATE_S).expect("the envelope expired unused");
+                assert_eq!(lapsed.outcome, kind);
+                assert_eq!(lapsed.evidence[0], effect()[0]);
+                assert_eq!(lapsed.evidence[1].label, "ton.original_wallet_retirement");
             }
             assert!(
-                flows::retired_ton_outcome(None, kind, [3; 32], || {
-                    panic!("retired wallet nonce alone cannot prove the intended effect")
+                flows::ton_outcome(Absent, kind, [3; 32], false, || {
+                    Ok(Some(retirement(8, WALLET_STATE_S - 10_000)))
                 })
                 .unwrap()
-                .is_none()
+                .is_none(),
+                "a used wallet sequence alone proves neither the effect nor its absence"
             );
+            let open = |seqno| {
+                flows::ton_outcome(Open("a mint waits".into()), kind, [3; 32], true, || {
+                    Ok(Some(retirement(seqno, WALLET_STATE_S - 10_000)))
+                })
+                .unwrap()
+                .map(|outcome| outcome.outcome)
+            };
+            assert_eq!(open(8), None, "the original may have caused that mint");
+            // An envelope that the wallet never used did not, so another relayer's mint must
+            // not hold its step.
+            assert_eq!(open(7), Some(SccpStepOutcomeKindV1::Failed));
             assert!(
-                flows::retired_ton_outcome(Some(effect()), kind, [3; 32], || {
+                flows::ton_outcome(Applied(effect()), kind, [3; 32], true, || {
                     Err(eyre!("original wallet observation unavailable"))
                 })
                 .is_err()
             );
-            let outcome = flows::retired_ton_outcome(Some(effect()), kind, [3; 32], || {
-                Ok(Some(retirement(8)))
+            let outcome = flows::ton_outcome(Applied(effect()), kind, [3; 32], false, || {
+                Ok(Some(retirement(8, WALLET_STATE_S + 1)))
             })
             .unwrap()
             .unwrap();
@@ -1036,6 +1342,51 @@ mod tests {
             assert_eq!(retained["original_seqno"].as_u64(), Some(7));
             assert_eq!(retained["verified"]["seqno"].as_u64(), Some(8));
         }
+    }
+
+    #[test]
+    fn an_envelope_without_effect_fails_only_when_the_wallet_state_excludes_it() {
+        use iroha_sccp_wallet::journal::SccpStepOutcomeKindV1;
+        let now = WALLET_STATE_S;
+        let failed = |seqno, valid_until, closes_when_lapsed| {
+            let outcome = flows::ton_outcome(
+                flows::TonEffect::Absent,
+                SccpStepOutcomeKindV1::Confirmed,
+                [3; 32],
+                closes_when_lapsed,
+                || Ok(Some(retirement(seqno, valid_until))),
+            )
+            .unwrap();
+            if let Some(outcome) = &outcome {
+                assert_eq!(outcome.outcome, SccpStepOutcomeKindV1::Failed);
+                assert_eq!(outcome.evidence.len(), 1);
+                assert_eq!(outcome.evidence[0].label, "ton.original_wallet_retirement");
+            }
+            outcome.is_some()
+        };
+        for closes_when_lapsed in [false, true] {
+            // The wallet refuses a message in the second of its deadline and later. Its
+            // sequence is unused, so this holds for a burn as well.
+            assert!(failed(7, now, closes_when_lapsed));
+            assert!(!failed(7, now + 1, closes_when_lapsed));
+            // The sequence is used, and the caused messages may still be on their way.
+            assert!(!failed(8, now - DELIVERY_S + 1, closes_when_lapsed));
+        }
+        // Only an operation that cannot take effect twice is given up without its effect.
+        assert!(failed(8, now - DELIVERY_S, true));
+        assert!(!failed(8, now - DELIVERY_S, false));
+        assert!(
+            flows::ton_outcome(
+                flows::TonEffect::Absent,
+                SccpStepOutcomeKindV1::Confirmed,
+                [3; 32],
+                true,
+                || Ok(None)
+            )
+            .unwrap()
+            .is_none(),
+            "no proof of the wallet state is available yet"
+        );
     }
 
     #[test]
@@ -1089,13 +1440,13 @@ mod tests {
             let outcome = drive_step::<eyre::Report>(
                 &step,
                 |_| {
-                    Ok(retirement(observed)
-                        .retired()
-                        .then(|| SccpJournalOutcomeV1 {
+                    Ok(retirement(observed, WALLET_STATE_S + 1).retired().then(|| {
+                        SccpJournalOutcomeV1 {
                             outcome: SccpStepOutcomeKindV1::Confirmed,
                             transaction: vec![7],
                             evidence: evidence(),
-                        }))
+                        }
+                    }))
                 },
                 |_| panic!("observation-only recovery must not dispatch"),
             )
@@ -1121,11 +1472,13 @@ mod tests {
         assert!(
             drive_step::<eyre::Report>(
                 &step,
-                |_| Ok(retirement(8).retired().then(|| SccpJournalOutcomeV1 {
-                    outcome: SccpStepOutcomeKindV1::Confirmed,
-                    transaction: vec![7],
-                    evidence: evidence(),
-                })),
+                |_| Ok(retirement(8, WALLET_STATE_S + 1)
+                    .retired()
+                    .then(|| SccpJournalOutcomeV1 {
+                        outcome: SccpStepOutcomeKindV1::Confirmed,
+                        transaction: vec![7],
+                        evidence: evidence(),
+                    })),
                 |_| panic!("retired original must not dispatch")
             )
             .unwrap()
@@ -1140,6 +1493,113 @@ mod tests {
                 evidence()
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_wallet_message_needs_a_current_block_and_enough_ton() {
+        assert!(require_current(1_000, 1_059).is_ok());
+        assert!(require_current(1_059, 1_000).is_ok());
+        assert!(require_current(1_000, 1_060).is_err());
+        assert!(require_current(1_060, 1_000).is_err());
+
+        let body = iroha_sccp_wallet::pure::ton::retry_body(7, 7, &[9; 32]).unwrap();
+        let message = |value| {
+            (
+                internal_message(&[8; 32], value, true, body.clone(), None).unwrap(),
+                SEND_MODE_PAY_FEES_SEPARATELY_IGNORE_ERRORS,
+            )
+        };
+        let messages = [message(1_000_000_000), message(250_000_000)];
+        let bytes: usize = messages
+            .iter()
+            .map(|(message, _)| message.to_boc().unwrap().len())
+            .sum();
+        let required =
+            1_250_000_000 + WALLET_GAS_RESERVE + 2 * bytes as u128 * FORWARD_PRICE_PER_BYTE;
+        assert!(require_funds(required, &messages).is_ok());
+        let refused = require_funds(required - 1, &messages).unwrap_err();
+        assert!(
+            refused.to_string().contains("1.250000000 to attach"),
+            "{refused}"
+        );
+        // The value alone would let the wallet accept the message and then skip its transfer.
+        assert!(require_funds(1_250_000_000, &messages).is_err());
+    }
+
+    #[test]
+    fn a_settled_nonce_is_refused_with_what_its_settlement_calls_for() {
+        let found = |event| TerminalObservation {
+            transaction: Cursor {
+                lt: 41,
+                hash: [0xab; 32],
+            },
+            message_index: 2,
+            event,
+        };
+        let voided = found(TerminalEvent::Voided {
+            message_id: [0; 32],
+            first_nonce: 0,
+            count: 512,
+        });
+        let position = format!("41:{}", "ab".repeat(32));
+        let refund = settled_refusal(19, Some(&voided)).to_string();
+        assert!(
+            refund.contains(&format!("refund --tx-hash {position} --event-index 2`")),
+            "{refund}"
+        );
+        let minted = found(TerminalEvent::Finalized {
+            message_id: [5; 32],
+            nonce: 19,
+        });
+        let done = settled_refusal(19, Some(&minted)).to_string();
+        assert!(
+            done.contains(&position) && !done.contains("refund"),
+            "{done}"
+        );
+        // Which of the two it was is unknown, so the refusal claims neither.
+        let unknown = settled_refusal(19, None).to_string();
+        assert!(unknown.contains("If it is a void, refund"), "{unknown}");
+    }
+
+    #[test]
+    fn one_settlement_of_the_nonce_decides_a_finalize_and_a_void() {
+        let intent = |void| SettlementIntent {
+            message_id: [5; 32],
+            nonce: 19,
+            void,
+        };
+        let voided = |message_id, first_nonce, count| TerminalEvent::Voided {
+            message_id,
+            first_nonce,
+            count,
+        };
+        let minted = |message_id, nonce| TerminalEvent::Finalized { message_id, nonce };
+        for (event, finalizes, voids) in [
+            (minted([5; 32], 19), Some(true), Some(false)),
+            (minted([5; 32], 20), None, None),
+            (minted([6; 32], 19), Some(false), Some(false)),
+            (voided([5; 32], 19, 1), Some(false), Some(true)),
+            (voided([6; 32], 19, 1), Some(false), Some(false)),
+            // A frozen range of any relayer covers the nonce as well.
+            (voided([0; 32], 0, 512), Some(false), Some(true)),
+            (voided([0; 32], 10, 9), None, None),
+            (voided([0; 32], 20, 5), None, None),
+        ] {
+            assert_eq!(intent(false).settled_by(&event), finalizes, "{event:?}");
+            assert_eq!(intent(true).settled_by(&event), voids, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn the_activated_bucket_prefix_is_the_third_recovery_field() {
+        let reply = [Some(uint(2)), Some(uint(9)), Some(uint(3))];
+        assert_eq!(activated_buckets(&reply).unwrap(), 3);
+        assert!(activated_buckets(&reply[..2]).is_err());
+        assert!(activated_buckets(&[reply[0], reply[1], None]).is_err());
+        assert_eq!(
+            1_u64 << BUCKET_SHIFT,
+            iroha_sccp::v1::constants::MAX_VOID_FROZEN_RANGE_TON
         );
     }
 
@@ -1316,53 +1776,79 @@ mod tests {
 }
 
 impl TonDestination {
-    /// Find an exact completed effect in bounded linked history, then verify TON finality.
-    /// Absence leaves the original request unresolved and never authorizes a new mint.
+    /// Search the minter's history for the effect of the original retained by `step`. The history
+    /// has to reach the logical time `proven_lt`. `read` inspects one page from a cursor down to
+    /// an optional known one and sets the effect.
+    fn search_history<E>(
+        &self,
+        step: &iroha_sccp_wallet::journal::SccpJournalStep,
+        proven_lt: u64,
+        mut read: impl FnMut(
+            &[u8],
+            Cursor,
+            Option<Cursor>,
+            &mut Option<E>,
+        ) -> Result<ton_watch::HistoryPage, ton_watch::CertificatePageError>,
+    ) -> Result<Option<E>> {
+        let mut found = None;
+        let range = ton_history::Range {
+            account: self.minter,
+            head: self.newest_transaction()?,
+            proven_lt,
+            start_s: effect_start_s(step)?,
+        };
+        ton_history::search(step, &range, |cursor, known| {
+            let page = self
+                .lite
+                .get_transactions(16, self.account(), cursor.lt, cursor.hash)
+                .wrap_err("minter history")?;
+            let read = read(&page.transactions, cursor, known, &mut found)
+                .wrap_err("linked minter history")?;
+            Ok(found.is_none().then_some(read))
+        })
+        .inspect_err(|error| {
+            // The transport itself moves on after an error answer.
+            if ton_history::is_contradiction(error) {
+                self.lite.rotate_preferred();
+            }
+        })?;
+        Ok(found)
+    }
+
+    /// Find the settlement of the message's nonce in the linked history, then verify its TON
+    /// finality. Whoever caused it, only one settlement of a nonce exists.
+    ///
+    /// The effect is absent if the nonce settled the other way, or if neither the history since
+    /// the original was signed nor the minter's recovery book has the nonce.
     pub(super) fn terminal_evidence(
         &self,
         client: &iroha::blocking::Client,
         original: &origin::AuthenticatedOrigin,
         profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
         step: &iroha_sccp_wallet::journal::SccpJournalStep,
-        expected: iroha_sccp::ton_watch::TerminalEvent,
-    ) -> Result<Option<Vec<iroha_sccp_wallet::journal::SccpEvidenceItemV1>>> {
-        use iroha_sccp::ton_watch;
-        let account = AccountId {
-            workchain: 0,
-            address: self.minter,
+        intent: SettlementIntent,
+    ) -> Result<flows::TonEffect> {
+        let envelope = iroha_sccp_wallet::pure::ton::wallet_v5_envelope(&step.record().submission)?;
+        // Until then the wallet may still accept the original, so an absence decides nothing.
+        // The history has to reach the state of the book, so that it has the event of every
+        // operation that already left the book. Another liteserver may serve it.
+        let expired = super::wall_clock_ms() / 1000 >= u64::from(envelope.valid_until);
+        let delivered_s = envelope.valid_until.saturating_add(DELIVERY_S);
+        let book = expired.then(|| self.unsettled(client, original, (intent.nonce, delivered_s)));
+        let proven_lt = book.as_ref().map_or(0, |book| book.last_lt);
+        let settlement = self.search_history(step, proven_lt, |page, cursor, known, found| {
+            ton_watch::terminal_events(page, &self.minter, cursor, known, |event| {
+                if intent.settled_by(&event.event).is_some() {
+                    *found = Some(event);
+                }
+                true
+            })
+        })?;
+        let event = match settlement {
+            Some(event) if intent.settled_by(&event.event) == Some(true) => event,
+            Some(_) => return Ok(flows::TonEffect::Absent),
+            None => return Ok(book.map_or(flows::TonEffect::Absent, |book| book.effect)),
         };
-        let at = last_block(&self.lite)?;
-        let state = self
-            .lite
-            .get_account_state(at, account)
-            .map_err(|error| eyre!("minter account: {error}"))?;
-        let Some(head) = ton_watch::account_cursor(self.lite.network(), &state.proof, &self.minter)
-        else {
-            return Ok(None);
-        };
-        let mut cursor = history_start(step, self.minter, head)?;
-        let mut found = None;
-        for _ in 0..16 {
-            let page = self
-                .lite
-                .get_transactions(16, account, cursor.lt, cursor.hash)
-                .map_err(|error| eyre!("minter history: {error}"))?;
-            let next =
-                ton_watch::terminal_events(&page.transactions, &self.minter, cursor, |event| {
-                    if event.event == expected {
-                        found = Some(event);
-                    }
-                    true
-                })
-                .map_err(|error| eyre!("linked minter history: {error}"))?;
-            if found.is_some() {
-                break;
-            }
-            history_next(step, self.minter, next)?;
-            let Some(next) = next else { break };
-            cursor = next;
-        }
-        let Some(event) = found else { return Ok(None) };
         let reference = iroha_sccp_rpc::builders::SourceEventRefV1::Ton {
             minter: self.minter,
             lt: event.transaction.lt,
@@ -1371,7 +1857,7 @@ impl TonDestination {
         };
         let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
             *profiles
-                .ton_for(self.lite.network())
+                .ton_for(self.lite.network().source_chain())
                 .ok_or_else(|| eyre!("missing TON profile"))?,
             connect_config(self.lite.network(), &self.config, &self.liteservers)?
                 .with_budget(self.lite.budget().clone()),
@@ -1391,9 +1877,11 @@ impl TonDestination {
             &builder,
             &reference,
         )?;
-        require_ton_terminal(&verified.event, self.minter, expected)?;
+        require_ton_terminal(&verified.event, self.minter, event.event)?;
+        let locator = EventLocator::new(intent.message_id, event.transaction, event.message_index);
         let mut retained = vec![
             trust,
+            flows::evidence(flows::TON_EVENT, &locator)?,
             iroha_sccp_wallet::journal::SccpEvidenceItemV1 {
                 label: "ton.finalized_effect.proof".to_owned(),
                 bytes: evidence.proof.as_bytes().to_vec(),
@@ -1405,7 +1893,7 @@ impl TonDestination {
                 bytes: advance.as_bytes().to_vec(),
             });
         }
-        Ok(Some(retained))
+        Ok(flows::TonEffect::Applied(retained))
     }
 }
 
@@ -1525,6 +2013,19 @@ impl TonDestination {
             &self.minter,
             wallet_code,
         )?;
+        // The Jetton wallet refuses a larger burn, but only after this wallet has paid for it.
+        let holding = run_stack_at(
+            &self.lite,
+            last_block(&self.lite)?,
+            &jetton,
+            "get_wallet_data",
+            &[],
+        )?;
+        let balance = jetton_balance(&holding)?;
+        ensure!(
+            balance >= amount,
+            "the TON wallet holds {balance} base units, less than the {amount} to burn"
+        );
         let quote = run_method(&self.lite, &jetton, "burn_required_value", &[])?;
         ensure!(quote.len() == 1, "burn quote has extra fields");
         let value = quote_with_margin(ton_coins(int_at(&quote, 0, "burn_required_value")?)?);
@@ -1546,13 +2047,6 @@ impl TonDestination {
         step: &iroha_sccp_wallet::journal::SccpJournalStep,
         expected: &BurnObservation<'_>,
     ) -> Result<Option<Vec<iroha_sccp_wallet::journal::SccpEvidenceItemV1>>> {
-        use iroha_sccp::ton_watch;
-        #[derive(norito::derive::JsonSerialize)]
-        struct BurnLocator {
-            message_id: String,
-            transaction: String,
-            message_index: u16,
-        }
         let BurnObservation {
             wallet_code,
             owner,
@@ -1562,26 +2056,8 @@ impl TonDestination {
         } = *expected;
         let jetton =
             iroha_sccp::v1::ton_cell::wallet_account_id(0, owner, &self.minter, wallet_code)?;
-        let account = AccountId {
-            workchain: 0,
-            address: self.minter,
-        };
-        let state = self
-            .lite
-            .get_account_state(last_block(&self.lite)?, account)
-            .map_err(|error| eyre!("burn minter state: {error}"))?;
-        let Some(head) = ton_watch::account_cursor(self.lite.network(), &state.proof, &self.minter)
-        else {
-            return Ok(None);
-        };
-        let mut cursor = history_start(step, self.minter, head)?;
-        let mut found = None;
-        for _ in 0..16 {
-            let page = self
-                .lite
-                .get_transactions(16, account, cursor.lt, cursor.hash)
-                .map_err(|error| eyre!("burn history: {error}"))?;
-            let next = ton_watch::burns(&page.transactions, &self.minter, cursor, |burn| {
+        let Some(burn) = self.search_history(step, 0, |page, cursor, known, found| {
+            ton_watch::burns(page, &self.minter, cursor, known, |burn| {
                 if burn.query_id == query_id
                     && burn.notification_sender == jetton
                     && burn.owner == *owner
@@ -1600,20 +2076,15 @@ impl TonDestination {
                     .and_then(|payload| payload.encode())
                         && iroha_sccp::v1::hashes::payload_hash(&payload) == burn.payload_hash
                     {
-                        found = Some(burn);
+                        *found = Some(burn);
                     }
                 }
                 true
             })
-            .map_err(|error| eyre!("burn linked history: {error}"))?;
-            if found.is_some() {
-                break;
-            }
-            history_next(step, self.minter, next)?;
-            let Some(next) = next else { break };
-            cursor = next;
-        }
-        let Some(burn) = found else { return Ok(None) };
+        })?
+        else {
+            return Ok(None);
+        };
         let reference = iroha_sccp_rpc::builders::SourceEventRefV1::Ton {
             minter: self.minter,
             lt: burn.transaction.lt,
@@ -1622,7 +2093,7 @@ impl TonDestination {
         };
         let builder = iroha_sccp_rpc::builders::ton::TonBuilder::new(
             *profiles
-                .ton_for(self.lite.network())
+                .ton_for(self.lite.network().source_chain())
                 .ok_or_else(|| eyre!("missing TON profile"))?,
             connect_config(self.lite.network(), &self.config, &self.liteservers)?
                 .with_budget(self.lite.budget().clone()),
@@ -1643,18 +2114,10 @@ impl TonDestination {
             &reference,
         )?;
         require_ton_burn(&verified.event, self.minter, &burn)?;
-        let locator = BurnLocator {
-            message_id: hex::encode(burn.message_id),
-            transaction: format!(
-                "{}:{}",
-                burn.transaction.lt,
-                hex::encode(burn.transaction.hash)
-            ),
-            message_index: burn.message_index,
-        };
+        let locator = EventLocator::new(burn.message_id, burn.transaction, burn.message_index);
         let mut items = vec![
             trust,
-            super::flows::evidence("ton.original_burn.locator", &locator)?,
+            flows::evidence(flows::TON_EVENT, &locator)?,
             iroha_sccp_wallet::journal::SccpEvidenceItemV1 {
                 label: "ton.original_burn.proof".to_owned(),
                 bytes: evidence.proof.as_bytes().to_vec(),
@@ -1699,15 +2162,20 @@ impl TonDestination {
 #[path = "ton_monitor.rs"]
 mod monitor;
 
+/// The contiguous prefix of activated buckets in a `get_sccp_recovery_state` reply.
+fn activated_buckets(reply: &[Option<TvmIntV1>]) -> Result<u64> {
+    ensure!(reply.len() == 3, "recovery state reply has extra fields");
+    int_at(reply, 2, "activated buckets")?
+        .to_u64()
+        .ok_or_else(|| eyre!("the activated bucket count is not a u64"))
+}
+
 fn require_ton_terminal(
     verified: &iroha_sccp::light_client::proof::SccpNormalizedEventV1,
     minter: [u8; 32],
-    expected: iroha_sccp::ton_watch::TerminalEvent,
+    expected: TerminalEvent,
 ) -> Result<()> {
-    use iroha_sccp::{
-        light_client::proof::{SccpNormalizedEventV1 as Event, SccpSourceEmitterV1},
-        ton_watch::TerminalEvent,
-    };
+    use iroha_sccp::light_client::proof::{SccpNormalizedEventV1 as Event, SccpSourceEmitterV1};
     ensure!(
         *verified.emitter() == SccpSourceEmitterV1::Ton(minter),
         "authenticated TON event names another minter"
@@ -1751,7 +2219,7 @@ fn require_ton_terminal(
 fn require_ton_burn(
     verified: &iroha_sccp::light_client::proof::SccpNormalizedEventV1,
     minter: [u8; 32],
-    expected: &iroha_sccp::ton_watch::BurnObservation,
+    expected: &ton_watch::BurnObservation,
 ) -> Result<()> {
     use iroha_sccp::light_client::proof::{SccpNormalizedEventV1 as Event, SccpSourceEmitterV1};
     let Event::TransferToTaira {

@@ -7,11 +7,16 @@ object TransactionFinality {
      */
     @JvmStatic
     fun requireApplied(payload: Map<String, Any>, hashHex: String) {
-        check(
-            PipelineStatusExtractor.requireAuthoritativeStatus(payload, hashHex) == "Applied" &&
-                payload["resolved_from"] == "state",
-        ) {
+        appliedSnapshot(payload, hashHex)
+    }
+
+    /** A custom waiter can reuse its map. Check and publish the same owned observation. */
+    internal fun appliedSnapshot(payload: Map<String, Any>?, hashHex: String): Map<String, Any> {
+        val snapshot = PipelineStatusExtractor.normalizeGlobalStatus(payload, hashHex)
+        val status = snapshot["status"] as Map<*, *>
+        check(status["kind"] == "Applied" && snapshot["resolved_from"] == "state") {
             "Transaction did not reach exact Applied execution finality"
         }
+        return snapshot
     }
 }

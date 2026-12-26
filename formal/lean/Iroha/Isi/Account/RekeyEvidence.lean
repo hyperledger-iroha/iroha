@@ -12,10 +12,10 @@ def active (reg : Option Registry) (h : UInt64) : Option Payout := do
   let ps := (← reg).payouts
   return (← (ps.reverse.find? (·.auth.enacted < h)).orElse (fun _ => ps.getLast?)).binding
 
-def balance (l : Ledger) (d : AssetDefId) (a : AccountId) : Check Nat := do
+def balance (amx : Amx.Balances) (l : Ledger) (d : AssetDefId) (a : AccountId) : Check Nat := do
   let spec ← need (l.spec d)
   let scale ← need spec.scale .malformed
-  let some n := l.bal ⟨a,d,.global⟩ | return 0
+  let some n := l.bal (amx.paymentAsset a d) | return 0
   check (scale ≤ 18)
   let divisor := 10^(maxScale-scale)
   check (n % divisor == 0 && n / divisor < 2^128) .arithmetic
@@ -29,8 +29,8 @@ def snapshots (c : Codec) (rc : Rewards.Codec) (s : Rewards.State) (l : Ledger)
     let scope ← need (rc.scope k) .malformed
     let stateKey ← Rewards.key rc scope "State"
     let (pending,reserve) := (← Rewards.readVal s stateKey c.custodyState).getD (0,0)
-    let x ← balance l k.asset k.treasury
-    let y ← balance l k.xor k.reward
+    let x ← balance s.fee.amx l k.asset k.treasury
+    let y ← balance s.fee.amx l k.xor k.reward
     let xs ← need (l.spec k.xor)
     let scale ← need xs.scale .malformed
     rows := [⟨stateKey,.custody binding pending reserve x y scale,s.raw stateKey⟩]

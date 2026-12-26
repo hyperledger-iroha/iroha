@@ -243,7 +243,7 @@ fn locked_graph_order_preserves_complete_nominal_error_identity_and_schema() {
             assert_eq!(descriptor.variant(2).unwrap().name, "Missing");
             assert_eq!(descriptor.schema_hash(), variant_schema);
         }
-        let output = crate::compiler::Compiler::new_c10()
+        let output = crate::compiler::Compiler::new()
             .compile_typed_program_with_manifest_and_report_diagnostics(
                 linked.program,
                 Some("app.ko"),
@@ -351,7 +351,7 @@ fn imported_structs_keep_locked_identity_in_public_and_durable_schemas() {
                     LinkerOptions::default(),
                 )
                 .expect("link public imported value types");
-        crate::compiler::Compiler::new_c10()
+        crate::compiler::Compiler::new()
             .compile_typed_program_with_manifest_and_report_diagnostics(
                 linked.program,
                 Some("app.ko"),
@@ -1272,6 +1272,32 @@ fn source_cache_defends_against_adversarial_digest_collision() {
     );
 }
 #[test]
+fn parsed_source_cache_drops_boundary_ast_on_a_small_caller() {
+    let source = format!(
+        "module Cached {{ export fn value() {{ let nested = {}; }} }}",
+        boundary_list_expression()
+    );
+    let mut cache = ParsedSourceCache::default();
+    cache.insert("deep".to_owned(), source.clone(), spanned(&source));
+    let hit = cache.get("deep", &source).expect("deep source is cached");
+    assert_eq!(hit.program.unit.name, "Cached");
+    drop(hit);
+    assert_eq!(cache.entries.len(), 1);
+
+    // Only teardown runs on this thread. It must not need a compiler worker.
+    std::thread::Builder::new()
+        .name("kotodama-small-cache-owner".to_owned())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            crate::session::reset_compiler_worker_spawn_count();
+            drop(cache);
+            assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        })
+        .expect("spawn small cache owner")
+        .join()
+        .expect("cached AST teardown must fit the caller stack");
+}
+#[test]
 fn parsed_source_cache_is_bounded_and_uses_lru_eviction() {
     let program = spanned("module Cached { fn value() -> int { return 1; } }");
     let mut cache = ParsedSourceCache::default();
@@ -1615,7 +1641,7 @@ fn standalone_test_graph_preserves_source_ownership_and_exact_imports() {
             std::slice::from_ref(&test),
             crate::compiler::CompilerOptions {
                 mode: crate::compiler::CompilerMode::Test,
-                ..crate::compiler::CompilerOptions::c10()
+                ..crate::compiler::CompilerOptions::default()
             },
             "contracts/app.ko",
         )
@@ -1710,7 +1736,7 @@ fn linked_test_project_uses_one_exact_graph_for_suite_and_runtime() {
             crate::compiler::CompilerOptions {
                 chain_discriminant: 753,
                 mode: crate::compiler::CompilerMode::Test,
-                ..crate::compiler::CompilerOptions::c10()
+                ..crate::compiler::CompilerOptions::default()
             },
             "tests/unit.ko",
         )
@@ -1772,7 +1798,7 @@ fn package_and_test_graphs_handoff_from_a_small_caller() {
                     },
                     crate::compiler::CompilerOptions {
                         mode: crate::compiler::CompilerMode::Test,
-                        ..crate::compiler::CompilerOptions::c10()
+                        ..crate::compiler::CompilerOptions::default()
                     },
                     "tests/deep.ko",
                 )

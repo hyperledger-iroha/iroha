@@ -72,6 +72,7 @@ private theorem sources {stored k origin marked admits s} (path : After stored k
   | record _ key v source _ ih => exact inserted ih _ _ (fun _ => source)
   | body _ h v _ ih => exact inserted ih _ _ (fun _ => True.intro)
   | prune _ h _ ih => exact inserted ih _ _ (fun _ => True.intro)
+  | release _ h v _ ih => exact inserted ih _ _ (fun _ => True.intro)
   | offer _ _ ih => exact ih
   | @poll s _ now ih =>
     intro e h
@@ -123,7 +124,7 @@ private theorem lastFileOfMember {key n c rs}
         · cases same; exact Nat.le_refl _
         · exact Nat.le_of_lt (higher _ older)
       · exact skip (by simp [lastFile, eq]) (by simp [eq])
-    | body | prune => exact skip rfl (by simp)
+    | body | prune | release => exact skip rfl (by simp)
 
 /-- The newest matching receipt has an enqueue-time source and an authenticated successful write. -/
 theorem receiptSource {stored owner origin marked admits s a rs}

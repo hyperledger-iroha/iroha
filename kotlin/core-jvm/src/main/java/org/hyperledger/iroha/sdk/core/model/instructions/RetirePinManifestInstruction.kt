@@ -68,7 +68,7 @@ class RetirePinManifestInstruction private constructor(
             require(mandatoryArgumentKeys.all(arguments::containsKey)) {
                 "RetirePinManifest arguments are missing required fields"
             }
-            val digestHex = requireArg(arguments, "digest_hex")
+            val digestHex = arguments.requiredArgument("digest_hex")
             val reason = arguments["reason"]?.takeIf { it.isNotBlank() }
             return builder()
                 .setDigestHex(digestHex)
@@ -76,12 +76,6 @@ class RetirePinManifestInstruction private constructor(
                     if (reason != null) setReason(reason)
                 }
                 .build()
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

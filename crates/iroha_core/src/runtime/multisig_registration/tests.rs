@@ -2,6 +2,7 @@ use super::*;
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     NetworkId,
+    account::AccountId,
     runtime::definition::{BindingV1, RestrictionEntryV1, RestrictionV1},
 };
 
@@ -201,7 +202,7 @@ fn an_unknown_predecessor_has_no_successor() {
 /// attestations, the activation hook, signed transactions, execution and finality are the
 /// production path.
 #[test]
-fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
+fn a_certified_chain_refuses_the_takeover_on_both_sides_of_the_activation() {
     use crate::{
         runtime::change_set,
         state::{World, WorldReadOnly as _},
@@ -210,21 +211,17 @@ fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
         Registrable as _,
-        account::{Account, AccountAddress, rekey::AccountAlias},
+        account::{Account, AccountAddress, MultisigMember, MultisigPolicy, rekey::AccountAlias},
         isi::InstructionBox,
         runtime::lifecycle::{
             ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
-            committee_digest,
         },
         sns::{NameControllerV1, NameRecordV1, NameSelectorV1},
     };
     use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
     use iroha_model_base::{metadata::Metadata, topology::DataSpaceId};
     use mv::storage::StorageReadOnly as _;
-    use std::{
-        collections::BTreeMap,
-        num::{NonZeroU16, NonZeroU64},
-    };
+    use std::{collections::BTreeMap, num::NonZeroU64};
 
     fn key(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("fixture key")
@@ -233,9 +230,9 @@ fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
         AccountId::new(key(seed).public_key().clone())
     }
     fn spec(signatory: u8) -> MultisigSpec {
+        let member = MultisigMember::new(key(signatory).public_key().clone(), 1).expect("member");
         MultisigSpec::new(
-            BTreeMap::from([(account(signatory), 1)]),
-            NonZeroU16::new(1).expect("quorum"),
+            MultisigPolicy::new(1, vec![member]).expect("policy"),
             NonZeroU64::new(60_000).expect("TTL"),
         )
     }
@@ -301,12 +298,21 @@ fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
     let takeover =
         |victim: u8, signatory: u8| MultisigRegister::new(account(victim), None, spec(signatory));
 
-    // The frozen baseline moves the unregistered victim's lease to Mallory's multisig.
-    assert!(submit(&mut chain, takeover(FIRST_VICTIM, MALLORY)));
-    assert_eq!(
-        lease_owner(&chain, "first"),
-        spec(MALLORY).account_id().expect("identity"),
-    );
+    // The frozen baseline refuses the foreign anchor too: no selection rekeys a
+    // registration's anchor (`specs/account_id_commitment.md` section 7.3).
+    assert!(!submit(&mut chain, takeover(FIRST_VICTIM, MALLORY)));
+    assert_eq!(lease_owner(&chain, "first"), account(FIRST_VICTIM));
+    for absent in [account(FIRST_VICTIM), spec(MALLORY).account_id()] {
+        assert!(
+            chain
+                .state()
+                .view()
+                .world()
+                .accounts()
+                .get(&absent)
+                .is_none()
+        );
+    }
 
     let effective_height = chain.height() + 2;
     let change = {
@@ -328,11 +334,6 @@ fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
         ms: 0,
         approval_cushion_ms: 0,
     };
-    let committee: Vec<_> = chain
-        .validators()
-        .iter()
-        .map(|(peer, _)| peer.public_key().clone())
-        .collect();
     let id = {
         let view = chain.state().view();
         change_set::admit(
@@ -347,6 +348,7 @@ fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
         .expect("admitted change set")
     };
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -362,7 +364,6 @@ fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
             change_set: id,
             predecessor: change.predecessor,
             successor: change.successor,
-            committee: committee_digest(&committee).expect("committee digest"),
             tested_checkpoint: chain.height(),
             valid_from: chain.height(),
             valid_until: effective_height + 1,
@@ -381,12 +382,13 @@ fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
     // The block before the boundary still executes the baseline.
     assert!(submit(
         &mut chain,
-        MultisigRegister::from_spec(None, spec(MALLORY + 1)).expect("identity"),
+        MultisigRegister::from_spec(None, spec(MALLORY + 1)),
     ));
     assert_eq!(chain.height(), effective_height - 1);
     assert!(!selected(chain.state().view().world().runtime_selection()));
 
-    // The boundary block activates the successor before it executes the takeover.
+    // The boundary block activates the successor before it executes the takeover, which
+    // stays refused.
     assert!(!submit(&mut chain, takeover(SECOND_VICTIM, MALLORY + 2)));
     assert_eq!(chain.height(), effective_height);
     let status = chain
@@ -412,7 +414,7 @@ fn a_certified_chain_refuses_the_takeover_once_the_successor_activates() {
     );
 
     // Ordinary registration continues under the successor.
-    let register = MultisigRegister::from_spec(None, spec(MALLORY + 2)).expect("identity");
+    let register = MultisigRegister::from_spec(None, spec(MALLORY + 2));
     let registered = register.account.clone();
     assert!(submit(&mut chain, register));
     assert!(

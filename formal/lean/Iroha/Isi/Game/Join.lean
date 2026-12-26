@@ -39,26 +39,41 @@ def invitationOk (ctx : Ctx A) (s : Session) (who : AccountId) (a : JoinArgs) : 
   match s.manifest.access, a.invitation with
   | .anyone, none => true
   | .invite k, some g =>
-    ctx.crypto.signed k g (ctx.crypto.invitationHash s.network s.id who a.key a.data)
+    ctx.crypto.signed s.profile k g (ctx.crypto.invitationHash s.network s.id who a.key a.data)
   | _, _ => false
 
 /-- The projection with every resource returned at the largest height. -/
 def returnedProjection (s : Session) : Session :=
   { s with resources := s.resources.map fun r => { r with releasedAt := some u64Max } }
 
+/-- The complete-replay path is confined to the exact Stock profile. The
+    prospective roster is checked before custody receives the stake. -/
+def stockEntry (ctx : Ctx A) (s : Session) (who : AccountId) (a : JoinArgs) : Bool :=
+  s.network == ctx.network && s.profile == s.manifest.profile && a.clauses.isEmpty &&
+  stockAssetOk ctx s.manifest s.asset s.stake && ctx.crypto.validManifest s.manifest &&
+  s.manifestHash == ctx.crypto.manifestHash s.network s.manifest &&
+  s.custody == ctx.crypto.custody s.network s.id s.asset && s.claims.isEmpty &&
+  s.liability == s.stake * s.players.length &&
+  ctx.crypto.admitted (joined ctx s who a) &&
+  (joined ctx s who a).players.all (fun p => (ctx.crypto.requirements s.manifest p.data).isSome) &&
+  ctx.policy.stock == .admitting
+
+def joinFunding (ctx : Ctx A) (s : Session) (who : AccountId) (a : JoinArgs) : Bool :=
+  if s.profile = ctx.crypto.stockProfile then stockEntry ctx s who a
+  else (s.stake == 0 && a.clauses.isEmpty) || (ctx.crypto.compiled s.profile).any (·.qualified)
+
 def joinGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) (who : AccountId)
     (a : JoinArgs) : Guards :=
   [ (a.manifestHash == s.manifestHash && a.asset == s.asset && a.stake == s.stake, .unauthorized),
     (s.stake == 0 || f.globalScoped s.asset, .policy),
     ((ctx.crypto.compiled s.profile).isSome, .policy),
-    ((s.stake == 0 && a.clauses.isEmpty) || (ctx.crypto.compiled s.profile).any (·.qualified),
-      .policy),
+    (joinFunding ctx s who a, .policy),
     (s.phase == .lobby, .policy),
     (who != s.custody, .policy),
     (decide (ctx.height ≤ s.deadline), .policy),
     (decide (s.players.length < s.manifest.maxPlayers), .policy),
     (decide (a.data.length ≤ s.manifest.maxData), .policy),
-    (a.key.ed25519, .policy),
+    (a.key.suite == ctx.crypto.suite s.profile && ctx.crypto.authority s.profile who, .policy),
     (!s.players.any (fun p => p.account == who || p.key == a.key), .policy),
     (l.account who, .notFound),
     (invitationOk ctx s who a, .verification),
@@ -66,7 +81,7 @@ def joinGuards (ctx : Ctx A) (f : State A) (l : Ledger) (s : Session) (who : Acc
       .policy) ] ++
   reserveGuards ctx l f.nft who s.id .gameResource (a.clauses.map fun c => (c.nft, c.metadata)) ++
   [ (decide (s.players.length ≤ 255), .arithmetic),
-    ((joined ctx s who a).admission.valid ctx.crypto.sizes, .policy),
+    (ctx.crypto.admitted (joined ctx s who a), .policy),
     (geometry ctx.crypto.sizes (joined ctx s who a), .policy),
     (geometry ctx.crypto.sizes (returnedProjection (joined ctx s who a)), .policy),
     (representable (s.liability + s.stake), .arithmetic) ]

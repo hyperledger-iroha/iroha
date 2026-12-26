@@ -12,10 +12,13 @@ pub(super) struct PreparedGameResources {
 }
 pub(super) fn prepare_admission(
     st: &StateTransaction<'_, '_>,
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     participant: &GameParticipantV1,
     clauses: &[GameResourceReservationClauseV1],
 ) -> Result<PreparedGameResources, Error> {
+    if session.profile_id == stock_replay_profile_id_v1() && !clauses.is_empty() {
+        return Err(invalid("Stock does not accept equipment"));
+    }
     let requirements = crate::execution_proofs::game_resource_requirements_v1(
         &session.manifest,
         &participant.application_data,
@@ -52,8 +55,8 @@ pub(super) fn prepare_admission(
     let mut projected = session.clone();
     projected.participants.push(participant.clone());
     projected.resources.extend(records.iter().cloned());
-    GameAdmissionBodyV1::from_session(&projected)
-        .validate()
+    GameAdmissionBodyV1::from_replay_session(&projected)
+        .validate_for_manifest(&projected.manifest)
         .map_err(invalid)?;
     validate_record_geometry(&projected).map_err(invalid)?;
     // Returning every resource adds terminal option payloads. Reserve their worst
@@ -66,7 +69,7 @@ pub(super) fn prepare_admission(
 }
 pub(super) fn apply_admission(
     st: &mut StateTransaction<'_, '_>,
-    session: &mut GameSessionRecordV1,
+    session: &mut ReplayGameSessionV1,
     prepared: PreparedGameResources,
 ) {
     prepared.native.apply(st);
@@ -88,7 +91,7 @@ pub(super) fn same_reserved_resources(
                 && a.reserved_at_height == b.reserved_at_height
         })
 }
-fn validate_record_geometry(session: &GameSessionRecordV1) -> Result<(), String> {
+fn validate_record_geometry(session: &ReplayGameSessionV1) -> Result<(), String> {
     GameResourceReservationSetV1 {
         version: 1,
         network_id: session.network_id,
@@ -107,12 +110,12 @@ fn validate_record_geometry(session: &GameSessionRecordV1) -> Result<(), String>
 /// Cross-check the complete retained authorization, phase and exact native custody record.
 pub fn validate_restored_resources(
     world: &World,
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
 ) -> Result<(), String> {
     crate::execution_proofs::validate_game_manifest_v1(&session.manifest)
         .map_err(|error| format!("restored game manifest rejected: {error}"))?;
     validate_record_geometry(session)?;
-    GameAdmissionBodyV1::from_session(session).validate()?;
+    GameAdmissionBodyV1::from_replay_session(session).validate_for_manifest(&session.manifest)?;
     let closed = matches!(session.phase, GamePhaseV1::Settled | GamePhaseV1::Cancelled);
     if closed != session.terminal_at_height.is_some() || session.terminal_at_height == Some(0) {
         return Err("game terminal phase and height differ".into());
@@ -122,7 +125,7 @@ pub fn validate_restored_resources(
             != game_roster_hash_v1(
                 &session.network_id,
                 &session.session_id,
-                &GameAdmissionBodyV1::from_session(session),
+                &GameAdmissionBodyV1::from_replay_session(session),
             )
     {
         return Err("game resource admission differs from its immutable commitment".into());
@@ -352,7 +355,7 @@ mod tests {
         session.roster_hash = game_roster_hash_v1(
             &session.network_id,
             &session.session_id,
-            &GameAdmissionBodyV1::from_session(&session),
+            &GameAdmissionBodyV1::from_replay_session(&session),
         );
         let error = validate_restored_resources(&restored, &session).unwrap_err();
         assert!(error.contains("compiled requirements"), "{error}");

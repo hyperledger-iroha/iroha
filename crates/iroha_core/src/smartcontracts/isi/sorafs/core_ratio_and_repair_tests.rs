@@ -68,7 +68,7 @@ fn integer_ratio_helper_rejects_invalid_or_overflowing_economic_inputs() {
 }
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     assert_eq!(checked_ed25519_keypair().algorithm(), Algorithm::Ed25519);
 }
 fn block_header_at_epoch(epoch: u64) -> iroha_data_model::block::BlockHeader {

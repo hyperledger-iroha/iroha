@@ -1,7 +1,7 @@
 //! Canonical pre-key dispatch DATA. Only native and issuer owners supply admission authority.
 
 use crate::kagemusha_wallet_advance_v1::LiveEnrollmentReadingV1;
-use iroha_crypto::Algorithm;
+use iroha_crypto::PublicKey;
 use iroha_data_model::{account::AccountId, kagemusha::*};
 
 /// Complete dispatch bound, independent of the 10,034-byte monetary Payment limit.
@@ -46,6 +46,10 @@ pub struct PreKeyDispatchV1 {
     pub enrollment_certificate: KagemushaWalletSignerCertificateV1,
     /// Existing account original, never an eligibility verdict.
     pub account: AccountId,
+    /// The account's Ed25519 key, which the wallet presents as an additional original:
+    /// [`Self::validate`] binds it to `account` and the originals digest commits to it
+    /// (`specs/account_id_commitment.md` section 6.5).
+    pub account_public_key: PublicKey,
     /// Exact selected asset original.
     pub asset: KagemushaWalletAssetScopeV1,
     /// First authenticated permit retained unchanged; present only for Resume.
@@ -65,6 +69,7 @@ struct StableSelectionV1 {
     policy: KagemushaWalletEnrollmentPolicyV1,
     enrollment_certificate: KagemushaWalletSignerCertificateV1,
     account: AccountId,
+    account_public_key: PublicKey,
     asset: KagemushaWalletAssetScopeV1,
 }
 
@@ -73,7 +78,9 @@ impl PreKeyDispatchV1 {
     ///
     /// # Errors
     /// Returns an error for invalid identities, scheme, app policy, Enrollment
-    /// certificate, account or asset selection, or an inconsistent fresh/resume purpose.
+    /// certificate, account or asset selection, an account key that fails the section 6.5
+    /// checks (account class single key, clear curve `0x01`, Ed25519 key,
+    /// `AccountId::new(key) == account`), or an inconsistent fresh/resume purpose.
     /// A resumed dispatch also rejects an invalid or differently bound retained permit.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version != 1
@@ -101,10 +108,11 @@ impl PreKeyDispatchV1 {
         self.asset.validate().map_err(|_| "pre-key asset")?;
         if self.policy.scheme_id != self.scheme.scheme_id()
             || self.policy.asset_digest != self.asset.asset_digest()
-            || self
-                .account
-                .try_signatory()
-                .is_none_or(|key| key.algorithm() != Algorithm::Ed25519)
+            || crate::kagemusha_wallet_intake_v1::bind_account_public_key(
+                &self.account,
+                &self.account_public_key,
+            )
+            .is_err()
             || !matches!(
                 (self.platform, &self.policy.platform),
                 (
@@ -161,21 +169,32 @@ impl PreKeyDispatchV1 {
             policy: self.policy.clone(),
             enrollment_certificate: self.enrollment_certificate,
             account: self.account.clone(),
+            account_public_key: self.account_public_key.clone(),
             asset: self.asset.clone(),
         })
         .map_err(|_| "pre-key stable selection encoding")
     }
 
-    /// Exact seven-frame commitment using the sole data-model grammar, including issuer E1.
+    /// Exact eight-frame commitment using the sole data-model grammar, including issuer E1
+    /// and, immediately after the account frame, the account's key frame (section 6.5).
+    /// The key must bind the account before its frame is encoded, whoever calls this.
     ///
     /// # Errors
-    /// Returns an error for a challenge with different policy/account/asset bindings,
-    /// failed canonical encoding of any of the seven originals, or a rejected
-    /// originals-commitment frame.
+    /// Returns an error for an account key that fails the section 6.5 checks
+    /// ("pre-key original selection", as in [`Self::validate`]), a challenge with different
+    /// policy/account/asset bindings, failed canonical encoding of any of the eight
+    /// originals, or a rejected originals-commitment frame.
     pub fn originals_digest(
         &self,
         challenge: &KagemushaWalletEnrollmentChallengeV1,
     ) -> Result<[u8; 32], &'static str> {
+        // Only the key binding, not all of `validate`: a resumed dispatch's validation reaches
+        // this digest through `require_permit_selection`.
+        crate::kagemusha_wallet_intake_v1::bind_account_public_key(
+            &self.account,
+            &self.account_public_key,
+        )
+        .map_err(|_| "pre-key original selection")?;
         self.policy
             .verify_challenge(&self.app, challenge)
             .map_err(|_| "pre-key challenge policy")?;
@@ -192,6 +211,7 @@ impl PreKeyDispatchV1 {
             norito::encode_canonical(&self.policy),
             norito::encode_canonical(&self.enrollment_certificate),
             norito::encode_canonical(&self.account),
+            norito::encode_canonical(&self.account_public_key),
             norito::encode_canonical(&self.asset),
         ]
         .into_iter()

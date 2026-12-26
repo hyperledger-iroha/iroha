@@ -239,17 +239,7 @@ function canonicalizeClone(value) {
 }
 
 function canonicalizeAccountIdUsingNorito(accountId) {
-  const encoded = noritoEncodeInstruction({
-    Register: {
-      Account: {
-        id: accountId,
-        label: null,
-        uaid: null,
-        opaque_ids: [],
-        metadata: {},
-      },
-    },
-  }, 753);
+  const encoded = noritoEncodeInstruction(buildRegisterAccountInstruction({ accountId }), 753);
   const decoded = noritoDecodeInstruction(encoded, 753);
   return canonicalizeValue(decoded).Register.Account.id;
 }
@@ -1206,6 +1196,9 @@ test("buildRegisterAccountInstruction defaults metadata and validates", () => {
   });
   const account = instruction.Register.Account;
   assert.equal(account.id, ACCOUNT_ID_CANONICAL);
+  // `NewAccount.controller` is a required JSON field; null reveals no controller.
+  assert.equal(Object.hasOwn(account, "controller"), true);
+  assert.equal(account.controller, null);
   assert.deepEqual(account.metadata, {});
   assert.equal(account.label ?? null, null);
   assert.equal(account.uaid ?? null, null);
@@ -4666,6 +4659,103 @@ test("buildFinalizeElectionInstruction serializes tally entries", () => {
   assert.deepEqual(payload.tally, [1, 2]);
 });
 
+function proofAttachmentElection(overrides = {}) {
+  return buildFinalizeElectionInstruction({
+    electionId: "elec-1",
+    tally: [1, 0],
+    proof: {
+      backend: "pipa-r/pasta",
+      proof: Buffer.from("proof"),
+      verifyingKeyRef: { backend: "pipa-r/pasta", name: "vk_tally" },
+      ...overrides,
+    },
+  });
+}
+
+baseTest("proof attachment verifier ids use the exact Rust portable grammar", () => {
+  const validName = "pipa-r/pasta::tally_v1";
+  const instruction = proofAttachmentElection({
+    verifyingKeyRef: { backend: "pipa-r/pasta", name: validName },
+  });
+  assert.equal(instruction.zk.FinalizeElection.tally_proof.vk_ref.name, validName);
+
+  for (const name of [
+    "",
+    "Uppercase",
+    " leading",
+    "trailing ",
+    "_leading",
+    "trailing_",
+    "a..b",
+    "a//b",
+    "a:::b",
+    "a/:b",
+    "a:/b",
+    "a/.b",
+    "a./b",
+    "a:.b",
+    "a.:b",
+    "é",
+    "a".repeat(257),
+  ]) {
+    assert.throws(
+      () => proofAttachmentElection({ verifyingKeyRef: { backend: "pipa-r/pasta", name } }),
+      /portable verifier-key registry grammar/,
+      name,
+    );
+  }
+  assert.throws(
+    () => proofAttachmentElection({ verifyingKeyRef: "pipa-r/pasta:vk_tally" }),
+    /must be a plain object/,
+  );
+});
+
+baseTest("proof attachment enforces the complete ProofBox budget by arithmetic", () => {
+  const backend = "pipa-r/pasta";
+  const maxProofBytes = proofBoxMaxProofBytes(backend);
+  assert.equal(proofBoxEncodedLength(backend, maxProofBytes), PROOF_BOX_MAX_ENCODED_BYTES);
+  assert.equal(proofBoxEncodedLength(backend, maxProofBytes + 1), PROOF_BOX_MAX_ENCODED_BYTES + 1);
+
+  assert.throws(
+    () => proofAttachmentElection({ proof: new Array(maxProofBytes + 1) }),
+    /complete 67108864-byte ProofBox limit/,
+  );
+});
+
+baseTest("proof attachment accepts only exact canonical base64 proof text", () => {
+  const valid = proofAttachmentElection({ proof: "cHJvb2Y=" });
+  assert.deepEqual(
+    valid.zk.FinalizeElection.tally_proof.proof.bytes,
+    Array.from(Buffer.from("proof")),
+  );
+  for (const proof of ["", "cHJvb2Y=\n", "AB==", "cHJvb2Y"]) {
+    assert.throws(() => proofAttachmentElection({ proof }), /canonical standard base64/);
+  }
+});
+
+baseTest("proof attachment commitments and envelope hashes fail closed", () => {
+  const proof = Buffer.from([1, 2, 3]);
+  const envelopeHash = Array.from(blake2b256(proof));
+  envelopeHash[31] |= 1;
+  const valid = proofAttachmentElection({
+    proof,
+    verifyingKeyCommitment: Buffer.alloc(32, 0x11),
+    envelopeHash,
+  });
+  assert.deepEqual(valid.zk.FinalizeElection.tally_proof.envelope_hash, envelopeHash);
+
+  for (const overrides of [
+    { verifyingKeyCommitment: Buffer.alloc(32) },
+    { envelopeHash: Buffer.alloc(32) },
+    { envelopeHash: Buffer.alloc(32, 0x77) },
+  ]) {
+    assert.throws(
+      () => proofAttachmentElection({ proof, ...overrides }),
+      /must be non-zero|must match the proof bytes/,
+    );
+  }
+});
+
 baseTest("proof attachments support lane privacy merkle witnesses", () => {
   const leaf = Buffer.alloc(32, 1);
   const sibling = Buffer.alloc(32, 2);
@@ -5271,7 +5361,7 @@ baseTest("direct homes stay exact through Native draft views, signed inspection,
     assert.throws(() => transaction.signQuotedTransactionPayload({ networkId: common.networkId,
       payload: lossy, quotedFeePayment: common.feePayment, privateKey: Buffer.alloc(32, 1) }));
     const collision = structuredClone(draft.payload);
-    collision.metadata.marker = "__iroha-direct-dataspace-instruction-0__";
+    collision.metadata.marker = "__iroha-exact-u64-instruction-0__";
     assert.throws(() => transaction.signQuotedTransactionPayload({ networkId: common.networkId,
       payload: collision, quotedFeePayment: common.feePayment, privateKey: Buffer.alloc(32, 1) }),
     /marker collision/u);

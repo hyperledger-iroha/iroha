@@ -44,9 +44,12 @@ structure Calls (q : DriverFeedback.Queue) (t : DriverFeedback.Turn) (e : Commit
       some (.localEvent 0),[.sampleClock,.readWake,.pollLocal]⟩
   /-- The wrapper starts with the clock stored by selection and routes the
   entire returned vector in order, for any correlated Core result. -/
-  wrapper : ∀ {A : Type} (reduce : Nat → CommitApply.Event → List A),
-    InputMachine.runHandle InputMachine.handleProgram t.now.val t.now.val e reduce =
-      (t.now.val, [.store t.now.val, .reduce t.now.val e, .route (reduce t.now.val e)])
+  wrapper : ∀ {A : Type} (applied : Nat) (refuse : Nat → Nat → Bool)
+      (reduce : Nat → DriverFeedback.Item → List A),
+    InputMachine.runHandle InputMachine.handleProgram t.now.val t.now.val applied (.worker e)
+      (fun h => DriverFeedback.admit (refuse h)) reduce =
+      (t.now.val, [.store t.now.val, .readApplied applied, .admit applied (.worker e),
+                   .reduce t.now.val (.worker e), .route (reduce t.now.val (.worker e))])
   handler : appliedCall (handle .blockApplied q.halted) e = some e
 
 /-- Compose the installer's flush call with the compiled FIFO loop. -/
@@ -144,7 +147,8 @@ theorem boundary {timing : Schedule w l ts} {v : Projection a x.config p.live}
   have pop := InputMachine.noticeSelected selectedHere
   refine ⟨run,sameCursor,i,qc,ready,same,done,turns,within,time,position,emitted,pick,atTurn,
     ⟨alive,(pop 0 []).1,fun old ingress => (pop old ingress).2,
-      fun reduce => InputMachine.compiledHandle _ _ _ reduce,forward⟩,
+      fun applied refuse reduce => InputMachine.compiledHandle _ _ applied _ _ _ reduce
+        (DriverFeedback.admitWorker (refuse applied) _),forward⟩,
     delivery w,?_,installed,?_,?_,?_,?_,past⟩
   · have decoded : notice v.decode raw = some (event a p v) := by
       simpa only [pick, readNotice] using read

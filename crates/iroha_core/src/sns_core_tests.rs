@@ -99,8 +99,11 @@ fn owner() -> AccountId {
         .expect("public key");
     AccountId::new(public_key)
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("SNS fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("SNS fixture key generation should succeed")
 }
 fn checked_account_id() -> AccountId {
     AccountId::new(checked_keypair().public_key().clone())

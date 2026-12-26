@@ -141,7 +141,8 @@ fn canonical_signed_frame_rejects_forged_authorization_proof() {
 
     let forged = TransactionBuilder::from_payload(signed.payload().clone())
         .unwrap()
-        .build_with_signature(Signature::from_bytes(&[1; 64]));
+        .try_build_with_signature(Signature::from_bytes(&[1; 64]), key.public_key())
+        .unwrap();
     let forged = norito::encode_canonical(&TransactionEntrypoint::External(forged)).unwrap();
     let _: TransactionEntrypoint = norito::decode_canonical(&forged).unwrap();
     assert!(decode_signed_frame(&forged).is_err());
@@ -173,7 +174,8 @@ fn canonical_frame_capacity_is_local_and_invalid_signature_remains_unavailable()
     assert_eq!(encode_signed_frame(&entry).unwrap(), expected);
     let forged = TransactionBuilder::from_payload(signed.payload().clone())
         .unwrap()
-        .build_with_signature(Signature::from_bytes(&[1; 64]));
+        .try_build_with_signature(Signature::from_bytes(&[1; 64]), key.public_key())
+        .unwrap();
     assert_eq!(
         encode_signed_frame(&TransactionEntrypoint::External(forged)),
         Err(Error::Unavailable)

@@ -7,8 +7,9 @@
 //! single-input operation against that view, in caller order.
 
 use super::{
-    Failure, GossipAdmission, LocalRoutingPlan, Queue, QueuePrivacyRetirements, RoutingDecision,
-    RoutingPlan, RoutingResolveError, SubmissionOrigin, TeuBacklogPublication,
+    AdmissionReads, AdmissionResources, Failure, GossipAdmission, LocalRoutingPlan, Queue,
+    QueuePrivacyRetirements, RoutingDecision, RoutingPlan, RoutingResolveError, SubmissionOrigin,
+    TeuBacklogPublication,
 };
 use crate::{
     execution_attempt::ExecutionDeferred,
@@ -39,6 +40,7 @@ pub struct IngressAdmission<'op, 'state> {
     queue: &'op Queue,
     view: &'op StateView<'state>,
     retired: &'op mut [QueuePrivacyRetirements],
+    reads: AdmissionReads,
     used: usize,
     operations: usize,
     authorities: Vec<(
@@ -59,7 +61,7 @@ impl Queue {
     /// Evaluate up to `operations` ingress operations under one lane-lifecycle fence and one
     /// committed view.
     ///
-    /// Routing is aligned with State and then with the acquired view exactly as
+    /// Routing is aligned with the acquired view exactly as
     /// [`Self::route_plan_with_state`] aligns it. Retirement custody for every declared
     /// operation is reserved before the fence, as
     /// [`Self::push_batch_with_lane_with_state_and_routing_plans`] reserves it, and released
@@ -102,8 +104,8 @@ impl Queue {
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                // Two slots align routing; each declared operation owns at most one more.
-                let slots = operations.saturating_add(2);
+                // One slot aligns routing; each declared operation owns at most one more.
+                let slots = operations.saturating_add(1);
                 let mut retired =
                     iroha_allocation::ChargedBuffer::new(slots, &state.ivm_execution_budget())
                         .map_err(|error| {
@@ -121,25 +123,25 @@ impl Queue {
                 for _ in 0..slots {
                     retired.push_reserved(QueuePrivacyRetirements::default());
                 }
-                let (alignment, retired) = retired.as_mut_slice().split_at_mut(2);
-                let [retired_state, retired_view] = alignment else {
-                    unreachable!("two alignment slots were reserved");
-                };
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view = self
-                    .synced_routing_view(state, retired_state, retired_view)
-                    .map_err(IngressAdmissionUnavailable::Routing)?;
-                let mut admission = IngressAdmission {
-                    queue: self,
-                    view: &view,
-                    retired,
-                    used: 0,
-                    operations,
-                    authorities: Vec::new(),
-                    enqueued: false,
-                };
-                let value = admit(&mut admission);
-                Ok((value, admission.enqueued))
+                let (alignment, retired) = retired
+                    .as_mut_slice()
+                    .split_first_mut()
+                    .expect("one alignment slot was reserved");
+                self.with_synced_routing_view(state, alignment, |view| {
+                    let mut admission = IngressAdmission {
+                        queue: self,
+                        view,
+                        retired,
+                        reads: AdmissionReads::default(),
+                        used: 0,
+                        operations,
+                        authorities: Vec::new(),
+                        enqueued: false,
+                    };
+                    let value = admit(&mut admission);
+                    Ok((value, admission.enqueued))
+                })
+                .map_err(IngressAdmissionUnavailable::Routing)
             })
     }
 }
@@ -153,7 +155,7 @@ impl<'state> IngressAdmission<'_, 'state> {
     /// Run one operation with a retirement slot that no earlier operation occupied.
     fn with_retirement<R>(
         &mut self,
-        operation: impl FnOnce(&Queue, &StateView<'state>, &mut QueuePrivacyRetirements) -> R,
+        operation: impl FnOnce(&Queue, &StateView<'state>, AdmissionResources<'_>) -> R,
     ) -> R {
         assert!(
             self.operations > 0,
@@ -162,7 +164,15 @@ impl<'state> IngressAdmission<'_, 'state> {
         self.operations -= 1;
         // Occupied slots never exceed performed operations, so this slot exists.
         let slot = &mut self.retired[self.used];
-        let result = operation(self.queue, self.view, slot);
+        let result = operation(
+            self.queue,
+            self.view,
+            AdmissionResources {
+                gossip_frame: None,
+                retired: slot,
+                reads: &mut self.reads,
+            },
+        );
         if slot.is_occupied() {
             self.used += 1;
         }
@@ -177,12 +187,29 @@ impl<'state> IngressAdmission<'_, 'state> {
         &mut self,
         tx: &AcceptedTransaction<'_>,
     ) -> Result<RoutingPlan, RoutingResolveError> {
-        self.with_retirement(|queue, view, retired| {
-            queue.sync_nexus_routing_with_view(view, retired)?;
+        self.with_retirement(|queue, view, resources| {
+            queue.sync_nexus_routing_with_view(view, resources.retired)?;
             queue
                 .local_routing_plan_in_view(tx, view)
                 .map(|local| local.plan)
         })
+    }
+
+    /// Whether a nonexpired input must leave the admission for a live replay check.
+    ///
+    /// A fresh membership reader could wait on a writer that needs this lane fence
+    /// to retire fees. Use the admission's pinned index only for a current miss.
+    /// For every other nonexpired input the caller must check membership and, on a
+    /// hit, authenticate the original carrier after releasing the fence.
+    pub fn requires_separate_replay_check(
+        &self,
+        transaction: &AcceptedTransaction<'static>,
+    ) -> bool {
+        !self.queue.is_expired(transaction)
+            && !self
+                .view
+                .transactions
+                .excludes_current_entrypoint(&transaction.hash_as_entrypoint())
     }
 
     /// [`Queue::contains_exact_pending_input`] for `transaction`.
@@ -234,7 +261,7 @@ impl<'state> IngressAdmission<'_, 'state> {
         tx: AcceptedTransaction<'static>,
         routing_plan: RoutingPlan,
     ) -> Result<RoutingDecision, Failure> {
-        let result = self.with_retirement(|queue, view, retired| {
+        let result = self.with_retirement(|queue, view, resources| {
             queue.push_in_fenced_view(
                 tx,
                 view,
@@ -242,7 +269,7 @@ impl<'state> IngressAdmission<'_, 'state> {
                     plan: routing_plan,
                     view_router: None,
                 }),
-                retired,
+                resources,
                 SubmissionOrigin::Remote,
                 TeuBacklogPublication::AfterBatch,
             )
@@ -256,9 +283,10 @@ impl<'state> IngressAdmission<'_, 'state> {
         &mut self,
         tx: AcceptedTransaction<'static>,
         advertised: &RoutingPlan,
+        gossip_frame: Option<&crate::gossiper::GossipFrame<'_>>,
     ) -> GossipAdmission {
-        let local = match self.with_retirement(|queue, view, retired| {
-            queue.sync_nexus_routing_with_view(view, retired)?;
+        let local = match self.with_retirement(|queue, view, resources| {
+            queue.sync_nexus_routing_with_view(view, resources.retired)?;
             queue.local_routing_plan_in_view(&tx, view)
         }) {
             Ok(local) => local,
@@ -267,12 +295,15 @@ impl<'state> IngressAdmission<'_, 'state> {
         if local.plan != *advertised {
             return GossipAdmission::PlanMismatch(local.plan);
         }
-        let pushed = self.with_retirement(|queue, view, retired| {
+        let pushed = self.with_retirement(|queue, view, resources| {
             queue.push_in_fenced_view(
                 tx,
                 view,
                 Some(local),
-                retired,
+                AdmissionResources {
+                    gossip_frame,
+                    ..resources
+                },
                 SubmissionOrigin::Remote,
                 TeuBacklogPublication::AfterBatch,
             )

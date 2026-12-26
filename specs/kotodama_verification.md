@@ -146,6 +146,20 @@ adds:
 | `ledger::asset::total_supply(asset_definition:)` | the definition total after the effects queued so far |
 | `ledger::nft::owner(nft:)` | the NFT owner after the effects queued so far |
 
+When a private call uses a specification summary, a storage write still
+invalidates the caller's knowledge of the contract storage. The source
+verifier preserves the caller's projected ledger, including earlier queued
+payments, if the body and all reachable local callees can only update storage.
+It examines expressions in assignments and map keys and values too. Imports,
+instruction emission and host effects prevent this inference. The bytecode
+comparison continues to check the actual ordered instruction queue.
+
+The default Kotodama source search permits 32,000 axiom instances per search.
+A conditional payment can need the same map or decimal fact on several
+branches. The decision, nesting and per-universal limits are unchanged.
+Explicit search limits and the separate bytecode caps still apply. Exhausting
+a limit gives no proof. Acceptance still requires a checked certificate.
+
 Specification arithmetic is mathematical: integers and exact decimals without a domain bound, and
 division is not available. It never faults.
 
@@ -173,6 +187,27 @@ of it. Nothing says that a source held enough: the transfer itself establishes t
 balance the projection does not contain. A governed callback whose artifacts are discarded applies
 neither state nor effects, and no statement is made about it.
 
+By default, balances and definition totals start nonnegative at public invocation entry. Earlier queued
+movements can leave either value negative in the principal projection. A private function must
+prove its clauses for an arbitrary such prefix, so its entry projection has no implicit sign
+bound. At a call, `old` in those clauses refers to the projection just before entering the helper.
+A storage-only helper preserves that projection even when it contains a deficit. When a loop
+invariant replaces the effects of earlier iterations, the verifier likewise gives any fresh
+effect ledger no sign bound. Executable reads continue to use the observed invocation snapshot.
+
+`koto verify --queued-ledger` also quantifies over arbitrary starting balances and totals
+for public methods in the root and all supplied callees. This strengthens their source
+obligations so a proof can be reused after any queued prefix. The option applies only
+to source verification. Level 3 bytecode comparison retains its ordinary entry rule,
+even when both options are supplied. The executable snapshot and the ledger's admission
+rules stay the same. An actual transfer still needs authorization and funds. The report
+records the source entry rule.
+
+For linked proofs in this mode, if ordinary proof search is inconclusive, it can
+retry by instantiating universal premises at the goal's witnesses before splitting
+branches. This requires matching binder counts and sorts. The kernel still checks
+a certificate for the original obligation, including the witness and instance steps.
+
 `balance` is the global-scope balance. A transfer, mint or burn of a definition that keeps one
 partition per data space does not change it.
 
@@ -187,18 +222,48 @@ variables, literals and pure operations on them. They are commit facts of the ca
 
 - A list parameter is the callee's copy, which it may change; it is used only under `old`, where it
   is the caller's argument. A returned list is the caller's decoded copy.
-- A clause that reads the ledger reads, under `old`, the caller's ledger before the call. It holds
-  when that ledger had no negative balance or total, as the callee's proof assumed of its entry
-  ledger; the fact is that implication. At an outer `Err` the callee's specification already sees
-  the ledger its rollback restores (section 2). Code never reads a balance, so no callee proof
-  ties a run-time read to its entry ledger.
+- A clause that reads the ledger reads, under `old`, the caller's ledger before the call.
+  For an ordinary proof the fact is guarded by nonnegativity of every balance and total
+  before the call. A callee proved with `--queued-ledger` needed no such premise. At an
+  outer `Err` the callee's specification already sees the ledger its rollback restores
+  (section 2). Executable balance reads use the separate invocation snapshot.
 
 The callee's public `requires` are not used, because evaluating a check's error argument can return
-before the check, and neither are clauses about its durable state. A callee that compiles to no
-artifact this seiyaku calls, or whose specification is not proved, is reported as `unsupported`.
+before the check, and neither are clauses about its durable state.
+
+For a chain of contracts, pass repeated `--callee` sources in dependency order, leaves
+first. Each can use only the earlier proved contracts it calls by artifact hash. A source
+that is unproved or unreachable from the root through these calls yields `unsupported`.
+A sibling cannot supply a fact about a different artifact. An explicit `--source-root`
+applies to the supplied sources as well as the root. For example, when the factory calls
+the executor and the executor calls the pool, use
+`koto verify factory.ko --source-root . --queued-ledger --callee pool.ko --callee executor.ko`.
+The report lists each code binding the proof depends on. `--lean` replays the
+certificates in the root report. The command checks callees with the native verifier.
+To replay the whole chain in Lean, run `--lean` with each dependency as the root,
+using the same sources, entry rule and its own dependencies.
+
+Library callers must retain the `CalleeSpecification` values returned by
+`BuildDriver::verify_callee` or their clones. Each proof records its ordered, reachable
+proof inputs. Reuse requires those exact inputs earlier in `VerificationOptions::callees`
+and the same ledger entry rule throughout the chain. An independently verified replacement
+requires re-verifying its dependents, even when the code hash matches. Different source
+contracts can yield identical bytecode.
 
 A quantifier over an opaque type ranges over the codes of that type's values, and one over a numeric
 type over that type's domain.
+
+If a function has an unknown obligation and assumes a top-level `forall` with local read facts,
+the verifier retries with a projection for summary chains. The retry can supply proofs for
+matching unknown obligations only. The ordinary encoding retains full presence and range facts.
+
+When assuming a top-level `forall` clause (for example, after a private call), this retry
+keeps the facts about admitted reads alongside the body, under the typed binder. This keeps the
+intermediate map reads available when composing two universal summaries. When proving a goal or
+evaluating a nested quantifier, read facts still guard the body. Within a quantifier a numeric
+`StateMap.get(key).unwrap_or(0)` with literal zero can read the same leaf used by `sum`.
+The representation stores zero at an absent key. Presence tests and other defaults still
+distinguish absence from a stored zero.
 
 A `List` is a handle to a list, as in the engine: a binding, a field, a payload, an element and an
 argument or result of exact capacity copy the handle, so `set`, `push`, `pop` and their `try_`
@@ -312,9 +377,53 @@ A `loop-step` obligation starts from an arbitrary state of its own and may be re
 
 `formal/lean/Kotodama` contains the same logic in Lean, the same certificate checker as a Lean
 function, and the theorem that a checked certificate implies the obligation in every model
-(`Kotodama.check_sound`). `koto verify --emit-lean` writes each obligation with its certificate as a
-Lean file; `koto verify --lean` runs the pinned Lean on them. The native kernel and the Lean
-checker are separate implementations of one specification.
+(`Kotodama.check_sound`). `koto verify --emit-lean` writes the theorems for each function to a
+file, with separate files for bytecode comparisons. `koto verify --lean` replays the exports with
+the pinned Lean version. To bound the depth of Lean's command snapshots, the runner starts
+a new batch at the next independent theorem after 8 MiB of certificate text. A single large
+theorem stays together. Each batch gets the same imports and options, and every batch must
+succeed. The original exported files stay intact. The native kernel and the Lean checker
+are separate implementations of one specification.
+
+The native scope checker reuses results for the empty binder environment within
+one append-only arena. Interned identifiers never change their referents. A walk
+under a quantifier checks its body with the extended scope and neither consumes
+nor contributes cached results for those scoped nodes. Cloned arenas own
+independent caches, including when they allocate the same ID for different nodes.
+The checker still validates every certificate against the current premises.
+
+The exporter may remove path premises unused by a certificate. It collects the formulas
+named at conflict leaves and checks the same certificate against the reduced premises in
+the native kernel before exporting the stronger implication. The goal is unchanged. Every
+retained premise came from the original obligation. Bytecode comparisons can reuse an
+identical checked implication across paths. No premise is removed for counterexample search.
+
+The extra bytecode retry for repeated conditional updates in section 9
+can share a propositional proof across different closed atoms. The native
+kernel first checks the actual implication. The exporter consistently
+renames each distinct atom to a fresh Boolean variable throughout the
+assumptions, goal and certificate. It preserves negation, conjunction,
+disjunction, equivalence and constants. The native kernel checks the
+renamed certificate too. Lean proves the implication for every assignment
+to those variables, including the truth values of the original atoms.
+Only identical generalized statements and proofs share a theorem. Export
+comments list each use and the original formula IDs in variable order.
+The formula walk is bounded to depth 128. A decision tree can have many
+more successive splits on shallow formulas. An iterative postorder walk
+copies both children of every split and every conflict before validation.
+
+For a wide disjunction the exporter can also try a smaller propositional
+template after checking the original tree. Each disjunct may stand for a
+whole predicate. Every alternative except the final goal must have an
+opposing premise or belong to a contiguous group excluded by an actual
+negated disjunction. For a proof of impossibility this includes the last
+alternative too. A positive premise excluding a negative alternative
+puts the negation on the same side in the template. The exporter records
+the substituted predicate IDs and checks a new decision tree covering
+all disjuncts. It tries this form for 32 through 512 disjuncts and at
+least eight premises. Failure falls back to the ordinary renaming.
+Arithmetic combinations, lemma applications and unsuccessful renamings
+use the ordinary concrete export.
 
 ## 6. Commands
 
@@ -322,9 +431,11 @@ checker are separate implementations of one specification.
 | --- | --- |
 | `koto verify <source>` | prove every obligation, print the table, exit nonzero unless all are proved |
 | `koto verify --report <file.json>` | also write the `iroha.proof_report.v1` report |
-| `koto verify --emit-lean <dir>` | write every proved obligation with its certificate as Lean theorems |
-| `koto verify --lean <project>` | check every certificate with the pinned Lean of the `formal/lean` project and record it as a checker |
+| `koto verify --emit-lean <dir>` | write every proved obligation in the root report with its certificate as Lean theorems |
+| `koto verify --lean <project>` | check every certificate in the root report with the pinned Lean of the `formal/lean` project and record it as a checker |
 | `koto verify --bytecode` | also compile the unit with the ordinary pipeline and compare every public function with its bytecode (section 9); exit nonzero unless all are proved |
+| `koto verify --bytecode --include-artifacts` | include the entire compared image and captured binary dependencies in the JSON report |
+| `koto verify --queued-ledger` | prove public method contracts at source level after an arbitrary queued prefix, including all supplied callees |
 | `koto verify --callee <source>` | verify the source of an imported seiyaku first and use its clauses at the calls to the artifact it compiles to (section 3); repeatable; with `--bytecode` the callee's bytecode is compared too |
 | `koto build` | proves a specified unit first; see section 1. It does not compare bytecode |
 | `koto check` | type-checks specifications without proving them |
@@ -373,13 +484,27 @@ the bytecode of every public function was proved to implement its source and `pa
 obligations of kind `bytecode`, in addition to the unit of its specification. A function that is not
 compared has one `unsupported` obligation whose title is the reason.
 
+With `--include-artifacts`, `subject.artifact_hex` contains the complete image passed to the
+bytecode checker, including its header, interface, literals and instructions. The CLI captures
+`subject.imports` from the root source graph consumed by the linker. Each entry carries a
+source-root-relative logical `path` and the complete `artifact_hex` of that binary input.
+Both fields use lowercase hexadecimal for bytes. The list is sorted by path and empty when
+there are no binary inputs. The verifier does not reopen those files to construct the report.
+Consumers must check the comparison status separately and verify each imported contract's
+own report to cover its implementation and further dependencies.
+
 ## 8. Ledger operations
 
 The principal effects the verifier gives to `ledger::…` operations are those of the corresponding
 instruction models in `formal/lean/Iroha/Isi`: a transfer moves exactly its amount between two
 balances of one definition and leaves every other balance and every total unchanged; a mint adds its
 amount to one balance and to the total; a burn removes it from both; an NFT transfer changes one
-owner; metadata, role, permission, transfer-control and trigger-enablement operations move no value.
+owner. Asset definition registration leaves balances, totals and NFT ownership unchanged.
+The IVM registration syscall creates a global definition. This fact is available only on
+commit and only for the named definition. Registration does not establish a zero entry
+balance in the projection. See `LifecycleDefinition.ordinary_conserves` and
+`LifecycleDefinition.direct_conserves` for the Lean balance and supply results.
+Metadata, role, permission, transfer-control and trigger-enablement operations move no value.
 Every other operation makes the effect ledger arbitrary.
 
 The conformance vectors of `formal/lean/vectors` (`formal/lean/README.md`) also replay these models
@@ -426,8 +551,9 @@ authenticated callable schemas say. Addresses are concrete offsets inside separa
 argument and result tables, allocations, literals); a typed pointer denotes the same symbolic value
 as in the source execution. Calls, frames, result tables and return addresses follow the protected
 calling convention, including its checks. Every path is followed to a return, a nominal rejection or
-a trap. The source is executed exactly: private functions are unfolded, loops unrolled, and their
-clauses and invariants are not used. Then the kernel proves, for every path:
+a trap. Exact source execution unrolls loops and unfolds private functions, with the separately
+checked private-call rule below for large callers. No source clauses or invariants justify an
+execution step. The kernel proves the following properties for every path.
 
 | Title | Meaning |
 | --- | --- |
@@ -435,7 +561,7 @@ clauses and invariants are not used. Then the kernel proves, for every path:
 | the bytecode returns only where the source returns | where the bytecode returns, no `require`, `expect` or checked operation of the source fails |
 | the bytecode rejects with the error of the source | nominal rejections have the same error type and code, and a fault stands for a fault |
 | the result is the source result | the decoded result table is the returned value |
-| `x` is left as the source leaves it | equality of every durable scalar, and of every map at an arbitrary key |
+| `x` is left as the source leaves it | equality of every durable scalar, each map's membership and values at an arbitrary key, and its scan positions at return |
 | the queued ledger effects are those of the source | the same sequence of instructions and events, with the same arguments |
 | every number the bytecode uses as a machine word is enumerated | no input reaches the path a split on a number leaves out (only when there is one) |
 
@@ -450,7 +576,9 @@ arithmetic, comparison, conversion and rounding; branches, counted loops that un
 bounds, private calls; products, `Option`, `Result`, enums and nominal errors as values, arguments,
 results and stored values; durable scalars and `StateMap` read, write, removal and membership;
 identifier, text and number literals; context values; asset and NFT transfer, mint and burn, account
-and NFT metadata, role grants and domain registration; events; JSON construction; hashes and lengths;
+and NFT metadata, role grants, domain and asset registration, permission grants and revocations,
+trigger enablement (name and nonzero flag),
+events, JSON construction, hashes and lengths,
 lists a function allocates, read, changed, copied and traversed, including through shared handles;
 lists, including nested ones, as public arguments and results, inside products and sums, and as
 durable scalars; cursors as arguments, results and stored values; `StateMap` pages (`page` and
@@ -460,6 +588,384 @@ per list with its active elements written, and the result table and a state enco
 with the machine's checks (on the heap, the declared capacity, a length within it, active slots
 only) and compared by contents, as the source compares them. Each symbolic list length, like each
 sum tag, is decided before such a list is laid out: one path per length up to the capacity.
+
+On an outcome-limit retry for a view that may mutate a local list, the verifier can
+retain a private list's conditional length and the types of its live fields at a
+branch join. Both branches must use the same heap allocation with an exact size
+and matching capacity. Every live field of a previously concrete row must be a
+valid scalar envelope of the corresponding kind. An empty arm imposes no kind
+constraint. The maximum of the two bounds limits the selected length. The checker
+recognizes nonnegative integral constants, conditional terms and a conditional
+term incremented by one. These structural bounds are trusted simplifications.
+
+After that join every alias refers to the same sealed allocation. The header
+can be read. Appending requires a bound strictly below capacity, the exact
+length-times-stride displacement, one typed store at each consecutive field
+of the next row and then a length increment. A private result can pass that
+handle through a compatible flat product only with its field types, capacity
+and completed row checked. The caller receives the original words. An attempt
+to read the hidden payload, use it as a call table or sum, return it publicly,
+or decode it for durable storage is unsupported. These restrictions do not
+apply to lists with fully modeled contents. The ordinary path and instruction
+limits still apply.
+
+A mutating entrypoint first tries ordinary list paths. If the available
+source joins still exceed the outcome or check budget, a fresh exact
+retry can retain private integer and
+quantity fields in a row-major table. A branch selects the count and every
+field under the same condition. An append replaces each candidate field
+only under equality of its row index with the old count. Inactive fields
+may have arbitrary values. An ordinary load must have a concrete aligned
+address inside the allocation, no unfinished publication, and a proof of
+`row < count` on this path for the current length. The structural upper
+bound can prove that a loop is finished. It cannot justify reading a row.
+Other envelope kinds remain sealed. The restrictions on call tables,
+public results and durable storage still apply to the private list.
+
+For producers with several early exits the executor can hold paths at one
+common instruction. Each held path counts against the ordinary limits.
+Only complementary fork and path facts permit a join. The executor checks
+the frames, caller memory, persistent state and allocation compatibility,
+retains suffix constraints under their guards and keeps all original fault
+checks. Unmatched paths continue separately. Source replay may use only
+the initial dispatch choices to avoid specializing earlier list writes.
+All source outcomes for that prefix and the complete VM facts remain in
+the comparison. When a concrete index is compared against a bounded count,
+preserving separate continuations keeps each possible traversal length
+aligned with the source. Both sides of the comparison still execute.
+
+In exact source execution a private scalar helper with two exits may combine its results
+when the final path decisions are complementary and the states after removing those
+decisions are identical. This includes all other facts, local values, durable writes and
+queued effects. Checks retain their own prefixes. Removing a key known to be absent
+preserves the original map, including its scan positions.
+
+If path enumeration exceeds the limit before comparison, execution restarts at the public
+entry and may join the two outcomes of a StateMap read. All attempts share one budget of
+two million instructions. The executor follows both arms for at most 96 instructions each, through
+local operations, state decoding, map deletion, allocation and pointer publication. Joins require
+a common instruction, unchanged facts and agreement on non-map state, caller frames, frame
+metadata, result tables, initialized slots and existing heap memory. The arms use disjoint new
+allocations. For a conditional removal the source selects between the deleted and original
+maps. The executor selects between the actual maps left by the two instruction traces.
+Both selections include membership, all payload leaves and the positions used by subsequent
+scans. The deletion key need not be the lookup key. The verifier compares scan positions even
+if the invocation never reads a page. Positions start from the input map's position state and
+record the keys set and deleted in order. A deleted key can affect paging until the block ends.
+The model is conservative. Different write histories can leave equal host positions without the
+verifier being able to establish their equality.
+Registers and initialized slots in the current frame can select between numeric envelopes
+of the same type using the membership formula. A slot initialized on just one path prevents
+the join. Registers and local stack spills may retain both representations
+through word copies. Consuming a conditional word, including in an argument or syscall table,
+forces the corresponding decision. A private getter may join just before both paths write
+the same result slot. The store runs on the joined path with its original validation and
+forces any unresolved choice. Heap writes also resolve the word immediately.
+A trap, additional check or fork during speculation preserves the
+original split for a read.
+
+If enumeration still exceeds the path limit, the next attempt can also join
+short branches containing copies or guarded arithmetic. A static walk of at
+most 48 instructions per side proposes a common instruction. Both sides must
+reach it by executing the actual code. Stores, calls, divergent memory, traps
+and unsupported operations prevent a join. At a nested guard the second
+path re-enters the work queue at the original instruction. Its end, including
+any rejection code and identity, is checked in the usual way. Arithmetic
+checks retain their path prefixes. Subsequent facts from either side are
+conditional on its guard. The prover may first try a guarded disjunction
+and the premises excluding its other alternatives. Every successful
+implication still needs a kernel proof. No restart follows a failed proof or
+a counterexample.
+
+After another path overflow, the next attempt can join a conditional state
+update. A test among the next seven instructions or the instruction after
+a nearby state write (112-instruction window) proposes a meeting point.
+Both arms must reach it under opposite assumptions. This search allows
+five levels of splits and charges up to 400 local steps per proposal,
+including abandoned arms. Nested read joins retain their own 96-step
+limits. All of these steps count against the shared instruction budget.
+Calls, ledger operations, result writes, traps, new fault checks and
+incompatible frames or memory force ordinary exploration. The join keeps
+the actual state of each arm under its guard, including map keys, values,
+scan positions and path facts. Initialized local spills and registers
+retain both alternatives. Only actual Boolean words and constants zero
+or one can combine as a Boolean at the next test. When a true guard has
+the form `(¬g ∨ b) ∧ g`, the path also decides `b`. Neither clause alone
+is sufficient.
+
+The final retry can also join a group of conditional writes at the
+destination of the jump around them, with the same restrictions. For
+private calls returning one word it can instead follow both arms through
+the actual return instructions, including nested calls. This search has
+eight levels and 4,096 direct steps per attempt. All steps, including
+nested read and store searches, still count toward the entry's instruction
+budget. Only numeric, state, encoding, allocation and input publication
+syscalls are eligible. Each path independently checks the return address,
+frame, result table, value and restored stack pointer. Both must reach the
+same caller instruction. A differing result must be a numeric envelope of
+the same type. The remaining caller frames, existing regions, scalar presence
+and pending query must agree. The ledger and commit conditions must be
+unchanged. Registers and durable state retain the guarded alternatives.
+Every arithmetic check keeps the path decisions preceding its instruction.
+An abandoned attempt discards its deferred checks and alternate paths.
+Ordinary splitting re-executes the branch.
+
+For this retry the exact source comparison may combine up to 32 private
+exits pairwise. Their first different path facts must be complementary,
+with equal handles, commit conditions and queued ledger state. The returned
+value and state are conditional on that fact. Subsequent facts are guarded
+and each check still uses its original prefix. This does not relax the
+source outcome bound or bypass the initial source execution.
+
+If the initial exact source execution exceeds 256 outcomes, the verifier
+can restart that execution on a fresh machine with these same private
+return joins. It rebuilds the entry, literals and checks from scratch.
+This path requires complete source execution before starting bytecode.
+It uses the private return pass directly and keeps the same joining policy
+for source replay under each path's decisions. During source retries, a
+branch selecting two literal pointers into the same register can stay
+split so repeated decisions on the selected value are concrete. Both
+traces still execute normally. The original path and instruction bounds
+apply. The extra source run and each of its replays also stop as unsupported
+if more than 4,096 checks accumulate. No comparison result, proof failure
+or other unsupported construct triggers this restart.
+
+If the restarted source still exceeds 256 outcomes, a fresh source
+execution can combine complementary breaks from a fully unrolled loop.
+It removes loop-local variables and considers at most 65 exits with the
+same durable state, list contents and surviving local names. Each joined
+value remains conditional on the original branch. Checks keep the prefix
+under which they ran. The same outcome and check budgets apply.
+
+After source enumeration exhaustion, one further comparison can separate
+a read-only private function from a public view or kotoage. It requires
+one unambiguous numeric tuple helper with numeric value arguments and
+one matching non-public callable layout. Layout only selects a candidate.
+Neither a failed proof nor an arbitrary unsupported feature enables the
+retry. It starts in a fresh arena and can join complementary loop exits up
+to the existing 256-outcome limit after full unrolling. Every check keeps
+its own prefix.
+
+The source and bytecode caller must use the same entry snapshot at each
+such call. The verifier tracks a single target and frame shape in this
+comparison. An arbitrary acceptance predicate and arbitrary typed result
+functions depend on the ordered arguments. A refusal must coincide with
+a refusal of that private call on equal arguments, including on paths
+without returns. A trap, a nominal rejection in the caller or an imported
+call cannot match it. Only the successful continuation receives result
+facts. This rule requires deterministic read-only execution on the fixed
+snapshot, canonically typed numeric envelopes and sufficient resources.
+
+A separate machine executes the selected body and its callees without
+summaries, with arbitrary typed inputs and state. It checks the actual
+relative offsets and sizes of the disjoint argument and result tables.
+Unknown registers cannot be observed. Each saved register must have its
+own original value on return. Every successful exit must preserve the
+snapshot and leave no pending query. Only modeled numeric, read, encoding,
+allocation and abort operations on the private whitelist are allowed.
+Explicit machine traps in this comparison are unsupported. Checked faults
+and nominal rejections still require comparison. The caller receives the
+result words and link, stack and saved registers, with unspecified scratch
+values. The two executions have separate ordinary verification budgets.
+Each caller carries its own helper obligations and replay certificates.
+An incomplete helper proof prevents release of dependent caller proofs.
+
+If a source retry exceeds 4,096 checks after encountering complementary
+private exits with different ledgers, one final fresh execution may
+combine those exits. It still requires equal handles. It joins the
+deepest complementary path facts first. Each join keeps the identical
+prefix of the commit predicates and guards both remaining lists. The
+ledger selects its queued instruction sequence, balances, supply and NFT
+ownership under the same guard as the return and durable state.
+Dispatchability requires both arms to allow dispatch. The source still
+has to fit the 256 outcomes and 4,096 checks, including on every replay.
+
+This pass can follow either side of a guarded transfer to a common
+instruction. It permits the scoped transfer, authority reads and TLV
+equality in addition to the conditional deletion operations. A bounded
+control flow search suggests a meeting point. Neither reachability nor
+rejection follows from this search. The executor replays both arms,
+checks the original frame and memory constraints, requires the incoming
+path and commit lists to remain prefixes and retains every fault and
+deferred alternative. A conditional load can fork before the branch.
+A slot written on just one side stays unreadable until overwritten.
+Two scalar account envelopes of the same pointer type can select a
+recipient. This pass allows 6,144 direct steps per attempt, with the
+same eight levels and two million total instructions. Failed attempts
+consume this budget. Replays and comparison use the same policy.
+
+On these replays a positive conjunction containing a clause `¬g ∨ b`
+decides `b` if the remaining suffix is exactly `g` or is the complete
+list of conjuncts of `g`. No single member of a longer guard suffices.
+For failure comparison, a denial of the pair `x ∧ y` together with
+`x` excludes `y` and any of its disjuncts. The comparison must keep
+both original premises and prove the implication in the kernel.
+
+For this execution the bytecode explorer can follow a conditional break
+to a common exit, including a branch that skips an unconditional jump.
+It executes both alternatives, including the final iteration. It can fold
+up to 64 breaks in reverse order if frames, initialized stack slots,
+preexisting allocations, durable state, queued effects and decision prefixes
+are compatible. It retains all checks and replays deferred error paths.
+It may also meet inside a multiword private helper before the next use of
+its results. An unsuccessful attempt falls back to ordinary splitting.
+Every attempt counts towards the global instruction budget. This pass can
+use the shared source replays and checked propositional templates below.
+For checks inside a successfully joined single-word private return, it
+replays the source under the decisions preceding the join. This prevents
+a repeated sign test after a loop from specializing the initial values of
+the loop in the source alone. It keeps the complete bytecode premise of
+each check and compares every source outcome under the broader premise.
+
+If this private return pass also exceeds the bytecode path budget, one
+further pass may meet inside the current frame. The global step budget
+includes earlier attempts. A short out-of-line branch suggests a meeting
+point. Both arms execute to the same instruction and frame height under
+opposite assumptions. The executor checks frame compatibility, joins
+initialized local slots and registers, and retains conditional state and
+all checks. Boolean results and literal zero or one can meet before an
+inversion. A state lookup near a possible error exit may defer the other
+case from the lookup itself. The deferred path must execute, even if the
+apparent error exit actually returns. An unsuccessful join publishes
+neither speculative checks nor alternate paths and resumes ordinary
+splitting.
+
+If that pass again exceeds the path limit on a source retry without loop
+break joins, a final bytecode pass can split short-circuit selectors before
+their selected value reaches a loop. The selector and local meeting
+heuristics recognize both a direct C10 branch around the fallthrough
+arm and a branch over an unlinked jump. For a row scan the verifier
+can propose the branch two instructions after the first arm starts
+as a meeting point. Counting from the arm accounts for the optional
+jump. Those patterns only guide scheduling. The executor checks the actual instructions and the
+original branch condition. This also applies to a guard around two
+index updates. Both paths must reach the proposed end and retain
+compatible frames. During a repeated dispatch, a short path to a
+shared exit can start on either edge of the branch. The executor
+defers that path with its own guard and executes it independently
+if the join succeeds. In the repeated dispatch pass, two literal
+arms assigning the same register can meet immediately after the
+selection. A later numeric comparison then operates on the selected
+scalar, including on a first iteration with no surrounding merge.
+The verifier may follow nested calls when
+looking for a meeting point, and stop a read join at that instruction in
+the same frame. A nested store join stops at an earlier enclosing
+continuation in the same frame. Both arms still execute. Forks share
+immutable allocations until the first write, which detaches the
+allocation for that path. A root scratch slot written on
+only one side becomes unreadable on both. Any local load or argument read
+of such a slot is unsupported until a store replaces it. Result tables,
+caller frames and existing allocations still have to agree. Checks inside
+a single-word return can share the earlier source prefix. For other
+joined checks the source prefix may stop before a new compound conjunction.
+The full bytecode check and its prefix are retained. All retries share
+the instruction budget and end before comparison starts.
+
+If the conditional store pass exceeds the path limit after using at least
+half the instruction budget, the private return pass can also join
+conditional deletions. It can use local meetings, the scratch slot rule,
+block height, checked integer conversions and map deletion inside the
+join. The verifier looks up to 32 instructions ahead for a possible
+error exit. When a read may delete a key before testing the option tag,
+the verifier tries executing both membership cases up to the same tag
+load. It joins the presence bit, all payload columns and scan positions
+under the membership test, then immediately splits on that same test.
+Both continuations must execute, even if the expected rejection returns.
+If the arms fail to meet, the split starts at the original lookup. All
+attempts count against the existing instruction budget.
+
+These passes share source replays across paths by keeping at most as
+many branch decisions as the longest returning bytecode path. Dropping
+decisions broadens the source execution. All source outcomes and checks
+under those weaker assumptions are still compared with the actual
+bytecode path. For each failure pair the verifier can try an implication
+using only a clause and facts contradicting its alternatives. Every
+selected premise must occur in that pair's full assumptions. An exact
+repeat can reuse its proof. For row scans with at least 64 premises,
+the verifier also indexes the last 16 checked results from such attempts
+with at most 512 retained premises. A hit requires the same goal and
+every retained premise in the current attempt. Both keys belong to the
+same report position and append-only arena. The kernel rechecks a
+trimmed proof before indexing it. The comparison restores both full paths
+before acting on a counterexample. A fallback supplies no premise to a
+later candidate.
+
+The bytecode clause index belongs to one comparison and its append-only
+arena. The verifier indexes each distinct fact once, keeping candidates
+in identifier order. It still tests the owning fact against the current
+prefix and any required companion against one of the current prefixes.
+An earlier path supplies no premises. The union index spans replay
+batches and is discarded when the comparison ends.
+
+On a dispatch through a numeric flag, the first different facts may test
+the flag and its defining condition separately. If one of the next four
+bytecode facts is a disjunction containing the success condition, the
+checker can try up to four actual facts from each diverging prefix.
+A rejection comparison can also use the failed condition. For a positive
+check the checker removes that extra premise before proving the goal.
+An unsuccessful attempt falls back to both complete prefixes.
+
+A negated disjunction can exclude several alternatives. The original
+negation must occur on the relevant prefix, and the kernel checks the
+implication using that premise. Guarded transfer comparisons and segmented comparisons with
+more than 128 distinct replay prefixes retain up to four recent source
+executions and discharge goals every eight paths in the original order.
+An evicted prefix is recomputed if needed. Each aspect keeps its proved
+implications, open claims and certificate output across batches. The
+shared term arena and proof output can still grow with the workload.
+When collecting the base terms of decided atoms the prover visits each
+map once across all lookups and sums. Both children of a conditional
+map contribute their store keys. Shared prefixes need only one visit
+because this step collects a set of terms.
+
+If the short arithmetic pass overflows the path limit after at least half
+of the instruction budget is spent, the verifier goes directly to the final
+retry. In this case it may use the block height and checked word-to-integer
+conversions in a state update. It keeps distinct value-returning paths with
+different durable updates separate. An apparent error stub inside a private
+return join schedules the alternate for execution from the original branch.
+The alternate must be compared even if it returns successfully. A short
+arithmetic block with a deferred guard instead splits normally.
+
+On that retry a comparison against a bound can follow from an earlier
+signed comparison of the same polynomial, including with its sides reversed.
+The verifier records the decision in the path used for source replay. Every
+such decision requires a separate implication from the single earlier fact,
+including proposals made during an abandoned join. The first 32 instructions
+of a value-returning private function keep the ordinary branching rule to
+allow short selectors to retain the same conditional result across calls.
+Where two guarded clauses differ by complementary alternatives, the prover
+can try their original premises together. The kernel still checks the
+implication before it counts toward comparison.
+
+When exact execution reaches a call after a mutating child, the effects
+retry can combine complementary breaks from one completed iteration.
+It tries this when the iteration exceeds its share of the 256 outcomes
+in a 64-step scan. Continuing states and earlier failures are retained.
+A short arm that jumps back to a common target can be scheduled for
+separate execution from the original fork. The VM keeps every decision
+for conditional word reads and every path fact for comparison. The
+source replay key for a deferred exit may stop before the enclosing
+join. Every source outcome under that weaker prefix must be compared.
+
+The checker can index successful paths as well as failures. When proving
+a positive check, neither the candidate nor the full fallback receives
+an extra failure premise. Unit propagation supplies original premises
+for kernel checking. For a pair of returns, a proof of contradiction
+from the two paths can replace their component comparisons. It becomes
+a separate implication in the result obligations. Without a proof the
+normal component comparisons still apply.
+
+On each retry the 1,024 path budget counts unfinished paths, returns, traps
+and unreachable endpoints. Completed nominal rejections are retained separately
+with their full path, code and identity for comparison. At most 4,096 paths,
+including rejections, are permitted.
+
+Address arithmetic checks offsets against the allocation or active stack. A temporary
+base beyond the stack top has no nonzero guarantee. A load or store using that base needs
+a displacement back into the live stack. End pointers are permitted, but each memory access
+still requires a valid word. Allocation rounding is checked for overflow.
+
 A cursor is a pointer to a `StateCursorV1` frame, checked against the key schema of its type at
 every typed boundary, as the machine does. A scan is the host call of the source's page
 (`SYSCALL_STATE_SCAN`): it checks the limit, the reserved registers, the map and the continuation's
@@ -472,12 +978,74 @@ split into one path per value in `0..=64`; the path where it is none of them is 
 the kernel proves its facts contradictory, and that proof is reported as `every number the bytecode
 uses as a machine word is enumerated`.
 
+For asset registration the comparison checks the definition ID, display name, numeric-spec and
+mintability words and owning domain. The bytecode words must decode as valid registration
+parameters. The host may reject the display name. Permission instructions compare the account,
+operation and exact token including its encoding (`Name` or `Json`). Decoding a JSON token may fail.
+The comparison of queued instructions leaves ledger authorization and execution to the host.
+
+The singular `ledger::query::asset_definition` read uses a fixed authority and query snapshot.
+Refusal, absence and all seven view fields, including the optional description and numeric scale,
+are modeled as functions of the typed definition ID. The checker compares the option layout
+without assuming that a definition exists or that it has a particular precision.
+For a present definition, each optional leaf has its own two-word allocation. Its
+tag is symbolic until observed and its payload is the corresponding typed pointer
+when present or zero when absent. Reading or decoding a conditional payload forces
+the decision even when the code did not inspect its tag.
+For `quantity::try_from_int` and `quantity::try_from_decimal`, canonical nonnegative inputs
+convert exactly. Negative inputs return a null pointer and the `NegativeQuantity` status (8).
+Decimal truncation and rounding to a whole number compare the value and, for explicit rounding,
+the constant mode. The result is a deterministic integer for those inputs. The comparison does
+not independently calculate the rounded integer.
+
+The reserved literal `trigger_event_json` is the only supported public input. It may be unavailable.
+The `Json` getters for `Name` and `int` compare both the JSON value and the field key. Each getter
+can fault, return an absent option or return a typed payload. This compares how the invocation
+uses the event. Trigger delivery, authentication and the contents of the JSON remain external.
+
+The transfer syscall can trap before enqueueing. Exact execution compares the
+synchronous scope lookup as an opaque predicate of the queued prefix, definition and
+optional dataspace. This includes definitions changed by an earlier registration or
+child invocation. Admission of a positive transfer and sufficient funds at settlement
+are separate from the scope lookup.
+
+The comparison supports calls following ordinary four-argument transfers and
+rolled-back views. A call following a mutating child has a separate restriction.
+All preceding effects must be calls to the same symbolic address and the same
+authenticated code hash as the current call. The methods can differ. Directly
+queued instructions close this second option, including transfers both before
+and after a child. At a join, an empty history permits the other arm's receiver.
+Distinct receivers or a closed arm close the option for the joined history.
+Caller-local storage can change before dispatch.
+This requires distinct contract state namespaces, no child visibility of uncommitted
+caller writes and no reentry. These assumptions correspond to the host's address-scoped
+state and active-address guard. The caller's final maps and scalars are still compared. The comparison checks the exact
+literal binding to the admitted code hash and entrypoint ordinal, destination address,
+argument and result widths, parameter order and typed values. Arguments are absent or
+occupy a heap table. The result must fit the current stack frame. The supported fields are
+accounts, asset definitions, names, bytes, integers, decimals, quantities and Booleans.
+A result may also be a nonempty tuple of those fields.
+
+The child's acceptance and typed result are opaque functions of the complete ordered
+effect history, binding, receiver and arguments at a fixed invocation context. Even a
+failed call must match all these inputs on the source failure path, so a local trap or
+a call with different prefunding cannot stand in for a child error. A successful call
+enters the effect trace at that position. A kotoage invalidates the projected principal
+balances, totals and NFT owners. A view rolls back. Executable host reads still use the
+invocation's query snapshot. This comparison assumes deterministic authenticated child
+execution, no reentry, isolated caller storage and sufficient resources. Given
+the same context, initial state and ordered history, earlier mutations, nested
+descendants, provisional storage and queued effects must determine the same
+observable child behavior on a later call. It establishes
+the caller's dispatch and ordering, without proving the child's behavior or successful
+settlement.
+
 Not covered, and reported as `unsupported`: lists in events, JSON values and `StateMap` values;
-numbers that become machine words outside `0..=64`; calls to another seiyaku;
-recoverable numeric operations (`try_from`) and decimal-to-integer rounding; private (`Secret`)
-values and the zero-knowledge host calls; other ledger operations and ledger queries; JSON readers
+numbers that become machine words outside `0..=64`; other calls to another seiyaku;
+other recoverable numeric operations; private (`Secret`)
+values and the zero-knowledge host calls; other ledger operations and queries; other JSON readers
 and generic encodings; raw state paths; bytes accessed as words; loops whose bound is not constant;
-functions with more than 1,024 bytecode paths, 256 joined source outcomes or 4,096 iterations of one
+functions still exceeding the bytecode path budgets, 256 joined source outcomes or 4,096 iterations of one
 loop.
 
 The result relies on the symbolic executor (`kotodama_lang::verify::bytecode`) describing the

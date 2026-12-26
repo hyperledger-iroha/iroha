@@ -19,16 +19,17 @@ from iroha_torii_client import (  # noqa: E402
     inspect_i105_network_prefix,
     verify_identifier_resolution_receipt,
 )
+from iroha_torii_client._account_id import i105_payload  # noqa: E402
+from iroha_torii_client.account_id_commitment import AccountIdBytes  # noqa: E402
 from iroha_torii_client.client import (  # noqa: E402
     _decode_canonical_i105_string,
     _decode_i105_string,
-    _parse_i105_sentinel_and_payload,
 )
 from iroha_torii_client.identifier_receipts import _identifier_byte_vec  # noqa: E402
 
-CANONICAL_OWNER = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 CHECKSUM_VALID_ZERO_KEY_OWNER = (
-    "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+    "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
 )
 
 
@@ -57,15 +58,19 @@ def test_i105_decoder_rejects_out_of_range_numeric_discriminants() -> None:
     with pytest.raises(ValueError, match="discriminant mismatch"):
         inspect_i105_network_prefix(CANONICAL_OWNER, expected_chain_discriminant=0x0171)
     for literal in (f"n65536{payload}", f"n70000{payload}"):
-        with pytest.raises(ValueError, match="unsigned 16-bit"):
-            _parse_i105_sentinel_and_payload(literal)
+        with pytest.raises(ValueError):
+            inspect_i105_network_prefix(literal)
         with pytest.raises(ValueError, match="invalid account address"):
             _decode_i105_string(literal)
 
 
-def test_canonical_i105_decoder_rejects_checksum_valid_malformed_controller() -> None:
-    with pytest.raises(ValueError, match="invalid public key payload for declared curve"):
-        _decode_canonical_i105_string(CHECKSUM_VALID_ZERO_KEY_OWNER)
+def test_canonical_i105_decoder_checks_curve_without_admitting_the_key() -> None:
+    # I105 parsing checks the commitment. Key validation belongs to the witness.
+    committed = AccountIdBytes.single_key("ed25519", bytes(32)).bytes
+    assert _decode_canonical_i105_string(CHECKSUM_VALID_ZERO_KEY_OWNER) == committed
+    zero_curve = committed[:1] + b"\x00" + committed[2:]
+    with pytest.raises(ValueError, match="invalid account ID curve byte"):
+        _decode_canonical_i105_string("sora" + i105_payload(zero_curve))
 
 
 @pytest.mark.parametrize(
@@ -147,7 +152,8 @@ def test_identifier_resolution_receipt_matches_shared_vectors() -> None:
 
     payload_bytes = encode_identifier_resolution_receipt_payload(fixture["receipt"]["payload"])
     assert hashlib.sha256(payload_bytes).hexdigest().upper() == fixture["canonical_payload_sha256"]
-    assert verify_identifier_resolution_receipt(fixture["receipt"], fixture["policy"]) is True
+    # The retired Ed25519 vector exercises the codec and must fail authentication.
+    assert verify_identifier_resolution_receipt(fixture["receipt"], fixture["policy"]) is False
 
     network_id = fixture["receipt"]["payload"]["network_id"]
     for malformed_network in (
@@ -377,3 +383,107 @@ def test_identifier_resolution_receipt_matches_shared_vectors() -> None:
             assert (
                 verify_identifier_resolution_receipt(receipt, policy) is negative["expected_result"]
             ), negative["name"]
+
+
+def test_identifier_resolver_requires_the_full_mldsa87_transcript() -> None:
+    from cryptography.hazmat.primitives.asymmetric.mldsa import (
+        MLDSA65PrivateKey,
+        MLDSA87PrivateKey,
+    )
+    from iroha_torii_client.identifier_receipts import _identifier_output_opening_payload
+
+    fixture = json.loads(
+        (PACKAGE_ROOT.parent / "fixtures/soracloud/identifier_receipt_vectors_v1.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    receipt = fixture["receipt"]
+    payload = receipt["payload"]
+    payload["execution"]["backend"] = "hkdf-sha3-512-prf-v1"
+    policy = fixture["policy"]
+    policy.update(active=True, backend=payload["execution"]["backend"], program_id="phone_retail")
+    payload["execution"]["program_id"] = policy["program_id"]
+    payload["opening"]["payload"]["program_id"] = policy["program_id"]
+    opener = MLDSA87PrivateKey.generate()
+    attestor = MLDSA87PrivateKey.generate()
+    policy["output_opening_public_key"] = "9224a014" + opener.public_key().public_bytes_raw().hex()
+    policy["phone_retail_attestor_public_key"] = "9224a014" + attestor.public_key().public_bytes_raw().hex()
+    opening = payload["opening"]
+    opening_message = b"iroha.ram_lfe.opening.v1\x00" + _identifier_output_opening_payload(
+        opening["payload"]
+    )
+    opening["signature"] = opener.sign(opening_message).hex()
+    encoded = encode_identifier_resolution_receipt_payload(payload)
+    message = b"iroha.identifier.resolution.v1\x00" + encoded
+    key = MLDSA87PrivateKey.generate()
+    public = key.public_key().public_bytes_raw().hex()
+    # Multicodec 0x1212 and length 2592, each encoded as a minimal varint.
+    policy["resolver_public_key"] = "ml-dsa-87:9224a014" + public
+    signature = key.sign(message)
+    receipt["attestation"]["signature"] = signature.hex()
+    assert verify_identifier_resolution_receipt(receipt, policy)
+    # An opening re-signed under a replacement key changes the outer statement.
+    original = opening["signature"]
+    replacement = MLDSA87PrivateKey.generate()
+    opening["signature"] = replacement.sign(opening_message).hex()
+    replacement_key = "9224a014" + replacement.public_key().public_bytes_raw().hex()
+    assert not verify_identifier_resolution_receipt(
+        receipt, {**policy, "output_opening_public_key": replacement_key}
+    )
+    opening["signature"] = original
+    for field, bad in (
+        ("active", False),
+        ("backend", "bfv-programmed-v1"),
+        ("program_id", "another_program"),
+        ("output_opening_public_key", None),
+        ("phone_retail_attestor_public_key", None),
+        ("phone_retail_attestor_public_key", policy["resolver_public_key"]),
+        ("phone_retail_attestor_public_key", policy["output_opening_public_key"]),
+    ):
+        assert not verify_identifier_resolution_receipt(receipt, {**policy, field: bad})
+    payload["execution"]["executed_at_ms"] += 1
+    assert not verify_identifier_resolution_receipt(receipt, policy)
+    payload["execution"]["executed_at_ms"] -= 1
+    for invalid in (
+        signature[:-1],
+        signature + b"\x00",
+        key.sign(encoded),
+        key.sign(b"iroha.ram_lfe.execution.v1\x00" + encoded),
+        key.sign(hashlib.blake2b(encoded, digest_size=32).digest()),
+        MLDSA87PrivateKey.generate().sign(message),
+    ):
+        receipt["attestation"]["signature"] = invalid.hex()
+        assert not verify_identifier_resolution_receipt(receipt, policy)
+    receipt["attestation"]["signature"] = signature.hex()
+    for malformed in ("92a400a014", "9224a09400", "9224 a014", ":9224a014"):
+        policy["resolver_public_key"] = malformed + public
+        with pytest.raises(ValueError):
+            verify_identifier_resolution_receipt(receipt, policy)
+    weaker = MLDSA65PrivateKey.generate()
+    policy["resolver_public_key"] = "ee01a00f" + weaker.public_key().public_bytes_raw().hex()
+    receipt["attestation"]["signature"] = weaker.sign(message).hex()
+    assert not verify_identifier_resolution_receipt(receipt, policy)
+
+
+def test_native_execution_receipt_signature_and_domain() -> None:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
+    from iroha_torii_client.identifier_receipts import (
+        _identifier_authority_key,
+        _identifier_execution_payload,
+    )
+
+    fixture_path = PACKAGE_ROOT.parent / "fixtures/soracloud/identifier_owner_execute_v1.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    receipt = fixture["response"]["receipt"]
+    payload = _identifier_execution_payload(receipt["payload"])
+    assert payload == bytes.fromhex(fixture["canonical_execution_payload_hex"])
+    message = b"iroha.ram_lfe.execution.v1\x00" + payload
+    assert message == bytes.fromhex(fixture["execution_message_hex"])
+    key = _identifier_authority_key(fixture, "resolver_public_key")
+    assert key is not None
+    signature = bytes.fromhex(receipt["attestation"]["signature"])
+    verifier = MLDSA87PublicKey.from_public_bytes(key)
+    verifier.verify(signature, message)
+    with pytest.raises(InvalidSignature):
+        verifier.verify(signature, b"iroha.identifier.resolution.v1\x00" + payload)

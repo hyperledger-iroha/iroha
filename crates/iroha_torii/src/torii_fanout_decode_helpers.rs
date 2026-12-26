@@ -1027,7 +1027,9 @@ impl OrdinaryQueryServerPolicy {
         ingress: QueryIngressMemoryEnvelope,
         fanout: QueryFanoutMemoryEnvelope,
     ) -> Option<Self> {
-        use iroha_core::smartcontracts::isi::query::ORDINARY_NAME_ID_SOURCE_BYTES;
+        use iroha_core::smartcontracts::isi::query::{
+            ORDINARY_NAME_ID_SOURCE_BYTES, ORDINARY_TRIGGER_SOURCE_BYTES,
+        };
         let generation = next_ordinary_query_policy_generation();
         let limits = Self::iterable_limits(
             generation,
@@ -1062,7 +1064,7 @@ impl OrdinaryQueryServerPolicy {
             app_limits
                 .max_fetch_size
                 .min(iroha_data_model::query::parameters::DEFAULT_FETCH_SIZE.get()),
-            4 * 1024,
+            ORDINARY_TRIGGER_SOURCE_BYTES,
             ingress,
             fanout,
         )
@@ -1353,6 +1355,62 @@ fn try_acquire_new_query_fanout_memory(
         QueryFanoutMemoryEnvelope::for_body_admission(app.query_fanout_working_set_bytes)?;
     try_acquire_query_memory_envelope(app, envelope)
 }
+fn query_fanout_memory_exhausted() -> Response {
+    torii_proxy_error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "query_capacity_exceeded",
+        "cross-dataspace query fanout memory capacity is exhausted",
+    )
+}
+/// Only an original, bodyless single or interval GET can take a new native
+/// reservation. An inherited producer keeps its validated envelope unchanged.
+async fn acquire_finite_finality_memory(
+    app: &SharedAppState,
+    mut admission: QueryAdmissionPermit,
+    deadline: tokio::time::Instant,
+) -> Result<QueryAdmissionPermit, Response> {
+    if admission.fanout_memory.is_some() {
+        return Ok(admission);
+    }
+    let envelope = QueryFanoutMemoryEnvelope::for_native_finality(
+        app.finality_working_set_bytes,
+        app.torii_proxy_max_response_bytes,
+    )?;
+    let pool = &app.query_fanout_inflight;
+    let bytes =
+        u64::try_from(envelope.working_set_bytes).map_err(|_| query_fanout_memory_exhausted())?;
+    let permit = if let Some(permit) = pool.try_acquire_parts([bytes]) {
+        permit
+    } else {
+        // The default native reservation fills the entire fanout pool. A
+        // routed read may already own bytes and need a worker to finish. Give
+        // back both workers before joining the bounded FIFO and never wait
+        // for a worker while holding the newly granted bytes.
+        drop(admission);
+        if app.query_queue_timeout.is_zero() || tokio::time::Instant::now() >= deadline {
+            return Err(query_fanout_memory_exhausted());
+        }
+        let permit = tokio::time::timeout_at(
+            deadline,
+            acquire_query_pool_credit(app, envelope.working_set_bytes),
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|_| tokio::time::Instant::now() < deadline)
+        .ok_or_else(query_fanout_memory_exhausted)?;
+        admission = try_acquire_query_admission(app, true)
+            .filter(|renewed| renewed.fanout_memory.is_none())
+            .ok_or_else(query_fanout_memory_exhausted)?;
+        permit
+    };
+    admission.fanout_memory = Some(QueryFanoutMemoryReservation::from_admitted_fanout(
+        permit,
+        envelope,
+        pool.generation(),
+    )?);
+    Ok(admission)
+}
 #[expect(
     clippy::result_large_err,
     reason = "Capacity rejections retain the complete Axum response inline without adding a box allocation."
@@ -1414,13 +1472,7 @@ fn try_acquire_query_memory_weight(
                 app.query_fanout_inflight.generation(),
             )
         })
-        .ok_or_else(|| {
-            torii_proxy_error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                "query_capacity_exceeded",
-                "cross-dataspace query fanout memory capacity is exhausted",
-            )
-        })?
+        .ok_or_else(query_fanout_memory_exhausted)?
 }
 /// Phase units of the smaller routed-read owners, smallest first. The configured
 /// complete working set (`torii.query_fanout_max_working_set_bytes`) follows them.
@@ -1462,6 +1514,15 @@ async fn acquire_query_pool_credit_from(
     bytes: usize,
 ) -> Option<tokio::sync::OwnedSemaphorePermit> {
     let permits = pool.permits_for_parts([u64::try_from(bytes).ok()?])?;
+    acquire_query_pool_permits(app, pool, permits).await
+}
+
+/// Queue a single acquisition, including independently rounded parts that must start together.
+async fn acquire_query_pool_permits(
+    app: &AppState,
+    pool: &ByteWeightedMemoryPool,
+    permits: NonZeroU32,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
     let semaphore = pool.semaphore.clone();
     if app.query_queue_timeout.is_zero() {
         return semaphore.try_acquire_many_owned(permits.get()).ok();
@@ -1673,6 +1734,8 @@ impl QueryFanoutMemoryReservation {
         // Shared reclaims its original allocation, then drops this layout charge,
         // and only then destroys the semaphore permit on its native stack. An Arc
         // containing the permit would refund before its enclosing control freed.
+        #[cfg(test)]
+        query_memory_reclamation_tests::before_permit_allocation();
         let permit = match AdmittedFanoutPermit::try_new(charge, permit) {
             Ok(permit) => permit,
             Err((charge, permit, _)) => {

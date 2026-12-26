@@ -152,13 +152,13 @@ function withNativeBinding(native, body) {
 test("validation-fee consensus factories isolate immutable native runtimes", async () => {
   const checkpoint = { checkpointNorito: Buffer.from([100, 3]) };
   const bindingA = {
-    connectNoritoBridgeAbiVersion: () => 33,
+    connectNoritoBridgeAbiVersion: () => 34,
     validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([0xa1]),
     validationFeeVerifyCurrentPolicyProofV1() {},
   };
   const apiA = createValidationFeeConsensusApi(createNativeRuntime(bindingA));
   const apiB = createValidationFeeConsensusApi(createNativeRuntime({
-    connectNoritoBridgeAbiVersion: () => 33,
+    connectNoritoBridgeAbiVersion: () => 34,
     validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([0xb2]),
     validationFeeVerifyCurrentPolicyProofV1() {},
   }));
@@ -183,7 +183,7 @@ function verifyProjectionFixture(projection) {
   return withNativeBinding(
     {
       connectNoritoBridgeAbiVersion() {
-        return 33;
+        return 34;
       },
       validationFeeCurrentPolicyProofRequestV1() {},
       validationFeeVerifyCurrentPolicyProofV1() {
@@ -234,7 +234,7 @@ test("request encoder delegates only full independently retained checkpoint byte
   checkpoint.checkpointNorito.fill(0);
   withNativeBinding(
     {
-      connectNoritoBridgeAbiVersion: () => 33,
+      connectNoritoBridgeAbiVersion: () => 34,
       validationFeeCurrentPolicyProofRequestV1(checkpointNorito) {
         nativeCalls += 1;
         assert.deepEqual(checkpointNorito, Buffer.from([100, 3]));
@@ -280,7 +280,7 @@ test("native verified projection remains bound to the release checkpoint", () =>
   withNativeBinding(
     {
       connectNoritoBridgeAbiVersion() {
-        return 33;
+        return 34;
       },
       validationFeeCurrentPolicyProofRequestV1() {},
       validationFeeVerifyCurrentPolicyProofV1(
@@ -492,7 +492,7 @@ test("verified current policy rejects missing, extra, and mistyped nested fields
 });
 
 test("validation-fee proof path rejects a stale native bridge ABI", () => {
-  for (const abiVersion of [20, 29, 30, 31, 32, 34]) {
+  for (const abiVersion of [20, 29, 30, 31, 32, 33]) {
     withNativeBinding(
       {
         connectNoritoBridgeAbiVersion() {
@@ -506,7 +506,7 @@ test("validation-fee proof path rejects a stale native bridge ABI", () => {
       ({ encodeValidationFeeCurrentPolicyProofRequestV1: encode }) => {
         assert.throws(
           () => encode(binding.checkpoint),
-          /ABI 33/u,
+          /ABI 34/u,
           String(abiVersion),
         );
       },
@@ -516,7 +516,7 @@ test("validation-fee proof path rejects a stale native bridge ABI", () => {
 
 test("Torii validation-fee proofs use the client native runtime", async () => {
   const native = {
-    connectNoritoBridgeAbiVersion: () => 33,
+    connectNoritoBridgeAbiVersion: () => 34,
     validationFeeCurrentPolicyProofRequestV1(checkpointNorito) {
       assert.deepEqual(checkpointNorito, binding.checkpoint.checkpointNorito);
       return Buffer.from([1, 2, 3]);
@@ -616,7 +616,7 @@ function proofPageClient(response, verifyProof = () => {
   assert.fail("rejected proof responses must not reach the native verifier");
 }) {
   const native = {
-    connectNoritoBridgeAbiVersion: () => 33,
+    connectNoritoBridgeAbiVersion: () => 34,
     validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([1, 2, 3]),
     validationFeeVerifyCurrentPolicyProofV1(proofNorito) {
       verifyProof(proofNorito);
@@ -700,7 +700,7 @@ test("Torii validation-fee proof pages reject malformed and noncanonical Content
     const malformed = proofResponse({ contentLength });
     await assert.rejects(
       () => fetchProofPage(proofPageClient(malformed)),
-      /validation-fee proof response Content-Length must be a canonical unsigned decimal integer/u,
+      /validation-fee proof response has an invalid Content-Length header/u,
       JSON.stringify(contentLength),
     );
     assert.equal(malformed.streamState.cancelled, true, JSON.stringify(contentLength));
@@ -726,7 +726,7 @@ test("Torii validation-fee proof pages reject declared, missing-length, and unde
   for (const entry of cases) {
     await assert.rejects(
       () => fetchProofPage(proofPageClient(entry.response)),
-      /validation-fee proof response exceeds its 4194304-byte size bound/u,
+      /validation-fee proof response exceeds the 4194304-byte response limit/u,
       entry.name,
     );
     assert.equal(entry.response.streamState.cancelled, true, entry.name);
@@ -737,7 +737,7 @@ test("Torii validation-fee proof pages reject a body that is not a byte stream",
   const unreadable = proofResponse({ readable: false });
   await assert.rejects(
     () => fetchProofPage(proofPageClient(unreadable)),
-    /validation-fee proof response body is not readable as a byte stream/u,
+    /validation-fee proof response requires a byte-stream response body/u,
   );
   assert.equal(unreadable.streamState.cancelled, true);
 });
@@ -838,7 +838,7 @@ test("native promotion is required and cannot be synthesized from projection sca
     nativePage(projection, Buffer.alloc(0)),
   ]) {
     withNativeBinding({
-      connectNoritoBridgeAbiVersion: () => 33,
+      connectNoritoBridgeAbiVersion: () => 34,
       validationFeeCurrentPolicyProofRequestV1() {},
       validationFeeVerifyCurrentPolicyProofV1() { return result; },
     }, ({ verifyValidationFeeCurrentPolicyProofV1: verify }) => {

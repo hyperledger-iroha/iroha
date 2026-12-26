@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -306,6 +308,8 @@ def test_report_bundle_reservation_never_replaces_existing_transcript(
         ["build", "--lockfile-path=/tmp/escape.lock"],
         ["build", "--target-dir", "/tmp/escape"],
         ["build", "--target-dir=/tmp/escape"],
+        ["build", "--build-dir", "/tmp/escape"],
+        ["build", "--build-dir=/tmp/escape"],
         ["build", "--config", "build.target-dir='/tmp/escape'"],
         ["build", "--config=build.target-dir='/tmp/escape'"],
     ),
@@ -317,6 +321,70 @@ def test_validate_cargo_controls_rejects_write_redirection(
         MODULE.validate_cargo_controls(
             MODULE.normalized_cargo_args(cargo_args, 1), tmp_path
         )
+
+
+@pytest.mark.parametrize("selector", [
+    ["-m", "nested/Cargo.toml"], ["-m=nested/Cargo.toml"],
+    ["-mnested/Cargo.toml"], ["-qrm", "nested/Cargo.toml"],
+    ["-vvmnested/Cargo.toml"],
+])
+def test_short_manifest_is_confined_and_mapped(tmp_path: Path, selector: list[str]) -> None:
+    root = tmp_path.resolve() / "repo"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (nested / "Cargo.toml").touch()
+    snapshot = tmp_path / "snapshot"
+    args = MODULE.normalized_cargo_args(
+        ["test", *selector, "-pmodel", "-Fmemory", "--", "-mignored"], 1
+    )
+    MODULE.validate_cargo_controls(args, root)
+    actual = MODULE.cargo_execution_args(args, root, snapshot)
+    assert str(snapshot / "nested/Cargo.toml") in actual
+    assert actual[actual.index("--"):] == ["--", "-mignored"]
+    assert "-pmodel" in actual and "-Fmemory" in actual
+    if selector[0].startswith(("-qr", "-vv")):
+        assert selector[0][:3] in actual
+    (tmp_path / "Cargo.toml").touch()
+    escaping = [item.replace("nested/", "../") for item in selector]
+    with pytest.raises(ValueError, match="inside the repository"):
+        MODULE.validate_cargo_controls(MODULE.normalized_cargo_args(["build", *escaping], 1), root)
+
+
+@pytest.mark.parametrize("selector", [
+    ["-qm", "member/Cargo.toml"], ["--manifest-path=member/Cargo.toml"],
+])
+def test_isolated_manifest_keeps_its_source_directory(tmp_path: Path, selector: list[str]) -> None:
+    root = tmp_path.resolve() / "repo"
+    member = root / "member"
+    template = root / "template"
+    member.mkdir(parents=True)
+    template.mkdir()
+    (template / "Cargo.toml").touch()
+    (member / "Cargo.toml").symlink_to("../template/Cargo.toml")
+    snapshot = tmp_path / "snapshot"
+    args = MODULE.normalized_cargo_args(["check", *selector], 1)
+    MODULE.validate_cargo_controls(args, root)
+    execution = MODULE.cargo_execution_args(args, root, snapshot)
+    assert str(snapshot / "member/Cargo.toml") in [
+        arg.removeprefix("--manifest-path=") for arg in execution
+    ]
+    duplicate = MODULE.normalized_cargo_args(["check", *selector, "-mtemplate/Cargo.toml"], 1)
+    with pytest.raises(ValueError, match="multiple.*manifest"):
+        MODULE.validate_cargo_controls(duplicate, root)
+
+
+@pytest.mark.parametrize("outside", ["directory", "destination"])
+def test_isolated_manifest_confines_both_ends_of_symlink(tmp_path: Path, outside: str) -> None:
+    root = tmp_path.resolve() / "repo"
+    root.mkdir()
+    member, template = root / "Cargo.toml", root.parent / "Cargo.toml"
+    if outside == "directory":
+        member, template = template, member
+    template.touch()
+    member.symlink_to(template)
+    args = MODULE.normalized_cargo_args(["build", "-m", str(member)], 1)
+    with pytest.raises(ValueError, match="inside the repository"):
+        MODULE.validate_cargo_controls(args, root)
 
 
 def test_validate_cargo_controls_confines_manifest_path(tmp_path: Path) -> None:
@@ -444,6 +512,106 @@ def test_minimal_environment_is_closed_and_cargo_pinned(
     assert environment["GIT_CONFIG_VALUE_4"] == ""
     assert environment["GIT_PAGER"] == ""
     assert environment["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_bounded_relative_path_checks_depth_and_encoded_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(MODULE, "_MAX_TREE_DEPTH", 2)
+    monkeypatch.setattr(MODULE, "_MAX_TREE_PATH_BYTES", 6)
+    assert MODULE._bounded_relative_path("a/éé") == Path("a/éé")
+    for invalid in ("", "/a", "../a", "a/../b", "a/b/c", "a/ééx"):
+        with pytest.raises(ValueError, match="unsafe or over-limit"):
+            MODULE._bounded_relative_path(invalid)
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_relative_parent_uses_the_validated_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create: bool,
+) -> None:
+    parent = tmp_path / "first" / "second"
+    if not create:
+        parent.mkdir(parents=True)
+    resolve = MODULE._ensure_relative_parent_fd if create else MODULE._open_relative_parent_fd
+    parsed = []
+
+    def parse(relative: str) -> Path:
+        parsed.append(relative)
+        return Path(relative)
+
+    monkeypatch.setattr(MODULE, "Path", parse)
+    root_fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fd, name = resolve(root_fd, "first/second/source.rs")
+        try:
+            assert name == "source.rs"
+            assert os.path.samestat(os.fstat(fd), parent.stat())
+            assert parsed == ["first/second/source.rs"]
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+@pytest.mark.parametrize("relative", ["./docs", "docs/", "a//b", "a/./b"])
+def test_git_snapshots_reject_noncanonical_bounded_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str,
+) -> None:
+    oid = "1" * 40
+    raw = f"160000 {oid} 0\t{relative}\0".encode()
+    monkeypatch.setattr(MODULE.subprocess, "check_output", lambda *args, **kwargs: raw)
+    with pytest.raises(ValueError, match="invalid or duplicate Git index entry"):
+        MODULE.git_index_entries(tmp_path, {}, "/git", tmp_path)
+    with pytest.raises(ValueError, match="invalid local gitlink object identity"):
+        MODULE.source_fingerprint(tmp_path, [relative], gitlinks={relative: oid})
+
+
+@pytest.mark.parametrize("size", [40, 64])
+def test_git_object_ids_are_lowercase_nonzero_hex_only(size: int) -> None:
+    assert MODULE._valid_git_oid("0" * (size - 1) + "f")
+    assert MODULE._valid_git_oid("a" * size)
+    for value in ("0" * size, "a" * (size - 1), "a" * (size + 1)):
+        assert not MODULE._valid_git_oid(value)
+    for invalid in ("A", "g", " ", "\n", "０"):
+        assert not MODULE._valid_git_oid("0" * (size - 1) + invalid)
+    assert not MODULE._valid_git_oid(b"a" * size)
+
+
+@pytest.mark.parametrize("require_directory", [True, False])
+def test_child_directory_checks_type_once_and_preserves_witness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require_directory: bool,
+) -> None:
+    directory = tmp_path / "child"
+    directory.mkdir()
+    (tmp_path / "file").write_bytes(b"payload")
+    (tmp_path / "link").symlink_to(directory, target_is_directory=True)
+    if not require_directory:
+        monkeypatch.setattr(MODULE, "_DIRECTORY_FLAGS", MODULE._DIRECTORY_FLAGS & ~os.O_DIRECTORY)
+
+    observed = directory.stat()
+    fstat = os.fstat
+    calls = []
+
+    def record(fd: int) -> os.stat_result:
+        calls.append(fd)
+        return fstat(fd)
+
+    root_fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        monkeypatch.setattr(MODULE.os, "fstat", record)
+        fd = MODULE._open_child_directory_at(root_fd, "child", display=directory)
+        try:
+            assert os.path.samestat(fstat(fd), observed)
+            assert calls == ([] if require_directory else [fd])
+        finally:
+            os.close(fd)
+        for name in ("file", "link"):
+            with pytest.raises((OSError, ValueError)):
+                MODULE._open_child_directory_at(root_fd, name, display=name)
+        directory.rename(tmp_path / "original")
+        directory.mkdir()
+        with pytest.raises(ValueError, match="changed while opened"):
+            MODULE._open_child_directory_at(root_fd, "child", observed, display=directory)
+    finally:
+        os.close(root_fd)
 
 
 def test_source_fingerprint_is_order_independent_and_content_bound(
@@ -1338,6 +1506,33 @@ def test_main_requires_complete_matching_compiler_measurements(
         assert records[0]["peak_rss_bytes"] > 0
         assert report["result"]["compiler_measurements"] is None
     assert not MODULE.private_state_path(fixture["report"]).exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS rust-objcopy loader")
+def test_isolated_measurement_can_strip_a_real_executable(tmp_path: Path) -> None:
+    """The shell clears DYLD paths and rustc can exit zero even if stripping fails."""
+    compiler = subprocess.check_output(["rustup", "which", "rustc"], text=True).strip()
+    root = tmp_path.resolve()
+    (root / "Cargo.toml").write_text('[package]\nname="strip_fixture"\nversion="0.1.0"\n')
+    (root / "main.rs").write_text('//! Strip fixture.\nfn main() { println!("ready"); }\n')
+    state = MODULE.create_private_state(root / "profile.state")
+    try:
+        env = {"PATH": os.environ["PATH"], "CARGO_MANIFEST_DIR": str(root)}
+        identity = MODULE.prepare_compiler_measurement(state, compiler, env)
+        binary = root / "strip_fixture"
+        result = subprocess.run(
+            [env["RUSTC"], "--crate-name", "strip_fixture", "--error-format=json",
+             "main.rs", "-C", "strip=debuginfo", "-o", str(binary)],
+            cwd=root, env=env, capture_output=True, text=True, check=True, timeout=120,
+        )
+        assert "stripping debug info" not in result.stderr, result.stderr
+        assert "Library not loaded" not in result.stderr
+        record, = MODULE.RUSTC_PROFILE.read_records(state.root / "compiler-records")
+        assert not record["probe"] and record["returncode"] == 0 and record["peak_rss_bytes"] > 0
+        assert subprocess.check_output([binary], text=True).strip() == "ready"
+        assert MODULE.verify_compiler_measurement(state, identity, compiler) == identity
+    finally:
+        MODULE.remove_private_state(state)
 
 
 def test_measurement_binds_profiler_outside_frozen_source(

@@ -10,11 +10,11 @@ use crate::{
     account::{AccountId, OpaqueAccountId},
     nexus::UniversalAccountId,
     ram_lfe::{
-        RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeProgramId,
-        RamLfeReceiptAttestation, signature_for_public_key_algorithm,
+        RamLfeAttestationPayload, RamLfeExecutionReceiptPayload, RamLfeOutputOpening,
+        RamLfeProgramId, RamLfeReceiptAttestation,
     },
 };
-use iroha_crypto::{Hash, PublicKey, Signature, SignatureOf};
+use iroha_crypto::{Hash, PublicKey, Signature};
 use iroha_model_base::name::Name;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
@@ -177,7 +177,7 @@ pub struct IdentifierPolicy {
     pub normalization: IdentifierNormalization,
     /// Referenced generic RAM-LFE program policy.
     pub program_id: RamLfeProgramId,
-    /// Exact canonical-phone attestor key. Mandatory only for `phone#retail`.
+    /// Exact ML-DSA-87 canonical-phone attestor key. Mandatory only for `phone#retail`.
     #[norito(skip_serializing_if = "Option::is_none")]
     #[norito(default)]
     pub phone_retail_attestor_public_key: Option<PublicKey>,
@@ -288,12 +288,10 @@ impl PhoneRetailCanonicalityAttestationV1 {
     /// Verify the attestor's canonical statement under the pinned public key.
     ///
     /// # Errors
-    /// Returns a cryptographic error if the public key algorithm cannot be read,
-    /// the signature is malformed for that algorithm, or verification fails.
+    /// Returns a cryptographic error if the key is not ML-DSA-87, the signature
+    /// is malformed or verification fails.
     pub fn verify(&self, public_key: &PublicKey) -> Result<(), iroha_crypto::Error> {
-        let signature = signature_for_public_key_algorithm(public_key, &self.signature)?;
-        SignatureOf::<PhoneRetailCanonicalityPayloadV1>::from_signature(signature)
-            .verify(public_key, &self.payload)
+        self.payload.verify_attestation(public_key, &self.signature)
     }
 }
 /// Persisted claim binding an opaque identifier to a UAID under one policy.
@@ -400,7 +398,8 @@ impl IdentifierResolutionReceipt {
     pub fn payload(&self) -> IdentifierResolutionReceiptPayload {
         self.payload.clone()
     }
-    /// Encode the canonical signed payload bytes used by resolver signatures.
+    /// Encode the compact V1 bare payload without its signature domain.
+    /// Use [`RamLfeAttestationPayload::attestation_message`] for signatures.
     #[must_use]
     pub fn payload_bytes(&self) -> Vec<u8> {
         self.payload.encode()
@@ -415,7 +414,7 @@ impl IdentifierResolutionReceipt {
     pub const fn expires_at_ms(&self) -> Option<u64> {
         self.payload.execution.expires_at_ms
     }
-    /// Verify only the resolver's receipt signature against the provided key.
+    /// Verify only the resolver's ML-DSA-87 receipt signature against the provided key.
     /// `phone#retail` callers must also verify the separate canonicality
     /// attestation and its bindings to the network, program, ciphertexts,
     /// opening, and beneficiary.
@@ -426,9 +425,7 @@ impl IdentifierResolutionReceipt {
         let signature = self.attestation.signature().ok_or_else(|| {
             iroha_crypto::Error::Other("identifier receipt is missing a signature".to_owned())
         })?;
-        let signature = signature_for_public_key_algorithm(public_key, signature)?;
-        SignatureOf::<IdentifierResolutionReceiptPayload>::from_signature(signature)
-            .verify(public_key, &self.payload)
+        self.payload.verify_attestation(public_key, signature)
     }
 }
 /// Prelude exports for identifier policy consumers.
@@ -511,17 +508,16 @@ mod tests {
         0, 0,
     ];
     fn checked_random_keypair() -> KeyPair {
-        KeyPair::try_random().expect("generate checked identifier fixture keypair")
+        KeyPair::try_random_with_algorithm(Algorithm::MlDsa87)
+            .expect("generate checked identifier fixture keypair")
     }
     fn checked_seed_keypair(seed: u8) -> KeyPair {
-        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa87)
             .expect("derive checked identifier fixture keypair")
     }
-    fn checked_signature<T: norito::codec::Encode>(
-        signer: &KeyPair,
-        payload: &T,
-    ) -> SignatureOf<T> {
-        SignatureOf::try_new(signer.private_key(), payload)
+    fn checked_signature<T: RamLfeAttestationPayload>(signer: &KeyPair, payload: &T) -> Signature {
+        payload
+            .sign_attestation(signer.private_key())
             .expect("sign checked identifier fixture payload")
     }
     fn with_malformed_ed25519_r(signature: &Signature, replacement_r: &[u8; 32]) -> Signature {
@@ -575,7 +571,7 @@ mod tests {
             expires_at_ms: 200,
         };
         let attestation = PhoneRetailCanonicalityAttestationV1 {
-            signature: checked_signature(&signer, &payload).into(),
+            signature: checked_signature(&signer, &payload),
             payload,
         };
         let bytes = norito::to_bytes(&attestation).expect("encode phone attestation");
@@ -585,6 +581,21 @@ mod tests {
         decoded
             .verify(signer.public_key())
             .expect("trusted signature");
+        let mut message = b"iroha.identifier.phone_retail_canonicality.v1\0".to_vec();
+        message.extend(decoded.payload.encode());
+        decoded
+            .signature
+            .verify(signer.public_key(), &message)
+            .unwrap();
+        let wrong_authority = KeyPair::try_random_with_algorithm(Algorithm::MlDsa).unwrap();
+        let other = PhoneRetailCanonicalityAttestationV1 {
+            signature: Signature::try_new(wrong_authority.private_key(), &message).unwrap(),
+            payload: decoded.payload,
+        };
+        assert_eq!(
+            other.verify(wrong_authority.public_key()),
+            Err(iroha_crypto::Error::BadSignature)
+        );
         let json = norito::json::to_vec(&attestation).expect("encode phone attestation JSON");
         let decoded_json: PhoneRetailCanonicalityAttestationV1 =
             norito::json::from_slice(&json).expect("decode phone attestation JSON");
@@ -598,7 +609,7 @@ mod tests {
         assert_eq!(normalized, "alice.example@example.com");
     }
     #[test]
-    fn receipt_payload_bytes_match_signed_encode_bytes() {
+    fn receipt_payload_bytes_match_domain_separated_signed_message() {
         let account_signatory = checked_random_keypair().public_key().clone();
         let opening_payload = crate::ram_lfe::RamLfeOutputOpeningPayload {
             program_id: RamLfeProgramId::from_str("email_retail").expect("valid program id"),
@@ -612,11 +623,11 @@ mod tests {
         };
         let opening_signer = checked_random_keypair();
         let opening_signature = checked_signature(&opening_signer, &opening_payload);
-        opening_signature
-            .verify(opening_signer.public_key(), &opening_payload)
+        opening_payload
+            .verify_attestation(opening_signer.public_key(), &opening_signature)
             .expect("checked identifier output-opening fixture signature verifies");
         let opening = crate::ram_lfe::RamLfeOutputOpening {
-            signature: opening_signature.into(),
+            signature: opening_signature,
             payload: opening_payload,
         };
         let payload = IdentifierResolutionReceiptPayload {
@@ -655,9 +666,11 @@ mod tests {
             phone_retail_canonicality: None,
         };
         assert_eq!(receipt.payload_bytes(), payload.encode());
-        signature
-            .verify(signer.public_key(), &payload)
-            .expect("signature should verify against bare encode bytes");
+        let mut message = b"iroha.identifier.resolution.v1\0".to_vec();
+        message.extend(receipt.payload_bytes());
+        assert_eq!(payload.attestation_message().unwrap(), message);
+        signature.verify(signer.public_key(), &message).unwrap();
+        receipt.verify(signer.public_key()).unwrap();
     }
     #[test]
     fn live_identifier_resolution_receipt_payload_fixture_matches_current_encoding() {
@@ -683,9 +696,21 @@ mod tests {
             fixture_str(&fixture, "canonical_payload_sha256"),
             sha256_hex(&receipt.payload_bytes())
         );
-        receipt
-            .verify(&resolver_key)
+        // This diagnostic BFV wire vector has a valid Ed25519 typed signature.
+        // Check it independently from the production ML-DSA-87 policy.
+        let verify_vector = |receipt: &IdentifierResolutionReceipt, key: &PublicKey| {
+            let signature = receipt
+                .attestation
+                .signature()
+                .ok_or(iroha_crypto::Error::BadSignature)?;
+            SignatureOf::from_signature(signature.clone()).verify(key, &receipt.payload)
+        };
+        verify_vector(&receipt, &resolver_key)
             .expect("shared identifier receipt signature must verify");
+        assert_eq!(
+            receipt.verify(&resolver_key),
+            Err(iroha_crypto::Error::BadSignature)
+        );
         for vector in fixture_array(&fixture, "attestation_vectors") {
             let name = fixture_str(vector, "name");
             let attestation = attestation_from_fixture(fixture_object(vector, "attestation"));
@@ -766,6 +791,10 @@ mod tests {
                 }
                 other => panic!("unhandled shared fixture mutation `{other}`"),
             }
+            assert!(
+                verify_vector(&mutated, &key).is_err(),
+                "{name} vector must reject"
+            );
             assert!(mutated.verify(&key).is_err(), "{name} must reject");
         }
     }
@@ -877,7 +906,9 @@ mod tests {
     fn identifier_resolution_receipt_rejects_all_zero_signature_material() {
         let receipt = IdentifierResolutionReceipt {
             payload: live_identifier_resolution_payload_fixture(),
-            attestation: RamLfeReceiptAttestation::Signed(Signature::from_bytes(&[0u8; 64])),
+            attestation: RamLfeReceiptAttestation::Signed(Signature::from_bytes(
+                &[0u8; iroha_crypto::ML_DSA_87_SIGNATURE_BYTES],
+            )),
             phone_retail_canonicality: None,
         };
         let signer = checked_seed_keypair(0x41);
@@ -889,9 +920,12 @@ mod tests {
     #[test]
     fn identifier_resolution_receipt_rejects_malformed_ed25519_signature_r() {
         let payload = live_identifier_resolution_payload_fixture();
-        let signer = checked_seed_keypair(0x42);
-        let signature = Signature::try_from_bytes(checked_signature(&signer, &payload).payload())
-            .expect("checked identifier receipt fixture signature passes admission");
+        let signer = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Ed25519).unwrap();
+        let signature = Signature::try_new(
+            signer.private_key(),
+            &payload.attestation_message().unwrap(),
+        )
+        .unwrap();
         for (label, replacement_r) in [
             ("small-order", SMALL_ORDER_ED25519_R),
             ("noncanonical", NONCANONICAL_ED25519_R),
@@ -958,7 +992,7 @@ mod tests {
             )
             .expect("valid uaid"),
             account_id: AccountId::parse_encoded(
-                "sorauﾛ1NiGｸﾛﾋRuﾎQtﾐpヱﾈｻHﾍﾐ3RZﾕYdvbｺhcｽG8A8ｿRﾗeP1E463",
+                "soraQﾌﾕCBヰhXtnﾄFWﾄﾊQaﾍDDCﾌMﾊnｵﾕLYPcfuﾛUhﾏﾄrXヰvﾌKｾxeﾙjﾊCBﾈPDﾒHqwSLJMB7",
             )
             .expect("valid i105 account"),
         }
@@ -1000,13 +1034,10 @@ mod tests {
         };
         let signer = checked_seed_keypair(0x51);
         let signature = checked_signature(&signer, &payload);
-        signature
-            .verify(signer.public_key(), &payload)
+        payload
+            .verify_attestation(signer.public_key(), &signature)
             .expect("checked live identifier output-opening fixture signature verifies");
-        crate::ram_lfe::RamLfeOutputOpening {
-            signature: signature.into(),
-            payload,
-        }
+        crate::ram_lfe::RamLfeOutputOpening { signature, payload }
     }
     fn fixture_input_ciphertext_hash() -> Hash {
         hash_hex("1111111111111111111111111111111111111111111111111111111111111111")
@@ -1174,7 +1205,7 @@ mod current_receipt_network_tests {
     #[test]
     fn receipt_network_is_mandatory_first_raw32_and_covered_by_signature() {
         let signer =
-            iroha_crypto::KeyPair::try_from_seed(vec![0x71; 32], iroha_crypto::Algorithm::Ed25519)
+            iroha_crypto::KeyPair::try_from_seed(vec![0x71; 32], iroha_crypto::Algorithm::MlDsa87)
                 .unwrap();
         let raw = norito::json::from_str::<norito::json::Value>(include_str!(
             "../../../fixtures/soracloud/identifier_receipt_vectors_v1.json"
@@ -1199,9 +1230,9 @@ mod current_receipt_network_tests {
             expires_at_ms: Some(200),
         };
         let opening = RamLfeOutputOpening {
-            signature: SignatureOf::try_new(signer.private_key(), &opening_payload)
-                .unwrap()
-                .into(),
+            signature: opening_payload
+                .sign_attestation(signer.private_key())
+                .unwrap(),
             payload: opening_payload,
         };
         let payload = IdentifierResolutionReceiptPayload {
@@ -1227,10 +1258,11 @@ mod current_receipt_network_tests {
             uaid: UniversalAccountId::from_hash(output),
             account_id: AccountId::new(signer.public_key().clone()),
         };
-        let signature = SignatureOf::try_new(signer.private_key(), &payload).unwrap();
-        signature.verify(signer.public_key(), &payload).unwrap();
-        // SignatureOf and receipt.payload_bytes() own the fixed bare payload.
-        // encode_canonical instead owns a full Norito frame and header.
+        let signature = payload.sign_attestation(signer.private_key()).unwrap();
+        payload
+            .verify_attestation(signer.public_key(), &signature)
+            .unwrap();
+        // The network identity leads the bare payload after the signature domain.
         let bytes = payload.encode();
         assert_eq!(bytes[0], 32);
         assert_eq!(&bytes[1..33], network.as_bytes());
@@ -1238,7 +1270,11 @@ mod current_receipt_network_tests {
         changed.network_id = NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"other-network")),
         );
-        assert!(signature.verify(signer.public_key(), &changed).is_err());
+        assert!(
+            changed
+                .verify_attestation(signer.public_key(), &signature)
+                .is_err()
+        );
         let json = norito::json::to_string(&payload).unwrap();
         let decoded: IdentifierResolutionReceiptPayload = norito::json::from_str(&json).unwrap();
         assert_eq!(decoded, payload);
@@ -1249,7 +1285,7 @@ mod current_receipt_network_tests {
     #[test]
     fn original_phone_and_opening_json_use_exact_typed_carriers() {
         let signer =
-            iroha_crypto::KeyPair::try_from_seed(vec![0x72; 32], iroha_crypto::Algorithm::Ed25519)
+            iroha_crypto::KeyPair::try_from_seed(vec![0x72; 32], iroha_crypto::Algorithm::MlDsa87)
                 .unwrap();
         let hash = Hash::new(b"typed-original-data");
         let network =
@@ -1266,9 +1302,7 @@ mod current_receipt_network_tests {
             expires_at_ms: Some(200),
         };
         let opening = RamLfeOutputOpening {
-            signature: SignatureOf::try_new(signer.private_key(), &original)
-                .unwrap()
-                .into(),
+            signature: original.sign_attestation(signer.private_key()).unwrap(),
             payload: original,
         };
         let phone = PhoneRetailCanonicalityPayloadV1 {

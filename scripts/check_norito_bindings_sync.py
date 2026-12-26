@@ -142,6 +142,7 @@ def update_flags(flags: PathFlags, raw_path: str) -> None:
     if (
         path.startswith("crates/norito/")
         or path.startswith("crates/norito_derive/")
+        or path.startswith("crates/norito_derive_syntax/")
         or path == "norito.md"
         or path == "specs/norito.md"
         or path.startswith("specs/norito/")

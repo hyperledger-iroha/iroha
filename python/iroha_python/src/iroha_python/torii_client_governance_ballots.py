@@ -135,7 +135,7 @@ def create_torii_client_governance_ballot_mixin(
                 context=f"{context} response",
             )
 
-        def governance_submit_plain_ballot(
+        def draft_governance_plain_ballot(
             self,
             payload: Mapping[str, Any],
             *,
@@ -151,7 +151,7 @@ def create_torii_client_governance_ballot_mixin(
                 context="governance plain ballot",
             )
 
-        def governance_submit_zk_ballot_v1(
+        def draft_governance_zk_ballot_v1(
             self,
             payload: Mapping[str, Any],
             *,
@@ -167,7 +167,7 @@ def create_torii_client_governance_ballot_mixin(
                 context="governance zk ballot v1",
             )
 
-        def governance_submit_zk_ballot_proof_v1(
+        def draft_governance_zk_ballot_proof_v1(
             self,
             payload: Mapping[str, Any],
             *,

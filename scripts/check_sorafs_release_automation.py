@@ -17,6 +17,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from check_sorafs_release_version_map import (  # noqa: E402
+    _is_link,
     _read_bytes_no_follow,
     _require_regular_repo_file,
 )
@@ -891,7 +892,7 @@ SORAFS_CLI_LOCK_TRIGGER_PATHS = frozenset(
 )
 RELEASE_VERSION_MAP_CONTRACT_MARKERS: dict[str, tuple[str, ...]] = {
     "scripts/check_sorafs_release_version_map.py": (
-        'RELEASE_PACKAGE_IDS = frozenset(\n    {"sorafs-car", "sorafs-manifest", "sorafs-orchestrator"}\n)',
+        'RELEASE_PACKAGE_IDS = frozenset(\n    {"sorafs-car", "sorafs-chunker", "sorafs-manifest", "sorafs-orchestrator"}\n)',
         "release_version must match every CLI release package version",
     ),
     "scripts/tests/check_sorafs_release_version_map_test.py": (
@@ -900,6 +901,11 @@ RELEASE_VERSION_MAP_CONTRACT_MARKERS: dict[str, tuple[str, ...]] = {
 }
 WORKFLOWS: dict[str, tuple[str, ...]] = {
     ".github/workflows/sorafs-cli-release.yml": (
+        # An explicit bash shell runs with pipefail, so tee cannot hide a failure.
+        "        id: version\n"
+        "        shell: bash\n"
+        "        run: |\n"
+        "          python3 scripts/check_sorafs_release_automation.py | tee release-automation-summary.json\n",
         '- "scripts/sorafs_javascript_test_events.mjs"',
         '- "scripts/tests/sorafs_javascript_test_events_test.mjs"',
         '"sorafs-cli-v*"',
@@ -1085,8 +1091,12 @@ WORKFLOWS: dict[str, tuple[str, ...]] = {
         '--source-commit "$source_commit"',
         '--source-date-epoch "$source_date_epoch"',
         'binary_suffix: ".exe"',
-        "find . -type f ! -name SHA256SUMS -print",
-        "done > SHA256SUMS",
+        'checksums="$(mktemp ../sorafs-cli-checksums.XXXXXX)"',
+        "find . -type f ! -name SHA256SUMS -print | LC_ALL=C sort | while IFS= read -r file; do",
+        'sha256sum -- "$file"',
+        'shasum -a 256 -- "$file"',
+        'done > "$checksums"',
+        'mv "$checksums" SHA256SUMS',
         "name: sorafs-cli-release-gate-${{ github.run_id }}",
         "path: artifacts/release-gate",
         "artifacts/release-gate/artifacts/sorafs-release/sorafs-release.spdx.json",
@@ -1196,7 +1206,11 @@ WORKFLOWS: dict[str, tuple[str, ...]] = {
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
         "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
         'python-version: "3.12"',
-        "bash ci/check_sorafs_fixtures.sh",
+        # An explicit bash shell runs with pipefail, so tee cannot hide a failure.
+        "        shell: bash\n"
+        "        run: |\n"
+        "          mkdir -p artifacts/sorafs-fixtures\n"
+        "          bash ci/check_sorafs_fixtures.sh 2>&1 | tee artifacts/sorafs-fixtures/conformance.log\n",
         "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
         'go-version: "1.27.x"',
         "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
@@ -1204,7 +1218,11 @@ WORKFLOWS: dict[str, tuple[str, ...]] = {
         "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     ),
     ".github/workflows/sorafs-orchestrator-sdk.yml": (
-        "node --test scripts/tests/sorafs_javascript_test_events_test.mjs scripts/tests/sorafs_javascript_child_files_test.mjs scripts/tests/sorafs_javascript_child_input_test.mjs scripts/tests/sorafs_javascript_child_loads_test.mjs scripts/tests/sorafs_javascript_child_session_test.mjs",
+        "          node --test scripts/tests/sorafs_javascript_test_events_test.mjs\n",
+        "          node --test scripts/tests/sorafs_javascript_child_files_test.mjs\n",
+        "          node --test scripts/tests/sorafs_javascript_child_input_test.mjs\n",
+        "          node --test scripts/tests/sorafs_javascript_child_loads_test.mjs\n",
+        "          node --test scripts/tests/sorafs_javascript_child_session_test.mjs\n",
         '- "scripts/sorafs_javascript_test_events.mjs"',
         '- "scripts/tests/sorafs_javascript_test_events_test.mjs"',
         'cron: "41 3 * * *"',
@@ -1296,7 +1314,10 @@ SORAFS_JAVASCRIPT_CHILD_PATHS = frozenset({
     "scripts/tests/sorafs_javascript_test_events_test.mjs",
 })
 SORAFS_JAVASCRIPT_PARITY_RUNNER = "ci/sdk_sorafs_orchestrator.sh"
-SORAFS_JAVASCRIPT_SOURCE_COMMAND = '    "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs" "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"'
+SORAFS_JAVASCRIPT_SOURCE_COMMAND = (
+    '    "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs"\n'
+    '    "${node_binary}" --test "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"'
+)
 SORAFS_JAVASCRIPT_CHILD_PYTHON_TESTS = (
     "scripts/tests/sorafs_javascript_child_abi_contract_test.py",
     "scripts/tests/sorafs_javascript_input_files_test.py",
@@ -1311,10 +1332,21 @@ SORAFS_JAVASCRIPT_CHILD_WORKFLOWS = (
     ".github/workflows/sorafs-cli-release.yml",
     ".github/workflows/sorafs-orchestrator-sdk.yml",
 )
-SORAFS_JAVASCRIPT_CHILD_COMMAND = "node --test scripts/tests/sorafs_javascript_test_events_test.mjs scripts/tests/sorafs_javascript_child_files_test.mjs scripts/tests/sorafs_javascript_child_input_test.mjs scripts/tests/sorafs_javascript_child_loads_test.mjs scripts/tests/sorafs_javascript_child_session_test.mjs"
+# One file for each call: Node exits 0 when only some of several files exist.
+SORAFS_JAVASCRIPT_CHILD_TESTS = (
+    "scripts/tests/sorafs_javascript_test_events_test.mjs",
+    "scripts/tests/sorafs_javascript_child_files_test.mjs",
+    "scripts/tests/sorafs_javascript_child_input_test.mjs",
+    "scripts/tests/sorafs_javascript_child_loads_test.mjs",
+    "scripts/tests/sorafs_javascript_child_session_test.mjs",
+)
+SORAFS_JAVASCRIPT_CHILD_COMMAND = "\n".join(
+    f"          node --test {test}" for test in SORAFS_JAVASCRIPT_CHILD_TESTS
+)
 SORAFS_JAVASCRIPT_CHILD_STEP = (
     "      - name: Verify fixed JavaScript child-custody ownership\n"
-    f"        run: {SORAFS_JAVASCRIPT_CHILD_COMMAND}"
+    "        run: |\n"
+    f"{SORAFS_JAVASCRIPT_CHILD_COMMAND}"
 )
 SORAFS_JAVASCRIPT_NODE_STEP = (
     "      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0\n"
@@ -1374,17 +1406,17 @@ NATIVE_GOVERNANCE_SDK_CONTRACTS: dict[str, tuple[str, ...]] = {
         *JAVA_GOVERNANCE_WORKFLOW_STEP_MARKERS,
     ),
     SWIFT_GOVERNANCE_VALIDATOR_TEST: (
-        "ABI-33 connect_norito_bridge with Governance DAG symbols is required.",
+        "ABI-34 connect_norito_bridge with Governance DAG symbols is required.",
         "guard try requireGovernanceDagNativeBridge() else",
         "XCTFail(\"\\(Self.nativeValidationRequiredMessage) \\(unavailableMessage)\")",
     ),
     KOTLIN_GOVERNANCE_VALIDATOR_TEST: (
-        "ABI-33 connect_norito_bridge with Governance DAG symbols is required.",
+        "ABI-34 connect_norito_bridge with Governance DAG symbols is required.",
         "        requireGovernanceDagNativeBridge()\n",
         "throw AssertionError(requiredMessage)",
     ),
     JAVA_GOVERNANCE_VALIDATOR_TEST: (
-        "ABI-33 connect_norito_bridge with all SoraFS reference symbols is required.",
+        "ABI-34 connect_norito_bridge with all SoraFS reference symbols is required.",
         "  private static void requireNativeBridge() {\n",
         (
             "  private static void "
@@ -1409,7 +1441,7 @@ def _release_auth_document_paths(root: Path) -> tuple[str, ...]:
         docs_metadata = docs_root.lstat()
     except OSError as error:
         raise ValueError("docs: release-auth documentation tree is missing") from error
-    if stat.S_ISLNK(docs_metadata.st_mode) or not stat.S_ISDIR(docs_metadata.st_mode):
+    if _is_link(docs_metadata) or not stat.S_ISDIR(docs_metadata.st_mode):
         raise ValueError("docs: release-auth documentation tree is missing")
 
     pending: list[tuple[Path, tuple[str, ...], os.stat_result]] = [
@@ -1428,7 +1460,7 @@ def _release_auth_document_paths(root: Path) -> tuple[str, ...]:
                 "changed during enumeration"
             ) from error
         if (
-            stat.S_ISLNK(observed_metadata.st_mode)
+            _is_link(observed_metadata)
             or not stat.S_ISDIR(observed_metadata.st_mode)
             or (observed_metadata.st_dev, observed_metadata.st_ino)
             != (expected_metadata.st_dev, expected_metadata.st_ino)
@@ -1457,13 +1489,15 @@ def _release_auth_document_paths(root: Path) -> tuple[str, ...]:
             entry_prefix = (*prefix, entry.name)
             relative = "/".join(("docs", *entry_prefix))
             try:
-                metadata = entry.stat(follow_symlinks=False)
+                # Windows DirEntry.stat() omits the file ID and link count.
+                # Require a full no-follow lookup for both files and directories.
+                metadata = (directory / entry.name).lstat()
             except OSError as error:
                 raise ValueError(
                     f"{relative}: release-auth documentation entry changed "
                     "during enumeration"
                 ) from error
-            if stat.S_ISLNK(metadata.st_mode):
+            if _is_link(metadata):
                 raise ValueError(
                     f"{relative}: release-auth documentation paths must not "
                     "contain symlinks"
@@ -2428,6 +2462,16 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
     if relative == ".github/workflows/sorafs-cli-release.yml":
         pull_request_path_entries = _pull_request_path_entries(source)
         pull_request_paths = _pull_request_paths(source)
+        for path in (
+            "scripts/release_artifact_windows.py",
+            "scripts/workspace_source_keeper_windows.py",
+            "scripts/tests/release_artifact_windows_test.py",
+            "scripts/tests/package_iroha_cli_windows_test.py",
+        ):
+            if (pull_request_path_entries or ()).count(path) != 1:
+                errors.append(
+                    f"{relative}: Windows packaging requires exactly one trigger for {path}"
+                )
         if any((pull_request_path_entries or ()).count(path) != 1
                for path in SORAFS_JAVASCRIPT_CONTENT_PATHS):
             errors.append(
@@ -2564,7 +2608,7 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                 'exit "$sdkmanager_status"',
                 "cargo fetch --locked",
                 'java-version: "21"',
-                "Build and authenticate the exact ABI-33 Kotlin bridge",
+                "Build and authenticate the exact-ABI Kotlin bridge",
                 'test ! -e "$native_root"',
                 "cargo build --locked --offline --release -p connect_norito_bridge",
                 "cargo build --locked --offline --release -p kotlin-fixture-gen",
@@ -2572,17 +2616,21 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                 '--target "$target" --target-dir "$native_root/cargo-target"',
                 "check_native_sdk_artifact.py record",
                 '--sdk c-jni --target "$target"',
-                'echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir" >> "$GITHUB_ENV"',
-                'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen" >> "$GITHUB_ENV"',
+                '          {\n'
+                '            echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir"\n'
+                '            echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen"\n'
+                '            echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest"\n'
+                '          } >> "$GITHUB_ENV"\n',
                 'echo "MOBILE_SDK_ANDROID_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"',
-                "Require fresh ABI-33 JNI bridge in complete Kotlin and Java suites",
+                "Require fresh exact-ABI JNI bridge in complete Kotlin and Java suites",
                 "working-directory: kotlin",
                 "./gradlew --no-daemon --no-build-cache --rerun-tasks",
                 "--no-configuration-cache",
                 ":core-jvm:test :tools:test",
                 ":client-android:testDebugUnitTest",
                 ":client-android:testDebugHostNative",
-                ":kagemusha-wallet-android:testDebugUnitTest --console=plain",
+                ":kagemusha-wallet-android:testDebugUnitTest",
+                ":kagemusha-wallet-android:testDebugHostNative --console=plain",
                 "Validate every mobile parity test lane",
                 "python3 -I scripts/check_sorafs_mobile_parity_reports.py",
                 '--report-root "$MOBILE_SDK_ANDROID_ARTIFACT_DIR/gradle-build/iroha_kotlin_sdk"',
@@ -2599,14 +2647,14 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                 "runs-on: ubuntu-24.04",
                 'IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"',
                 "actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68",
-                "Build and authenticate the exact ABI-33 C# bridge",
+                "Build and authenticate the exact-ABI C# bridge",
                 "cargo build --locked --release -p connect_norito_bridge",
-                "native-sdk-abi33.json",
+                "native-sdk-abi.json",
                 "check_native_sdk_artifact.py record",
                 "check_native_sdk_artifact.py verify",
                 "dotnet restore Hyperledger.Iroha.Sdk.sln",
                 "dotnet build Hyperledger.Iroha.Sdk.sln -c Release --no-restore -warnaserror",
-                "Run complete C# ABI-33 parity suite",
+                "Run complete C# native ABI parity suite",
                 "dotnet test --solution Hyperledger.Iroha.Sdk.sln -c Release --no-build",
             ),
         }
@@ -2622,9 +2670,9 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                     )
             if job_name == "mobile-parity":
                 stages = (
-                    "Build and authenticate the exact ABI-33 Kotlin bridge",
+                    "Build and authenticate the exact-ABI Kotlin bridge",
                     "Prepare canonical Kotlin test outputs",
-                    "Require fresh ABI-33 JNI bridge in complete Kotlin and Java suites",
+                    "Require fresh exact-ABI JNI bridge in complete Kotlin and Java suites",
                     "Validate every mobile parity test lane",
                     "Reauthenticate the consumed Kotlin bridge",
                     "Upload Kotlin and Java native parity evidence",
@@ -3395,7 +3443,28 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                     "source evidence, platform SBOM, scan, checksum, and upload "
                     "steps are out of order"
                 )
-        if source.count("python3 scripts/package_sorafs_cli_candidate.py") != 2:
+        # Bind the two actual package commands, including their distinct output
+        # directories. A comment, echoed command or invocation elsewhere cannot
+        # stand in for a replay in the platform package step.
+        package_job = _workflow_job(source, "package") or ""
+        command = "python scripts/package_sorafs_cli_candidate.py"
+        candidate_step = (
+            "\n      - name: Rebuild deterministic platform archive and run clean-consumer smoke\n"
+            "        shell: bash\n        run: |\n"
+            '          version="${{ needs.release-gate.outputs.version }}"\n'
+            '          target="${{ matrix.target }}"\n'
+            '          first_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-first.XXXXXX")"\n'
+            '          replay_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-replay.XXXXXX")"\n'
+        ) + "".join(
+            f"          {command} \\\n"
+            "            --input-dir artifacts/sorafs-cli \\\n"
+            f'            --out-dir "${run}_out" \\\n'
+            '            --version "$version" \\\n'
+            '            --target "$target" \\\n'
+            f"            | tee candidate-package-{run}.json\n"
+            for run in ("first", "replay")
+        )
+        if source.count(command) != 2 or package_job.count(candidate_step) != 1:
             errors.append(
                 f"{relative}: deterministic platform candidate must be built "
                 "exactly twice for byte-identical replay"

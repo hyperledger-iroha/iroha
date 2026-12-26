@@ -33,10 +33,10 @@ fn policy(
             uid: [uid; 32],
             revision,
             accounts: accounts.iter().cloned().collect::<BTreeSet<_>>(),
-            holding_limit: holding.map(|amount| escrow::xor_quantity(amount).unwrap()),
+            holding_limit: holding.map(|amount| escrow::unit_quantity(amount).unwrap()),
             daily_window: AssetUidDailyWindowV1::UtcDay,
-            daily_spend_limit: spend.map(|amount| escrow::xor_quantity(amount).unwrap()),
-            daily_outgoing_limit: outgoing.map(|amount| escrow::xor_quantity(amount).unwrap()),
+            daily_spend_limit: spend.map(|amount| escrow::unit_quantity(amount).unwrap()),
+            daily_outgoing_limit: outgoing.map(|amount| escrow::unit_quantity(amount).unwrap()),
         },
     }
     .execute(&holder(), tx)
@@ -239,7 +239,7 @@ fn uid_source_activity_prefix_holds_both_ceilings_without_consuming_usage() {
         );
         execute_settle(SettleSccpV1::inbound(id), &holder(), &mut tx)
             .expect("daily ceiling lifted");
-        let charged = escrow::xor_quantity(2 * ONE_XOR).unwrap();
+        let charged = escrow::unit_quantity(2 * ONE_XOR).unwrap();
         assert_eq!(
             usage(&tx, 64),
             (charged.clone(), charged),
@@ -310,6 +310,21 @@ fn enroll_system(tx: &mut StateTransaction<'_, '_>, account: &AccountId) {
     .expect("issuer classifies exact system account");
 }
 
+/// Mandatory enrollment activates only once the accounts of a due slash are enrolled.
+fn enroll_staking_custody(tx: &mut StateTransaction<'_, '_>) {
+    let policy = tx
+        .world
+        .parameters
+        .get()
+        .staking_policy()
+        .expect("install sets a staking policy in XOR")
+        .clone();
+    for account in BTreeSet::from([policy.stake_escrow_account_id, policy.slash_sink_account_id]) {
+        recipients::ensure_registered(tx, &account).expect("register staking custody");
+        enroll_system(tx, &account);
+    }
+}
+
 #[test]
 fn enrollment_refusal_retains_new_recipient_registration_and_retries() {
     let state = state();
@@ -320,6 +335,7 @@ fn enrollment_refusal_retains_new_recipient_registration_and_retries() {
     let route_escrow = escrow_of(&tx, ETH);
     enroll_system(&mut tx, &holder());
     enroll_system(&mut tx, &route_escrow);
+    enroll_staking_custody(&mut tx);
     ActivateAssetUidEnrollmentV1 {
         asset_definition_id: sccp_taira_xor_asset_definition_id(),
     }
@@ -359,6 +375,7 @@ fn sccp_enrolled_precheck_retains_original_decode_refusal_without_movement() {
     for account in [&holder(), &route_escrow, &recipient] {
         enroll_system(&mut tx, account);
     }
+    enroll_staking_custody(&mut tx);
     let definition = sccp_taira_xor_asset_definition_id();
     ActivateAssetUidEnrollmentV1 {
         asset_definition_id: definition.clone(),

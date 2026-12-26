@@ -3,6 +3,7 @@ package org.hyperledger.iroha.sdk.tx
 import java.math.BigInteger
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder.BatchMode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -37,14 +38,14 @@ class DetachedTransactionInspectionTest {
         assertEquals(BigInteger("18446744073709551615"), result.creationTimeMs)
         assertIs<FeePaymentIntent.Authority>(result.feePayment)
         val instruction = assertIs<DetachedExecutableInspection.AssetTransferBatch>(result.executable)
-        assertEquals(DetachedTransferBatchMode.INDEPENDENT, instruction.mode)
+        assertEquals(BatchMode.INDEPENDENT, instruction.mode)
         assertEquals(listOf("first", "second"), instruction.entries.map { it.legId })
         assertEquals(listOf("israel", "roman"), instruction.entries.map { it.destinationAccountId })
         assertEquals(listOf("20", "60"), instruction.entries.map { it.amount })
         val atomic = assertIs<DetachedExecutableInspection.AssetTransferBatch>(
             parse(review(batch.replace("independent", "atomic"))).executable,
         )
-        assertEquals(DetachedTransferBatchMode.ATOMIC, atomic.mode)
+        assertEquals(BatchMode.ATOMIC, atomic.mode)
     }
 
     @Test fun escrowRetainsIndependentAttestorsPredicatesAndDistinctWindows() {

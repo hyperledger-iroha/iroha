@@ -26,7 +26,7 @@ use crate::{
 };
 use asset_uid::collect_asset_uid_policies;
 use iroha_data_model::{
-    account::{AccountController, AccountId, MultisigMember, MultisigPolicy},
+    account::AccountId,
     query::{
         QueryOutputBatchBox, QueryOutputBatchBoxTuple, dsl::CompoundPredicate,
         error::QueryExecutionFail as Error, parameters::QueryParams,
@@ -305,7 +305,10 @@ where
         .into());
     }
     Ok((
-        OrdinaryIterable::Legacy(ValidQuery::execute(query, predicate, state).map_err(Into::into)?),
+        OrdinaryIterable::Legacy(
+            ValidQuery::execute(query, predicate, state)
+                .map_err(Into::<QueryAttemptError>::into)?,
+        ),
         QueryExecutionStats::default(),
     ))
 }
@@ -356,8 +359,9 @@ fn try_exact_uninit_box<T>(len: usize) -> Result<ExactRowStorage<T>, Error> {
         // SAFETY: `layout` describes exactly `len` consecutive slots. Null is
         // handled before ownership is constructed; `Box` later deallocates the
         // identical slice layout.
-        NonNull::new(unsafe { alloc(layout).cast::<MaybeUninit<T>>() })
-            .ok_or(Error::CapacityLimit)?
+        crate::execution_attempt::query_allocation(|| {
+            NonNull::new(unsafe { alloc(layout).cast::<MaybeUninit<T>>() })
+        })?
     };
     let slice = core::ptr::slice_from_raw_parts_mut(allocation.as_ptr(), len);
     // SAFETY: `slice` is the exact allocation above (or the aligned dangling
@@ -416,6 +420,33 @@ impl RetainedDecodeBudget {
     fn next_limit(&self) -> Result<usize, Error> {
         usize::try_from(self.per_item_graph_bytes.min(self.remaining_graph_bytes))
             .map_err(|_| Error::CapacityLimit)
+    }
+
+    /// Decode one preflighted native row and charge its owned graph exactly once.
+    ///
+    /// The measured query allowance encloses the admission observer. Passing that
+    /// allowance as the schema limit as well would turn a genuine shortfall into
+    /// a protocol refusal because Norito checks protocol layers first.
+    fn decode_native_row<T>(
+        &mut self,
+        bytes: &[u8],
+        table: &'static str,
+    ) -> Result<T, QueryAttemptError>
+    where
+        T: NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>,
+    {
+        let elements = bytes.len().checked_mul(8).ok_or(Error::CapacityLimit)?;
+        let query =
+            norito::DecodeLimits::new(elements, bytes.len(), elements, self.next_limit()?, 64);
+        let (result, usage) = norito::core::with_decode_limits_measured(query, || {
+            norito::decode_canonical_for_admission(
+                bytes,
+                norito::canonical_decode_limits(bytes.len()),
+            )
+        });
+        let value = result.map_err(|error| super::stored_decode_error(error, table))?;
+        self.record_decoded(usage.total_allocated_bytes())?;
+        Ok(value)
     }
 
     fn record_decoded(&mut self, allocated_bytes: usize) -> Result<(), Error> {
@@ -590,47 +621,6 @@ fn clone_peer_for_admission(
         usage.total_allocated_bytes(),
     ))
 }
-/// Copy a canonical account identity with exact, fallible member/key ownership.
-/// The key and member-vector charges share the enclosing Norito allocation budget.
-fn clone_account_for_admission(
-    account: &AccountId,
-    maximum_allocated_bytes: usize,
-) -> Result<(AccountId, usize), Error> {
-    let limits = norito::DecodeLimits::new(0, 0, 0, maximum_allocated_bytes, 0);
-    let (cloned, usage) =
-        norito::core::with_decode_limits_measured(limits, || match account.controller() {
-            AccountController::Single(key) => key
-                .try_clone_for_admission()
-                .map(AccountId::new)
-                .map_err(|_| Error::CapacityLimit),
-            AccountController::Multisig(policy) => {
-                let bytes = exact_slot_bytes::<MultisigMember>(policy.members().len())?;
-                norito::core::reserve_decode_allocation(
-                    usize::try_from(bytes).map_err(|_| Error::CapacityLimit)?,
-                )
-                .map_err(|_| Error::CapacityLimit)?;
-                let mut members = ExactOwnedRows::new(policy.members().len(), bytes)?;
-                for member in policy.members() {
-                    let key = member
-                        .public_key()
-                        .try_clone_for_admission()
-                        .map_err(|_| Error::CapacityLimit)?;
-                    members.push(
-                        MultisigMember::new(key, member.weight())
-                            .map_err(|_| Error::CapacityLimit)?,
-                    )?;
-                }
-                let policy = MultisigPolicy::from_serialized(
-                    policy.version(),
-                    policy.threshold(),
-                    members.finish()?.into_vec()?,
-                )
-                .map_err(|_| Error::CapacityLimit)?;
-                Ok(AccountId::new_multisig(policy))
-            }
-        });
-    Ok((cloned?, usage.total_allocated_bytes()))
-}
 fn account_prefix_target(
     fetch: u64,
     limit: Option<u64>,
@@ -643,44 +633,6 @@ fn account_prefix_target(
     };
     let probe = keep.checked_add(1).ok_or(Error::CapacityLimit)?;
     Ok(limit.map_or(probe, |limit| limit.min(probe)))
-}
-/// Bound the borrowed controller graph before encoding can traverse every member.
-fn ensure_account_source_graph(account: &AccountId, maximum: usize) -> Result<(), Error> {
-    let graph_limit = maximum
-        .checked_sub(core::mem::size_of::<AccountId>())
-        .ok_or(Error::CapacityLimit)?;
-    let mut total = match account.controller() {
-        AccountController::Single(_) => 0,
-        AccountController::Multisig(policy) => policy
-            .members()
-            .len()
-            .checked_mul(core::mem::size_of::<MultisigMember>())
-            .ok_or(Error::CapacityLimit)?,
-    };
-    // Reject an oversized member vector before walking its keys.
-    if total > graph_limit {
-        return Err(Error::CapacityLimit);
-    }
-    let mut key = |key: &iroha_crypto::PublicKey| -> Result<(), Error> {
-        let (_, bytes) = key.try_to_bytes().map_err(|_| Error::CapacityLimit)?;
-        total = total
-            .checked_add(bytes.len())
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::CapacityLimit)?;
-        if total > graph_limit {
-            return Err(Error::CapacityLimit);
-        }
-        Ok(())
-    };
-    match account.controller() {
-        AccountController::Single(public_key) => key(public_key),
-        AccountController::Multisig(policy) => {
-            for member in policy.members() {
-                key(member.public_key())?;
-            }
-            Ok(())
-        }
-    }
 }
 fn collect_account_ids(
     params: &QueryParams,
@@ -714,20 +666,18 @@ fn collect_account_ids(
     let mut selected = 0_usize;
     for (account, _) in state.world().accounts().iter().take(maximum_rows) {
         execution_stats.record_preflighted_item(work, budget)?;
-        ensure_account_source_graph(account, maximum)?;
         drop(encode_bounded_frame(account, maximum)?);
         selected = selected.checked_add(1).ok_or(Error::CapacityLimit)?;
     }
-    let (mut graph, slot_bytes) =
+    // An account ID is 50 inline bytes with no graph: the slots are the whole
+    // retained allocation, and a copy allocates nothing.
+    let (_, slot_bytes) =
         RetainedDecodeBudget::new::<AccountId>(selected, limits.max_source_item_bytes())?;
     let mut rows = ExactOwnedRows::new(selected, slot_bytes)?;
     for (account, _) in state.world().accounts().iter().take(selected) {
         execution_stats.record_preflighted_item(work, budget)?;
-        ensure_account_source_graph(account, maximum)?;
         drop(encode_bounded_frame(account, maximum)?);
-        let (owned, allocated) = clone_account_for_admission(account, graph.next_limit()?)?;
-        graph.record_decoded(allocated)?;
-        rows.push(owned)?;
+        rows.push(account.clone())?;
     }
     Ok((rows.finish()?, execution_stats))
 }
@@ -1135,6 +1085,7 @@ impl<T> Drop for ExactTopK<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     #[test]
     fn residual_inventory_is_explicit_and_exhaustive() {
         assert_eq!(ADMITTED_WORLD_PRODUCERS, 10);
@@ -1258,6 +1209,96 @@ mod tests {
             crate::query::store::LiveQueryStore::start_test(),
         )
     }
+    /// Exercise the row reader directly as well as through the adapter. A constrained
+    /// query can run out of memory while deriving a key before reaching the row.
+    fn noncanonical_row<T>(value: &T, table: &'static str) -> Vec<u8>
+    where
+        T: NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>,
+    {
+        let bytes =
+            norito::encode_canonical_with_layout(value, norito::core::WireLayout::Fixed).unwrap();
+        super::super::assert_stored_row_projection(table, || {
+            let mut graph = RetainedDecodeBudget {
+                per_item_graph_bytes: 16_777_216,
+                remaining_graph_bytes: 16_777_216,
+            };
+            graph
+                .decode_native_row::<T>(&bytes, table)
+                .err()
+                .expect("a Fixed row fails the Compact canonical comparison")
+        });
+        bytes
+    }
+
+    /// The native decoder keeps protocol ties and live server limits distinct.
+    #[test]
+    fn native_row_decode_rejects_input_limits_and_retains_the_query_budget_owner() {
+        use base64::Engine as _;
+        use iroha_data_model::prelude::InstructionBox;
+        use norito::core::DecodeResourceError;
+
+        let graph = |bytes| RetainedDecodeBudget {
+            per_item_graph_bytes: bytes,
+            remaining_graph_bytes: bytes,
+        };
+        let (literal, resource) =
+            crate::execution_attempt::forged_instruction::self_limited_instruction_json();
+        let frame = base64::engine::general_purpose::STANDARD
+            .decode(literal.trim_matches('"'))
+            .unwrap();
+        let own = norito::canonical_decode_limits(frame.len());
+        let mut ample = graph(u64::try_from(own.max_total_allocated_bytes()).unwrap());
+        assert_eq!(
+            norito::decode_canonical::<InstructionBox>(&frame)
+                .unwrap_err()
+                .decode_resource_error(),
+            Some(resource)
+        );
+        let withheld = ample.remaining_graph_bytes;
+        let refused = ample
+            .decode_native_row::<InstructionBox>(&frame, "invalid row")
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            QueryAttemptError::StoredRowDecode {
+                table: "invalid row"
+            }
+        ));
+        assert_eq!(ample.remaining_graph_bytes, withheld);
+
+        let value = vec![7_u8; 128];
+        let valid = norito::encode_canonical(&value).unwrap();
+        assert_eq!(
+            ample
+                .decode_native_row::<Vec<u8>>(&valid, "invalid row")
+                .unwrap(),
+            value
+        );
+        let used = withheld - ample.remaining_graph_bytes;
+        assert!(used > 0);
+        let mut short = graph(used - 1);
+        let refused = short
+            .decode_native_row::<Vec<u8>>(&valid, "invalid row")
+            .unwrap_err();
+        assert!(matches!(&refused, QueryAttemptError::Deferred(reason)
+            if matches!(reason.decode_refusal().map(|owner| owner.resource_error()),
+                Some(DecodeResourceError::TotalAllocationExceeded { limit, .. })
+                    if limit == used - 1)));
+        assert!(matches!(
+            super::super::query_transport_error(refused),
+            crate::query::snapshot::SnapshotQueryError::Execution(Error::CapacityLimit)
+        ));
+        assert_eq!(short.remaining_graph_bytes, used - 1);
+        let mut exact = graph(used);
+        assert_eq!(
+            exact
+                .decode_native_row::<Vec<u8>>(&valid, "invalid row")
+                .unwrap(),
+            value
+        );
+        assert_eq!(exact.remaining_graph_bytes, 0);
+    }
+
     #[test]
     fn bounded_escrow_scope_distinguishes_uninitialized_zero_and_refused_sources() {
         use crate::{
@@ -1394,6 +1435,21 @@ mod tests {
             .is_err(),
             "incomplete count cannot return an empty complete original"
         );
+        write(noncanonical_row(&scope, "asset_escrow_scope"));
+        {
+            let view = state.view();
+            super::super::assert_stored_row_projection("asset_escrow_scope", || {
+                asset_escrow_scope::collect(
+                    &query,
+                    &params,
+                    OrdinaryCursorMode::Ephemeral,
+                    limits,
+                    &view,
+                )
+                .err()
+                .expect("noncanonical stored row")
+            });
+        }
         write(vec![0; 4_097]);
         assert!(
             asset_escrow_scope::collect(
@@ -1587,13 +1643,15 @@ mod tests {
         let (state, query, expected, scope_original) = escrow_scope_fixture(1, 0);
         let params = one_scope_query_params();
         let budget = super::super::QueryExecutionBudget::from_weighted_limit(256 * 1024, 1, 1);
-        // A complete scope includes retained nested records, not merely its index row.
+        // A complete scope includes retained nested records, not merely its index row:
+        // 512 bytes hold the index row but not the scope with its record.
+        assert!(scope_original.len() < 512);
         assert!(matches!(
             asset_escrow_scope::collect(
                 &query,
                 &params,
                 OrdinaryCursorMode::Ephemeral,
-                escrow_scope_test_limits(1_024, budget),
+                escrow_scope_test_limits(512, budget),
                 &state.view()
             ),
             Err(QueryAttemptError::Rejected(Error::CapacityLimit))
@@ -1853,8 +1911,8 @@ mod tests {
                 uid: [7; 32],
             },
         );
-        // Ten members are the most that one 1 KiB source row admits.
-        for members in [1, 10] {
+        // Fourteen members are the most that one 1 KiB source row admits.
+        for members in [1, 14] {
             asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(members));
             let member = get(&tx, &query);
             assert!(member.binding.is_some() && member.policy.is_some());
@@ -1868,7 +1926,7 @@ mod tests {
                 "a populated context exceeds one name-ID source item"
             );
         }
-        asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(11));
+        asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(15));
         assert!(
             matches!(
                 asset_fi_context::collect(
@@ -1878,13 +1936,32 @@ mod tests {
                     limits,
                     &tx
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::CapacityLimit
-                ))
+                Err(QueryAttemptError::Rejected(Error::CapacityLimit))
             ),
             "each selected native row stays within one source item"
         );
         asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(1));
+        // The inline slot is charged before any key scratch. A page that
+        // cannot hold the slot fails admission. The exact slot leaves zero
+        // graph space, so even the first account rendering must defer.
+        let inline = u64::try_from(core::mem::size_of_val(&observed)).unwrap();
+        let single = |bytes| {
+            asset_fi_context::collect(
+                &query,
+                &params,
+                OrdinaryCursorMode::Ephemeral,
+                page_geometry_test_limits(1, bytes),
+                &tx,
+            )
+        };
+        assert!(matches!(
+            single(inline - 1),
+            Err(QueryAttemptError::Rejected(Error::CapacityLimit))
+        ));
+        assert!(matches!(
+            single(inline),
+            Err(QueryAttemptError::Deferred(_))
+        ));
         assert!(
             matches!(
                 asset_fi_context::collect(
@@ -1894,8 +1971,9 @@ mod tests {
                     page_geometry_test_limits(1, source_bytes),
                     &tx
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+                Err(QueryAttemptError::Rejected(Error::CapacityLimit))
             ),
+            // A one-member snapshot is larger than a one-item row: no retry can fit it.
             "the FI row never exceeds the page that the policy reserves"
         );
         tx.world.smart_contract_state.remove(policy_key);
@@ -1961,15 +2039,18 @@ mod tests {
             },
         );
         assert!(
-            matches!(
-                refused,
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
-            ),
+            matches!(refused, Err(QueryAttemptError::Deferred(_))),
             "local codec refusal remains retryable"
         );
-        tx.world
-            .smart_contract_state
-            .insert(asset_fi::fi_key(&f.definition, &f.bank), vec![0; 32]);
+        tx.world.smart_contract_state.insert(
+            asset_fi::fi_key(&f.definition, &f.bank),
+            noncanonical_row(&f.fi(), "asset_fi_context"),
+        );
+        super::super::assert_stored_row_projection("asset_fi_context", || {
+            asset_fi_context::collect(&query, &params, OrdinaryCursorMode::Ephemeral, limits, &tx)
+                .err()
+                .expect("noncanonical stored row")
+        });
         assert!(
             matches!(
                 asset_fi_context::collect(
@@ -1979,9 +2060,9 @@ mod tests {
                     limits,
                     &tx
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::Conversion(_)
-                ))
+                Err(QueryAttemptError::StoredRowDecode {
+                    table: "asset_fi_context"
+                })
             ),
             "malformed retained FI is not an absent observation"
         );
@@ -2012,9 +2093,7 @@ mod tests {
                     limits,
                     &tx
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::Conversion(_)
-                ))
+                Err(QueryAttemptError::Rejected(Error::Conversion(_)))
             ),
             "non-Global definition is refused before malformed private rows are read"
         );
@@ -2161,8 +2240,9 @@ mod tests {
         assert!(rows.next().is_none(), "exact lookup has no continuation");
         let source_bytes = super::super::ORDINARY_NAME_ID_SOURCE_BYTES;
         assert!(
-            norito::encode_canonical(&original).unwrap().len() > source_bytes as usize,
-            "a receipt frame exceeds one name-ID source item"
+            norito::encode_canonical(&original).unwrap().len() as u64
+                <= composite_row_bytes(limits).unwrap(),
+            "a receipt frame fits the composite row the policy reserves"
         );
         assert_eq!(
             composite_row_bytes(limits).unwrap(),
@@ -2179,7 +2259,7 @@ mod tests {
                     one_item_page,
                     &state.view()
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+                Err(QueryAttemptError::Deferred(_))
             ),
             "the FI row never exceeds the page that the policy reserves"
         );
@@ -2375,12 +2455,25 @@ mod tests {
                     limits,
                     &state.view()
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::CapacityLimit
-                ))
+                Err(QueryAttemptError::Rejected(Error::CapacityLimit))
             ),
             "oversized source never decodes or becomes absent"
         );
+        write(noncanonical_row(&original, "asset_fi_receipt"));
+        {
+            let view = state.view();
+            super::super::assert_stored_row_projection("asset_fi_receipt", || {
+                asset_fi_receipt::collect(
+                    &query,
+                    &params,
+                    OrdinaryCursorMode::Ephemeral,
+                    limits,
+                    &view,
+                )
+                .err()
+                .expect("noncanonical stored row")
+            });
+        }
         write(vec![0; row]);
         assert!(
             matches!(
@@ -2391,9 +2484,9 @@ mod tests {
                     limits,
                     &state.view()
                 ),
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    Error::Conversion(_)
-                ))
+                Err(QueryAttemptError::StoredRowDecode {
+                    table: "asset_fi_receipt"
+                })
             ),
             "a frame within the FI row envelope decodes and is refused as malformed"
         );
@@ -2411,10 +2504,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(
-                refused,
-                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
-            ),
+            matches!(refused, Err(QueryAttemptError::Deferred(_))),
             "local capacity refusal must remain retryable"
         );
     }
@@ -2486,7 +2576,7 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+                Err(QueryAttemptError::Rejected(
                     Error::Conversion(message)
                 )) if message == "FI receipt lookup requires a Global asset definition"
             ),
@@ -2641,6 +2731,28 @@ mod tests {
             assert_eq!(row.fi.as_ref(), Some(&eligibility));
             assert!(row.attestation.is_none() && row.link.is_none());
             assert!(rows.next().is_none());
+        }
+        {
+            let mut world = state.world.block();
+            let key = crate::state::asset_fi::fi_key(&definition, &bank_query.fi_account_id);
+            world
+                .smart_contract_state
+                .insert(key, noncanonical_row(&eligibility, "asset_relationship"));
+            world.commit();
+        }
+        {
+            let view = state.view();
+            super::super::assert_stored_row_projection("asset_relationship", || {
+                asset_relationship::collect_asset_fi(
+                    &bank_query,
+                    &params,
+                    OrdinaryCursorMode::Ephemeral,
+                    torii_geometry_test_limits(),
+                    &view,
+                )
+                .err()
+                .expect("noncanonical stored row")
+            });
         }
         let key = crate::state::asset_fi::fi_key(&definition, &owner);
         {
@@ -3051,13 +3163,16 @@ mod tests {
             Err(Error::CapacityLimit)
         ));
     }
+
     #[test]
     fn bounded_trigger_rows_preserve_typed_order_and_frozen_cursor_prefix() {
         use iroha_data_model::query::parameters::FetchSize;
         use iroha_primitives::nonzero;
         let state = trigger_test_state();
         let view = state.view();
-        let limits = trigger_test_limits(super::super::ORDINARY_NAME_ID_SOURCE_BYTES);
+        // Full trigger actions and active IDs have separate Torii source profiles.
+        let limits = trigger_test_limits(super::super::ORDINARY_TRIGGER_SOURCE_BYTES);
+        let id_limits = trigger_test_limits(super::super::ORDINARY_NAME_ID_SOURCE_BYTES);
         let params = QueryParams {
             fetch_size: FetchSize::new(Some(nonzero!(2_u64))),
             ..QueryParams::default()
@@ -3104,7 +3219,7 @@ mod tests {
                     norito::codec::Encode::encode(&FindActiveTriggerIds),
                 )),
             ];
-            for query in queries {
+            for (query, limits) in queries.into_iter().zip([limits, id_limits]) {
                 let request = super::super::ValidQueryRequest {
                     request: QueryRequest::Start(
                         QueryWithParams::new(&query, params.clone()).unwrap(),
@@ -3187,9 +3302,10 @@ mod tests {
         let state = trigger_test_state();
         let view = state.view();
         let expected = view.world().triggers().triggers_iter().collect::<Vec<_>>();
-        let source_bytes = super::super::ORDINARY_NAME_ID_SOURCE_BYTES;
+        let source_bytes = super::super::ORDINARY_TRIGGER_SOURCE_BYTES;
         let maximum = usize::try_from(source_bytes).unwrap();
         let mut ordinal = 0;
+        let mut allocating = 0;
         view.world()
             .triggers()
             .visit_borrowed_trigger_sources(|source| {
@@ -3208,14 +3324,21 @@ mod tests {
                 let (mut graph, inline) = RetainedDecodeBudget::new::<Trigger>(1, source_bytes)?;
                 let before = graph.remaining_graph_bytes;
                 let owned = own_trigger_row(source, maximum, &mut graph)?;
+                // A trigger whose executable, filter and metadata own no heap
+                // memory fits in its inline size: fixed-width account IDs
+                // allocate nothing. Only an owned graph can be one byte short.
                 let allocated = before - graph.remaining_graph_bytes;
-                assert!(allocated > 0);
                 assert_eq!(norito::encode_canonical(&owned).unwrap(), canonical);
                 let exact = inline.checked_add(allocated).unwrap();
                 let (mut exact_graph, _) = RetainedDecodeBudget::new::<Trigger>(1, exact)?;
                 let exact_owned = own_trigger_row(source, maximum, &mut exact_graph)?;
                 assert_eq!(exact_graph.remaining_graph_bytes, 0);
                 assert_eq!(norito::encode_canonical(&exact_owned).unwrap(), canonical);
+                if allocated == 0 {
+                    ordinal += 1;
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                }
+                allocating += 1;
                 let (mut short_graph, _) = RetainedDecodeBudget::new::<Trigger>(1, exact - 1)?;
                 assert!(matches!(
                     own_trigger_row(source, maximum, &mut short_graph),
@@ -3226,23 +3349,26 @@ mod tests {
                     usize::MAX,
                     usize::MAX,
                     usize::MAX,
-                    usize::try_from(allocated - 1).unwrap(),
+                    usize::try_from(allocated.saturating_sub(1)).unwrap(),
                     usize::MAX,
                 );
-                assert!(
-                    norito::core::with_decode_limits_measured(outer, || own_trigger_row(
-                        source,
-                        maximum,
-                        &mut outer_graph
-                    ))
-                    .0
-                    .is_err()
-                );
+                let (result, _) = norito::core::with_decode_limits_measured(outer, || {
+                    own_trigger_row(source, maximum, &mut outer_graph)
+                });
+                if allocated == 0 {
+                    assert_eq!(norito::encode_canonical(&result?).unwrap(), canonical);
+                } else {
+                    assert!(matches!(result, Err(Error::CapacityLimit)));
+                }
                 ordinal += 1;
                 Ok(std::ops::ControlFlow::Continue(()))
             })
             .unwrap();
         assert_eq!(ordinal, 4);
+        assert!(
+            allocating > 0,
+            "the data trigger owns a graph beyond its inline size"
+        );
     }
     #[test]
     fn account_prefix_target_bounds_each_cursor_mode_and_explicit_limit() {
@@ -3265,29 +3391,7 @@ mod tests {
         assert!(account_prefix_target(u64::MAX, None, OrdinaryCursorMode::Stored, 1).is_err());
     }
     #[test]
-    fn account_graph_preflight_bounds_large_keys_before_encoding() {
-        use iroha_crypto::{Algorithm, KeyPair};
-        for algorithm in [Algorithm::Ed25519, Algorithm::BlsNormal, Algorithm::MlDsa] {
-            let key = KeyPair::try_from_seed(vec![0x94; 32], algorithm)
-                .unwrap()
-                .public_key()
-                .clone();
-            let graph = key.try_to_bytes().unwrap().1.len() + 1;
-            let account = AccountId::new(key);
-            let maximum = core::mem::size_of::<AccountId>() + graph;
-            ensure_account_source_graph(&account, maximum).expect("exact graph");
-            assert!(matches!(
-                ensure_account_source_graph(&account, maximum - 1),
-                Err(Error::CapacityLimit)
-            ));
-            let (copy, allocated) =
-                clone_account_for_admission(&account, graph).expect("exact large key copy");
-            assert_eq!(allocated, graph);
-            assert_eq!(copy, account);
-        }
-    }
-    #[test]
-    fn account_clone_admission_preserves_single_and_multisig_identity_at_exact_graph_limit() {
+    fn account_ids_are_fixed_frames_that_copy_without_allocation() {
         use iroha_crypto::{Algorithm, KeyPair};
         let keys: Vec<_> = [0x91_u8, 0x92, 0x93]
             .into_iter()
@@ -3298,41 +3402,34 @@ mod tests {
                     .clone()
             })
             .collect();
-        let single = AccountId::new(keys[0].clone());
         let members = keys
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|key| MultisigMember::new(key, 1).unwrap())
             .collect();
-        let multi = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
-        for (id, graph) in [
-            (single, 33),
-            (multi, 3 * core::mem::size_of::<MultisigMember>() + 3 * 33),
-        ] {
-            let (copy, allocated) =
-                clone_account_for_admission(&id, graph).expect("exact graph allowance");
-            assert_eq!(copy, id);
-            assert_eq!(allocated, graph);
-            ensure_account_source_graph(&id, core::mem::size_of::<AccountId>() + graph).unwrap();
-            assert!(
-                ensure_account_source_graph(&id, core::mem::size_of::<AccountId>() + graph - 1)
-                    .is_err()
-            );
-            assert_eq!(
-                norito::to_bytes(&copy).unwrap(),
-                norito::to_bytes(&id).unwrap()
-            );
+        let large = KeyPair::try_from_seed(vec![0x94; 32], Algorithm::MlDsa)
+            .unwrap()
+            .public_key()
+            .clone();
+        let ids = [
+            AccountId::new(keys[0].clone()),
+            AccountId::new(large),
+            AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap()),
+        ];
+        // Every class encodes to one frame length: the source bound no longer
+        // depends on a key or a member list.
+        let frame = encode_bounded_frame(&ids[0], usize::MAX).unwrap().len();
+        for id in &ids {
+            assert_eq!(encode_bounded_frame(id, frame).unwrap().len(), frame);
             assert!(matches!(
-                clone_account_for_admission(&id, graph - 1),
+                encode_bounded_frame(id, frame - 1),
                 Err(Error::CapacityLimit)
             ));
-            let outer = norito::DecodeLimits::new(0, 0, 0, graph - 1, 0);
-            assert!(
-                norito::core::with_decode_limits_measured(outer, || clone_account_for_admission(
-                    &id, graph
-                ))
-                .0
-                .is_err()
-            );
+            let mut copy = None;
+            let allocations =
+                crate::test_allocations::allocations_during(|| copy = Some(id.clone()));
+            assert_eq!(allocations, 0);
+            assert_eq!(copy.as_ref(), Some(id));
         }
     }
     #[test]

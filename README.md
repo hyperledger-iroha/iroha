@@ -40,9 +40,18 @@ implementation boundaries, SDK modules, and validation owners.
 
 - Rust, pinned by [`rust-toolchain.toml`](./rust-toolchain.toml); `rustup` installs
   the right version on the first build
-- For the contributor checks: [ripgrep](https://github.com/BurntSushi/ripgrep) and
-  Python 3.11 or newer, with `python3 -m pip install -r scripts/requirements.txt`
+- Contributor checks require [ripgrep](https://github.com/BurntSushi/ripgrep) and
+  Python 3.11 or newer.
 - Optional: Docker + Docker Compose for local multi-peer runs
+
+Install the pinned script dependencies in a virtual environment. The Taira
+capacity tests start isolated Python children that cannot import user-site packages.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -r scripts/requirements.txt
+```
 
 Run `make doctor` to check all of this and get the command that fixes anything missing.
 
@@ -51,7 +60,7 @@ Run `make doctor` to check all of this and get the command that fixes anything m
 Everyday commands:
 
 ```bash
-cargo build                # The daemon, CLI, Kagami and the crates they use
+cargo build                # Default members, including the daemon, CLI and Kagami
 cargo test -p <crate>      # One crate's tests
 make dev-workflow          # Format check, then lint, build and test what your branch changed
 ```
@@ -82,10 +91,10 @@ Notes:
 - Full workspace build can take about 20 minutes.
 - Full workspace tests can take multiple hours.
 - On WSL, make sure the Windows-side `.wslconfig` gives the VM enough memory,
-  swap, and host disk headroom for a large Rust workspace. Plain `cargo test`
-  is now conservative by default; if the VM is still constrained, use
-  `scripts/run_full_tests.sh --wsl-safe --target-dir /tmp/iroha-wsl-tests` to
-  also serialize libtest execution.
+  swap, and host disk headroom for a large Rust workspace. For constrained VMs,
+  `scripts/run_full_tests.sh --wsl-safe --target-dir /tmp/iroha-wsl-tests`
+  defaults to one Cargo job and one test thread, disables incremental
+  compilation, and runs the non-integration tests one package at a time.
 - The workspace targets `std`; IVM is the sole Iroha VM. Wasm, WASI, and no-std implementations, SDK adapters, build targets, and release artifacts are prohibited.
 - Heavier local UI/media helpers are explicit features in default builds:
   `cargo run -p mochi-ui --features gui` for the egui desktop shell and
@@ -94,6 +103,10 @@ Notes:
   with `cargo build -p sorafs_orchestrator --features local-quic-proxy`.
 
 ### AArch64 Linux cross builds
+
+This ARM build is an independent build check. For the public Taira host on OVH,
+use the [release procedure](docs/source/taira_release.md) with its default
+`x86_64-unknown-linux-gnu` target.
 
 Use the corrected Zig driver for GNU/Linux release builds; it preserves static
 crypto libraries and the assembly features already requested by their sources:
@@ -187,12 +200,24 @@ Swift, from the repository root. This builds the native bridge first; plain
 python3.12 scripts/test_swift_local.py
 ```
 
-Kotlin and Java consumers, from `kotlin/`. The Android modules also need JDK 21 and
-the Android SDK:
+Kotlin and Java consumer tests use JDK 21. Build the host bridge and fixture
+generator from this checkout before running the suite. From the repository
+root on macOS or Linux, with Cargo's default target directory, run
 
 ```bash
+cargo build --locked -p connect_norito_bridge --no-default-features --features privacy-production-enabled
+cargo build --locked -p kotlin-fixture-gen --features dev-tools
+export IROHA_NATIVE_LIBRARY_PATH="$PWD/target/debug"
+export IROHA_KOTLIN_FIXTURE_GEN_BIN="$IROHA_NATIVE_LIBRARY_PATH/kotlin-fixture-gen"
 cd kotlin
 ./gradlew :core-jvm:test --console=plain
+```
+
+The Android unit tests also need the Android SDK. See the
+[Kotlin build instructions](./kotlin/README.md#build-instructions) for the
+toolchain versions. From `kotlin/`, run
+
+```bash
 ./gradlew :client-android:testDebugUnitTest :kagemusha-wallet-android:testDebugUnitTest --console=plain
 ```
 
@@ -233,10 +258,39 @@ genesis for the collected roster and writes the files every node shares; see
 [the daemon guide](./crates/irohad/README.md#configuration).
 
 See [Kagami](./crates/iroha_kagami/README.md) for native package builds, context
-selection and private dataspace commands. Explicit artifact generation uses
+selection and private data space commands. Explicit artifact generation uses
 `kagami localnet generate`; the [swarm guide](./crates/iroha_kagami/docs/swarm.md)
 covers generated bundles and Docker Compose. Current runtime and release gates
 remain tracked in the [developer goals](./specs/kagami_mochi_devex_goals.md).
+
+For a disposable four-validator smoke test, run
+`scripts/deploy_localnet.sh --release --smoke-transfer`. It generates fresh
+development keys, checks all validator configs, waits for a committed block on
+each peer, verifies XOR, then registers a recipient and transfers one unit.
+Each run prints its private temporary directory and stop command. Use
+`--out-dir <path>` for a fixed location and add `--force` only to replace
+that localnet. The script checks the binaries before stopping the old peers.
+Use `--no-build` with matching prebuilt binaries or `--seed` for reproducible
+development fixtures. Add `--validator-algorithm ml-dsa` to exercise ML-DSA
+or `--consensus-mode npos --npos-epoch-blocks 8` for short epochs. Operator-signed
+networks use the [Kagami genesis tools](./crates/iroha_kagami/README.md).
+
+To send confirmed test pings to that disposable localnet, set `IROHA_BIN` to
+the printed CLI binary and run `python3 scripts/load_test.py --config <client.toml>`
+with the printed client path. This uses Python 3.11 or later, requires an HTTP
+loopback address with an explicit port and charges fees to the local authority.
+
+For Docker Compose v2 on Linux, prepare a four-validator project using a
+local image that includes Kagami. This writes private keys to a new directory
+and prints the start command.
+
+```sh
+bash scripts/check_docker_compose.sh --prepare "$HOME/iroha-compose" hyperledger/iroha:dev
+```
+
+`scripts/check_docker_compose.sh <local-image>` checks the three development
+snapshots and runs a fresh four-validator bundle prepared by the same image.
+It requires Docker Compose v2 on Linux and removes its temporary project on exit.
 
 For daemon-specific native deployment steps, see [`crates/irohad/README.md`](./crates/irohad/README.md).
 
@@ -320,14 +374,32 @@ python3 "${CODEX_HOME:-$HOME/.codex}"/skills/.system/skill-installer/scripts/ins
 Restart Codex after installation so the selected skill appears in the Skills
 tab.
 
-Start a disposable four-validator Taira network with
-`python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`;
-inspect it with `check` and stop it with `down`. `up` is a
-Linux/AArch64/root/KVM and mandatory guest-workload qualification run bound to
-the current `optimizations` worktree and freshly built target-specific
-binaries. Taira peer lifecycle state is recorded only in owner-only
-`peerN.process.json` V1 identities and is controlled through held Linux pidfds;
-legacy PID files and non-Linux process-control fallbacks are rejected. `check`
+## Taira deployment
+
+Run `make deploy-taira` from a clean, signed `optimizations` checkout on a
+[provisioned controller](./docs/source/taira_release.md#deploy-taira). It builds
+and verifies all nine programs, discovers the four validators and generates the
+deployment records. Compatible updates keep the ledger. If all four validators
+confirm incompatible history, the command stops and leaves them running. It
+never replaces an occupied ledger, except the one network for which the owner
+[approved a replacement](./docs/source/taira_release.md#replace-the-one-approved-network)
+with `--replace-network`. Retain all four stores and the controller's
+`network.json`, and never clear a store to get past this stop. A new genesis
+for any other occupied network needs the separately authorized
+[full-State cutover](./specs/account_id_commitment.md#92-owner-decision-and-taira),
+which this command cannot perform. Apart from the approved replacement, only
+four verified vacant seats get fresh signed genesis.
+
+For a disposable four-validator Taira rehearsal, use a native x86_64 Linux
+host with KVM API 12 and the required locked Inrou identities. As uid 0,
+[prepare the x86_64 guest workspace](configs/soranexus/taira/README.md#prepare-the-x86_64-guest-workspace)
+with `iroha taira inrou-workspace`. This offline step requires no client config.
+Run `python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`
+from the current `optimizations` checkout to build the native binaries and
+qualify the guest workload. Use `check` to inspect it and `down` to stop the
+peers and delete the managed network. The launcher records peer identities
+in owner-only `peerN.process.json` V1 files and controls peers through held
+Linux pidfds. It rejects legacy PID files and non-Linux process control. `check`
 is read-only and requires the exact owner-only V1 guest
 qualification record produced by `up`; it revalidates the retained input,
 stage, CLI/source/target identities, and fresh four-route live evidence without
@@ -367,7 +439,8 @@ sibling `iroha-docs` checkout.
 Consensus is the sans-IO Sumeragi core in
 [`crates/iroha_sumeragi`](./crates/iroha_sumeragi), specified with its safety
 and liveness argument in [`specs/sumeragi.md`](./specs/sumeragi.md). Its
-deterministic simulator tests run with `cargo test -p iroha_sumeragi`, and
+deterministic simulator and Lean conformance tests run with
+`cargo test -p iroha_sumeragi --features sim`, and
 `scripts/sumeragi_mutation_gate.py` checks that every protocol mutation listed
 in the spec is killed by a named test.
 

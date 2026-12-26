@@ -1,4 +1,5 @@
 //! Consensus-owned Bokolo monthly accounting, native collection and fee assessments.
+mod amx;
 mod native_maintenance;
 mod reward_history;
 use crate::execution_attempt::{
@@ -6,6 +7,10 @@ use crate::execution_attempt::{
 };
 use crate::state::{StateTransaction, WorldReadOnly, WorldTransaction};
 use crate::tx::TransactionRejectionReason;
+pub(crate) use amx::{
+    admit_native_amx_fee, commit_native_amx_payment, native_amx_funding_amount,
+    native_amx_leg_supported, payment_asset, pending_native_amx_fees,
+};
 use iroha_crypto::Hash;
 use iroha_data_model::{
     account::AccountId, asset::AssetId, isi::error::InstructionExecutionError, prelude::*,
@@ -118,8 +123,27 @@ pub(crate) fn is_reserved_state_key(key: &StatePath) -> bool {
         || key.as_ref().starts_with("retail_fee_sequence_v1/")
         || key.as_ref().starts_with("retail_fee_head_tree_v1/")
 }
+/// Borrow a complete State key without allocating text or an owned StatePath.
+/// The longest prefix is `retail_fee_control_v1/lineage/`, followed by 64 hex digits.
+fn account_lookup(account: &AccountId, control: Option<&str>) -> arrayvec::ArrayString<96> {
+    use std::fmt::Write as _;
+    let mut path = arrayvec::ArrayString::new();
+    if let Some(purpose) = control {
+        write!(&mut path, "retail_fee_control_v1/{purpose}/").expect("fixed control prefix fits");
+    } else {
+        path.push_str(STATE_PREFIX);
+    }
+    let mut digest = [0; 64];
+    hex::encode_to_slice(
+        crate::state::canonical_text_digest::account(account).as_ref(),
+        &mut digest,
+    )
+    .expect("exact hash width");
+    path.push_str(std::str::from_utf8(&digest).expect("hex digits are ASCII"));
+    path
+}
 fn key(account: &AccountId) -> StatePath {
-    format!("{STATE_PREFIX}{}", account_text_digest(account))
+    account_lookup(account, None)
         .parse()
         .expect("canonical retail fee state key")
 }
@@ -128,12 +152,9 @@ fn account_text_digest(account: &AccountId) -> String {
     hex::encode(crate::state::canonical_text_digest::account(account).as_ref())
 }
 fn rekey_path(account: &AccountId, purpose: &str) -> StatePath {
-    format!(
-        "retail_fee_control_v1/{purpose}/{}",
-        account_text_digest(account)
-    )
-    .parse()
-    .expect("canonical retail rekey key")
+    account_lookup(account, Some(purpose))
+        .parse()
+        .expect("canonical retail rekey key")
 }
 /// Reject reusing a retired recovery identity to acquire another retail allowance.
 pub(crate) fn ensure_not_rekeyed(
@@ -142,7 +163,7 @@ pub(crate) fn ensure_not_rekeyed(
 ) -> Result<(), InstructionExecutionError> {
     if world
         .smart_contract_state()
-        .get(&rekey_path(account, "retired"))
+        .get(account_lookup(account, Some("retired")).as_str())
         .is_some()
     {
         return Err(invalid(
@@ -157,7 +178,7 @@ fn predecessors(
 ) -> Result<Vec<AccountId>, FeeReadError> {
     world
         .smart_contract_state()
-        .get(&rekey_path(account, "lineage"))
+        .get(account_lookup(account, Some("lineage")).as_str())
         .map(|bytes| {
             norito::decode_from_bytes(bytes)
                 .map_err(|e| norito_decode_attempt_error(e, |e| e.to_string()))
@@ -172,6 +193,13 @@ pub(crate) fn prepare_rekey(
     new: &AccountId,
 ) -> Result<(), InstructionExecutionError> {
     ensure_not_rekeyed(&stx.world, new)?;
+    if crate::sumeragi::amx::retained_account(&stx.world, old)
+        || crate::sumeragi::amx::retained_account(&stx.world, new)
+    {
+        return Err(invalid(
+            "AMX custody or a pending transfer retains this account",
+        ));
+    }
     if account_state(&stx.world, new)
         .map_err(|error| world_read_error(&stx.world, error))?
         .is_some()
@@ -191,10 +219,8 @@ pub(crate) fn prepare_rekey(
             .map_err(|error| world_read_error(&stx.world, error))?
             .and_then(|r| r.head().map(|e| e.policy.clone()))
             .ok_or_else(|| invalid("retail recovery requires its protected policy"))?;
-        settle_balance(
-            &mut stx.world,
-            &AssetId::new(policy.ds_asset_id, old.clone()),
-        )?;
+        let id = payment_asset(&stx.world, &policy.ds_asset_id, old);
+        settle_balance(&mut stx.world, &id)?;
     }
     Ok(())
 }
@@ -257,19 +283,19 @@ pub fn account_state(
     world: &impl WorldReadOnly,
     account: &AccountId,
 ) -> Result<Option<RetailFeeAccountStateV1>, FeeReadError> {
-    world
-        .smart_contract_state()
-        .get(&key(account))
-        .map(|bytes| {
-            norito::core::classify_decode_attempt(|| norito::decode_from_bytes(bytes)).map_err(
-                |error| {
-                    crate::execution_attempt::canonical_decode_attempt_error(error, |error| {
-                        format!("invalid protected retail state: {}", error.into_error())
-                    })
-                },
-            )
-        })
-        .transpose()
+    crate::state::canonical_text_digest::lookup(world.smart_contract_state(), STATE_PREFIX, || {
+        account_lookup(account, None)
+    })
+    .map(|(_, bytes)| {
+        norito::core::classify_decode_attempt(|| norito::decode_from_bytes(bytes)).map_err(
+            |error| {
+                crate::execution_attempt::canonical_decode_attempt_error(error, |error| {
+                    format!("invalid protected retail state: {}", error.into_error())
+                })
+            },
+        )
+    })
+    .transpose()
 }
 /// Write authoritative wallet state and its exact unsettled-month frontier together.
 ///
@@ -297,15 +323,13 @@ pub fn write_account(
 fn registry(
     world: &impl WorldReadOnly,
 ) -> Result<Option<ValidationFeePolicyRegistryV1>, FeeReadError> {
-    let id = ValidationFeePolicyRegistryV1::parameter_id();
-    let Some(parameter) = world.parameters().custom().get(&id) else {
+    let parameters = world.parameters();
+    let Some(parameter) = parameters
+        .custom()
+        .get_by_name(ValidationFeePolicyRegistryV1::PARAMETER_ID_STR)
+    else {
         return Ok(None);
     };
-    if parameter.id() != &id {
-        return Err(ExecutionAttemptError::Rejected(
-            "malformed protected fee registry identity".into(),
-        ));
-    }
     let registry = norito::core::classify_decode_attempt(|| {
         norito::json::from_str(parameter.payload().get())
             .map_err(norito::json::Error::into_core_error)
@@ -341,32 +365,6 @@ pub fn policy_at(
         .map(|entry| entry.policy.clone()))
 }
 
-/// Decide whether the narrow native AMX transfer host can escrow this leg without inventing
-/// a customer assessment or treating its custody account as a retail merchant.
-///
-/// Enrolled wallet legs and every registered retail monetary asset return a business `No`.
-/// TODO(S6): admit the original signed assessment and frozen payment/fee obligations into the
-/// funded escrow before supporting these legs. A permissionless relayer supplies no assessment.
-pub(crate) fn native_amx_leg_supported(
-    world: &impl WorldReadOnly,
-    source: &AssetId,
-    destination: &AccountId,
-) -> Result<bool, FeeReadError> {
-    if account_state(world, source.account())?.is_some()
-        || account_state(world, destination)?.is_some()
-    {
-        return Ok(false);
-    }
-    let Some(registry) = registry(world)? else {
-        return Ok(true);
-    };
-    registry.validate().map_err(|error| error.to_string())?;
-    Ok(!registry
-        .registered_policies
-        .iter()
-        .any(|entry| &entry.policy.ds_asset_id == source.definition()))
-}
-
 #[cfg(test)]
 #[test]
 fn native_amx_enrolled_leg_is_no_without_effects_and_original_decoder_refusal_stays_local() {
@@ -396,11 +394,17 @@ fn native_amx_enrolled_leg_is_no_without_effects_and_original_decoder_refusal_st
         iroha_test_samples::ALICE_ID.clone(),
     );
     let destination = iroha_test_samples::BOB_ID.clone();
+    let leg = iroha_data_model::sumeragi_amx::AmxTransferLegV1 {
+        source,
+        destination: destination.clone(),
+        retail_assessment: None,
+        amount: Quantity::from(1_u32),
+    };
     let record =
         RetailFeeAccountStateV1::enroll(destination.clone(), 1_793_451_600_000, 10_000).unwrap();
     let original = norito::to_bytes(&record).unwrap();
     write_account(&mut transaction.world, &record).unwrap();
-    assert!(!native_amx_leg_supported(&transaction.world, &source, &destination).unwrap());
+    assert!(!native_amx_leg_supported(&transaction.world, &leg, 1, 1_793_451_600_000).unwrap());
     assert_eq!(
         transaction
             .world
@@ -410,7 +414,7 @@ fn native_amx_enrolled_leg_is_no_without_effects_and_original_decoder_refusal_st
     );
     let refusal = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
-        || native_amx_leg_supported(&transaction.world, &source, &destination),
+        || native_amx_leg_supported(&transaction.world, &leg, 1, 1_793_451_600_000),
     )
     .unwrap_err();
     let ExecutionAttemptError::Deferred(original_refusal) = refusal else {
@@ -431,7 +435,7 @@ fn native_amx_enrolled_leg_is_no_without_effects_and_original_decoder_refusal_st
     )
     .unwrap();
     assert_eq!(restored.decode_refusal(), Some(&observed));
-    assert!(!native_amx_leg_supported(&transaction.world, &source, &destination).unwrap());
+    assert!(!native_amx_leg_supported(&transaction.world, &leg, 1, 1_793_451_600_000).unwrap());
     assert_eq!(
         transaction
             .world
@@ -458,8 +462,8 @@ fn retail_registry_preserves_original_json_scope_and_completed_malformed_diagnos
             .get(&ValidationFeePolicyRegistryV1::parameter_id())
             .unwrap()
             .clone();
-        // Empty registry contents remain valid, but JSON field names still
-        // consume the caller's field-length budget.
+        // A structurally decodable empty registry has no payout revision. Each
+        // reader still performs its own validation and pays for JSON fields.
         let empty = ValidationFeePolicyRegistryV1 {
             history: None,
             registered_policies: Vec::new(),
@@ -477,6 +481,12 @@ fn retail_registry_preserves_original_json_scope_and_completed_malformed_diagnos
             ))
             .unwrap();
         assert_eq!(registry(&transaction.world).unwrap(), Some(empty.clone()));
+        let invalid = empty.validate().unwrap_err();
+        assert!(matches!(
+            crate::validation_fee::validate_persisted_policy_registry_governance_v1(&transaction.world),
+            Err(ExecutionAttemptError::Rejected(reason))
+                if reason == format!("invalid protected policy registry: {invalid}")
+        ));
         let refused_field = norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
             || registry(&transaction.world),
@@ -543,6 +553,10 @@ fn retail_registry_preserves_original_json_scope_and_completed_malformed_diagnos
             .world
             .set_parameter_for_testing(Parameter::Custom(malformed.clone()))
             .unwrap();
+        assert!(matches!(
+            crate::validation_fee::validate_persisted_policy_registry_governance_v1(&transaction.world),
+            Err(ExecutionAttemptError::Rejected(reason)) if reason == "malformed protected policy registry"
+        ));
         let rejected = registry(&transaction.world).unwrap_err();
         assert!(
             matches!(rejected, ExecutionAttemptError::Rejected(ref diagnostic)
@@ -587,6 +601,22 @@ fn set_balance(
     world.assign_prechecked_quantity_balance(id, target);
     world.track_nonzero_asset_holder(id);
     Ok(())
+}
+
+/// Ordinary collections cannot consume capacity committed to a pending Yes.
+/// Certified collection itself consumes the reservation in its settlement overlay.
+fn credit_treasury(
+    world: &mut WorldTransaction<'_, '_>,
+    treasury: &AssetId,
+    value: u64,
+) -> Result<(), InstructionExecutionError> {
+    if pending_native_amx_fees(world, treasury)
+        .map_err(|error| world_read_error(world, error))?
+        .is_some()
+    {
+        world.ensure_numeric_asset_holding_limit(treasury, &quantity(value))?;
+    }
+    set_balance(world, treasury, value)
 }
 fn funds_available(
     world: &impl WorldReadOnly,
@@ -744,10 +774,7 @@ fn settle_balance_until(
             .policy
             .clone();
         if receipt.collected_minor > 0 {
-            let treasury = AssetId::new(
-                policy.ds_asset_id.clone(),
-                policy.treasury_account_id.clone(),
-            );
+            let treasury = payment_asset(world, &policy.ds_asset_id, &policy.treasury_account_id);
             let before = stored_balance(world, &treasury)?;
             let receipt_id = retail_fee_receipt_id_v1(
                 id.account(),
@@ -767,6 +794,8 @@ fn settle_balance_until(
                 before,
             )?;
             source_balance -= receipt.collected_minor;
+            // Maintenance is a mandatory protocol collection. A later
+            // discretionary holding cap cannot trap settlement of a prior Yes.
             set_balance(
                 world,
                 &treasury,
@@ -913,7 +942,12 @@ pub(crate) fn enroll(
     if account == &policy.treasury_account_id {
         return Err(invalid("fee treasury cannot be retail enrolled"));
     }
-    let id = AssetId::new(policy.ds_asset_id, account.clone());
+    if crate::sumeragi::amx::retained_account(&stx.world, account) {
+        return Err(invalid(
+            "AMX custody or a pending transfer retains this account",
+        ));
+    }
+    let id = payment_asset(&stx.world, &policy.ds_asset_id, account);
     let record = RetailFeeAccountStateV1::enroll(
         account.clone(),
         stx.block_unix_timestamp_ms(),
@@ -947,7 +981,7 @@ pub fn status(
         .clone();
     let available = funds_available(
         world,
-        &AssetId::new(asset, account.clone()),
+        &payment_asset(world, &asset, account),
         record.balance_minor,
     )?;
     project(world, record, now_ms, available).map(|(record, _)| Some(record))
@@ -987,6 +1021,17 @@ pub fn quote(
     }
     let account = status(world, &request.account_id, now_ms)?;
     let (start, end) = honiara_month_bounds(now_ms)?;
+    if amx::pending_assessments(world).any(|pending| {
+        pending.retail_enrolled
+            && pending.account_id == request.account_id
+            && pending.billing_month_start_ms == start
+    }) {
+        return Err(
+            "a pending AMX payment reserves this wallet's current allowance"
+                .to_owned()
+                .into(),
+        );
+    }
     let used = account.as_ref().map_or(0, |state| state.payments_used);
     let count = request.qualifying_payments();
     let fee = if account.is_some() {
@@ -1018,6 +1063,31 @@ pub fn quote(
             .ok_or_else(|| "quote expiry overflow".to_owned())?
             .min(end),
     })
+}
+/// Part of a quote's lifetime kept for a proposer whose clock runs behind the quoting node.
+pub(crate) const QUOTE_CLOCK_MARGIN_MS: u64 = 10_000;
+
+/// Quote a payment for the block a node expects next, and return that expected block time.
+///
+/// An idle chain creates no blocks. Its last block can be older than a quote may live or can
+/// precede the month a policy starts in, so that time alone would price a payment that is
+/// already expired. Consensus still decides from the time of the block that carries it.
+///
+/// # Errors
+/// Returns every error of [`quote`].
+pub fn quote_at_clock(
+    world: &impl WorldReadOnly,
+    height: u64,
+    ledger_time_ms: u64,
+    clock_ms: u64,
+    request: &RetailFeeQuoteRequestV1,
+) -> Result<(u64, RetailFeeAssessmentV1), FeeReadError> {
+    let expected_ms = ledger_time_ms.max(clock_ms);
+    let mut assessment = quote(world, height, expected_ms, request)?;
+    assessment.expires_at_ms = assessment
+        .expires_at_ms
+        .min(expected_ms.saturating_add(RETAIL_FEE_QUOTE_TTL_MS - QUOTE_CLOCK_MARGIN_MS));
+    Ok((expected_ms, assessment))
 }
 /// Bind the customer's signed assessment before any executable can move value.
 pub(crate) fn admit(
@@ -1051,7 +1121,7 @@ pub(crate) fn admit(
     }
     Ok(())
 }
-fn bind_assessment(
+pub(crate) fn bind_assessment(
     stx: &mut StateTransaction<'_, '_>,
     assessment: RetailFeeAssessmentV1,
 ) -> Result<(), TransactionRejectionReason> {
@@ -1296,10 +1366,8 @@ pub(crate) fn finalize(
             let remaining = from.checked_sub(assessment.fee_minor).ok_or_else(|| {
                 rejection("insufficient available funds for principal and assessed fee")
             })?;
-            let treasury = AssetId::new(
-                policy.ds_asset_id.clone(),
-                policy.treasury_account_id.clone(),
-            );
+            let treasury =
+                payment_asset(&stx.world, &policy.ds_asset_id, &policy.treasury_account_id);
             let to = stored_balance(&stx.world, &treasury).map_err(|e| rejection(e.to_string()))?;
             queue_collection_transcript(
                 &mut stx.world,
@@ -1312,7 +1380,7 @@ pub(crate) fn finalize(
             )
             .map_err(|e| rejection(e.to_string()))?;
             set_balance(&mut stx.world, source, remaining).map_err(|e| rejection(e.to_string()))?;
-            set_balance(
+            credit_treasury(
                 &mut stx.world,
                 &treasury,
                 to.checked_add(assessment.fee_minor)
@@ -1373,14 +1441,12 @@ pub(crate) fn settle_idle_account(
     record: RetailFeeAccountStateV1,
 ) -> Result<(), FeeReadError> {
     let through = idle_settlement_boundary(&record, stx.block_unix_timestamp_ms())?;
-    settle_balance_until(
-        &mut stx.world,
-        &AssetId::new(policy.ds_asset_id.clone(), record.account_id),
-        through,
-    )
-    .map_err(|error| match stx.ensure_execution_ready() {
-        Err(original) => ExecutionAttemptError::Deferred(original),
-        Ok(()) => ExecutionAttemptError::Rejected(error.to_string()),
+    let id = payment_asset(&stx.world, &policy.ds_asset_id, &record.account_id);
+    settle_balance_until(&mut stx.world, &id, through).map_err(|error| {
+        match stx.ensure_execution_ready() {
+            Err(original) => ExecutionAttemptError::Deferred(original),
+            Ok(()) => ExecutionAttemptError::Rejected(error.to_string()),
+        }
     })
 }
 fn idle_settlement_boundary(record: &RetailFeeAccountStateV1, now_ms: u64) -> Result<u64, String> {
@@ -1407,7 +1473,7 @@ fn admitted_idle_boundary(
     available_entries: u64,
 ) -> Result<(u64, u64, bool), FeeReadError> {
     let through = idle_settlement_boundary(record, stx.block_unix_timestamp_ms())?;
-    let id = AssetId::new(policy.ds_asset_id.clone(), record.account_id.clone());
+    let id = payment_asset(&stx.world, &policy.ds_asset_id, &record.account_id);
     let (_, receipts) = project(
         &stx.world,
         record.clone(),
@@ -1512,15 +1578,13 @@ pub(crate) fn process_idle_accounts(
                 if complete {
                     settle_idle_account(&mut stx, &policy, record)?;
                 } else {
-                    settle_balance_until(
-                        &mut stx.world,
-                        &AssetId::new(policy.ds_asset_id.clone(), record.account_id),
-                        through,
-                    )
-                    .map_err(|error| match stx.ensure_execution_ready() {
-                        Err(original) => ExecutionAttemptError::Deferred(original),
-                        Ok(()) => ExecutionAttemptError::Rejected(error.to_string()),
-                    })?;
+                    let id = payment_asset(&stx.world, &policy.ds_asset_id, &record.account_id);
+                    settle_balance_until(&mut stx.world, &id, through).map_err(
+                        |error| match stx.ensure_execution_ready() {
+                            Err(original) => ExecutionAttemptError::Deferred(original),
+                            Ok(()) => ExecutionAttemptError::Rejected(error.to_string()),
+                        },
+                    )?;
                 }
                 available_entries -= entries;
                 last_processed = Some(key);
@@ -1588,7 +1652,7 @@ pub fn receipt_wallet_id(
 ) -> Result<AccountId, FeeReadError> {
     world
         .smart_contract_state()
-        .get(&rekey_path(account, "wallet"))
+        .get(account_lookup(account, Some("wallet")).as_str())
         .map(|bytes| {
             norito::decode_from_bytes(bytes)
                 .map_err(|e| norito_decode_attempt_error(e, |e| e.to_string()))
@@ -1804,6 +1868,11 @@ pub(crate) fn close_account(
     stx: &mut StateTransaction<'_, '_>,
     account: &AccountId,
 ) -> Result<(), InstructionExecutionError> {
+    if crate::sumeragi::amx::retained_account(&stx.world, account) {
+        return Err(invalid(
+            "AMX custody or a pending transfer retains this account",
+        ));
+    }
     let Some(policy) = policy_at(
         &stx.world,
         stx.block_height(),
@@ -1813,10 +1882,8 @@ pub(crate) fn close_account(
     else {
         return Ok(());
     };
-    settle_balance(
-        &mut stx.world,
-        &AssetId::new(policy.ds_asset_id, account.clone()),
-    )?;
+    let id = payment_asset(&stx.world, &policy.ds_asset_id, account);
+    settle_balance(&mut stx.world, &id)?;
     let Some(mut record) =
         account_state(&stx.world, account).map_err(|error| world_read_error(&stx.world, error))?
     else {
@@ -1851,7 +1918,7 @@ pub(crate) fn reopen_account(
     else {
         return Err(invalid("retail reopening requires active policy"));
     };
-    let asset = AssetId::new(policy.ds_asset_id, account.clone());
+    let asset = payment_asset(&stx.world, &policy.ds_asset_id, account);
     settle_balance(&mut stx.world, &asset)?;
     let mut record = account_state(&stx.world, account)
         .map_err(|error| world_read_error(&stx.world, error))?
@@ -1905,6 +1972,71 @@ pub fn receipt_page(
     let page = RetailFeeReceiptPageV1 { receipts };
     page.verify(cursor)?;
     Ok(page)
+}
+
+#[cfg(test)]
+#[test]
+fn sccp_retail_registration_and_balance_reads_use_the_original_key_without_allocating() {
+    use crate::smartcontracts::isi::sccp::test_support::{authority, blank_state, header};
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    let account = authority(3);
+    let digest = hex::encode(Hash::new(account.to_string()).as_ref());
+    for purpose in ["lineage", "retired", "wallet"] {
+        let path = format!("retail_fee_control_v1/{purpose}/{digest}");
+        assert_eq!(account_lookup(&account, Some(purpose)).as_str(), path);
+        assert_eq!(
+            rekey_path(&account, purpose),
+            path.parse::<StatePath>().unwrap()
+        );
+    }
+    let path = format!("{STATE_PREFIX}{digest}");
+    assert_eq!(account_lookup(&account, None).as_str(), path);
+    assert_eq!(key(&account), path.parse::<StatePath>().unwrap());
+    let allocations = crate::test_allocations::allocations_during(|| {
+        assert!(registry(tx.world()).unwrap().is_none());
+        assert!(ensure_not_rekeyed(tx.world(), &account).is_ok());
+        assert!(account_state(tx.world(), &account).unwrap().is_none());
+        assert!(predecessors(tx.world(), &account).unwrap().is_empty());
+        assert_eq!(receipt_wallet_id(tx.world(), &account).unwrap(), account);
+    });
+    assert_eq!(allocations, 0);
+    tx.world
+        .smart_contract_state
+        .insert(rekey_path(&account, "retired"), vec![1]);
+    assert!(ensure_not_rekeyed(tx.world(), &account).is_err());
+    let record =
+        RetailFeeAccountStateV1::enroll(account.clone(), 1_793_451_600_000, 1_000).unwrap();
+    tx.world
+        .smart_contract_state
+        .insert(key(&account), norito::to_bytes(&record).unwrap());
+    assert_eq!(account_state(tx.world(), &account).unwrap(), Some(record));
+}
+
+#[cfg(test)]
+#[test]
+fn retail_lookup_rechecks_the_live_wallet_row_even_without_a_registry() {
+    use crate::smartcontracts::isi::sccp::test_support::{blank_state, header};
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    assert_eq!(account_state(&tx.world, &ALICE_ID).unwrap(), None);
+    tx.world
+        .smart_contract_state
+        .insert(key(&BOB_ID), vec![0xff]);
+    assert_eq!(account_state(&tx.world, &ALICE_ID).unwrap(), None);
+    tx.world
+        .smart_contract_state
+        .insert(key(&ALICE_ID), vec![0xff]);
+    assert!(matches!(
+        account_state(&tx.world, &ALICE_ID),
+        Err(ExecutionAttemptError::Rejected(_))
+    ));
+    tx.world.smart_contract_state.remove(key(&ALICE_ID));
+    assert_eq!(account_state(&tx.world, &ALICE_ID).unwrap(), None);
 }
 
 #[cfg(test)]

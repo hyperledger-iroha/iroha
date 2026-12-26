@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Norito;
 using Hyperledger.Iroha.Transactions;
@@ -10,14 +11,13 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 /// (<c>fixtures/norito_rpc/transaction_fixtures.dense.json</c>) and their current-layout twins
 /// (<c>transaction_fixtures.manifest.json</c>): the typed transaction decoder reads both layouts
 /// and re-encodes each byte-identically. A dense instruction body is admitted only as the typed
-/// instruction its wire id registers, which the ABI-33 native bridge decodes, so the dense suite
+/// instruction its wire id registers, which the ABI-34 native bridge decodes, so the dense suite
 /// needs the same-source bridge.
 /// </summary>
 public sealed class NoritoDenseTransactionFixtureTests
 {
     private const int CanonicalFixtureCount = 27;
     private const string FixtureSeedHex = "616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032";
-    private const byte Ed25519AlgorithmTag = 0;
 
     private static readonly IReadOnlySet<string> DenseManifestFields =
         new HashSet<string>(StringComparer.Ordinal) { "fixtures", "layout" };
@@ -72,9 +72,9 @@ public sealed class NoritoDenseTransactionFixtureTests
             Assert.Equal(fixture.DenseSigningHash, Convert.ToHexStringLower(IrohaHash.Hash(fixture.DensePayload)));
 
             // The authority key verifies the signature over that hash and no other layout's hash.
-            var authority = Assert.IsType<WireSingleKeyController>(dense.Wire.Payload.Authority);
-            Assert.Equal(Ed25519AlgorithmTag, authority.TaggedPublicKey[0]);
-            Assert.Equal(publicKey, authority.TaggedPublicKey[1..]);
+            Assert.True(
+                AccountIdCodec.IsSingleKey(dense.Wire.Payload.Authority, CurveId.Ed25519, publicKey),
+                fixture.Name);
             Assert.Equal(Ed25519Signer.SignatureLength, dense.Signature.Length);
             Assert.True(Ed25519Signer.Verify(dense.SigningHash, dense.Signature, publicKey), fixture.Name);
 
@@ -89,7 +89,11 @@ public sealed class NoritoDenseTransactionFixtureTests
             Assert.Equal(dense.Signature, signature);
             Assert.Equal(
                 fixture.DenseSigned,
-                TransactionWireCodec.EncodeSignedTransaction(NoritoWireLayout.Dense, signature, fixture.DensePayload));
+                TransactionWireCodec.EncodeSignedTransaction(
+                    NoritoWireLayout.Dense,
+                    signature,
+                    fixture.DensePayload,
+                    new WireSingleKeyWitness(CurveId.Ed25519, publicKey)));
         }
     }
 
@@ -160,8 +164,9 @@ public sealed class NoritoDenseTransactionFixtureTests
             denseTotal += dense.SignedTransactionBytes.Length;
         }
 
-        // Measured on the committed fixtures by the Rust codec: about 47% smaller.
-        Assert.True(denseTotal * 100 < compactTotal * 56, $"dense {denseTotal} bytes vs compact {compactTotal} bytes");
+        // Pin both Rust corpus sizes so growth in either encoding is visible.
+        Assert.Equal(16487, compactTotal);
+        Assert.Equal(10538, denseTotal);
     }
 
     [Fact]
@@ -328,11 +333,21 @@ public sealed class NoritoDenseTransactionFixtureTests
 
         // A present multisig bundle is not modeled; an invalid Option tag is malformed.
         var signed = fixture.DenseSigned;
-        Assert.Equal(new byte[] { 0x01, 0x00 }, signed[^2..]);
+        var reader = new CanonicalNoritoReader(signed, "SignedTransaction", "signed", NoritoWireLayout.Dense);
+        _ = reader.ReadField("signature");
+        _ = reader.ReadField("payload");
+        var optionOffset = signed.Length - reader.Remaining;
+        Assert.Equal(new byte[] { 0x00 }, reader.ReadField("multisig_signatures").ToArray());
+        var witnessOffset = signed.Length - reader.Remaining;
+        var witnessField = signed[witnessOffset..];
+        Assert.False(reader.ReadField("authority_witness").IsEmpty);
+        reader.RequireEnd();
         Assert.Throws<ArgumentException>(
-            () => BareSignedTransaction.Decode([.. signed[..^2], 0x03, 0x01, 0x01, 0x00], NoritoWireLayout.Dense));
+            () => BareSignedTransaction.Decode([.. signed[..optionOffset], 0x03, 0x01, 0x01, 0x00, .. witnessField], NoritoWireLayout.Dense));
         Assert.Throws<ArgumentException>(
-            () => BareSignedTransaction.Decode([.. signed[..^1], 0x02], NoritoWireLayout.Dense));
+            () => BareSignedTransaction.Decode([.. signed[..optionOffset], 0x01, 0x02, .. witnessField], NoritoWireLayout.Dense));
+        Assert.Throws<ArgumentException>(
+            () => BareSignedTransaction.Decode(signed[..witnessOffset], NoritoWireLayout.Dense));
 
         // Empty and oversized inputs are refused before any parsing.
         Assert.Throws<ArgumentException>(() => BareSignedTransaction.Decode([], NoritoWireLayout.Dense));
@@ -411,17 +426,7 @@ public sealed class NoritoDenseTransactionFixtureTests
         return fixtures;
     }
 
-    private static string Describe(WireAccountController controller) => controller switch
-    {
-        WireSingleKeyController single => $"single:{Convert.ToHexStringLower(single.TaggedPublicKey)}",
-        WireMultisigController multisig =>
-            $"multisig:{multisig.Version}:{multisig.Threshold}:"
-            + string.Join(
-                ",",
-                multisig.Members.Select(
-                    static member => $"{Convert.ToHexStringLower(member.TaggedPublicKey)}*{member.Weight}")),
-        _ => throw new InvalidOperationException("unknown controller"),
-    };
+    private static string Describe(AccountAddress account) => account.CanonicalHex;
 
     private static string Describe(WireFeePayment feePayment)
     {

@@ -159,10 +159,10 @@
   },
   {
    "id": "race",
-   "title": "RaceV1 and classed RaceV1 execution proofs",
+   "title": "RaceV1 proofs and Stock replay",
    "requirements": ["REQ-016", "REQ-068"],
    "owner_tasks": ["B.3"],
-   "summary": "Game settlement and standalone verification of the RaceV1 execution relation. The classed relation is compiled and not registered."
+   "summary": "RaceV1 supports standalone and history-bound verification. Stock settlement replays retained public history. The classed RaceV1 adapter remains unregistered."
   },
   {
    "id": "exact12_admission",
@@ -309,14 +309,14 @@
    "title": "RAM-LFE programs, identifier claims and openings",
    "requirements": ["REQ-023", "REQ-032", "REQ-111"],
    "owner_tasks": ["R.12", "R.5", "R.8", "R.6", "R.10", "R.7", "R.9"],
-   "summary": "Signed HKDF policies, owner-opening receipts and identifier claims have current consumers. Proof mode and both diagnostic BFV backends are refused; no encrypted execution or opening relation is compiled. Phone claims still require a pinned canonicality attestor, which does not prove phone control."
+   "summary": "Signed HKDF policies support owner receipts and identifier claims. Taira also accepts signed BFV programs for public test inputs on the generic execute route. Their exact-lift profile lacks confidentiality. Execution and opening proofs remain unavailable. Phone claims still require an independent canonicality attestor."
   },
   {
    "id": "soracloud_fhe",
    "title": "SoraCloud FHE jobs and decryption requests",
    "requirements": ["REQ-024", "REQ-101", "REQ-102", "REQ-103"],
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "summary": "Policy, job and decryption-request instructions exist. FHE state is refused as unavailable, so no job executes."
+   "summary": "Production refuses FHE state. Taira admits governed test policies and FHE state with the existing provenance, material, permission and proof checks. Verification statuses below describe production. Test-chain availability provides no confidentiality or production qualification."
   },
   {
    "id": "ironwood",
@@ -488,13 +488,27 @@
    "owner_tasks": ["B.3"]
   },
   {
+   "id": "race.stock_replay_v1",
+   "family": "deterministic public replay",
+   "status": "implemented",
+   "guarantee": "Recompute the exact settlement statement and outcome from authenticated session history. The 52-byte SCP1 commitment identifies that source. It provides no standalone proof or privacy guarantee. Funded entry requires open Stock admission on the selected root and exact, globally scoped fee-asset terms.",
+   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+   "tests": [
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "forced_genesis_needs_no_cooperator_or_private_evidence"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "all_signers_must_authenticate_the_exact_certified_prefix"},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "test": "maximum_checkpoint_can_settle_without_more_driver_signatures"}
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["B.3"]
+  },
+  {
    "id": "race.classed_race_v1",
    "family": "native STARK (privacy execution fork)",
    "status": "unavailable",
    "guarantee": "Classed RaceV1 replay. Its prover and verifier are compiled; no adapter is registered, so no instruction reaches it.",
    "refusal": {
     "path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs",
-    "symbol": "const COMPILED_ADAPTERS_V1: &[CompiledAdapterV1] = &[CompiledAdapterV1::RaceV1];"
+    "symbol": "const COMPILED_ADAPTERS_V1: &[CompiledAdapterV1] =\n    &[CompiledAdapterV1::RaceV1, CompiledAdapterV1::StockReplayV1];"
    },
    "references": [
     {"inventory": "fastpq", "key": "consumers/classed-race-v1"}
@@ -574,7 +588,7 @@
    "id": "settlement.atomic_private_settlement",
    "family": "native STARK (privacy substrate)",
    "status": "implemented",
-   "guarantee": "Leg proof of an atomic private settlement. Committee validators verify it against a restricted sidecar before they sign a Prepare vote; the global ledger never sees the proof.",
+   "guarantee": "Leg proof of an atomic private settlement. Committee validators verify it against a restricted sidecar before they sign a Prepare vote; the global ledger never sees the proof. An account-bridge leg selects its own relation descriptor (`ATOMIC_PRIVATE_SETTLEMENT_ACCOUNT_RELATION_DESCRIPTOR_V1`, with its own parameter and verifier digests): input 0 is a temporary funded note proved against `funding.root`, the pool frontier extended by exactly that commitment, and its whole value is copied into output 0, whose authority is the retirement authority. Assuming the soundness of the leg AIR and its STARK, funded value therefore never becomes spendable hidden supply.",
    "verifier": {"path": "crates/iroha_core/src/private_settlement/state.rs", "symbol": "pub fn validate_private_settlement_leg_v1("},
    "tests": [
     {
@@ -584,12 +598,49 @@
     },
     {
      "path": "crates/iroha_core/src/private_settlement/committee.rs",
-     "test": "stale_pool_head_and_wsv_replays_are_uniformly_rejected",
+     "test": "substituted_head_at_the_anchor_epoch_and_wsv_replays_are_uniformly_rejected",
      "covers": "Replay rejection with the same no-proof validator."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/received_proof.rs",
+     "test": "received_payment_proves_against_the_advanced_frontier_after_reopen",
+     "covers": "The wallet calls verify_atomic_private_settlement_v1 on two leg proofs, including a spend of the reopened note. This bypasses the committee validator."
+    },
+    {
+     "path": "crates/iroha_core/src/private_settlement/state.rs",
+     "test": "account_funding_root_extends_the_committed_frontier_by_one_new_commitment",
+     "covers": "The funding-root check that leg validation runs before the proof: the extended frontier is accepted; the committed root, another commitment's root and an already present commitment are refused."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/relation.rs",
+     "test": "account_relation_descriptor_selects_its_own_parameter_and_verifier_digests",
+     "covers": "Known-answer digests of the account descriptor and of the parameter and verifier digests it selects, and the funding root as the statement's input root."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
+     "test": "account_principal_relation_refuses_every_tampered_principal",
+     "covers": "The honest prover's own pre-check: witness compilation under the account profile refuses six tampered principals. No proof is generated and the verifier is not reached."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
+     "test": "forged_account_traces_fail_only_the_account_principal_rules",
+     "covers": "Trace level, no proof. A test-only builder lays out the account trace with the principal's cells holding the witness's own values. Control: on the honest witness it reproduces the honest account trace exactly, and the honest witness laid out without the principal is a different trace. Each of the six forged traces fails the account AIR's native evaluation at its principal rule: a copy cell for output 0's value or authority, or input 0's public-digest or non-zero row."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
+     "test": "account_principal_proof_verifies_and_rejects_every_tampered_principal",
+     "ignored": true,
+     "covers": "Release gate: proves and verifies an honest account leg with the leg AIR's prover and verifier, and refuses that proof under a substituted funded commitment, retirement authority and state root."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
+     "test": "verifier_refuses_proofs_of_forged_account_principals",
+     "ignored": true,
+     "covers": "Release gate, verifier level. A test-only dishonest prover skips the native pre-check, commits to copy products that do not close and truncates the quotient to the admitted degree. It proves each of the six forged account traces under the unmasked test control (REF1) and the masked IPS1 and APZ1 profiles, and the verifier refuses every proof at the out-of-domain composition check. Control: on the honest trace the same prover emits the honest proof byte for byte, and it verifies. The proofs use the private-note adapter with the account profile (the same AIR, fixed columns and copy schedule), not the settlement adapter's public input."
     }
    ],
    "test_evidence": "none",
-   "test_note": "No test in the tree calls `validate_private_settlement_leg_v1` or `verify_atomic_private_settlement_v1` with a proof. The committee tests inject a validator that skips the proof.",
+   "test_note": "Wallet tests call `verify_atomic_private_settlement_v1` directly. The committee tests inject a validator that skips the proof. None of the cited tests reaches `validate_private_settlement_leg_v1` with a proof.",
    "references": [
     {"inventory": "fastpq", "key": "consumers/atomic-private-settlement"}
    ],
@@ -609,10 +660,46 @@
    "owner_tasks": ["P.20"]
   },
   {
+   "id": "settlement.priced_committee_certificates",
+   "family": "committee quorum signatures",
+   "status": "signature_only",
+   "guarantee": "Exact-quorum certificates of the registered lane committees over the purpose-separated priced Prepare and Commit bodies, which bind the swap-statement digest and the prepared-bundle digest. The priced instruction handlers check these certificates, not the leg proofs or the swap proof.",
+   "verifier": {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_phase_certificate_v1("},
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "certificate_verification_refuses_tampering_and_other_committees"},
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "an_ordinary_certificate_never_verifies_as_a_priced_one"}
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["P.20"]
+  },
+  {
+   "id": "settlement.priced_swap_statement",
+   "family": "native STARK (privacy substrate)",
+   "status": "implemented",
+   "guarantee": "Through authenticated Torii requests each availability signer checks the exact APX1 wire (2,529,520 bytes under the 8 MiB ceiling) and its own APZ1 payment against the priced intent. Prepare requires both proof verdicts for the exact evidence, the joint availability certificate and local approvals before staging. Both committees bind the same APX1 statement and both payment statements. The global ledger checks committee certificates and recomputes the APX1 public-input digest under the authenticated pool configuration. It receives neither proof.",
+   "verifier": {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_private_swap_proof_v1<P: PrivateSwapProofSystemV1>("},
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/apx1_tests.rs",
+     "test": "a_genuine_apx1_wire_passes_the_committee_check_and_its_settlement_moves_the_head"
+    },
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "the_linked_apx1_adapter_refuses_a_probe_digest_and_a_probe_wire"},
+    {
+     "path": "crates/iroha_core/src/private_swap/committee_tests.rs",
+     "test": "a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_staging",
+     "reaches": [
+      {"path": "crates/iroha_core/src/private_swap/committee.rs", "symbol": "pub fn verify_priced_prepare_leg_v1<R, P, L>("}
+     ]
+    }
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["P.20"]
+  },
+  {
    "id": "soracloud.input_admission",
    "family": "native STARK (typed SoraCloud role)",
    "status": "unavailable",
-   "guarantee": "FHE input admission. FHE state is refused before the proof is consulted.",
+   "guarantee": "Production refuses FHE state before proof checks. Taira jobs require admission evidence for ciphertext inputs.",
    "refusal": {"path": "crates/iroha_data_model/src/soracloud/schema.rs", "symbol": "Self::FheCiphertext => Err(SoracloudManifestError::FheUnavailable),"},
    "references": [
     {"inventory": "fastpq", "key": "consumers/soracloud-vk-bfv"}
@@ -691,10 +778,15 @@
    },
    "tests": [
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "validate_execution_receipt_rejects_expired_receipts"},
-    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "signed_diagnostic_bfv_policies_and_receipts_are_unavailable"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "signed_diagnostic_bfv_policies_and_receipts_are_unavailable"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
+     "test": "native_hkdf_execution_signature_metadata_and_original_lease_validate"
+    },
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_policies_and_receipts_bind_genesis_and_material"}
    ],
    "test_evidence": "default",
-   "test_note": "The cited tests reach the current stateless validator and establish refusal of expired receipts and insecure BFV policies. Signed HKDF receipts are supported by its source path; these tests do not establish successful end-to-end admission or encrypted execution.",
+   "test_note": "Core tests cover current HKDF receipts and both signed Taira BFV backends. They check expiry, the serving chain, the BFV genesis and policy commitments, and resolver signatures. These are component tests of signature validation.",
    "references": [
     {"inventory": "fhe", "key": "current_state/signed_mode_and_receipt_attestations_exist"}
    ],
@@ -814,6 +906,7 @@
   "authority_passthrough": [
    {"symbol": "account", "what": "Existence lookup of the signing account; it grants nothing."},
    {"symbol": "get", "what": "Lookup of the signer's own record (its lock or citizen entry)."},
+   {"symbol": "store_relay_health", "what": "Writes the signer into the relay's feedback row after the host check."},
    {"symbol": "persisted_kaigi_rekey_graph", "what": "Loads the account-id rekey graph used by the lineage comparison that follows."},
    {"symbol": "private_settlement_abort_receipt_v1", "what": "Writes the sponsor into the abort receipt after the sponsor check."},
    {
@@ -839,8 +932,8 @@
    },
    "game": {
     "scope": "partial",
-    "pattern": "ExecutionProof|^SettleGameSessionV1$",
-    "reason": "RaceV1 execution-proof profile, verification and settlement. The other game instructions manage sessions, inputs and payouts without a proof."
+    "pattern": "ExecutionProof|^Settle(?:Game|Stock)SessionV1$",
+    "reason": "RaceV1 execution proofs and Stock settlement by public replay. Other game instructions manage sessions, inputs and payouts."
    },
    "game_partition": {
     "scope": "out",
@@ -899,9 +992,17 @@
     "scope": "out",
     "reason": "ScheduleTairaReadScopeV1 verifies four validator signatures over the scoped-read permission change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_read_scope.rs, specs/runtime/taira_read_scope_v1.md)."
    },
+   "parliament_candidate_activation": {
+    "scope": "out",
+    "reason": "ScheduleParliamentCandidateActivationV1 authenticates four validator signatures over the exact change set on a test network with an explicit signed-genesis grant. Scheduling verifies no ballot proof and grants no production authority (crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs)."
+   },
    "taira_parliament_bootstrap": {
     "scope": "out",
     "reason": "ScheduleTairaParliamentBootstrapV1 verifies four validator signatures over the one anonymous Parliament activation change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs, specs/runtime/taira_parliament_bootstrap_v1.md)."
+   },
+   "kaigi_session": {
+    "scope": "out",
+    "reason": "Media key, tariff, deposit, claim, refund and removal of typed Kaigi calls (crates/iroha_core/src/smartcontracts/isi/kaigi/, specs/kaigi_sessions.md). None of the six verifies a proof or carries a ZK or FHE relation; a claim verifies one Ed25519 voucher. The proofs of private calls stay with the instructions of the `kaigi` module."
    },
    "account_signing_key": {
     "scope": "out",
@@ -1006,7 +1107,8 @@
    "escrow_control": {
     "scope": "out",
     "reason": "Transparent asset locks authenticated by the exact active contract runtime and numeric debit authority; no proof relation."
-   }
+   },
+   "private_swap": {"scope": "full", "reason": "Swap pools and priced private settlement (specs/private_swap.md)."}
   },
   "tripwire": {
    "what": "Nets for instructions outside the classed families: a type whose name has a family word, and a handler that calls a proof verifier, directly or through functions of its file `helper_depth` levels deep. Each hit is an operation or an exclusion with a reason. Handlers written for a macro variable have no literal type; their files are listed under `macro_generated` with the verifier calls of the whole file. Inside the classed families the same scan requires an operation whose handler calls a verifier to record a verification.",
@@ -1016,7 +1118,16 @@
      "type": "sorafs::SetSorafsProofOutcomeSignerPolicy",
      "reason": "Signer policy for SoraFS PoR/PoTR outcomes; a signature policy, not a proof relation of this plan."
     },
-    {"type": "sorafs::SubmitSorafsProofOutcome", "reason": "Signed PoR/PoTR outcome record; verified by signature."}
+    {"type": "sorafs::SubmitSorafsProofOutcome", "reason": "Signed PoR/PoTR outcome record; verified by signature."},
+    {"type": "kaigi_session::SetKaigiMediaKeyV1", "reason": "Names a member's media key; the signer must hold the seat."},
+    {"type": "kaigi_session::SetKaigiTariffV1", "reason": "Sets the price of a call once; only the host."},
+    {"type": "kaigi_session::FundKaigiUsageV1", "reason": "Moves a member's deposit into custody."},
+    {
+     "type": "kaigi_session::ClaimKaigiUsageV1",
+     "reason": "Pays the host from a deposit against the member's Ed25519 voucher; a signature, not a proof."
+    },
+    {"type": "kaigi_session::RefundKaigiUsageV1", "reason": "Returns the rest of a deposit."},
+    {"type": "kaigi_session::PruneKaigiV1", "reason": "Removes rows of a closed call."}
    ],
    "handler_roots": ["crates/iroha_core/src"],
    "handler_call_pattern": "\\b(verify_[a-z0-9_]*(?:proof|envelope|authorization|usage_commitment|relation|backend)[a-z0-9_]*)\\(",
@@ -1210,12 +1321,23 @@
     "defined_in": {"path": "crates/iroha_data_model/src/isi/game.rs", "symbol": "pub struct SettleGameSessionV1"}
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
-   "relation": "race.race_v1",
+   "relations": ["race.race_v1"],
    "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs", "symbol": "pub fn verify_game_proof_for_history_v1("},
-   "authority": [],
-   "authority_note": "None: any signed account; the proof binds the session history and outcome.",
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "symbol": "settle_session",
+     "what": "The handler passes the signer to the shared settlement check with the ordinary profile binding."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "symbol": "check_authority",
+     "scope": "file",
+     "what": "Ordinary settlement permits nonparticipant relayers. A Stock session fails the instruction-to-profile check before authority validation."
+    }
+   ],
    "kotodama": {"binding": "none"},
-   "routes": ["game.sessions.get", "game.sessions.list", "game.verifications.get"],
+   "routes": ["game.sessions.get", "game.sessions.list", "game.sessions.proof", "game.verifications.get"],
    "sdk": {
     "rust": [
      {"path": "crates/iroha_cli/src/execution_finality.rs", "via": ["type_name"]}
@@ -1228,7 +1350,8 @@
      {"path": "javascript/iroha_js/game.d.ts", "via": ["type_name"]},
      {"path": "javascript/iroha_js/src/noritoGameInstructionCodecs.js", "via": ["type_name"]},
      {"path": "javascript/iroha_js/src/noritoGameRegistry.js", "via": ["type_name"]},
-     {"path": "javascript/iroha_js/src/transactionCodec.js", "via": ["type_name", "wire_id"]}
+     {"path": "javascript/iroha_js/src/transactionCodec.js", "via": ["type_name", "wire_id"]},
+     {"path": "javascript/iroha_js/src/transactionReview.js", "via": ["type_name"]}
     ],
     "python": [],
     "csharp": []
@@ -1237,7 +1360,7 @@
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
      "test": "unqualified_proof_profile_never_debits_a_wallet",
-     "covers": "Refusal of an uncompiled profile before any wallet debit; no proof is verified."
+     "covers": "The unqualified RaceV1 profile refuses funding before wallet debit. No proof is verified."
     },
     {
      "path": "crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs",
@@ -1246,7 +1369,7 @@
     }
    ],
    "test_evidence": "none",
-   "test_note": "No test in the tree calls `verify_game_proof_for_history_v1` or settles a session with a proof. The history-bound verifier shares its STARK with `verify_race_proof_v1`, whose only real-proof tests are #[ignore]d (relation race.race_v1).",
+   "test_note": "The refusal and funding tests do not reach the history-bound RaceV1 verifier. The Stock test refuses the ordinary wire before verification.",
    "status": {
     "presence": "registered",
     "verification": "implemented",
@@ -1255,10 +1378,80 @@
     "missing": "Removal of the compiled qualification flag in favour of the genuine relation (F.4, B.3); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["B.3"],
-   "note": "Staked or resource-carrying sessions are refused at open while the compiled profile is marked unqualified (`race_profile_is_qualified_v1` is false), so only unfunded sessions settle.",
+   "note": "Settlement checks the exact RaceV1 history. JoinGameSessionV1 refuses stake and resources while the ordinary compiled profile is unqualified.",
    "native_bridges": [
     {"path": "crates/iroha_js_codec/src/game_instructions.rs", "via": ["type_name"]}
    ]
+  },
+  {
+   "id": "game::SettleStockSessionV1",
+   "product": "race",
+   "role": "proof_effect",
+   "isi": {
+    "type": "game::SettleStockSessionV1",
+    "wire_id": "iroha.instruction.v1::game::SettleStockSessionV1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/game.rs", "symbol": "pub struct SettleStockSessionV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
+   "relations": ["race.stock_replay_v1"],
+   "verifier": {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "symbol": "settle_session",
+     "what": "The handler passes the signer to the shared settlement check with the Stock profile and root selection binding."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "symbol": "check_authority",
+     "scope": "file",
+     "what": "Stock requires a single-key ML-DSA-65 authority. Nonparticipants may relay."
+    }
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": ["game.sessions.get", "game.sessions.list", "game.sessions.proof", "game.verifications.get"],
+   "sdk": {
+    "rust": [
+     {"path": "crates/iroha_wallet/src/stock.rs", "via": ["type_name"]},
+     {"path": "crates/iroha_wallet/src/stock_evidence.rs", "via": ["type_name"]}
+    ],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["type_name", "wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [
+     {"path": "javascript/iroha_js/game.d.ts", "via": ["type_name"]},
+     {"path": "javascript/iroha_js/src/noritoGameInstructionCodecs.js", "via": ["type_name"]},
+     {"path": "javascript/iroha_js/src/noritoGameRegistry.js", "via": ["type_name"]},
+     {"path": "javascript/iroha_js/src/stockSettlement.js", "via": ["type_name"]},
+     {"path": "javascript/iroha_js/src/transactionCodec.js", "via": ["type_name", "wire_id"]},
+     {"path": "javascript/iroha_js/src/transactionReview.js", "via": ["type_name"]},
+     {"path": "javascript/iroha_js/stock-settlement.d.ts", "via": ["type_name"]}
+    ],
+    "python": [],
+    "csharp": []
+   },
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "test": "stock_nonparticipant_settles_forced_dnf_from_genesis_or_signed_frontier"
+    }
+   ],
+   "test_evidence": "default",
+   "test_note": "The Stock test executes settlement from genesis and a signed frontier. It rejects the ordinary settlement wire, a wrong authority, a changed source and repeated settlement.",
+   "status": {
+    "presence": "registered",
+    "verification": "implemented",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Governed activation on the target root, four-validator completion, restart and replay evidence for that selection, and delivery across the SDK families."
+   },
+   "owner_tasks": ["B.3"],
+   "note": "Stock requires the selected replay table and its own metered settlement instruction. Restriction of new admission preserves settlement of existing sessions.",
+   "native_bridges": [
+    {"path": "crates/iroha_js_codec/src/game_instructions.rs", "via": ["type_name"]}
+   ],
+   "test_words": ["SettleStockSessionV1"]
   },
   {
    "id": "soracloud::MutateSoracloudState",
@@ -1273,7 +1466,11 @@
    "relation": "soracloud.input_admission",
    "refusal": {"path": "crates/iroha_data_model/src/soracloud/schema.rs", "symbol": "Self::FheCiphertext => Err(SoracloudManifestError::FheUnavailable),"},
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "require_soracloud_permission"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
+     "symbol": "require_service_operation",
+     "what": "Require management authority or, when the selected runtime enables service permissions, the signer's inherent State permission for this service."
+    },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
      "symbol": "verify_state_mutation_provenance",
@@ -1300,9 +1497,15 @@
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "note": "Plaintext and client-ciphertext state mutations execute. An FHE ciphertext mutation needs the input-admission proof and is refused as FHE-unavailable.",
+   "note": "Plaintext and client-ciphertext state mutations execute. FHE ciphertexts are unavailable in production. Taira checks the binding, envelope and mutation provenance. Jobs still require proof of input admission.",
    "native_bridges": [],
-   "torii": ["crates/iroha_torii/src/soracloud.rs"]
+   "torii": ["crates/iroha_torii/src/soracloud.rs"],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_upserts_validate_ciphertexts_and_jobs_require_admission_proofs"
+    }
+   ]
   },
   {
    "id": "soracloud::RegisterSoracloudFhePolicy",
@@ -1341,12 +1544,19 @@
    "status": {
     "presence": "registered",
     "verification": "not_applicable",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "native_bridges": []
+   "native_bridges": [],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_policy_registration_and_rotation_enforce_governance"
+    }
+   ],
+   "note": "Taira accepts authorized, signed material for testing. Production refuses the unqualified FHE profile."
   },
   {
    "id": "soracloud::RotateSoracloudFhePolicy",
@@ -1385,12 +1595,19 @@
    "status": {
     "presence": "registered",
     "verification": "not_applicable",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "native_bridges": []
+   "native_bridges": [],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_policy_registration_and_rotation_enforce_governance"
+    }
+   ],
+   "note": "Taira accepts authorized, signed material for testing. Production refuses the unqualified FHE profile."
   },
   {
    "id": "soracloud::RevokeSoracloudFhePolicy",
@@ -1425,12 +1642,12 @@
    "status": {
     "presence": "registered",
     "verification": "not_applicable",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "note": "No FHE policy can be registered, so there is nothing to revoke.",
+   "note": "Taira permits governance to revoke an admitted policy. Production cannot register one.",
    "native_bridges": []
   },
   {
@@ -1446,7 +1663,7 @@
    "relations": ["soracloud.public_key", "soracloud.bootstrap_key", "soracloud.full_bootstrap_execution", "soracloud.bfv_full_bootstrap_arithmetic"],
    "refusal": {
     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-    "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+    "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
    },
    "authority": [
     {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "require_soracloud_permission"},
@@ -1471,14 +1688,24 @@
    "status": {
     "presence": "registered",
     "verification": "refused",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "note": "Refused as FHE-unavailable after the permission and provenance checks and before any policy is resolved.",
+   "note": "Production refuses FHE after permission and provenance checks. Taira additionally reaches governed active material, ciphertext and proof checks. Missing mandatory input-admission proofs still cause rejection.",
    "native_bridges": [],
-   "torii": ["crates/iroha_torii/src/soracloud.rs"]
+   "torii": ["crates/iroha_torii/src/soracloud.rs"],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_upserts_validate_ciphertexts_and_jobs_require_admission_proofs"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_add_verifies_public_openings_and_persists_the_encrypted_sum"
+    }
+   ]
   },
   {
    "id": "soracloud::RecordSoracloudDecryptionRequest",
@@ -1515,12 +1742,12 @@
    "status": {
     "presence": "registered",
     "verification": "refused",
-    "state_effects": "unreachable",
+    "state_effects": "gated",
     "delivery": "not_delivered",
     "missing": "A secure FHE profile and the genuine job relations (C.9, C.6, C.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["C.9", "C.6", "C.7"],
-   "note": "Records a decryption request for audit; no share is proven or verified. Refused with FHE state.",
+   "note": "Taira can record an authorized decryption request for audit. Production refuses FHE state. No decryption share is proven or verified.",
    "native_bridges": [],
    "torii": ["crates/iroha_torii/src/soracloud.rs"]
   },
@@ -1677,10 +1904,7 @@
     "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
     "symbol": "impl Execute for iroha_data_model::isi::ram_lfe::RegisterRamLfeProgramPolicy"
    },
-   "refusal": {
-    "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
-    "symbol": "return Err(Error::InvariantViolation(PROOF_RELATION_UNAVAILABLE.into()));"
-   },
+   "refusal": {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "return Err(PROOF_RELATION_UNAVAILABLE.to_owned());"},
    "authority": [
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "authority != &"}
    ],
@@ -1701,7 +1925,8 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
      "test": "unavailable_proof_policy_and_receipt_reject_before_parameter_or_proof_work"
     },
-    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "signed_diagnostic_bfv_policies_and_receipts_are_unavailable"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "signed_diagnostic_bfv_policies_and_receipts_are_unavailable"},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_registration_and_activation_require_the_policy_owner"}
    ],
    "status": {
     "presence": "registered",
@@ -1711,7 +1936,7 @@
     "missing": "Canonical class-bound V1 policy replacing the backend tags (R.6, R.12); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["R.12", "R.5", "R.8", "R.6", "R.10", "R.7", "R.9"],
-   "note": "Stores only a Signed HKDF policy, consumed by current signed owner-receipt and identifier-claim paths. Proof mode and both diagnostic BFV backends are refused. HKDF is a plaintext keyed PRF and supplies no encrypted evaluation guarantee.",
+   "note": "The owner can register signed HKDF policies. Taira additionally admits signed affine and programmed BFV with canonical registered parameters. Proof mode remains unavailable on all chains.",
    "native_bridges": []
   },
   {
@@ -1750,7 +1975,11 @@
     "missing": "Canonical class-bound V1 policy replacing the backend tags (R.6, R.12); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["R.12", "R.5", "R.8", "R.6", "R.10", "R.7", "R.9"],
-   "native_bridges": []
+   "native_bridges": [],
+   "tests": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_registration_and_activation_require_the_policy_owner"}
+   ],
+   "note": "Only the owner can activate the registered policy after its parameters and authority keys pass the serving chain's checks."
   },
   {
    "id": "ram_lfe::DeactivateRamLfeProgramPolicy",
@@ -3222,8 +3451,8 @@
       "symbol": "Self::ScExecuteSubmitBallot | Self::RegisterRuntimeObligation | Self::CompleteRuntimeObligation | Self::PresentX509 => &[s::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION]"
      },
      {
-      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-      "symbol": "if operation_tag == ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509 {"
+      "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+      "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
      }
     ]
    },
@@ -3361,6 +3590,96 @@
    "native_bridges": []
   },
   {
+   "id": "private_settlement::ActivatePaddedPrivateSettlementPoolV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_settlement::ActivatePaddedPrivateSettlementPoolV1",
+    "wire_id": "iroha.private_settlement.activate_padded_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_settlement/padding.rs", "symbol": "pub struct ActivatePaddedPrivateSettlementPoolV1"}
+   },
+   "handler": {
+    "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+    "symbol": "impl Execute for ActivatePaddedPrivateSettlementPoolV1"
+   },
+   "authority": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "ensure_privacy_governance"}
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/private_settlement/sidecar_store/admission_padding_mask_tests.rs",
+     "test": "private_settlement_padding_activation_at_boundary_and_exact_retry"
+    }
+   ],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Requires a governed selection with the new table and both replacement bindings. Six-family operation delivery, canonical fixtures, validator execution and cold restart remain unqualified."
+   },
+   "owner_tasks": ["P.20"],
+   "native_bridges": [],
+   "note": "The governed padding addition binds a class to the initial pool revision and closes the digest-only activation interface."
+  },
+  {
+   "id": "private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1",
+    "wire_id": "iroha.private_settlement.rotate_padded_pool_policy.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_settlement/padding.rs", "symbol": "pub struct RotatePaddedPrivateSettlementPoolPolicyV1"}
+   },
+   "handler": {
+    "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+    "symbol": "impl Execute for RotatePaddedPrivateSettlementPoolPolicyV1"
+   },
+   "authority": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "ensure_privacy_governance"}
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/private_settlement/sidecar_store/admission_padding_mask_tests.rs",
+     "test": "private_settlement_padding_rotation_keeps_archive_and_refusals_are_atomic"
+    }
+   ],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Requires a governed selection with the new table and both replacement bindings. Six-family operation delivery, canonical fixtures, validator execution and cold restart remain unqualified."
+   },
+   "owner_tasks": ["P.20"],
+   "native_bridges": [],
+   "note": "Rotation checks the expected predecessor and appends the replacement class. The original class remains available for historical policy checks."
+  },
+  {
    "id": "private_settlement::RegisterAtomicPrivateSettlementPrepareV1",
    "product": "atomic_settlement",
    "role": "effect",
@@ -3384,7 +3703,7 @@
    ],
    "relation": "settlement.committee_certificates",
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.submit"],
@@ -3428,13 +3747,15 @@
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "impl Execute for AbortAtomicPrivateSettlementV1"},
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.submit"],
    "sdk": {
     "rust": [
      {"path": "crates/iroha/src/client/private_settlement.rs", "via": ["type_name"]},
+     {"path": "crates/iroha/src/client/private_settlement/operation.rs", "via": ["type_name"]},
+     {"path": "crates/iroha/src/client/private_settlement/operation/abort.rs", "via": ["type_name"]},
      {"path": "crates/iroha/src/client/private_settlement/operation/observation/finality.rs", "via": ["type_name"]},
      {"path": "crates/iroha/src/client/private_settlement/verified_abort.rs", "via": ["type_name"]}
     ],
@@ -3475,7 +3796,7 @@
    ],
    "relation": "settlement.committee_certificates",
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.receipt", "private_settlement.bundle.status", "private_settlement.bundle.submit"],
@@ -3495,7 +3816,32 @@
     "csharp": []
    },
    "tests": [
-    {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "test": "quorum_and_substitution_fail_closed"}
+    {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "test": "quorum_and_substitution_fail_closed"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+     "test": "finalize_pays_an_account_plan_only_with_a_newly_applied_receipt",
+     "covers": "Account-plan dispatch after the receipt: a newly applied receipt redeems the plan, an idempotent receipt with a plan is a typed error, a bundle without a plan pays nothing, and a foreign-network plan is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_ticket_requires_a_live_native_debit_and_rejects_a_refund",
+     "covers": "Redemption needs a live payer-funded lock bound to the batch evidence and refuses a second redemption."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_ticket_redemption_tolerates_dust_sent_to_public_custody",
+     "covers": "Redemption pays exactly the recorded amount and closes the lock when a stranger has sent dust to the public custody account."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_settlement_movement_requires_the_exact_live_lock_evidence_and_custody",
+     "covers": "The escrow movement capability refuses wrong evidence, an unknown or closed lock, an amount above the remaining or zero, a source outside custody and another asset."
+    },
+    {
+     "path": "crates/iroha_data_model/src/nexus/private_settlement/tests/cleanup_envelope.rs",
+     "test": "account_bridge_finalize_requires_the_plan_its_certified_deltas_authorize",
+     "covers": "Finalize carries exactly the plan its certified deltas bind: no plan, a foreign network, another cohort, a substituted delta digest, a plan on a plain bundle and a short bundle are refused."
+    }
    ],
    "test_evidence": "default",
    "status": {
@@ -3503,12 +3849,235 @@
     "verification": "signature_only",
     "state_effects": "gated",
     "delivery": "not_delivered",
-    "missing": "Migrate remaining node-configured validity limits and profile-policy selection into committed ownership (F.4); validate the current gate-removal candidate; complete settlement flow (P.20); Rust has a prepared-artifact workflow (`AccountClient::private_settlement`, a durable operation over caller-retained leg proofs and capsules that submits Register and Finalize and verifies finality itself); it produces no leg proof and builds no Abort. Kotlin/Java, Swift, JavaScript and Python have route-level clients only, and C# has none; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Migrate remaining node-configured validity limits and profile-policy selection into committed ownership (F.4); validate the current gate-removal candidate; complete settlement flow (P.20); Rust has a prepared-artifact workflow (`AccountClient::private_settlement`, a durable operation over caller-retained leg proofs and capsules that submits Register and Finalize and verifies finality itself); it produces no leg proof and builds no Abort. Kotlin/Java, Swift, JavaScript and Python have route-level clients only, and C# has none; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay; fault-case and repeated network runs, and SDKs other than Rust"
    },
    "owner_tasks": ["P.20"],
-   "note": "Applies the finalized receipt and its phase certificates.",
+   "note": "Applies the finalized receipt and its phase certificates. For an account-bridge bundle it then redeems the authorized ordinary-account plan in the same transaction: each payer-funded native lock pays its whole recorded amount from custody to the matching credit and is closed (`escrow::account_settlement::redeem`). A plan is refused unless the receipt was newly applied.",
    "native_bridges": [],
    "torii": ["crates/iroha_torii/src/private_settlement.rs"]
+  },
+  {
+   "id": "private_swap::RegisterPrivateSwapPoolV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_swap::RegisterPrivateSwapPoolV1",
+    "wire_id": "iroha.private_swap.register_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RegisterPrivateSwapPoolV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPrivateSwapPoolV1"},
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_private_swap_pool_registration_v1",
+     "what": "The pool identifier is derived from the network, the signer and the creation nonce; a configuration that names another identifier is refused."
+    }
+   ],
+   "note": "Registers one single-provider swap pool with its immutable configuration and its initial book head. Both sides must name an active native route and a governed note pool with the configured asset binding. It carries no proof.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Governed activation currently requires the baseline family. Remaining work includes composition with other service families, a selected definition for `PrivateSwapEventV1`, dedicated instruction builders, one-call and prepared operations in all six SDK families, Kotodama bindings, canonical fixtures and qualification of the four-validator flow, cold restart and current-genesis replay."
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::UpdatePrivateSwapPoolV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_swap::UpdatePrivateSwapPoolV1",
+    "wire_id": "iroha.private_swap.update_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct UpdatePrivateSwapPoolV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for UpdatePrivateSwapPoolV1"},
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_private_swap_pool_update_v1",
+     "what": "Only the recorded owner of the pool moves its book."
+    }
+   ],
+   "note": "Compare-and-set of the book head by the liquidity provider. It is refused while a priced registration holds the pool. It carries no proof.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Governed activation currently requires the baseline family. Remaining work includes composition with other service families, a selected definition for `PrivateSwapEventV1`, dedicated instruction builders, one-call and prepared operations in all six SDK families, Kotodama bindings, canonical fixtures and qualification of the four-validator flow, cold restart and current-genesis replay."
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::RegisterPricedSettlementPrepareV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::RegisterPricedSettlementPrepareV1",
+    "wire_id": "iroha.private_swap.register_priced_prepare.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RegisterPricedSettlementPrepareV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
+   "relations": ["settlement.priced_committee_certificates", "settlement.priced_swap_statement"],
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_prepare_registration_v1("},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "fn plan_priced_registration_with_linked_proof_system_v1("},
+    {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_prepare_registration_v1("},
+    {
+     "path": "crates/iroha_core/src/private_swap/planner.rs",
+     "symbol": "pub fn plan_priced_prepare_registration_with_proof_system_v1<P: PrivateSwapProofSystemV1>("
+    },
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("}
+   ],
+   "authority": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs",
+     "symbol": "apply_priced_prepare_registration_v1",
+     "what": "The signer must be the sponsor named by the barrier's ordinary material."
+    },
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "authority !="}
+   ],
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "prepare_barrier_verification_checks_structure_and_both_certificates"},
+    {
+     "path": "crates/iroha_core/src/state/private_swap_execution/tests.rs",
+     "test": "a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head"
+    }
+   ],
+   "test_evidence": "default",
+   "note": "Registers a complete priced all-Prepare barrier: both Prepare certificates are verified under the committed lane committees, the swap-pool head is compared and held, each leg's note-pool anchor and capacity are checked, and the sixteen resource locks are taken. The global ledger never sees the swap proof; it recomputes the APX1 public-input digest of the swap statement through the linked `Apx1PrivateSwapProofSystemV1` and refuses a barrier whose certified digest differs. A genuine APX1 proof registers through the signed carrier in `a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head`. Running roots activate `iroha.private_swap.v1` by governed change set. A new global root can select the addition at signed genesis.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "signature_only",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Offline custody repair requires a trusted same-leg donor. Online peer repair of missing custody and Prepare certificates remains open. Governed activation currently requires the baseline family. Remaining work includes composition with other service families, a selected definition for `PrivateSwapEventV1`, dedicated instruction builders, one-call and prepared operations in all six SDK families, Kotodama bindings, canonical fixtures and qualification of the four-validator flow, cold restart and current-genesis replay."
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::RecordPricedSettlementCommitV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::RecordPricedSettlementCommitV1",
+    "wire_id": "iroha.private_swap.record_priced_commit.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct RecordPricedSettlementCommitV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RecordPricedSettlementCommitV1"},
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RecordPricedSettlementCommitV1"},
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_commit_record_v1("},
+    {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_commit_record_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("}
+   ],
+   "relation": "settlement.priced_committee_certificates",
+   "authority": [],
+   "authority_note": "None: any signed account that pays its own fee. The Commit certificate of the registered committee authorizes the record.",
+   "tests": [
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "commit_certificate_is_bound_to_the_registered_barrier"},
+    {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "commit_records_are_refused_unless_they_complete_the_live_registration"}
+   ],
+   "test_evidence": "default",
+   "note": "Records the Commit certificate of one leg against the live registration. The last of the two completes the settlement in one overlay: both note deltas, the book transition, the receipt and the release of exactly the registered locks. Running roots activate `iroha.private_swap.v1` by governed change set. A new global root can select the addition at signed genesis.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "signature_only",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Offline custody repair requires a trusted same-leg donor. Online peer repair of missing custody and Prepare certificates remains open. Governed activation currently requires the baseline family. Remaining work includes composition with other service families, a selected definition for `PrivateSwapEventV1`, dedicated instruction builders, one-call and prepared operations in all six SDK families, Kotodama bindings, canonical fixtures and qualification of the four-validator flow, cold restart and current-genesis replay."
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
+  },
+  {
+   "id": "private_swap::ReleaseExpiredPricedSettlementV1",
+   "product": "atomic_settlement",
+   "role": "effect",
+   "isi": {
+    "type": "private_swap::ReleaseExpiredPricedSettlementV1",
+    "wire_id": "iroha.private_swap.release_expired.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_swap.rs", "symbol": "pub struct ReleaseExpiredPricedSettlementV1"}
+   },
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for ReleaseExpiredPricedSettlementV1"},
+   "authority": [],
+   "authority_note": "None: any signed account that pays its own fee. A height after the registration's expiry authorizes the release.",
+   "note": "Releases exactly the locks of one expired live registration and records the release. It carries no proof. Running roots activate `iroha.private_swap.v1` by governed change set. A new global root can select the addition at signed genesis.",
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Offline custody repair requires a trusted same-leg donor. Online peer repair of missing custody and Prepare certificates remains open. Governed activation currently requires the baseline family. Remaining work includes composition with other service families, a selected definition for `PrivateSwapEventV1`, dedicated instruction builders, one-call and prepared operations in all six SDK families, Kotodama bindings, canonical fixtures and qualification of the four-validator flow, cold restart and current-genesis replay."
+   },
+   "owner_tasks": ["P.20"],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "native_bridges": []
   },
   {
    "id": "kaigi::CreateKaigi",
@@ -3554,6 +4123,12 @@
      "symbol": "\"Kaigi billing account must be the signed host until delegated billing authorization is supported\",",
      "scope": "file",
      "what": "A billing account other than the signer is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "return Err(unauthorized(\"only the host account may create a Kaigi\"));",
+     "scope": "file",
+     "what": "Typed calls: the signer must be the host of the new call."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -3652,20 +4227,36 @@
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
-     "symbol": "process_join",
-     "what": "Delegate: only the host may invite another account; a private session authorizes the join by proof."
+     "symbol": "authorization.signed_account() != &",
+     "what": "A signature for a different account requests an invitation. Only the participant can sign the join."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "invite",
+     "what": "The host can grant admission or lift a public room revocation without adding the participant to the roster."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "process_join",
+     "what": "After admission checks the room policy, a private join also requires the participant's proof."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs",
      "symbol": "return Err(unauthorized(\"only the host may invite other accounts\"));",
      "scope": "file",
-     "what": "Inside `process_join`: a signer that adds another account must be the host."
+     "what": "The invitation signer must share the host's active account lineage."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"participant limit reached\"",
+     "scope": "file",
+     "what": "Typed calls: only the participant itself takes a seat, with an invitation or in an open room, up to the member limit."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -3748,8 +4339,18 @@
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "authority != &",
+     "what": "A host revocation must target another account."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "accounts_share_active_lineage",
+     "what": "Only a signer in the host's active account lineage can cancel an invitation or revoke participation."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "process_leave",
-     "what": "Delegate: only the host or the participant may remove a participant."
+     "what": "The participant's private departure requires a proof. Host revocation follows the separate admission path."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
@@ -3762,6 +4363,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host or participant may remove a participant\",",
+     "scope": "file",
+     "what": "Typed calls: only the member or the host ends a seat."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -3843,24 +4450,36 @@
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "accounts_share_active_lineage",
-     "what": "Only the host of the call, or its active account-id rekey successor, may do this."
+     "what": "Before expiry, only the host or its active account rekey successor may end the call."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "apply_with_record_authorized",
-     "what": "Delegate: the signer must be the host or a participant of the call (\"account is not associated with the Kaigi\"), unless the instruction admits an unassociated joiner or a privacy proof authorizes it."
+     "what": "The association check admits an expiry grant after the handler verifies the signer and the block time."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "return Err(unauthorized(\"only the host may end a Kaigi\"));",
      "scope": "file",
-     "what": "Inside the `ExecuteKaigiAuthorized` impl: only the host may end the call."
+     "what": "The handler rejects a non-host signature before expiry."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "return Ok(AccessGrant::Expired);",
+     "scope": "file",
+     "what": "At or after expiry any existing account can finalize using only the call ID. The record uses the scheduled expiry time."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
-     "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+     "what": "The association check rejects unassociated signers without a privacy or expiry grant."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host may end a Kaigi\"",
+     "scope": "file",
+     "what": "Typed calls: only the host ends a call before it expires."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -3902,7 +4521,7 @@
     "missing": "Final authorization and usage delivery with retained participation and relay recovery (P.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.7"],
-   "note": "In a private (ZK roster) session the handler verifies a host authorization proof with `privacy::verify_authorization` before the effect; a transparent session carries none.",
+   "note": "Before expiry a private call requires a host authorization proof. A transparent call and expiry finalization carry no proof.",
    "tests": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
@@ -3957,6 +4576,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host may record usage for a Kaigi\",",
+     "scope": "file",
+     "what": "Typed calls: only the host records usage statistics."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4059,6 +4684,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host may update the Kaigi relay manifest\",",
+     "scope": "file",
+     "what": "Typed calls: only the host replaces the relay manifest."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4277,6 +4908,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host may report Kaigi relay health\",",
+     "scope": "file",
+     "what": "Typed calls: only the host reports relay health."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4549,7 +5186,10 @@
       "path": "crates/kotodama_surface/src/builtins.rs",
       "symbol": "Self::ScExecuteSubmitBallot | Self::RegisterRuntimeObligation | Self::CompleteRuntimeObligation | Self::PresentX509 => &[s::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION]"
      },
-     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT => {"}
+     {
+      "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+      "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
+     }
     ]
    },
    "routes": ["zk.vote.tally"],
@@ -4882,8 +5522,7 @@
    "routes": ["governance.parliament.attempt.draft", "governance.parliament.attempt.read"],
    "sdk": {
     "rust": [
-     {"path": "crates/iroha/src/client.rs", "via": ["type_name"]},
-     {"path": "crates/iroha_cli/src/sccp/governance.rs", "via": ["type_name"]}
+     {"path": "crates/iroha/src/client.rs", "via": ["type_name"]}
     ],
     "kotlin_java_android": [
      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/ParliamentApiV1.java", "via": ["wire_id"]},
@@ -4969,8 +5608,7 @@
     "rust": [
      {"path": "crates/iroha/src/client.rs", "via": ["type_name"]},
      {"path": "crates/iroha_cli/src/gov/parliament/member.rs", "via": ["type_name"]},
-     {"path": "crates/iroha_cli/src/gov/parliament/test_context.rs", "via": ["type_name"]},
-     {"path": "crates/iroha_cli/src/sccp/governance.rs", "via": ["type_name"]}
+     {"path": "crates/iroha_cli/src/gov/parliament/test_context.rs", "via": ["type_name"]}
     ],
     "kotlin_java_android": [
      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/ParliamentApiV1.java", "via": ["wire_id"]},
@@ -5047,16 +5685,23 @@
    "routes_note": "The credential draft takes RegisterParliamentCredentialV1 directly in its NoritoJson extractor and frames that typed input. The handler body contains the conversion to InstructionBox. The type name appears in its signature.",
    "sdk": {
     "rust": [
+     {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["type_name"]},
      {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs", "via": ["type_name"]},
-     {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/draft.rs", "via": ["type_name"]},
      {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/voting.rs", "via": ["type_name"]}
     ],
     "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ParliamentApiV1.kt", "via": ["type_name"]},
      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
     ],
-    "swift": [],
-    "javascript": [],
-    "python": [],
+    "swift": [
+     {"path": "IrohaSwift/Sources/IrohaSwift/ToriiParliamentAPIV1.swift", "via": ["type_name"]}
+    ],
+    "javascript": [
+     {"path": "javascript/iroha_js/src/parliamentApiV1.js", "via": ["type_name"]}
+    ],
+    "python": [
+     {"path": "python/iroha_torii_client/parliament_api.py", "via": ["type_name"]}
+    ],
     "csharp": []
    },
    "tests": [
@@ -5125,9 +5770,7 @@
    "kotodama": {"binding": "none"},
    "routes": ["governance.ballot.zk_v1", "governance.ballot.zk_v1_proof"],
    "sdk": {
-    "rust": [
-     {"path": "crates/iroha_cli/src/gov/vote.rs", "via": ["type_name"]}
-    ],
+    "rust": [],
     "kotlin_java_android": [
      {
       "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/CastZkBallotInstruction.java",
@@ -5163,6 +5806,7 @@
     "delivery": "not_delivered",
     "missing": "Credential-linked ballot and closed-corpus tally relations (P.8); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
+   "note": "No Rust client or CLI code builds this instruction. The CLI command `gov vote` casts CastPlainBallot only, and refuses a referendum that the node reports in ZK mode before it signs.",
    "owner_tasks": ["P.8"],
    "native_bridges": [
     {"path": "crates/connect_norito_bridge/src/lib.rs", "via": ["type_name"]},
@@ -5373,7 +6017,7 @@
     "kind": "executable",
     "evidence": [
      {"path": "crates/iroha_data_model/src/transaction/executable.rs", "symbol": "IvmProved(IvmProved),"},
-     {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn verify_ivm_proved_execution<R>("}
+     {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn ivm_proved_execution_unavailable() -> OverlayBuildError {"}
     ]
    },
    "relation": "ivm.invocation",
@@ -5391,10 +6035,10 @@
     "verification": "refused",
     "state_effects": "unreachable",
     "delivery": "not_delivered",
-    "missing": "The complete invocation relation and its canonical instruction (M.2); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "The complete invocation relation and its canonical instruction (M.2), including the execution and authorization tests in M.2; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["M.2", "I.3"],
-   "note": "A separate executable variant, not an instruction. The plan replaces it with one canonical proved-invocation instruction."
+   "note": "A separate executable variant, not an instruction. The queue refuses it, and a block that carries one commits the fixed refusal after the binding checks; no replay path exists. The plan replaces it with one canonical proved-invocation instruction."
   },
   {
    "id": "fastpq.ordinary_effect_artifact",
@@ -5645,7 +6289,7 @@
     }
    ],
    "test_evidence": "none",
-   "test_note": "No test in the tree validates a leg with its proof; the committee tests inject a validator that skips it.",
+   "test_note": "The committee tests inject a validator that skips the proof. Wallet proof checks do not exercise committee preparation.",
    "status": {
     "presence": "carrier",
     "verification": "implemented",
@@ -5682,13 +6326,13 @@
     "missing": "Genuine class-bound encrypted execution replacing the plaintext HKDF owner PRF (R.6), and a native execution/result instruction with the affine, bounded and refresh relations (R.12, R.7, R.9); complete SDK delivery, Kotodama binding, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["R.12", "R.3", "R.7", "R.9", "R.6"],
-   "note": "The execute route authenticates the current owner and returns a signed HKDF owner-PRF receipt; the receipt-verification route calls the pinned-policy Core signature validator. Neither moves ledger state or proves hidden execution. Encrypted execution remains unavailable and proof mode still hits the recorded refusal.",
+   "note": "The owner-authenticated route returns a signed HKDF receipt or, on Taira only, a signed receipt for BFV test ciphertexts. Verification checks the active policy and resolver signature. The BFV digest also binds the genesis identity. These routes neither mutate ledger state nor prove hidden execution.",
    "verifier": {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub fn validate_execution_receipt_at("},
    "verifier_path": [
     {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_ram_lfe_receipt_verify("}
    ],
    "test_evidence": "none",
-   "test_note": "The authenticated owner-PRF route and stateless receipt-verification path are source-mapped here; no Torii/Core execution of this carrier was run in this inventory reconciliation. Signature verification is not proof of encrypted execution."
+   "test_note": "The Core receipt checks are listed under ram_lfe.signed_receipt. This entry makes no claim of deployed route validation."
   },
   {
    "id": "ram_lfe.opening",
@@ -7115,7 +7759,8 @@
    "what": "The closed list of compiled execution-proof adapters. Registration resolves this list; no caller uploads a relation.",
    "source": {"path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs", "enum": "CompiledAdapterV1"},
    "list": [
-    {"variant": "RaceV1", "relation": "race.race_v1"}
+    {"variant": "RaceV1", "relation": "race.race_v1"},
+    {"variant": "StockReplayV1", "relation": "race.stock_replay_v1"}
    ],
    "compiled_but_unregistered": [
     {
@@ -7271,7 +7916,7 @@
      "effect": "Signed owner receipts and identifier claims consume HKDF policies with pinned metadata, signatures and the original bounded lease. This is a plaintext keyed PRF, not encrypted evaluation.",
      "evidence": [
       {"path": "crates/iroha_crypto/src/ram_lfe.rs", "symbol": "Self::HkdfSha3_512PrfV1 => Ok(()),"},
-      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "RamLfeBackend::HkdfSha3_512PrfV1 => {}"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "if policy.backend != RamLfeBackend::HkdfSha3_512PrfV1 {"},
       {"path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs", "symbol": "execution.backend != RamLfeBackend::HkdfSha3_512PrfV1"},
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
@@ -7290,15 +7935,18 @@
      "variant": "BfvAffineV1",
      "tag": "bfv-affine-v1",
      "production_support": "refused",
-     "effect": "none: refused as an insecure exact-lift profile.",
+     "effect": "Production refuses the insecure exact-lift profile. Taira allows signed test programs through the generic execution route. Identifier claims still require HKDF.",
      "evidence": [
       {
        "path": "crates/iroha_crypto/src/ram_lfe.rs",
        "symbol": "Self::BfvAffineV1 | Self::BfvProgrammedV1 => Err(RamLfeError::InsecureBfvProfile),"
-      }
+      },
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub fn validate_program_policy_for_chain("},
+      {"path": "crates/iroha_crypto/src/ram_lfe/taira_bfv.rs", "symbol": "pub fn evaluate_taira_bfv_with_hidden_program("}
      ],
      "tests": [
-      {"path": "crates/iroha_crypto/src/ram_lfe/availability_tests.rs", "test": "production_admission_rejects_both_exact_lift_backends"}
+      {"path": "crates/iroha_crypto/src/ram_lfe/availability_tests.rs", "test": "production_admission_rejects_both_exact_lift_backends"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_policies_and_receipts_bind_genesis_and_material"}
      ],
      "references": [
       {"inventory": "fhe", "key": "current_state/bfv_backends_refused"}
@@ -7308,15 +7956,18 @@
      "variant": "BfvProgrammedV1",
      "tag": "bfv-programmed-v1",
      "production_support": "refused",
-     "effect": "none: refused as an insecure exact-lift profile.",
+     "effect": "Production refuses the insecure exact-lift profile. Taira allows signed test programs through the generic execution route. Identifier claims still require HKDF.",
      "evidence": [
       {
        "path": "crates/iroha_crypto/src/ram_lfe.rs",
        "symbol": "Self::BfvAffineV1 | Self::BfvProgrammedV1 => Err(RamLfeError::InsecureBfvProfile),"
-      }
+      },
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub fn validate_program_policy_for_chain("},
+      {"path": "crates/iroha_crypto/src/ram_lfe/taira_bfv.rs", "symbol": "pub fn evaluate_taira_bfv_with_hidden_program("}
      ],
      "tests": [
-      {"path": "crates/iroha_crypto/src/ram_lfe/availability_tests.rs", "test": "production_admission_rejects_both_exact_lift_backends"}
+      {"path": "crates/iroha_crypto/src/ram_lfe/availability_tests.rs", "test": "production_admission_rejects_both_exact_lift_backends"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "test": "taira_bfv_policies_and_receipts_bind_genesis_and_material"}
      ],
      "references": [
       {"inventory": "fhe", "key": "current_state/bfv_backends_refused"}
@@ -7376,9 +8027,10 @@
      "name": "RamLfeOutputOpening",
      "path": "crates/iroha_data_model/src/ram_lfe.rs",
      "relation": "ram_lfe.signed_receipt",
-     "what": "An opening authority's signature over the opened-output hash. No decryption proof.",
+     "what": "ML-DSA-87 authenticates the opening payload in its own signing domain. This signature gives no decryption proof.",
      "evidence": [
-      {"path": "crates/iroha_data_model/src/ram_lfe.rs", "symbol": "/// Signature over the canonical opening payload bytes."}
+      {"path": "crates/iroha_data_model/src/ram_lfe.rs", "symbol": "impl RamLfeAttestationPayload for RamLfeOutputOpeningPayload {"},
+      {"path": "crates/iroha_data_model/src/ram_lfe.rs", "symbol": "self.payload.verify_attestation(public_key, &self.signature)"}
      ]
     },
     {
@@ -7403,20 +8055,25 @@
     {"inventory": "fhe", "key": "current_state/sdk_input_encryption_unavailable"}
    ],
    "families": {
-    "rust": {"state": "no helper", "note": "The Rust client has no RAM-LFE input-encryption helper."},
-    "kotlin_java_android": {
-     "state": "fails explicitly",
+    "rust": {
+     "state": "Taira test inputs only",
+     "note": "Client::execute_taira_bfv_program prepares a public test ciphertext for the registered program and verifies the signed response locally. Production encryption remains unavailable.",
      "evidence": [
-      {
-       "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeEncryptionUnavailableException.kt",
-       "symbol": "ram_lfe_encryption_unavailable"
-      }
+      {"path": "crates/iroha/src/client/taira_bfv.rs", "symbol": "pub fn execute_taira_bfv_program("}
+     ]
+    },
+    "kotlin_java_android": {
+     "state": "no helper",
+     "note": "Owner-input requests, receipt and policy models and HTTP adapters only.",
+     "evidence": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteRequest.kt", "symbol": "fun ownerInput("}
      ]
     },
     "swift": {
-     "state": "fails explicitly",
+     "state": "no helper",
+     "note": "Owner-input requests, receipt and policy models and HTTP adapters only.",
      "evidence": [
-      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "symbol": "ram_lfe_encryption_unavailable"}
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "symbol": "public struct ToriiRamLfeExecuteRequest"}
      ]
     },
     "javascript": {
@@ -7437,7 +8094,7 @@
   }
  },
  "soracloud": {
-  "what": "SoraCloud FHE job kinds, decryption authority modes and the typed native STARK roles. One instruction carries all four job kinds.",
+  "what": "One instruction carries four FHE job kinds. Verification and refusal entries cover production. Taira admits the test profile through require_fhe_support while retaining material, authority and proof checks.",
   "job_kinds": {
    "source": {"path": "crates/iroha_data_model/src/soracloud/fhe.rs", "enum": "FheJobOperationV1"},
    "evaluator": {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "FheJobOperationV1::Add => {"},
@@ -7448,12 +8105,12 @@
      "operation": "soracloud::RunSoracloudFheJob",
      "refusal": {
       "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-      "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+      "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
      },
      "status": {
       "presence": "registered",
       "verification": "refused",
-      "state_effects": "unreachable",
+      "state_effects": "gated",
       "delivery": "not_delivered",
       "missing": "Secure RNS scheme and the genuine add relation (C.9)."
      },
@@ -7466,12 +8123,12 @@
      "operation": "soracloud::RunSoracloudFheJob",
      "refusal": {
       "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-      "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+      "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
      },
      "status": {
       "presence": "registered",
       "verification": "refused",
-      "state_effects": "unreachable",
+      "state_effects": "gated",
       "delivery": "not_delivered",
       "missing": "Secure RNS scheme and the genuine multiply relation (C.9)."
      },
@@ -7484,12 +8141,12 @@
      "operation": "soracloud::RunSoracloudFheJob",
      "refusal": {
       "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-      "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+      "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
      },
      "status": {
       "presence": "registered",
       "verification": "refused",
-      "state_effects": "unreachable",
+      "state_effects": "gated",
       "delivery": "not_delivered",
       "missing": "Secure RNS scheme and the genuine rotate relation (C.9)."
      },
@@ -7502,12 +8159,12 @@
      "operation": "soracloud::RunSoracloudFheJob",
      "refusal": {
       "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
-      "symbol": "SoraStateEncryptionV1::FheCiphertext .require_production_support()"
+      "symbol": "SoraStateEncryptionV1::FheCiphertext.require_production_support()"
      },
      "status": {
       "presence": "registered",
       "verification": "refused",
-      "state_effects": "unreachable",
+      "state_effects": "gated",
       "delivery": "not_delivered",
       "missing": "Shared bootstrap arithmetic and its complete proof (C.8), full-bootstrap delivery (C.6)."
      },
@@ -7544,6 +8201,26 @@
     {"constant": "SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1", "relation": "soracloud.full_bootstrap_execution"}
    ],
    "registration_check": {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "fn validate_soracloud_fhe_stark_verifying_key_record("}
+  },
+  "taira_public_test": {
+   "what": "On Taira a registered STARK key binds the input, public-key or encrypted-zero refresh statement. Core separately checks openings under a publicly known BFV key. This profile provides no confidentiality or hidden execution proof.",
+   "evidence": [
+    {"path": "crates/iroha_data_model/src/soracloud.rs", "symbol": "pub fn require_fhe_support("},
+    {"path": "crates/iroha_core_zk/src/stark/taira_fhe.rs", "symbol": "pub fn verify_statement("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "fn verify_taira_fhe_statement("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "fn verify_taira_fhe_input_openings("}
+   ],
+   "tests": [
+    {"path": "crates/iroha_core_zk/src/stark/taira_fhe.rs", "test": "taira_fhe_statement_binds_chain_key_hash_and_openings"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_add_verifies_public_openings_and_persists_the_encrypted_sum"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
+     "test": "taira_fhe_refresh_replays_the_governed_transcript_and_preserves_plaintext"
+    }
+   ]
   }
  },
  "executables": {
@@ -7746,7 +8423,10 @@
      "instruction": "zk::SubmitBallot",
      "host": "accepted",
      "evidence": [
-      {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT => {"}
+      {
+       "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+       "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
+      }
      ]
     },
     {
@@ -7756,8 +8436,8 @@
      "host": "accepted",
      "evidence": [
       {
-       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-       "symbol": "if operation_tag == ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509 {"
+       "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+       "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
       }
      ]
     }
@@ -7775,6 +8455,7 @@
    "/v1/proofs",
    "/v1/privacy/",
    "/v1/nexus/private-settlements/",
+   "/v1/nexus/private-swaps/",
    "/v1/kaigi/",
    "/v1/identifiers/",
    "/v1/identifier-policies",
@@ -7882,7 +8563,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
      ],
      "swift": [
@@ -7891,7 +8571,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": []
     }
    },
@@ -7933,10 +8615,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierNormalization.java", "via": ["route_path"]},
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierPolicyListResponse.java", "via": ["route_path"]},
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierPolicySummary.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/IdentifierNormalization.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/IdentifierPolicyListResponse.kt", "via": ["route_path"]},
@@ -7948,7 +8626,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": [
       {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.cs", "via": ["route_path"]}
      ]
@@ -7969,7 +8649,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
      ],
      "swift": [
@@ -7978,7 +8657,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": []
     }
    },
@@ -7997,7 +8678,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
      ],
      "swift": [
@@ -8006,7 +8686,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": [
       {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.IdentifierResolution.cs", "via": ["route_path"]}
      ]
@@ -8028,13 +8710,24 @@
      "rust": [
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]}
      ],
-     "kotlin_java_android": [],
-     "swift": [],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiCallStateV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateStateV1.swift", "via": ["route_path"]},
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "via": ["route_path"]}
+     ],
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
-     "csharp": []
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": [
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs", "via": ["route_path"]},
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs", "via": ["route_path"]}
+     ]
     }
    },
    {
@@ -8053,13 +8746,24 @@
      "rust": [
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]}
      ],
-     "kotlin_java_android": [],
-     "swift": [],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiCallStateV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateStateV1.swift", "via": ["route_path"]},
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "via": ["route_path"]}
+     ],
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
-     "csharp": []
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": [
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs", "via": ["route_path"]},
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs", "via": ["route_path"]}
+     ]
     }
    },
    {
@@ -8078,13 +8782,24 @@
      "rust": [
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]}
      ],
-     "kotlin_java_android": [],
-     "swift": [],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiCallStateV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateStateV1.swift", "via": ["route_path"]},
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "via": ["route_path"]}
+     ],
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
-     "csharp": []
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": [
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs", "via": ["route_path"]},
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs", "via": ["route_path"]}
+     ]
     }
    },
    {
@@ -8103,13 +8818,24 @@
      "rust": [
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]}
      ],
-     "kotlin_java_android": [],
-     "swift": [],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiCallStateV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateStateV1.swift", "via": ["route_path"]},
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "via": ["route_path"]}
+     ],
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
-     "csharp": []
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": [
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs", "via": ["route_path"]},
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs", "via": ["route_path"]}
+     ]
     }
    },
    {
@@ -8248,12 +8974,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
-      {
-       "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProgramPolicyListResponse.java",
-       "via": ["route_path"]
-      },
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProgramPolicySummary.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeProgramPolicyListResponse.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeProgramPolicySummary.kt", "via": ["route_path"]}
@@ -8264,7 +8984,9 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "via": ["route_path"]}
+     ],
      "csharp": []
     }
    },
@@ -8281,9 +9003,10 @@
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_ram_lfe_execute("},
     "sdk_literal": "/v1/ram-lfe/programs/",
     "sdk_files": {
-     "rust": [],
+     "rust": [
+      {"path": "crates/iroha/src/client/taira_bfv.rs", "via": ["route_path"]}
+     ],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
      ],
      "swift": [
@@ -8311,8 +9034,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeReceiptVerifyResponse.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeReceiptVerifyResponse.kt", "via": ["route_path"]}
      ],
@@ -8322,6 +9043,29 @@
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
+    "id": "application.ram_lfe_taira_affine_post",
+    "method": "POST",
+    "path": "/v1/ram-lfe/taira/affine",
+    "surface": "public",
+    "effect": "compute",
+    "sdk": "true",
+    "product": "ram_lfe",
+    "does": "Evaluate a public Taira challenge with fresh local BGV keys and compare the decrypted affine result to the RAM-LFE reference without issuing a receipt or modifying state.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/ram_lfe_taira.rs", "symbol": "fn handler_ram_lfe_taira_affine("},
+    "sdk_literal": "/v1/ram-lfe/taira/affine",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/taira_affine.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
      "python": [],
      "csharp": []
     }
@@ -8660,7 +9404,7 @@
     "sdk": "true",
     "product": "race",
     "does": "Read one game session.",
-    "operations": ["game::SettleGameSessionV1"],
+    "operations": ["game::SettleGameSessionV1", "game::SettleStockSessionV1"],
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_game_get("},
     "sdk_literal": "/v1/games/sessions/",
     "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
@@ -8674,9 +9418,23 @@
     "sdk": "true",
     "product": "race",
     "does": "List game sessions.",
-    "operations": ["game::SettleGameSessionV1"],
+    "operations": ["game::SettleGameSessionV1", "game::SettleStockSessionV1"],
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_game_list("},
     "sdk_literal": "/v1/games/sessions",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
+    "id": "game.sessions.proof",
+    "method": "GET",
+    "path": "/v1/games/sessions/{session_id}/proof",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "race",
+    "does": "Read the public session and its keyed Global State inclusion proof. The SDK literal matches the shared session path prefix.",
+    "operations": ["game::SettleGameSessionV1", "game::SettleStockSessionV1"],
+    "handler": {"path": "crates/iroha_torii/src/game/proof.rs", "symbol": "pub(crate) async fn handler("},
+    "sdk_literal": "/v1/games/sessions/",
     "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
    },
    {
@@ -8688,7 +9446,7 @@
     "sdk": "false",
     "product": "race",
     "does": "Read one retained execution-proof verification reference.",
-    "operations": ["game::VerifyExecutionProofV1", "game::SettleGameSessionV1"],
+    "operations": ["game::VerifyExecutionProofV1", "game::SettleGameSessionV1", "game::SettleStockSessionV1"],
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_game_verification("},
     "sdk_literal": "/v1/games/verifications/",
     "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
@@ -9018,7 +9776,16 @@
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn attempt("},
     "sdk_literal": "/v1/gov/anonymous-parliament/attempts/draft",
-    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "governance.anonymous_parliament.credential.draft",
@@ -9032,7 +9799,16 @@
     "operations": ["anonymous_ballot::RegisterParliamentCredentialV1"],
     "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn credential("},
     "sdk_literal": "/v1/gov/anonymous-parliament/credentials/draft",
-    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "governance.anonymous_parliament.transition.draft",
@@ -9046,7 +9822,16 @@
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn transition("},
     "sdk_literal": "/v1/gov/anonymous-parliament/transitions/draft",
-    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "governance.tally.read",
@@ -9649,6 +10434,38 @@
     "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.auditor.capsule"}
    },
    {
+    "id": "private_settlement.auditor.retained_capsule",
+    "method": "POST",
+    "path": "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Read the retained audit capsule one availability share of a leg covers.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement.rs", "symbol": "pub async fn handler_retained_capsule("},
+    "sdk_literal": "/retained-capsule",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/private_settlement.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AtomicPrivateSettlementToriiClientV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/AtomicPrivateSettlementToriiClientV1.swift", "via": ["route_path"]}
+     ],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/atomicPrivateSettlement.js", "via": ["route_path"]}
+     ],
+     "python": [
+      {"path": "python/iroha_torii_client/private_settlement_client.py", "via": ["route_path"]}
+     ],
+     "csharp": []
+    },
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.auditor.retained_capsule"}
+   },
+   {
     "id": "private_settlement.availability.share",
     "method": "POST",
     "path": "/v1/nexus/private-settlements/legs/availability-shares",
@@ -9827,6 +10644,38 @@
      "csharp": []
     },
     "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.committee.proof"}
+   },
+   {
+    "id": "private_settlement.committee.retained_proof",
+    "method": "POST",
+    "path": "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Read the retained proof material one availability share of a leg covers.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement.rs", "symbol": "pub async fn handler_retained_proof("},
+    "sdk_literal": "/retained-proof",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/private_settlement.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AtomicPrivateSettlementToriiClientV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/AtomicPrivateSettlementToriiClientV1.swift", "via": ["route_path"]}
+     ],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/atomicPrivateSettlement.js", "via": ["route_path"]}
+     ],
+     "python": [
+      {"path": "python/iroha_torii_client/private_settlement_client.py", "via": ["route_path"]}
+     ],
+     "csharp": []
+    },
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.committee.retained_proof"}
    },
    {
     "id": "private_settlement.context",
@@ -10073,6 +10922,117 @@
     "sdk_literal": "/v1/nexus/private-settlements/test-network/state-commitment",
     "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []},
     "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.test_network.state_commitment"}
+   },
+   {
+    "id": "private_settlement.test_network.transparent_balance_commitment",
+    "method": "POST",
+    "path": "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
+    "surface": "diagnostic",
+    "effect": "read",
+    "sdk": "false",
+    "product": "atomic_settlement",
+    "does": "Read a commitment to selected transparent balances at one height on the local test validator.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement_transparent.rs", "symbol": "async fn handler("},
+    "sdk_literal": "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/private_settlement/test_network_balances.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    },
+    "catalog_row": {
+     "path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs",
+     "symbol": "private_settlement.test_network.transparent_balance_commitment"
+    }
+   },
+   {
+    "id": "private_swap.availability.share",
+    "method": "POST",
+    "path": "/v1/nexus/private-swaps/availability-shares",
+    "surface": "public",
+    "effect": "mutation",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Verify APZ1 and APX1, persist the payment and shared evidence, then sign an availability share.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement_priced.rs", "symbol": "async fn handler<R: Operation>("},
+    "sdk_literal": "/v1/nexus/private-swaps/availability-shares",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []},
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_swap.availability.share"}
+   },
+   {
+    "id": "private_swap.bundle",
+    "method": "POST",
+    "path": "/v1/nexus/private-swaps/bundle",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Read the sponsor’s priced bundle at one local committed height.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement_priced.rs", "symbol": "async fn handler<R: Operation>("},
+    "sdk_literal": "/v1/nexus/private-swaps/bundle",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []},
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_swap.bundle"}
+   },
+   {
+    "id": "private_swap.phase.commit_vote",
+    "method": "POST",
+    "path": "/v1/nexus/private-swaps/commit-votes",
+    "surface": "public",
+    "effect": "mutation",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Verify the live registered barrier and staged custody before signing a Commit vote.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement_priced.rs", "symbol": "async fn handler<R: Operation>("},
+    "sdk_literal": "/v1/nexus/private-swaps/commit-votes",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []},
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_swap.phase.commit_vote"}
+   },
+   {
+    "id": "private_swap.phase.prepare_vote",
+    "method": "POST",
+    "path": "/v1/nexus/private-swaps/prepare-votes",
+    "surface": "public",
+    "effect": "mutation",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Check the proofs, joint availability and local approvals, then stage the leg and sign a Prepare vote.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement_priced.rs", "symbol": "async fn handler<R: Operation>("},
+    "sdk_literal": "/v1/nexus/private-swaps/prepare-votes",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []},
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_swap.phase.prepare_vote"}
+   },
+   {
+    "id": "private_swap.pool",
+    "method": "POST",
+    "path": "/v1/nexus/private-swaps/pool",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Read the committed public pool configuration and book head.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement_priced.rs", "symbol": "async fn handler<R: Operation>("},
+    "sdk_literal": "/v1/nexus/private-swaps/pool",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/private_settlement/priced.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    },
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_swap.pool"}
    },
    {
     "id": "proof.read",
@@ -10441,7 +11401,7 @@
    ]
   },
   "torii": {
-   "what": "HTTP routes that submit, draft or verify. Transaction submission is the only route that admits an instruction; draft routes return a transaction for the caller to sign; compute routes write nothing. The route list is `routes.list`.",
+   "what": "Only transaction submission admits instructions. Draft routes return transactions for signing. Compute routes write nothing. Priced signing routes use validator custody and staged evidence. Pool and bundle queries read local committed state.",
    "routes": [
     "pipeline.transaction.submit",
     "pipeline.transaction_batch.submit",
@@ -10453,7 +11413,10 @@
     "application.ram_lfe_receipts_verify_post",
     "application.identifiers_resolve_post",
     "privacy.bootle_lantern.issuance.issue",
-    "private_settlement.leg.upload"
+    "private_settlement.leg.upload",
+    "private_swap.availability.share",
+    "private_swap.phase.prepare_vote",
+    "private_swap.phase.commit_vote"
    ],
    "sites": [
     {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_post_transaction("},
@@ -10464,7 +11427,14 @@
     {"path": "crates/iroha_torii/src/zk_prover.rs", "symbol": "verifying_keys.get(&attachment.vk_ref),"},
     {"path": "crates/iroha_core/src/private_settlement/coordinator.rs", "symbol": "pub(crate) fn record_prepare("},
     {"path": "crates/iroha_core/src/private_settlement/sidecar_store.rs", "symbol": "fn record_phase_certificate_v1("},
-    {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_ram_lfe_receipt_verify("}
+    {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_ram_lfe_receipt_verify("},
+    {"path": "crates/iroha_torii/src/private_settlement_priced.rs", "symbol": "async fn handler<R: Operation>("},
+    {"path": "crates/iroha_core/src/private_settlement/phase.rs", "symbol": "pub fn priced_availability_share("},
+    {"path": "crates/iroha_core/src/private_settlement/phase.rs", "symbol": "pub fn priced_prepare_vote("},
+    {"path": "crates/iroha_core/src/private_settlement/phase.rs", "symbol": "pub fn priced_commit_vote("},
+    {"path": "crates/iroha_core/src/private_swap/availability.rs", "symbol": "pub(crate) fn verify_proofs("},
+    {"path": "crates/iroha_core/src/private_swap/committee.rs", "symbol": "fn verify_prepare_inner("},
+    {"path": "crates/iroha_core/src/private_swap/committee.rs", "symbol": "impl PricedLegProofSystemV1 for Apz1PricedLegProofSystemV1"}
    ]
   },
   "preverification": {
@@ -10528,6 +11498,7 @@
     "kaigi::RecordKaigiUsage",
     "game::VerifyExecutionProofV1",
     "game::SettleGameSessionV1",
+    "game::SettleStockSessionV1",
     "nexus::RegisterVerifiedFeeSponsorVaultAllocation",
     "soracloud::RunSoracloudFheJob",
     "soracloud::MutateSoracloudState",
@@ -10540,6 +11511,8 @@
     "bridge::SubmitBridgeProof",
     "private_settlement::RegisterAtomicPrivateSettlementPrepareV1",
     "private_settlement::FinalizeAtomicPrivateSettlementV1",
+    "private_swap::RecordPricedSettlementCommitV1",
+    "private_swap::RegisterPricedSettlementPrepareV1",
     "ivm_proof.proved_invocation"
    ],
    "sites": [
@@ -10554,22 +11527,30 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "symbol": "impl Execute for BootstrapPrivacyPgcAccountsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for VerifyExecutionProofV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("},
+    {"path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "symbol": "pub fn verify_stock_settlement_v1("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs", "symbol": "impl VerifiedArenaAwardsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "impl Execute for RecordKaigiUsage"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "fn process_join("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs", "symbol": "fn authorize("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs", "symbol": "fn record_usage("},
     {"path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs", "symbol": "fn validate_program_receipt("},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "symbol": "pub fn validate_private_settlement_prepare_barrier_v1("},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "symbol": "pub fn verify_private_settlement_receipt_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("},
+    {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("},
     {"path": "crates/iroha_core_timed_ovn/src/evidence.rs", "symbol": "pub fn finalize_release("},
     {"path": "crates/iroha_parliament_ballot/src/board.rs", "symbol": "pub fn register("},
-    {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn verify_ivm_proved_execution<R>("},
-    {"path": "crates/iroha_core/src/executor.rs", "symbol": "let replay_result = crate::pipeline::overlay::verify_ivm_proved_execution("},
+    {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn ivm_proved_execution_unavailable() -> OverlayBuildError {"},
+    {"path": "crates/iroha_core/src/executor.rs", "symbol": "crate::pipeline::overlay::ivm_proved_execution_unavailable(),"},
     {
      "path": "crates/iroha_core/src/executor/attachment_custody/pgc_bootstrap.rs",
      "symbol": "let verified = verify_bootstrap_encoded(&native, proof)?;"
     }
    ],
    "completeness": "`entry_point_census` classes every call of a verifier entry point; registry.tripwire finds a handler that calls a proof verifier outside the classed families.",
-   "not_here": "Atomic private settlement: its instructions check committee certificates; the leg proofs are verified by committee validators off the instruction path (operation private_settlement.committee_leg_validation)."
+   "not_here": "Atomic private settlement instructions check committee certificates. Validators verify leg proofs off the instruction path (operation private_settlement.committee_leg_validation). Priced settlement instructions check committee certificates and recompute the swap statement digest. Validator signing checks the payment and swap proofs through the authenticated Torii routes."
   },
   "genesis": {
    "what": "Genesis executes its instructions through the same handlers; there is no separate verifier. Genesis tooling derives the verifying-key set hash from the registration instructions, and a privacy proof needs a committed genesis block, so a genesis transaction cannot carry one.",
@@ -10594,14 +11575,19 @@
    ]
   },
   "restore": {
-   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
+   "what": "World restore re-validates, for the products of this plan: RAM-LFE program policies; the six AXT counter, incarnation, budget and replay ledgers; the privacy consensus policy at the committed height; the optional per-protocol resource policies at the committed height; the persisted privacy state (PGC accounts, nullifiers, commitments, roots) and its public reserve dependencies; the persisted atomic-settlement state and, when a private-swap row exists, that state together with the swap pools, priced bundles, head locks and pool transitions at the current cut and at the cut before the last block, verifying the priced committee certificates again; the canonical current/predecessor proof-tag lists and their rebuilt inverse index, and the verifying-key index; identifier claims; the timed-OVN and Parliament records, including the anonymous family's attempts, credentials and boards; and the SoraCloud service history, which pins FHE policy records to their admission events. State construction rebuilds the proof-status index and validates standalone election state and the rebuilt Kaigi indexes. Restore verifies no proof. A verifying-key record's content is validated when a proof is dispatched or the host hydrates it; restore validates only the circuit-and-version index over the records. Authenticated checkpoint restore does not exist (plan: first-release rules).",
    "sites": [
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "pub(super) fn validate_ram_lfe_program_policies("},
+    {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "Some(id) => ram_lfe::validate_program_policy_for_chain(policy, id),"},
     {
      "path": "crates/iroha_core/src/state/deserialize_core.rs",
-     "symbol": "crate::smartcontracts::isi::ram_lfe::validate_program_policy(policy).map_err(|err| {"
+     "symbol": "None => ram_lfe::validate_program_policy(policy).map_err(Into::into),",
+     "what": "Restore without a trusted chain identity enforces production support."
     },
-    {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "validate_ram_lfe_program_policies(&ram_lfe_program_policies)?;"},
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "validate_ram_lfe_program_policies(&ram_lfe_program_policies, chain_id)?;"
+    },
     {
      "path": "crates/iroha_core/src/state/deserialize_core.rs",
      "symbol": "crate::privacy_state::validate_privacy_protocol_policies_at_committed_height_v1(",
@@ -10616,6 +11602,23 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "crate::private_settlement::global_state::validate_private_settlement_persisted_state_v1("
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "validate_private_settlement_pin_persistence(&world)?;",
+     "what": "Refuse a snapshot whose registered account-bridge bundles pin a funding lock that is not a live Locked native lock."
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::private_settlement::global_state::validate_private_settlement_pinned_escrows_v1("
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::state::private_swap_execution::validate_private_settlement_and_swap_world_v1("
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::state::private_swap_execution::validate_private_settlement_and_swap_predecessor_v1("
     },
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "proof_tag_index::rebuild(&mut world)?;"},
     {"path": "crates/iroha_core/src/state/deserialize_world.rs", "symbol": "verifying_key_index::validate_verifying_key_index(&world)?;"},
@@ -10674,6 +11677,11 @@
      "note": "Host hydration of verifying keys (not at restore)."
     },
     {"path": "crates/iroha_core/src/state.rs", "symbol": "validate_election_state_for_restore_v1(election_id, election, \"current\")?;"},
+    {
+     "path": "crates/iroha_core/src/state.rs",
+     "symbol": "crate::smartcontracts::isi::game::validate_restored_game_history(session)?;",
+     "note": "Validate retained Stock checkpoints, forced history and the frontier. Other profiles refuse unexpected checkpoint replay."
+    },
     {
      "path": "crates/iroha_core/src/state.rs",
      "symbol": "pub fn validate_restored_governance(",
@@ -10888,6 +11896,7 @@
    },
    "out_of_scope_names": [
     {"pattern": "soracloud_agent_apartment", "reason": "SoraCloud agent apartments; no FHE or proof record."},
+    {"pattern": "restored_kaigi_custody", "reason": "Kaigi deposits against the custody balance; asset bookkeeping, no proof state."},
     {
      "pattern": "restored_items|restored_resources",
      "reason": "Game items and resources; session bookkeeping, no proof state (registry.modules.game)."
@@ -10937,6 +11946,12 @@
      "needle": "verify_game_proof_for_history_v1",
      "pattern": "\\bverify_game_proof_for_history_v1\\s*\\(",
      "what": "The history-bound execution-proof verifier of game settlement."
+    },
+    {
+     "id": "stock_settlement",
+     "needle": "verify_stock_settlement_v1",
+     "pattern": "\\bverify_stock_settlement_v1\\s*\\(",
+     "what": "Replay retained Stock history for the selected game settlement."
     },
     {
      "id": "axt_fastpq",
@@ -10989,6 +12004,24 @@
      "what": "The atomic-settlement phase certificate verifier."
     },
     {
+     "id": "priced_settlement_certificate",
+     "needle": "verify_priced_phase_certificate_v1",
+     "pattern": "\\bverify_priced_phase_certificate_v1\\s*\\(",
+     "what": "The priced-settlement phase certificate verifier."
+    },
+    {
+     "id": "priced_settlement_leg_proof",
+     "needle": "verify_priced_private_settlement_intent_v1",
+     "pattern": "\\bverify_priced_private_settlement_intent_v1\\s*\\(",
+     "what": "The local payment verifier for a priced intent at availability and Prepare."
+    },
+    {
+     "id": "priced_settlement_swap_proof",
+     "needle": "verify_private_swap_proof_v1",
+     "pattern": "\\bverify_private_swap_proof_v1(?:<[^(]*>)?\\s*\\(",
+     "what": "The committee checks the APX1 wire length and verifies the price proof before issuing availability shares and Prepare votes."
+    },
+    {
      "id": "ordinary_effects",
      "needle": "verify_quantity_ordinary_artifact",
      "pattern": "\\bverify_quantity_ordinary_artifact\\s*\\(",
@@ -11021,9 +12054,9 @@
     },
     {
      "id": "ivm_proved",
-     "needle": "verify_ivm_proved_execution",
-     "pattern": "\\bverify_ivm_proved_execution\\s*\\(",
-     "what": "Admission of the proved executable (always refused)."
+     "needle": "ivm_proved_execution_unavailable",
+     "pattern": "\\bivm_proved_execution_unavailable\\s*\\(",
+     "what": "The fixed refusal of the proved executable."
     },
     {
      "id": "pgc_bootstrap",
@@ -11118,7 +12151,28 @@
      "count": 1,
      "route": "direct_protocol_instructions"
     },
+    {
+     "token": "game_history_proof",
+     "path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs",
+     "count": 1,
+     "route": "direct_protocol_instructions",
+     "note": "Arena awards require the retained session history. The installed RaceV1 adapter cannot prove allocations, so the profile check refuses the candidate before verification."
+    },
     {"token": "game_history_proof", "path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs", "count": 1, "route": "definition"},
+    {
+     "token": "generic_backend",
+     "path": "crates/iroha_core_zk/src/kaigi_client_v1.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The Kaigi prover's self-check of the envelope it just built."
+    },
+    {
+     "token": "generic_backend",
+     "path": "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The SDKs' local check of a Kaigi proof under a pinned key; the node does not call it."
+    },
     {"token": "generic_backend", "path": "crates/iroha_core_zk/src/lib.rs", "count": 2, "route": "definition"},
     {
      "token": "generic_backend_guardrails",
@@ -11133,9 +12187,10 @@
     {"token": "generic_backend_guardrails", "path": "crates/iroha_torii/src/zk_prover.rs", "count": 1, "route": "torii"},
     {"token": "host_envelope", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 2, "route": "ivm_syscalls"},
     {"token": "ivm_proved", "path": "crates/iroha_core/src/executor.rs", "count": 1, "route": "direct_protocol_instructions"},
-    {"token": "ivm_proved", "path": "crates/iroha_core/src/pipeline/overlay.rs", "count": 1, "route": "direct_protocol_instructions"},
+    {"token": "ivm_proved", "path": "crates/iroha_core/src/pipeline/overlay.rs", "count": 2, "route": "direct_protocol_instructions"},
     {"token": "kaigi", "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "count": 5, "route": "direct_protocol_instructions"},
     {"token": "kaigi", "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs", "count": 2, "route": "direct_protocol_instructions"},
+    {"token": "kaigi", "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs", "count": 2, "route": "direct_protocol_instructions"},
     {
      "token": "lane_privacy",
      "path": "crates/iroha_core/src/interlane/mod.rs",
@@ -11166,10 +12221,10 @@
     },
     {
      "token": "ordinary_effects",
-     "path": "crates/iroha_core/src/fastpq/lane/durable.rs",
-     "count": 1,
+     "path": "crates/iroha_core/src/fastpq/lane.rs",
+     "count": 2,
      "route": "not_admission",
-     "note": "Restart recovery of the lane producer (`FastpqWitnessJob::recover_next`): the node re-verifies an artifact it persisted itself in Kura against freshly prepared expectations before advancing its cursor; it admits no external proof."
+     "note": "The lane's proof engine verifies on its own background workers; the second call is the trait's default for test engines. Its one production caller is restart recovery of the lane producer (`FastpqWitnessJob::recover_next`): the node re-verifies an artifact it persisted itself in Kura against freshly prepared expectations before advancing its cursor; it admits no external proof."
     },
     {
      "token": "parliament_registration",
@@ -11179,6 +12234,13 @@
      "note": "The registration ledger verifies `pi_reg` after its freshness checks; Core reaches it only through the credential registration handler."
     },
     {"token": "parliament_registration", "path": "crates/iroha_parliament_ballot/src/registration.rs", "count": 1, "route": "definition"},
+    {
+     "token": "parliament_registration",
+     "path": "crates/iroha_parliament_ballot/src/wallet/local.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The local wallet verifies a newly prepared or recovered credential registration before returning the instruction. The registration ledger independently checks freshness and verifies the proof on admission."
+    },
     {
      "token": "pgc_bootstrap",
      "path": "crates/iroha_core/src/executor/attachment_custody/pgc_bootstrap.rs",
@@ -11209,6 +12271,23 @@
     {"token": "preverification", "path": "crates/iroha_core/src/executor.rs", "count": 1, "route": "preverification"},
     {"token": "preverification", "path": "crates/iroha_core/src/state.rs", "count": 2, "route": "preverification"},
     {"token": "preverification", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "preverification"},
+    {
+     "token": "priced_settlement_certificate",
+     "path": "crates/iroha_core/src/private_swap/protocol.rs",
+     "count": 4,
+     "route": "direct_protocol_instructions"
+    },
+    {"token": "priced_settlement_leg_proof", "path": "crates/iroha_core/src/private_swap/availability.rs", "count": 1, "route": "torii"},
+    {"token": "priced_settlement_leg_proof", "path": "crates/iroha_core/src/private_swap/committee.rs", "count": 1, "route": "torii"},
+    {
+     "token": "priced_settlement_leg_proof",
+     "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/facade.rs",
+     "count": 1,
+     "route": "definition"
+    },
+    {"token": "priced_settlement_swap_proof", "path": "crates/iroha_core/src/private_swap/availability.rs", "count": 1, "route": "torii"},
+    {"token": "priced_settlement_swap_proof", "path": "crates/iroha_core/src/private_swap/committee.rs", "count": 1, "route": "torii"},
+    {"token": "priced_settlement_swap_proof", "path": "crates/iroha_core/src/private_swap/protocol.rs", "count": 1, "route": "definition"},
     {"token": "proof_status_rebuild", "path": "crates/iroha_core/src/state.rs", "count": 1, "route": "restore"},
     {
      "token": "proof_tag_rebuild",
@@ -11279,6 +12358,13 @@
      "name": "validate_rebuilt_kaigi_relay_registry",
      "path": "crates/iroha_core/src/state.rs",
      "count": 2,
+     "route": "restore"
+    },
+    {
+     "token": "restore_rebuild",
+     "name": "validate_restored_game_history",
+     "path": "crates/iroha_core/src/state.rs",
+     "count": 1,
      "route": "restore"
     },
     {
@@ -11361,6 +12447,20 @@
     },
     {
      "token": "restore_validator",
+     "name": "validate_private_settlement_and_swap_predecessor_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_private_settlement_and_swap_world_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
      "name": "validate_private_settlement_persisted_state_v1",
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "count": 1,
@@ -11368,7 +12468,28 @@
     },
     {
      "token": "restore_validator",
+     "name": "validate_private_settlement_pin_persistence",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_private_settlement_pinned_escrows_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
      "name": "validate_program_policy",
+     "path": "crates/iroha_core/src/state/deserialize_core.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_program_policy_for_chain",
      "path": "crates/iroha_core/src/state/deserialize_core.rs",
      "count": 1,
      "route": "restore"
@@ -11433,7 +12554,7 @@
     {
      "token": "settlement_certificate",
      "path": "crates/iroha_core/src/private_settlement/protocol.rs",
-     "count": 3,
+     "count": 4,
      "route": "direct_protocol_instructions"
     },
     {"token": "settlement_certificate", "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs", "count": 2, "route": "torii"},
@@ -11445,6 +12566,20 @@
      "count": 1,
      "route": "definition"
     },
+    {
+     "token": "settlement_leg",
+     "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/received_proof.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "Wallet proof self-check in the received_proof module. Its parent preparation.rs gates the module with #[cfg(test)]."
+    },
+    {
+     "token": "stock_settlement",
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "count": 1,
+     "route": "direct_protocol_instructions"
+    },
+    {"token": "stock_settlement", "path": "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "count": 1, "route": "definition"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "count": 3, "route": "verifying_key_registration"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 1, "route": "ivm_syscalls"},
     {"token": "strict_key", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "verifying_key_registration"},
@@ -11605,7 +12740,7 @@
      "crates/iroha_plonk/src/transcript/pipa_r.rs",
      "crates/iroha_pasta/src/poseidon"
     ],
-    "census": {"blake2b": 1, "iroha_hash": 1, "poseidon": 46, "sha2_256": 3},
+    "census": {"blake2b": 1, "iroha_hash": 2, "poseidon": 46, "sha2_256": 3},
     "native": [
      {
       "role": "proof id and verifying-key commitment",
@@ -11916,7 +13051,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs"
     ],
-    "census": {"poseidon": 1, "sha2_256": 26, "sha3_384": 3},
+    "census": {"poseidon": 1, "sha2_256": 29, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "statement digest and outer commitments",
@@ -11946,7 +13081,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs"
     ],
-    "census": {"poseidon": 1, "sha2_256": 13, "sha3_256": 1, "sha3_384": 3},
+    "census": {"poseidon": 1, "sha2_256": 13, "sha3_256": 1, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "statement digest",
@@ -12009,13 +13144,25 @@
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs",
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs"
     ],
-    "census": {"iroha_hash": 2, "poseidon": 1, "sha2_256": 2, "sha3_384": 3},
+    "census": {"iroha_hash": 3, "poseidon": 1, "sha2_256": 2, "sha3_384": 3, "shake256": 5},
     "native": [
      {
       "role": "carrier and bundle digests",
       "algorithm": "Iroha Blake2b-256 Hash",
       "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
       "symbol": "private_settlement_commit_bundle_digest_v1(&self.commit_bundle)"
+     },
+     {
+      "role": "account-plan binding: each delta's `account_batch_digest` and each funding root's `batch_digest`",
+      "algorithm": "Iroha Blake2b-256 Hash of the plan's 32-byte pool-cohort authorization digest",
+      "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation.rs",
+      "symbol": "batch_digest: Hash::new("
+     },
+     {
+      "role": "deterministic virtual input for a received note",
+      "algorithm": "SHAKE256",
+      "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/custody/received.rs",
+      "symbol": "let mut xof = Shake256::default();"
      },
      {
       "role": "leg proof commitments and transcript",
@@ -12042,13 +13189,37 @@
      "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "crates/iroha_data_model/src/kaigi"
     ],
-    "census": {"blake2b": 1, "iroha_hash": 1, "poseidon": 40},
+    "census": {"blake2b": 1, "iroha_hash": 7, "poseidon": 40},
     "native": [
      {
       "role": "roster root",
       "algorithm": "Iroha Blake2b-256 Hash",
       "path": "crates/iroha_data_model/src/kaigi.rs",
       "symbol": "Hash::new(KAIGI_ROSTER_EMPTY_SEED)"
+     },
+     {
+      "role": "instance of a typed call, and the root that its host proofs bind",
+      "algorithm": "Iroha Blake2b-256 Hash",
+      "path": "crates/iroha_data_model/src/kaigi/session.rs",
+      "symbol": "pub fn kaigi_instance_v1("
+     },
+     {
+      "role": "message of a usage voucher",
+      "algorithm": "Iroha Blake2b-256 Hash",
+      "path": "crates/iroha_data_model/src/kaigi/session.rs",
+      "symbol": "impl KaigiUsageVoucherBodyV1"
+     },
+     {
+      "role": "fingerprint of a media key",
+      "algorithm": "Iroha Blake2b-256 Hash",
+      "path": "crates/iroha_data_model/src/kaigi/session.rs",
+      "symbol": "pub type KaigiMediaKeyIdV1 = HashOf<PublicKey>;"
+     },
+     {
+      "role": "commitment of a typed call to each relay's HPKE key",
+      "algorithm": "Iroha Blake2b-256 Hash",
+      "path": "crates/iroha_data_model/src/kaigi/session.rs",
+      "symbol": "hpke_key: Hash::new(&hop.hpke_public_key),"
      }
     ],
     "in_circuit": [
@@ -12067,7 +13238,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 8, "iroha_hash": 9},
+    "census": {"blake2b": 9, "iroha_hash": 9},
     "native": [
      {
       "role": "governance hash scheme",
@@ -12142,7 +13313,7 @@
    {
     "product": "ram_lfe",
     "owner_paths": ["crates/iroha_crypto/src/ram_lfe.rs", "crates/iroha_crypto/src/ram_lfe"],
-    "census": {"blake2b": 7, "blake3": 2, "hkdf": 4, "iroha_hash": 2, "sha3_512": 3},
+    "census": {"blake2b": 1, "blake3": 2, "hkdf": 4, "iroha_hash": 1, "sha3_384": 6, "sha3_512": 3},
     "native": [
      {
       "role": "receipt associated data and output hashes",
@@ -12155,13 +13326,34 @@
       "algorithm": "HKDF-SHA3-512",
       "path": "crates/iroha_crypto/src/ram_lfe.rs",
       "symbol": "HkdfSha3_512PrfV1,"
+     },
+     {
+      "role": "domain-separated public commitments",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
+      "symbol": "pub(super) fn public_digest(domain: &[u8], bytes: &[u8]) -> [u8; 48] {"
+     },
+     {
+      "role": "domain-separated private commitments over streamed canonical Norito frames",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
+      "symbol": "let mut writer = CommitmentWriter(Sha3_384::new().chain_update(context.as_bytes()));"
+     },
+     {
+      "role": "digest paired with the length in opaque byte commitments",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
+      "symbol": "digest: Sha3_384::digest(bytes).into(),"
      }
     ],
     "in_circuit": {"none": "No execution relation is compiled."},
     "primitive_roles": [
-     {"inventory": "primitive", "key": "digest_roles/ram-lfe.private-commitment-blake3"},
+     {"inventory": "primitive", "key": "digest_roles/ram-lfe.private-commitment-sha3-384"},
+     {"inventory": "primitive", "key": "digest_roles/ram-lfe.public-commitment-sha3-384"},
+     {"inventory": "primitive", "key": "digest_roles/ram-lfe.policy-secret-blake3"},
      {"inventory": "primitive", "key": "digest_roles/ram-lfe.prf-hkdf-sha3-512"}
-    ]
+    ],
+    "note": "Public and private commitments in canonical.rs use 48-byte SHA3-384 digests. Receipt hashes and the initializer XOF have separate roles."
    },
    {
     "product": "soracloud_fhe",
@@ -12344,7 +13536,8 @@
     "what": "The proof-mode schema can carry verifier metadata, but actual policy registration and stateless receipt validation refuse proof mode before reading it. Adversarial proof bytes and uploaded metadata exercise those production entry points; metadata cannot select a relation.",
     "site": {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub fn validate_execution_receipt_at("},
     "guards": [
-     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub(crate) fn validate_program_policy("}
+     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "pub(crate) fn validate_program_policy("},
+     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "fn validate_policy_header("}
     ],
     "operations": ["ram_lfe::RegisterRamLfeProgramPolicy", "identifier::ClaimIdentifier"],
     "rejection_tests": [
@@ -12535,6 +13728,26 @@
      "what": "A committed State key and an envelope field are a hash of source files (REQ-011, REQ-061). The 2026-11-03 move to iroha_execution_stark kept this source-hash identity, now over the engine sources as well, and the move to the real 1986 roads added the generated road table (games/race_v1_roads.rs) to the hashed sources; it must become the relation's semantic parameters."
     },
     "runtime_validity_note": "The runtime-validity census (F.4) has no entry for this identity: its digest-identity detector reads identifier names, and a profile id hashed from `include_bytes!` sources has none. The source-inclusion census of this inventory is the record."
+   },
+   {
+    "id": "race.stock_replay_profile",
+    "selector": "source_hash",
+    "chooses_guarantee": false,
+    "what": "The Stock profile binds its compiled descriptor and ordered source inventory. The root selection admits this distinct replay instruction. A session under an ordinary proof profile cannot use it.",
+    "site": {"path": "crates/iroha_data_model/src/game/stock.rs", "symbol": "pub fn stock_replay_profile_id_v1("},
+    "guards": [
+     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn register_compiled_profile("},
+     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("},
+     {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"}
+    ],
+    "operations": ["game::RegisterExecutionProofProfileV1", "game::SettleStockSessionV1"],
+    "rejection_tests": [
+     {
+      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+      "test": "stock_nonparticipant_settles_forced_dnf_from_genesis_or_signed_frontier"
+     }
+    ],
+    "test_evidence": "default"
    },
    {
     "id": "race.classed_source_hash_profile",
@@ -12767,6 +13980,12 @@
     },
     {
      "token": "execution_profile_registry",
+     "path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs",
+     "count": 1,
+     "site": "race.source_hash_profile"
+    },
+    {
+     "token": "execution_profile_registry",
      "path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs",
      "count": 1,
      "site": "race.source_hash_profile"
@@ -12936,9 +14155,9 @@
      ]
     },
     {"path": "crates/iroha_private_settlement/src/native_session/supervisor.rs", "symbols": ["tracked", "execute", "run"]},
-    {"path": "crates/iroha/src/client/native_worker.rs", "symbols": ["run_native_worker", "WorkerJob"]},
+    {"path": "crates/iroha_payment/src/client/native_worker.rs", "symbols": ["run_native_worker", "WorkerJob"]},
     {
-     "path": "crates/iroha/src/client/native_worker/command_scope.rs",
+     "path": "crates/iroha_payment/src/client/native_worker/command_scope.rs",
      "symbols": ["native_worker_command_scope", "NativeWorkerCommand::run", "NativeWorkerCommandDrain::wait"]
     }
    ]
@@ -13010,7 +14229,7 @@
   },
   "surface_scan": {
    "what": "Declarations (functions and methods) whose name has a family word, classed by the first matching rule. Patterns read the snake_case form of the name. A new declaration fails the check until `--refresh` records it; one that no rule classes is an error.",
-   "name_pattern": "privacy|kaigi|ram_lfe|identifier_(?:polic|receipt|resol|claim)|(?:resolve|claim|revoke)_identifier|verifying_key|(?<![a-z])vk(?![a-z])|(?<![a-z])zk|confidential|shield|ballot|(?<![a-z])election|(?<![a-z])fhe(?![a-z])|decrypt|private_settlement|(?<![a-z])axt(?![a-z])|ivm_proved|verify_proof|prune_proofs|proof_(?:attachment|record|tag)|open_verify|parliament|x509|(?<![a-z])pgc|orchard|fcmp|(?<![a-z])masp|verange|jindo|lantern|(?<![a-z])vega(?![a-z])",
+   "name_pattern": "privacy|kaigi|ram_lfe|identifier_(?:polic|receipt|resol|claim)|(?:resolve|claim|revoke)_identifier|verifying_key|(?<![a-z])vk(?![a-z])|(?<![a-z])zk|confidential|shield|ballot|(?<![a-z])election|(?<![a-z])fhe(?![a-z])|decrypt|private_settlement|private_swap|(?<![a-z])axt(?![a-z])|ivm_proved|verify_proof|prune_proofs|proof_(?:attachment|record|tag)|open_verify|parliament|x509|(?<![a-z])pgc|orchard|fcmp|(?<![a-z])masp|verange|jindo|lantern|(?<![a-z])vega(?![a-z])",
    "other_products": ["out_of_plan"],
    "products": [
     {
@@ -13021,8 +14240,12 @@
     {"pattern": "kaigi", "product": "kaigi"},
     {"pattern": "(?<![a-z])zk_asset", "product": "confidential_assets"},
     {"pattern": "ram_lfe|identifier", "product": "ram_lfe"},
-    {"pattern": "(?<![a-z])fhe(?![a-z])|decrypt", "product": "soracloud_fhe"},
-    {"pattern": "private_settlement", "product": "atomic_settlement"},
+    {
+     "pattern": "(?<![a-z])fhe(?![a-z])|decrypt",
+     "product": "soracloud_fhe",
+     "note": "The name scan also records ordinary media and Connect decrypt helpers. Their presence gives no evidence of FHE support."
+    },
+    {"pattern": "private_settlement|private_swap", "product": "atomic_settlement"},
     {"pattern": "parliament|ballot|(?<![a-z])election", "product": "voting"},
     {"pattern": "zk_ace", "product": "zk_ace"},
     {"pattern": "zk_ams", "product": "zk_ams"},
@@ -13125,7 +14348,19 @@
     "family": "rust",
     "path": "crates/iroha/src/client/anonymous_ballot.rs",
     "product": "voting",
-    "symbols": ["anonymous_ballot_board", "anonymous_ballot_submission_request", "anonymous_parliament_attempt", "submit_anonymous_ballot"]
+    "symbols": [
+     "anonymous_ballot_board",
+     "anonymous_ballot_submission_request",
+     "anonymous_parliament_attempt",
+     "anonymous_parliament_draft",
+     "post_anonymous_parliament_attempt_draft",
+     "post_anonymous_parliament_transition_draft",
+     "post_parliament_credential_draft",
+     "public_ballot_request",
+     "send_public_ballot_request",
+     "submit_anonymous_ballot",
+     "validate_anonymous_ballot_endpoint"
+    ]
    },
    {
     "family": "rust",
@@ -13152,6 +14387,7 @@
      "decode_private_settlement_response_v1",
      "decode_private_settlement_response_with_status_v1",
      "encode_private_settlement_availability_request_v1",
+     "encode_private_settlement_upload_v1",
      "exact_private_settlement_carrier_v1",
      "persist_private_settlement_phase_certificate_v1",
      "prepare_private_settlement_bundle_v1",
@@ -13163,14 +14399,19 @@
      "private_settlement_availability_public_code_v1",
      "private_settlement_bundle_receipt_v1",
      "private_settlement_bundle_status_v1",
+     "private_settlement_cleanup_carrier_limit_v1",
      "private_settlement_committee_proof_v1",
+     "private_settlement_conflict_v1",
      "private_settlement_leg_ordinal_for_payload_v1",
      "private_settlement_leg_status_v1",
      "private_settlement_manifest_with_availability_v1",
      "private_settlement_phase_certificates_from_v1",
      "private_settlement_phase_certificates_v1",
+     "private_settlement_phase_rejected_v1",
      "private_settlement_reserved_prepared_digest_v1",
      "private_settlement_resource_path_v1",
+     "private_settlement_retained_capsule_from_v1",
+     "private_settlement_retained_proof_from_v1",
      "private_settlement_test_network_state_evidence_v1",
      "promote_private_settlement_legs_v1",
      "recover_or_certify_private_settlement_commit_v1",
@@ -13186,7 +14427,7 @@
      "request_private_settlement_prepare_vote_v1",
      "select_private_settlement_authenticated_quorum_v1",
      "send_private_settlement_availability_request_v1",
-     "send_private_settlement_builder_v1",
+     "send_private_settlement_upload_v1",
      "submit_private_settlement_audit_approval_quorum_for_authority_v1",
      "submit_private_settlement_audit_approval_quorum_inner_v1",
      "submit_private_settlement_audit_approval_quorum_v1",
@@ -13203,9 +14444,15 @@
    },
    {
     "family": "rust",
+    "path": "crates/iroha/src/client/private_settlement/admission.rs",
+    "product": "atomic_settlement",
+    "symbols": ["read_private_settlement_finality_proof_response_async", "send_private_settlement_builder_v1"]
+   },
+   {
+    "family": "rust",
     "path": "crates/iroha/src/client/private_settlement/leg_fanout.rs",
     "product": "atomic_settlement",
-    "symbols": ["collect_private_settlement_leg_results_v1", "collect_private_settlement_legs_v1"]
+    "symbols": ["collect_private_settlement_leg_results_observed_v1", "collect_private_settlement_leg_results_v1", "collect_private_settlement_legs_v1"]
    },
    {
     "family": "rust",
@@ -13215,10 +14462,30 @@
    },
    {
     "family": "rust",
+    "path": "crates/iroha/src/client/private_settlement/priced.rs",
+    "product": "atomic_settlement",
+    "symbols": [
+     "encode_private_swap_v1",
+     "private_swap_committee_quorum_v1",
+     "private_swap_committee_v1",
+     "private_swap_request_v1",
+     "send_private_swap_v1"
+    ]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha/src/client/private_settlement/test_network_balances.rs",
+    "product": "atomic_settlement",
+    "symbols": ["private_settlement_test_network_transparent_balance_commitment_v1", "private_settlement_test_network_transparent_balance_digest_v1"]
+   },
+   {
+    "family": "rust",
     "path": "crates/iroha/src/client/private_settlement_context.rs",
     "product": "atomic_settlement",
     "symbols": ["get_private_settlement_context_async"]
    },
+   {"family": "rust", "path": "crates/iroha/src/client/taira_affine.rs", "product": "ram_lfe", "symbols": ["post_taira_ram_lfe_affine"]},
+   {"family": "rust", "path": "crates/iroha/src/kaigi.rs", "product": "soracloud_fhe", "symbols": ["decrypt"]},
    {
     "family": "rust",
     "path": "crates/iroha_cli/src/commands/kaigi.rs",
@@ -13258,13 +14525,28 @@
     ]
    },
    {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver.rs", "product": "voting", "symbols": ["ballot_board"]},
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver/decision.rs",
+    "product": "voting",
+    "symbols": ["draw_ballot_order"]
+   },
+   {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs", "product": "voting", "symbols": ["ballot_peer"]},
    {"family": "rust", "path": "crates/iroha_cli/src/gov/parliament/member.rs", "product": "voting", "symbols": ["parse_election_attempt_id"]},
+   {"family": "rust", "path": "crates/iroha_cli/src/gov/vote.rs", "product": "generic_proof", "symbols": ["refuse_zk_referendum"]},
+   {"family": "rust", "path": "crates/iroha_cli/src/gov/vote.rs", "product": "voting", "symbols": ["ballot"]},
    {"family": "rust", "path": "crates/iroha_cli/src/main_shared.rs", "product": "generic_proof", "symbols": ["parse_data_verifying_key_id"]},
    {
     "family": "rust",
     "path": "crates/iroha_cli/src/nexus.rs",
     "product": "atomic_settlement",
-    "symbols": ["private_settlement", "private_settlement_digest", "private_settlement_operator_key", "read_private_settlement_json"]
+    "symbols": [
+     "private_settlement",
+     "private_settlement_digest",
+     "private_settlement_operator_key",
+     "private_settlement_retained_leg",
+     "read_private_settlement_json"
+    ]
    },
    {
     "family": "rust",
@@ -13366,28 +14648,8 @@
    {
     "family": "kotlin_java_android",
     "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java",
-    "product": "ram_lfe",
-    "symbols": [
-     "executeRamLfeProgram",
-     "getIdentifierClaimByReceiptHash",
-     "issueIdentifierClaimReceipt",
-     "listIdentifierPolicies",
-     "listRamLfeProgramPolicies",
-     "resolveIdentifier",
-     "verifyRamLfeReceipt"
-    ]
-   },
-   {
-    "family": "kotlin_java_android",
-    "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java",
     "product": "voting",
     "symbols": ["draftParliamentAttemptV1", "draftParliamentTransitionV1", "getParliamentAttemptV1"]
-   },
-   {
-    "family": "kotlin_java_android",
-    "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProofVerifierMetadata.java",
-    "product": "generic_proof",
-    "symbols": ["verifyingKeyBytesB64"]
    },
    {
     "family": "kotlin_java_android",
@@ -13487,6 +14749,12 @@
    },
    {
     "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotWalletV1.kt",
+    "product": "voting",
+    "symbols": ["startBallot"]
+   },
+   {
+    "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ClientConfig.kt",
     "product": "confidential_assets",
     "symbols": ["toConfidentialAssetToriiClient"]
@@ -13536,6 +14804,12 @@
    {
     "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt",
+    "product": "kaigi",
+    "symbols": ["getKaigiCall", "getKaigiCallParticipation", "kaigiCallPath"]
+   },
+   {
+    "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt",
     "product": "ram_lfe",
     "symbols": [
      "buildRamLfeReceiptVerifyPayload",
@@ -13554,7 +14828,14 @@
     "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt",
     "product": "voting",
-    "symbols": ["draftParliamentAttemptV1", "draftParliamentTransitionV1", "getElectionTally", "getParliamentAttemptV1", "newAnonymousBallotToriiClientV1"]
+    "symbols": [
+     "draftAnonymousParliamentInstructionV1",
+     "draftParliamentAttemptV1",
+     "draftParliamentTransitionV1",
+     "getElectionTally",
+     "getParliamentAttemptV1",
+     "newAnonymousBallotToriiClientV1"
+    ]
    },
    {
     "family": "kotlin_java_android",
@@ -13621,6 +14902,18 @@
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/crypto/NativeSignerBridge.kt",
     "product": "confidential_assets",
     "symbols": ["encodeRegisterZkAssetSignedTransaction", "nativeEncodeRegisterZkAssetSignedTransaction"]
+   },
+   {
+    "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiProofNativeV1.kt",
+    "product": "generic_proof",
+    "symbols": ["verifyingKeyHashes"]
+   },
+   {
+    "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiProofsV1.kt",
+    "product": "generic_proof",
+    "symbols": ["verifyingKeyHashes"]
    },
    {
     "family": "kotlin_java_android",
@@ -13734,6 +15027,7 @@
     "product": "voting",
     "symbols": ["getAnonymousBallotBoard", "getAnonymousParliamentAttempt", "submitAnonymousBallot"]
    },
+   {"family": "swift", "path": "IrohaSwift/Sources/IrohaSwift/AnonymousBallotWalletV1.swift", "product": "voting", "symbols": ["startBallot"]},
    {
     "family": "swift",
     "path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift",
@@ -13752,6 +15046,12 @@
     "path": "IrohaSwift/Sources/IrohaSwift/ConnectSession.swift",
     "product": "soracloud_fhe",
     "symbols": ["decryptControl", "decryptEnvelope"]
+   },
+   {
+    "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/KaigiAnswerV1.swift",
+    "product": "kaigi",
+    "symbols": ["kaigiAnswerCallIDV1", "kaigiAnswerHex32V1", "kaigiCallInstanceV1", "kaigiInstance", "readKaigiAnswerV1"]
    },
    {
     "family": "swift",
@@ -13779,6 +15079,18 @@
     "path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivacyStateV1.swift",
     "product": "kaigi",
     "symbols": ["kaigiJSONFieldsV1", "kaigiRosterHashLiteralV1"]
+   },
+   {
+    "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateCallsV1.swift",
+    "product": "generic_proof",
+    "symbols": ["verifyingKeyHashes"]
+   },
+   {
+    "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/KaigiProofNativeV1.swift",
+    "product": "generic_proof",
+    "symbols": ["verifyingKeyHashes"]
    },
    {
     "family": "swift",
@@ -13889,6 +15201,12 @@
    {
     "family": "swift",
     "path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift",
+    "product": "kaigi",
+    "symbols": ["getKaigiCall", "getKaigiCallParticipation", "kaigiCallPath"]
+   },
+   {
+    "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift",
     "product": "ram_lfe",
     "symbols": [
      "decodeCurrentIdentifierReceipt",
@@ -13909,14 +15227,15 @@
     "path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift",
     "product": "voting",
     "symbols": [
+     "draftAnonymousParliamentInstructionV1",
+     "draftGovernancePlainBallot",
+     "draftGovernanceZkBallotProofV1",
+     "draftGovernanceZkBallotV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
      "getParliamentAttemptV1",
-     "postGovernanceBallotJSON",
-     "submitGovernancePlainBallot",
-     "submitGovernanceZkBallotProofV1",
-     "submitGovernanceZkBallotV1"
+     "postGovernanceBallotJSON"
     ]
    },
    {
@@ -13987,13 +15306,7 @@
     "family": "swift",
     "path": "IrohaSwift/Sources/IrohaSwift/TxBuilder.swift",
     "product": "voting",
-    "symbols": [
-     "buildCastPlainBallot",
-     "buildCastZkBallot",
-     "submitGovernancePlainBallot",
-     "submitGovernanceZkBallotProofV1",
-     "submitGovernanceZkBallotV1"
-    ]
+    "symbols": ["buildCastPlainBallot", "buildCastZkBallot", "draftGovernancePlainBallot", "draftGovernanceZkBallotProofV1", "draftGovernanceZkBallotV1"]
    },
    {
     "family": "javascript",
@@ -14071,10 +15384,12 @@
     "path": "javascript/iroha_js/index.d.ts",
     "product": "kaigi",
     "symbols": [
+     "buildClaimKaigiUsageInstruction",
      "buildCreateKaigiInstruction",
      "buildCreateKaigiTransaction",
      "buildEndKaigiInstruction",
      "buildEndKaigiTransaction",
+     "buildFundKaigiUsageInstruction",
      "buildJoinKaigiInstruction",
      "buildJoinKaigiTransaction",
      "buildKaigiAuthorizationProofV1",
@@ -14082,25 +15397,41 @@
      "buildKaigiUsageProofV1",
      "buildLeaveKaigiInstruction",
      "buildLeaveKaigiTransaction",
+     "buildPruneKaigiInstruction",
      "buildRecordKaigiUsageInstruction",
      "buildRecordKaigiUsageTransaction",
+     "buildRefundKaigiUsageInstruction",
      "buildRegisterKaigiRelayInstruction",
      "buildRegisterKaigiRelayTransaction",
      "buildReportKaigiRelayHealthInstruction",
      "buildReportKaigiRelayHealthTransaction",
+     "buildSetKaigiMediaKeyInstruction",
      "buildSetKaigiRelayManifestInstruction",
      "buildSetKaigiRelayManifestTransaction",
+     "buildSetKaigiTariffInstruction",
+     "buildTopUpKaigiUsageInstruction",
      "buildUnregisterKaigiRelayInstruction",
      "buildUnregisterKaigiRelayTransaction",
+     "buildWithdrawKaigiMediaKeyInstruction",
+     "decodeKaigiUsageVoucherV1",
      "generateKaigiBlindingV1",
+     "generateKaigiVoucherKeyV1",
      "getKaigiCall",
      "getKaigiCallParticipation",
      "getKaigiRelay",
      "getKaigiRelaysHealth",
+     "kaigiCallInstanceV1",
+     "kaigiMediaKeyIdV1",
+     "kaigiStaleStateV1",
+     "kaigiUsageVoucherDigestV1",
+     "kaigiVoucherPublicKeyV1",
      "listKaigiCallSignals",
      "listKaigiRelays",
+     "signKaigiUsageVoucherV1",
      "streamKaigiCallEvents",
-     "streamKaigiRelayEvents"
+     "streamKaigiRelayEvents",
+     "verifyKaigiProofV1",
+     "verifyKaigiUsageVoucherV1"
     ]
    },
    {
@@ -14118,6 +15449,7 @@
      "prepareIdentifierClaimReceipt",
      "resolveIdentifier",
      "verifyIdentifierResolutionReceipt",
+     "verifyRamLfeExecutionReceipt",
      "verifyRamLfeReceipt"
     ]
    },
@@ -14138,17 +15470,19 @@
      "buildParliamentTransitionDraftRequestV1",
      "buildSubmitBallotInstruction",
      "buildSubmitBallotTransaction",
+     "draftAnonymousParliamentInstructionV1",
+     "draftGovernancePlainBallot",
+     "draftGovernanceZkBallotProofV1",
+     "draftGovernanceZkBallotV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
      "getParliamentAttemptV1",
-     "governanceSubmitPlainBallot",
-     "governanceSubmitZkBallotProofV1",
-     "governanceSubmitZkBallotV1",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
      "normalizeParliamentTransitionDraftResponseV1",
-     "parliamentAttemptReadPathV1"
+     "parliamentAttemptReadPathV1",
+     "prepareBallot"
     ]
    },
    {
@@ -14181,6 +15515,7 @@
     "product": "voting",
     "symbols": ["getAnonymousBallotBoard", "getAnonymousParliamentAttempt", "submitAnonymousBallot"]
    },
+   {"family": "javascript", "path": "javascript/iroha_js/src/anonymousBallotWallet.js", "product": "voting", "symbols": ["prepareBallot"]},
    {
     "family": "javascript",
     "path": "javascript/iroha_js/src/axt.js",
@@ -14232,7 +15567,7 @@
     "family": "javascript",
     "path": "javascript/iroha_js/src/crypto.browser.js",
     "product": "kaigi",
-    "symbols": ["buildKaigiAuthorizationProofV1", "buildKaigiUsageProofV1", "generateKaigiBlindingV1"]
+    "symbols": ["buildKaigiAuthorizationProofV1", "buildKaigiUsageProofV1", "generateKaigiBlindingV1", "verifyKaigiProofV1"]
    },
    {
     "family": "javascript",
@@ -14297,7 +15632,10 @@
      "buildKaigiUsageProofV1WithRuntime",
      "generateKaigiBlindingV1",
      "kaigiBytesV1",
-     "kaigiScalarV1"
+     "kaigiScalarV1",
+     "kaigiU64V1",
+     "verifyKaigiProofV1",
+     "verifyKaigiProofV1WithRuntime"
     ]
    },
    {
@@ -14311,6 +15649,12 @@
     "path": "javascript/iroha_js/src/electionTallyV1.js",
     "product": "voting",
     "symbols": ["parseElectionTallyResponseV1"]
+   },
+   {
+    "family": "javascript",
+    "path": "javascript/iroha_js/src/identifierOwnerPrf.js",
+    "product": "ram_lfe",
+    "symbols": ["ramLfeAttestationKey", "ramLfeResolverKey"]
    },
    {
     "family": "javascript",
@@ -14393,6 +15737,33 @@
    },
    {
     "family": "javascript",
+    "path": "javascript/iroha_js/src/kaigiSessionCallsV1.js",
+    "product": "kaigi",
+    "symbols": [
+     "_createKaigiSessionCallsV1",
+     "buildClaimKaigiUsageInstruction",
+     "buildFundKaigiUsageInstruction",
+     "buildPruneKaigiInstruction",
+     "buildRefundKaigiUsageInstruction",
+     "buildSetKaigiMediaKeyInstruction",
+     "buildSetKaigiTariffInstruction",
+     "buildTopUpKaigiUsageInstruction",
+     "buildWithdrawKaigiMediaKeyInstruction",
+     "decodeKaigiUsageVoucherV1",
+     "generateKaigiVoucherKeyV1",
+     "kaigiCallInstanceV1",
+     "kaigiMediaKeyIdV1",
+     "kaigiUsageVoucherDigestV1",
+     "kaigiVoucherPublicKeyV1",
+     "readKaigiTariffV1",
+     "signKaigiUsageVoucherV1",
+     "verifyKaigiUsageVoucherV1"
+    ]
+   },
+   {"family": "javascript", "path": "javascript/iroha_js/src/kaigiStaleStateV1.js", "product": "kaigi", "symbols": ["kaigiStaleStateV1"]},
+   {"family": "javascript", "path": "javascript/iroha_js/src/kaigiStatementV1.js", "product": "kaigi", "symbols": ["encodeKaigiStatementV1"]},
+   {
+    "family": "javascript",
     "path": "javascript/iroha_js/src/norito.js",
     "product": "confidential_assets",
     "symbols": ["noritoDecodeConfidentialMemoEnvelopeV1", "noritoEncodeConfidentialMemoEnvelopeV1"]
@@ -14419,6 +15790,7 @@
      "normalizePrivacyExact12FixtureBundleInputV1",
      "normalizePrivacyExact12InputBytesV1",
      "preflightPrivacyExact12FixtureBundleInputV1",
+     "validatePrivacyExact12AuthorityWitnessV1",
      "validatePrivacyExact12FixtureRowBindingsCompactV1",
      "validatePrivacyExact12FixtureRowBindingsV1",
      "validatePrivacyExact12NestedFrameV1",
@@ -14483,6 +15855,7 @@
     "symbols": [
      "buildParliamentAttemptDraftRequestV1",
      "buildParliamentTransitionDraftRequestV1",
+     "checkAnonymousParliamentDraft",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
      "normalizeParliamentGovernanceCertificateV1",
@@ -14626,16 +15999,21 @@
      "normalizeKaigiCallSignalsCursor",
      "normalizeKaigiCallSignalsList",
      "normalizeKaigiCallView",
+     "normalizeKaigiDeposit",
+     "normalizeKaigiInstance",
      "normalizeKaigiRelayDetail",
      "normalizeKaigiRelayDomainMetrics",
      "normalizeKaigiRelayEventData",
      "normalizeKaigiRelayHealthSnapshot",
      "normalizeKaigiRelaySummary",
      "normalizeKaigiRelaySummaryList",
+     "normalizeKaigiTariff",
      "normalizeKaigiU64",
      "parseKaigiSseEventPayload",
+     "requireKaigiAccount",
      "requireKaigiEnum",
      "requireKaigiMarkedHash",
+     "requireKaigiParticipationAccount",
      "requireKaigiResponseObject",
      "streamKaigiCallEvents",
      "streamKaigiRelayEvents"
@@ -14649,7 +16027,6 @@
      "buildIdentifierResolveRequest",
      "buildRamLfeExecuteRequest",
      "buildRamLfeReceiptVerifyRequest",
-     "decodeIdentifierReceiptPublicKey",
      "encodeIdentifierResolutionReceiptAttestation",
      "encodeIdentifierResolutionReceiptPayload",
      "executeRamLfeProgram",
@@ -14668,6 +16045,7 @@
      "normalizeIdentifierResolutionPayload",
      "normalizeIdentifierResolveResponse",
      "normalizeRamLfeExecuteResponse",
+     "normalizeRamLfeExecutionReceipt",
      "normalizeRamLfeOutputOpening",
      "normalizeRamLfeProgramPolicyListResponse",
      "normalizeRamLfeProgramPolicySummary",
@@ -14681,6 +16059,7 @@
      "requireIdentifierPolicyId",
      "resolveIdentifier",
      "verifyIdentifierResolutionReceipt",
+     "verifyRamLfeExecutionReceipt",
      "verifyRamLfeReceipt"
     ]
    },
@@ -14689,13 +16068,14 @@
     "path": "javascript/iroha_js/src/toriiClient.js",
     "product": "voting",
     "symbols": [
+     "draftAnonymousParliamentInstructionV1",
+     "draftGovernancePlainBallot",
+     "draftGovernanceZkBallotProofV1",
+     "draftGovernanceZkBallotV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
-     "getParliamentAttemptV1",
-     "governanceSubmitPlainBallot",
-     "governanceSubmitZkBallotProofV1",
-     "governanceSubmitZkBallotV1"
+     "getParliamentAttemptV1"
     ]
    },
    {
@@ -14843,8 +16223,8 @@
      "get_zk_verifying_key",
      "register_zk_verifying_key",
      "request_zk_verifying_key",
-     "submit_zk_verifying_key_registration",
-     "submit_zk_verifying_key_update",
+     "request_zk_verifying_key_registration_draft",
+     "request_zk_verifying_key_update_draft",
      "update_zk_verifying_key",
      "verify_proof_and_wait",
      "zk_verifying_key_active"
@@ -14861,6 +16241,8 @@
      "_require_kaigi_fields",
      "_require_kaigi_lower_hex_32",
      "_require_kaigi_u64",
+     "get_kaigi_call",
+     "get_kaigi_call_participation",
      "get_kaigi_relay",
      "get_kaigi_relay_typed",
      "get_kaigi_relays_health",
@@ -14977,13 +16359,27 @@
     "family": "python",
     "path": "python/iroha_python/src/iroha_python/crypto.py",
     "product": "orchard",
-    "symbols": ["inspect_signed_privacy_orchard_note_action_v1"]
+    "symbols": ["_orchard_selection", "inspect_signed_privacy_orchard_note_action_v1", "orchard_bootstrap_rows_v1", "verify_orchard_bootstrap_rows_v1"]
    },
    {
     "family": "python",
     "path": "python/iroha_python/src/iroha_python/crypto.py",
     "product": "pq_masp",
     "symbols": ["inspect_signed_privacy_pq_masp_note_action_v1"]
+   },
+   {
+    "family": "python",
+    "path": "python/iroha_python/src/iroha_python/crypto.py",
+    "product": "ram_lfe",
+    "symbols": [
+     "activate_identifier_policy",
+     "activate_ram_lfe_program_policy",
+     "claim_identifier",
+     "deactivate_ram_lfe_program_policy",
+     "register_identifier_policy",
+     "register_ram_lfe_program_policy",
+     "revoke_identifier"
+    ]
    },
    {
     "family": "python",
@@ -15045,6 +16441,12 @@
    },
    {
     "family": "python",
+    "path": "python/iroha_python/src/iroha_python/kaigi_private.py",
+    "product": "generic_proof",
+    "symbols": ["verifying_key_hashes"]
+   },
+   {
+    "family": "python",
     "path": "python/iroha_python/src/iroha_python/privacy.py",
     "product": "exact12_admission",
     "symbols": [
@@ -15098,6 +16500,12 @@
    },
    {
     "family": "python",
+    "path": "python/iroha_python/src/iroha_python/privacy_wallet_worker.py",
+    "product": "orchard",
+    "symbols": ["build_orchard_pool"]
+   },
+   {
+    "family": "python",
     "path": "python/iroha_python/src/iroha_python/torii_client_governance_ballots.py",
     "product": "voting",
     "symbols": [
@@ -15105,9 +16513,25 @@
      "_post_governance_ballot",
      "bind_governance_ballot_network_id",
      "create_torii_client_governance_ballot_mixin",
-     "governance_submit_plain_ballot",
-     "governance_submit_zk_ballot_proof_v1",
-     "governance_submit_zk_ballot_v1"
+     "draft_governance_plain_ballot",
+     "draft_governance_zk_ballot_proof_v1",
+     "draft_governance_zk_ballot_v1"
+    ]
+   },
+   {
+    "family": "python",
+    "path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py",
+    "product": "ram_lfe",
+    "symbols": [
+     "_identifier_policies",
+     "get_identifier_claim_by_receipt",
+     "get_identifier_policy",
+     "get_ram_lfe_program_policy",
+     "issue_identifier_claim_receipt",
+     "list_identifier_policies",
+     "list_ram_lfe_program_policies",
+     "prepare_identifier_claim",
+     "resolve_identifier"
     ]
    },
    {
@@ -15126,6 +16550,20 @@
    {
     "family": "python",
     "path": "python/iroha_python/src/iroha_python/tx.py",
+    "product": "ram_lfe",
+    "symbols": [
+     "activate_identifier_policy",
+     "activate_ram_lfe_program_policy",
+     "claim_identifier",
+     "deactivate_ram_lfe_program_policy",
+     "register_identifier_policy",
+     "register_ram_lfe_program_policy",
+     "revoke_identifier"
+    ]
+   },
+   {
+    "family": "python",
+    "path": "python/iroha_python/src/iroha_python/tx.py",
     "product": "zk_x509",
     "symbols": ["prepare_privacy_zk_x509_identity_presentation_action_v1"]
    },
@@ -15135,6 +16573,7 @@
     "product": "voting",
     "symbols": ["get_anonymous_ballot_board", "get_anonymous_parliament_attempt", "submit_anonymous_ballot"]
    },
+   {"family": "python", "path": "python/iroha_torii_client/anonymous_ballot_wallet.py", "product": "voting", "symbols": ["start_ballot"]},
    {
     "family": "python",
     "path": "python/iroha_torii_client/client.py",
@@ -15182,8 +16621,8 @@
      "_parse_governance_ballot_draft",
      "_post_network_governance_ballot_json",
      "create_governance_ballot_client_mixin",
-     "submit_plain_ballot",
-     "submit_zk_ballot_v1"
+     "draft_plain_ballot",
+     "draft_zk_ballot_v1"
     ]
    },
    {
@@ -15217,6 +16656,7 @@
      "_parliament_json",
      "_parliament_response",
      "_reject_parliament_ambient_auth",
+     "draft_anonymous_parliament_instruction_v1",
      "draft_parliament_attempt_v1",
      "draft_parliament_transition_v1",
      "get_parliament_attempt_v1"
@@ -15232,6 +16672,7 @@
      "_private_settlement_native_verifier",
      "_private_settlement_public_request",
      "_private_settlement_request_headers",
+     "_private_settlement_retained_read",
      "_private_settlement_role_request",
      "_private_settlement_sponsor_mutation",
      "_private_settlement_sponsor_request",
@@ -15244,6 +16685,8 @@
      "private_settlement_committee_proof_v1",
      "private_settlement_leg_status_v1",
      "private_settlement_phase_certificates_v1",
+     "private_settlement_retained_capsule_v1",
+     "private_settlement_retained_proof_v1",
      "request_private_settlement_availability_share_v1",
      "request_private_settlement_commit_vote_v1",
      "request_private_settlement_prepare_vote_v1",
@@ -15253,6 +16696,18 @@
     ]
    },
    {"family": "python", "path": "python/iroha_torii_client/runtime_governance_auth.py", "product": "voting", "symbols": ["get_election_tally"]},
+   {
+    "family": "csharp",
+    "path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateCallsV1.cs",
+    "product": "generic_proof",
+    "symbols": ["VerifyingKeyHashes"]
+   },
+   {
+    "family": "csharp",
+    "path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs",
+    "product": "kaigi",
+    "symbols": ["KaigiBlindingV1"]
+   },
    {
     "family": "csharp",
     "path": "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyExact12FixtureCodecV1.X509.cs",
@@ -15288,6 +16743,12 @@
     "path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.IdentifierResolution.cs",
     "product": "ram_lfe",
     "symbols": ["ResolveIdentifierAsync"]
+   },
+   {
+    "family": "csharp",
+    "path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs",
+    "product": "kaigi",
+    "symbols": ["GetKaigiCallAsync", "GetKaigiCallParticipationAsync"]
    },
    {
     "family": "csharp",

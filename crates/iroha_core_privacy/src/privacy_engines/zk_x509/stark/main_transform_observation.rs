@@ -14,7 +14,8 @@ pub(super) const fn kind_v1(kind: main_aggregate::MainTraceColumnKindV1) -> Kind
     }
 }
 
-fn registration_family_v1(
+/// Original semantic identity of a single registered MAIN relation.
+pub(super) fn registration_family_v1(
     registration: RegisteredSegmentLayoutV1,
 ) -> Result<FamilyV1, InvalidAttributionV1> {
     let family = match registration.segment.adapter {

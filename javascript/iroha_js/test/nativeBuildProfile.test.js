@@ -1736,6 +1736,82 @@ function dependencyArtifact(fixture, overrides = {}) {
   });
 }
 
+function privateRegistryDependency(fixture) {
+  const home = path.join(fixture.targetRoot, "cargo-home");
+  const link = path.join(home, "registry");
+  const cache = path.join(fixture.targetRoot, "cargo-home-cache", "registry");
+  mkdirSync(home, { mode: 0o700 });
+  mkdirSync(cache, { recursive: true, mode: 0o700 });
+  fs.symlinkSync(cache, link, "dir");
+  const stats = [home, link, cache].map((file) => lstatSync(file, { bigint: true }));
+  const [directory, symlink, target] = stats;
+  const mode = (stat) => "0o" + (stat.mode & 0o7777n).toString(8);
+  Object.assign(fixture.env, {
+    CARGO_HOME: home,
+    IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME: home,
+    IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE: [
+      directory.dev, directory.ino, directory.mode & 0o7777n, directory.uid, directory.gid,
+    ].join(":"),
+    IROHA_PRIVACY_AUTHENTICATED_CARGO_REGISTRY_LINK_STATE: [
+      "present", symlink.dev, symlink.ino, mode(symlink), symlink.uid, symlink.gid,
+      symlink.size, symlink.mtimeNs, symlink.ctimeNs, createHash("sha256").update(cache).digest("hex"),
+      target.dev, target.ino, mode(target), target.uid, target.gid,
+    ].join(":"),
+  });
+  const directoryPath = path.join(link, "src", "index.crates.io-fixture", "dependency-1.0.0");
+  const source = path.join(directoryPath, "src", "lib.rs");
+  const manifest = path.join(directoryPath, "Cargo.toml");
+  mkdirSync(path.dirname(source), { recursive: true });
+  writeFileSync(source, "pub fn dependency() {}");
+  writeFileSync(manifest, '[package]\nname = "dependency"\nversion = "1.0.0"\n');
+  return dependencyArtifact(fixture, {
+    package_id: "registry+https://github.com/rust-lang/crates.io-index#dependency@1.0.0",
+    manifest_path: manifest,
+    target: { name: "dependency", kind: ["rlib"], crate_types: ["rlib"], src_path: source },
+  });
+}
+
+test("private Cargo registry inputs verify at build and receipt replay", (t) => {
+  const fixture = createFixture(t);
+  const dependency = privateRegistryDependency(fixture);
+  assert.equal(buildFixture(fixture, {
+    runCargo() {
+      writeNativeOutput(fixture);
+      return { status: 0, stdout: cargoJson(dependency, intendedCargoArtifact(fixture),
+        { reason: "build-finished", success: true }) };
+    },
+  }), 0);
+  const replay = () => completedBuildOutputPath({ repoRoot: fixture.repoRoot, cargoProfile: "debug",
+    env: fixture.env, platform: "linux", sourceState: sourceState() });
+  assert.equal(replay(), fixture.nativePath);
+  const link = path.join(fixture.env.CARGO_HOME, "registry");
+  fs.renameSync(link, link + ".old");
+  fs.symlinkSync(fs.readlinkSync(link + ".old"), link, "dir");
+  assert.throws(replay, /registry link identity changed/u);
+});
+
+for (const mutation of ["unauthenticated", "wrong-home", "local-id", "manifest-link", "source-link"]) {
+  test(`private Cargo registry rejects ${mutation}`, (t) => {
+    const fixture = createFixture(t);
+    const dependency = privateRegistryDependency(fixture);
+    if (mutation === "unauthenticated") {
+      delete fixture.env.IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME;
+    } else if (mutation === "wrong-home") {
+      fixture.env.IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE = "changed";
+    } else if (mutation === "local-id") {
+      dependency.package_id = "path+" + pathToFileURL(fixture.packageRoot).href + "#1.0.0";
+    } else {
+      const file = mutation === "manifest-link" ? dependency.manifest_path : dependency.target.src_path;
+      fs.renameSync(file, file + ".real");
+      fs.symlinkSync(file + ".real", file);
+    }
+    assert.throws(() => verifyCargoDependencyArtifacts(
+      cargoJson(dependency, intendedCargoArtifact(fixture), { reason: "build-finished", success: true }),
+      { ...fixture, targetRoot: path.dirname(path.dirname(fixture.nativePath)) },
+    ), /canonical regular|directory identity changed|authenticated registry path/u);
+  });
+}
+
 for (const mutation of ["foreign-manifest", "foreign-source", "foreign-output", "external-label"]) {
   test(`dependency closure rejects ${mutation} even when the final addon is valid`, (t) => {
     const fixture = createFixture(t);

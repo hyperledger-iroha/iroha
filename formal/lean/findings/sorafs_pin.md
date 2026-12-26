@@ -4,11 +4,15 @@ The theorems concern the models in `Iroha/Isi/SorafsPin`. The original findings 
 
 ## 1. Renewing a capacity declaration can permanently refuse telemetry (high)
 
-**Source review** on 2026-12-01. The example proves refusal while the commitment stays at 100 GiB. A subsequent declaration that meets the owner and bond checks can replace that commitment. The executor result below covers expansion after renewal. [Declaration admission and ledger update](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3331)
+**Source review** on 2026-12-01. The example proves refusal while the commitment stays at 100 GiB. A subsequent declaration that meets the owner and bond checks can replace that commitment. The executor result below covers expansion after renewal. The review cited `sorafs.rs:3331` for declaration admission.
 
-**Not reproduced** for permanent refusal after the stated renewal when the owner has sufficient bonded capacity. On 2026-12-02, `isi_findings::owner_can_expand_bonded_capacity_and_continue_telemetry_with_carried_usage` observed declared 100 and utilised 300 immediately after a same-size renewal. The owner then expanded its commitment to 512 and the fourth report succeeded, taking utilisation to 400. The Lean result for an unchanged commitment still applies. The test did not submit a report between renewal and expansion. The test ran in the shared checkout at `46bf38daa8`. [Run](../../../artifacts/isi-findings-20261201/current-test.log)
+**Not reproduced** for permanent refusal after the stated renewal when the owner has sufficient bonded capacity. On 2026-12-02, `isi_findings::owner_can_expand_bonded_capacity_and_continue_telemetry_with_carried_usage` observed declared 100 and utilised 300 immediately after a same-size renewal. The owner then expanded its commitment to 512 and the fourth report succeeded, taking utilisation to 400. The Lean result for an unchanged commitment still applies. The test did not submit a report between renewal and expansion. The test ran in the shared checkout at `46bf38daa8`.
 
-`RegisterCapacityDeclaration` assigns the accumulated declared total to the new commitment and keeps
+The historical log `../../../artifacts/isi-findings-20261201/current-test.log` is outside the tracked checkout.
+See the [capacity expansion test](../../../crates/iroha_core/tests/isi_findings.rs#L991)
+and current [declaration handler](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3441).
+
+Under the baseline rules, `RegisterCapacityDeclaration` sets the declared total to the new commitment and keeps
 the accumulated utilised total (`crates/iroha_core/src/smartcontracts/isi/sorafs.rs:3409`).
 `CapacityFeeLedgerEntry::accrue` then requires utilised ≤ declared over the accumulated totals
 (`crates/iroha_data_model/src/sorafs/capacity.rs:360`), and one report adds at most the commitment.
@@ -22,6 +26,10 @@ which prevents its fee, strike, penalty and credit updates during that interval.
 Proved: `Capacity.Declare.bricks_telemetry_counterexample`, `Capacity.Declare.ratio_counterexample`.
 Fix: add the commitment to the accumulated total on first registration only, or keep the committed
 capacity in its own field and leave both accumulated totals to `accrue`.
+
+With the [reliability rules](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3578), a renewal after the first metered window keeps both totals, and a report first
+raises a declared total that an earlier renewal left below the used one. `Reliability.healed_admits`
+and `Witness.SorafsPinCapacity.metered_after_renewal` cover the model.
 
 ## 2. One repair worker can strand a task and prevent its slash (high)
 
@@ -51,6 +59,10 @@ Proved: `Pin.Retire.alias_lost_counterexample` (no later registration or binding
 account, in any reachable state).
 Fix: clear `record.alias` in `retire`, or ignore retired manifests in `ensure_alias_unique`.
 
+Reliability selection: the name check reads the current bindings and the pending requests only, so a
+retired manifest no longer holds a name. Rust test:
+`sorafs_reliability_retirement_frees_a_name_and_a_pending_request_holds_it`.
+
 ## 4. Same-second re-approval rewrites an alias binding without authority (medium)
 
 `ApprovePinManifest` consults no permission. For a manifest approved in the current second with a
@@ -62,6 +74,9 @@ as expiry. Any account can overwrite, in the same block, a shorter binding that 
 Proved: `Pin.Approve.reapproval_counterexample`, `Pin.Approve.overrides_binding_counterexample`.
 Fix: make a re-approval with an unchanged digest a pure no-op, as the replay of a retirement is.
 
+Reliability selection: only the approval that ends the pending state publishes the alias. Rust test:
+`sorafs_reliability_repeating_an_approval_leaves_the_alias_binding_alone`.
+
 ## 5. Anyone can exhaust a manifest's successor budget (medium)
 
 `successor_of` is not tied to the predecessor's submitter. Each successor charges the predecessor's
@@ -72,15 +87,23 @@ Proved: `Pin.Register.successor_counterexample` with `Pin.lineageFor_ignores_own
 Fix: require the predecessor's submitter (or a delegated permission), and release the charge when a
 successor retires.
 
-## 6. Capacity telemetry is not bound to consensus time (medium)
+Reliability selection: a successor needs the predecessor's submitter, and retirement releases the
+count. Rust test: `sorafs_reliability_only_the_owner_adds_a_successor`.
 
-`RecordCapacityTelemetry` never reads the block time (`sorafs.rs:3495`). A window may lie in the
-future, start before the declaration or run after its validity; only the gap between a window's start
-and the previous end is limited. One report ending at `u64::MAX` (with success rates of zero its fee
-is zero) makes every later report stale, which also ends strikes and penalties.
+## 6. Owner-reported capacity windows may extend into the future (medium)
 
-Proved: `Capacity.Telemetry.future_window_counterexample`, `Capacity.Telemetry.exhausted_counterexample`.
-Fix: require `window_end ≤ now`, bound the window length, and require the declaration to cover it.
+Under the owner-reporting selection, `RecordCapacityTelemetry` checks the ordering of
+windows and the gap since the previous window. A report can still predate the
+declaration, extend past its term or end after the consensus epoch. The model’s
+`Capacity.Telemetry.future_window_counterexample` and
+`Capacity.Telemetry.exhausted_counterexample` concern this selection. A window
+ending at `u64::MAX` leaves no later window for new strikes or penalties.
+
+When the root selects the SoraFS reliability bundle, the Rust handler requires
+independent metering. It rejects a window ending after the consensus epoch or
+outside the declaration term. A window can start exactly at the declaration’s
+start and end exactly at its expiry if the consensus epoch has reached it.
+See the [selection model](../Iroha/Isi/SorafsPin/Reliability.lean).
 
 ## 7. SoraDNS publication ignores the council threshold and current signers (medium, genesis only today)
 

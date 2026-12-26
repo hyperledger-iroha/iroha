@@ -8,7 +8,7 @@ consumer executes all three ML-DSA and ML-KEM parameter sets through the public
 ABI, including signature and ciphertext tamper checks. Known-answer vectors remain
 in the source-owned Rust suite.
 
-Current source ABI: 33. Every SDK and artifact manifest must admit exactly ABI 33
+Current source ABI: 34. Every SDK and artifact manifest must admit exactly ABI 34
 and the complete required export surface. Other bridge versions are rejected before
 calling the native layout. Matching rebuilt artifacts and consumer execution remain
 required; source checks alone do not qualify a release.
@@ -39,7 +39,7 @@ Capacity failures are typed: -12 is NotEnoughStorage and -14 is NotEnoughMemory;
 installed-relation bounds are checked before proving and before commit.
 
 Native transaction and instruction encoding, account admission, SoraFS reference
-validation and privacy proofs share the exact ABI 33 bridge. The Kotlin-owned
+validation and privacy proofs share the exact ABI 34 bridge. The Kotlin-owned
 `NativeSignerBridge` requires native-signer JNI contract revision 7.
 `RegisterZkAsset` carries exactly `asset` and optional `vk_unshield`. Transaction
 signing requires the genesis-derived `NetworkId`: JNI accepts exactly 32 marked
@@ -62,7 +62,7 @@ fresh authoritative `PrivacyCapabilitySnapshotV1` from live Torii before
 submitting a privacy proof.
 
 The archive checksums below are historical and do not establish a current
-ABI-33/revision-7 artifact. Regenerate, verify, and republish the bridge
+ABI-34/revision-7 artifact. Regenerate, verify, and republish the bridge
 artifacts before cutting an SDK release that depends on the current source
 surface.
 

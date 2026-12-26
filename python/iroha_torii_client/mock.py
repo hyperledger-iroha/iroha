@@ -7,6 +7,7 @@ import base64
 import binascii
 import json
 import re
+import runpy
 import signal
 import socketserver
 import sys
@@ -15,14 +16,28 @@ import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Mapping, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional
 from urllib.parse import parse_qs, unquote, urlparse
+
+if __package__:
+    from .norito_frame import set_protected_namespaces_frame
+else:  # started or loaded by path, without the SDK package
+    set_protected_namespaces_frame = runpy.run_path(
+        str(Path(__file__).with_name("norito_frame.py"))
+    )["set_protected_namespaces_frame"]
 
 __all__ = ["ToriiMockServer", "main"]
 
-_CURRENT_DATA_MODEL_VERSION = 4
+_CURRENT_DATA_MODEL_VERSION = 5
+_UNLOCK_STATS_FIELDS = (
+    "height_current",
+    "expired_locks_now",
+    "referenda_with_expired",
+    "last_sweep_height",
+)
 # Canonical Sora account controlled by the first RFC 8032 Ed25519 test key.
-_MOCK_ACCOUNT_ID = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+_MOCK_ACCOUNT_ID = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 
 
 def _artifact_fixture_key(value: str) -> str:
@@ -31,6 +46,42 @@ def _artifact_fixture_key(value: str) -> str:
     if match is None or int(match[1]) >= 1 << 64 or int(match[2][-1], 16) & 1 != 1:
         raise ValueError("artifact fixture key must be canonical dataspace/code-hash")
     return value
+
+
+def _fixture_map(
+    payload: Mapping[str, Any],
+    name: str,
+    *,
+    entry_name: Optional[str] = None,
+    normalize_key: Callable[[str], str] = str,
+) -> Dict[str, Dict[str, Any]]:
+    entries = payload.get(name)
+    if entries is None:
+        return {}
+    if not isinstance(entries, dict):
+        raise ValueError(f"{name} must be an object")
+    fixtures = {}
+    for key, value in entries.items():
+        if not isinstance(value, dict):
+            raise ValueError(f"{entry_name or name} entry must be an object")
+        fixtures[normalize_key(key)] = value
+    return fixtures
+
+
+def _unlock_stats_fixture(payload: Any) -> Dict[str, int]:
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise ValueError("unlock_stats must be an object")
+    stats = {}
+    for name in _UNLOCK_STATS_FIELDS:
+        value = payload.get(name, 0)
+        if isinstance(value, str):
+            value = value.strip() or 0
+        elif not isinstance(value, (int, float)):
+            raise ValueError(f"unlock_stats.{name} must be an integer")
+        stats[name] = int(value)
+    return stats
 
 
 def _default_governance_proposal_draft() -> Dict[str, Any]:
@@ -52,20 +103,19 @@ class _Response:
     headers: Dict[str, str] = field(default_factory=dict)
 
 
+def _hash_literal(hash_hex: str) -> str:
+    """Encode a hash as the checksummed literal used by Norito JSON."""
+    tagged = f"hash:{hash_hex.upper()}"
+    checksum = binascii.crc_hqx(tagged.encode("ascii"), 0xFFFF)
+    return f"{tagged}#{checksum:04X}"
+
+
 def _canonical_hash(seed: int) -> str:
     """Return a canonical marked Iroha hash literal for mock payloads."""
 
     body_bytes = bytearray([seed & 0xFF] * 32)
     body_bytes[-1] |= 1
-    body = body_bytes.hex().upper()
-    crc = 0xFFFF
-    for byte in f"hash:{body}".encode("ascii"):
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return f"hash:{body}#{crc:04X}"
-
-
+    return _hash_literal(body_bytes.hex())
 
 
 class _ToriiHTTPServer(ThreadingHTTPServer):
@@ -176,7 +226,7 @@ class _MockState:
             attachment_id = path.split("/")[-1]
             return self._attachment_delete(attachment_id)
         if method == "POST" and path == "/v1/pipeline/transactions":
-            return self._pipeline_submit(body)
+            return self._pipeline_submit(headers)
         if method == "GET" and path == "/v1/pipeline/transactions/status":
             return self._pipeline_status(params)
         if method == "GET" and path == "/v1/pipeline/preflight":
@@ -264,7 +314,6 @@ class _MockState:
                     "signature_batch_max_bls": 16,
                     "overlay_max_instructions": 0,
                     "ivm_max_cycles_upper_bound": 2_000_000,
-                    "ivm_admission_cycle_limit": 1_000_000,
                     "ivm_max_decoded_instructions": 1048576,
                 },
                 "queue": {"size": 0, "queued": 0, "inflight": 0},
@@ -295,16 +344,32 @@ class _MockState:
             self.gov_protected_namespaces = {"found": False, "namespaces": []}
             self.gov_locks.clear()
             self.gov_tallies.clear()
-            self.gov_unlock_stats = {
-                "height_current": 0,
-                "expired_locks_now": 0,
-                "referenda_with_expired": 0,
-                "last_sweep_height": 0,
-            }
+            self.gov_unlock_stats = _unlock_stats_fixture(None)
             self.node_capabilities = {
                 "abi_version": 1,
                 "data_model_version": _CURRENT_DATA_MODEL_VERSION,
                 "signed_transaction_schema_hash_hex": "7ab5ff9c572efb316deac478f19209c5",
+                # Mirror Torii's scalar-only advert with the fixture's Ed25519 key.
+                "crypto": {
+                    "sm": {
+                        "enabled": False,
+                        "default_hash": "blake2b-256",
+                        "allowed_signing": ["ed25519"],
+                        "sm2_distid_default": "1234567812345678",
+                        "openssl_preview": False,
+                        "acceleration": {
+                            "scalar": True,
+                            "neon_sm3": False,
+                            "neon_sm4": False,
+                            "policy": "scalar-only",
+                        },
+                    },
+                    "curves": {
+                        "registry_version": 1,
+                        "allowed_curve_ids": [1],
+                        "allowed_curve_bitmap": [2],
+                    },
+                },
             }
             self._seed_sumeragi()
 
@@ -343,44 +408,13 @@ class _MockState:
             }
         self.gov_referenda = new_state
 
-        gov_contracts_payload = payload.get("gov_contracts")
-        if gov_contracts_payload is not None:
-            if not isinstance(gov_contracts_payload, dict):
-                raise ValueError("gov_contracts must be an object")
-            normalized_contracts: Dict[str, Dict[str, Any]] = {}
-            for contract_address, entry in gov_contracts_payload.items():
-                if not isinstance(entry, dict):
-                    raise ValueError("gov_contracts entry must be an object")
-                normalized_contracts[str(contract_address)] = entry
-            self.gov_contracts = normalized_contracts
-        else:
-            self.gov_contracts = {}
-
-        manifests_payload = payload.get("manifests")
-        if manifests_payload is not None:
-            if not isinstance(manifests_payload, dict):
-                raise ValueError("manifests must be an object")
-            normalized_manifests: Dict[str, Dict[str, Any]] = {}
-            for key, value in manifests_payload.items():
-                if not isinstance(value, dict):
-                    raise ValueError("manifest entry must be an object")
-                normalized_manifests[_artifact_fixture_key(str(key))] = value
-            self.contract_manifests = normalized_manifests
-        else:
-            self.contract_manifests = {}
-
-        code_bytes_payload = payload.get("code_bytes")
-        if code_bytes_payload is not None:
-            if not isinstance(code_bytes_payload, dict):
-                raise ValueError("code_bytes must be an object")
-            normalized_code_bytes: Dict[str, Dict[str, Any]] = {}
-            for key, value in code_bytes_payload.items():
-                if not isinstance(value, dict):
-                    raise ValueError("code_bytes entry must be an object")
-                normalized_code_bytes[_artifact_fixture_key(str(key))] = value
-            self.contract_code_bytes = normalized_code_bytes
-        else:
-            self.contract_code_bytes = {}
+        self.gov_contracts = _fixture_map(payload, "gov_contracts")
+        self.contract_manifests = _fixture_map(
+            payload, "manifests", entry_name="manifest", normalize_key=_artifact_fixture_key
+        )
+        self.contract_code_bytes = _fixture_map(
+            payload, "code_bytes", normalize_key=_artifact_fixture_key
+        )
 
         contract_call_payload = payload.get("contract_call_response")
         if contract_call_payload is not None:
@@ -388,18 +422,9 @@ class _MockState:
                 raise ValueError("contract_call_response must be an object")
             self.contract_call_response = dict(contract_call_payload)
 
-        proposals_payload = payload.get("proposals")
-        if proposals_payload is not None:
-            if not isinstance(proposals_payload, dict):
-                raise ValueError("proposals must be an object")
-            normalized_proposals: Dict[str, Dict[str, Any]] = {}
-            for key, value in proposals_payload.items():
-                if not isinstance(value, dict):
-                    raise ValueError("proposal entry must be an object")
-                normalized_proposals[str(key).lower()] = value
-            self.gov_proposals = normalized_proposals
-        else:
-            self.gov_proposals = {}
+        self.gov_proposals = _fixture_map(
+            payload, "proposals", entry_name="proposal", normalize_key=str.lower
+        )
 
         propose_payload = payload.get("propose_deploy_response")
         if propose_payload is not None:
@@ -438,61 +463,9 @@ class _MockState:
         else:
             self.gov_protected_namespaces = {"found": False, "namespaces": []}
 
-        locks_payload = payload.get("locks")
-        if locks_payload is not None:
-            if not isinstance(locks_payload, dict):
-                raise ValueError("locks must be an object")
-            normalized_locks: Dict[str, Dict[str, Any]] = {}
-            for key, value in locks_payload.items():
-                if not isinstance(value, dict):
-                    raise ValueError("locks entry must be an object")
-                normalized_locks[str(key)] = value
-            self.gov_locks = normalized_locks
-        else:
-            self.gov_locks = {}
-
-        tallies_payload = payload.get("tallies")
-        if tallies_payload is not None:
-            if not isinstance(tallies_payload, dict):
-                raise ValueError("tallies must be an object")
-            normalized_tallies: Dict[str, Dict[str, Any]] = {}
-            for key, value in tallies_payload.items():
-                if not isinstance(value, dict):
-                    raise ValueError("tally entry must be an object")
-                normalized_tallies[str(key)] = value
-            self.gov_tallies = normalized_tallies
-        else:
-            self.gov_tallies = {}
-
-        unlock_payload = payload.get("unlock_stats")
-        if unlock_payload is not None:
-            if not isinstance(unlock_payload, dict):
-                raise ValueError("unlock_stats must be an object")
-            def _expect_int(name: str) -> int:
-                value = unlock_payload.get(name, 0)
-                if isinstance(value, bool):
-                    return int(value)
-                if isinstance(value, (int, float)):
-                    return int(value)
-                if isinstance(value, str):
-                    value_str = value.strip()
-                    if value_str == "":
-                        return 0
-                    return int(value_str)
-                raise ValueError(f"unlock_stats.{name} must be an integer")
-            self.gov_unlock_stats = {
-                "height_current": _expect_int("height_current"),
-                "expired_locks_now": _expect_int("expired_locks_now"),
-                "referenda_with_expired": _expect_int("referenda_with_expired"),
-                "last_sweep_height": _expect_int("last_sweep_height"),
-            }
-        else:
-            self.gov_unlock_stats = {
-                "height_current": 0,
-                "expired_locks_now": 0,
-                "referenda_with_expired": 0,
-                "last_sweep_height": 0,
-            }
+        self.gov_locks = _fixture_map(payload, "locks")
+        self.gov_tallies = _fixture_map(payload, "tallies", entry_name="tally")
+        self.gov_unlock_stats = _unlock_stats_fixture(payload.get("unlock_stats"))
 
         return _json_response(HTTPStatus.OK, {"configured": len(new_state)})
 
@@ -552,19 +525,35 @@ class _MockState:
             raise ValueError(f"invalid protected-namespaces payload: {err}") from err
         if not isinstance(payload, dict):
             raise ValueError("protected-namespaces payload must be an object")
+        unknown = set(payload) - {"namespaces", "authority"}
+        if unknown:
+            raise ValueError(f"protected-namespaces payload has unknown fields {sorted(unknown)}")
+        if payload.get("authority") is not None:
+            raise ValueError("the mock does not build signable transactions; omit authority")
         namespaces = payload.get("namespaces")
         if not isinstance(namespaces, list):
             raise ValueError("namespaces must be a list")
-        trimmed: List[str] = []
-        for entry in namespaces:
-            if not isinstance(entry, str):
-                raise ValueError("namespaces must contain strings")
-            name = entry.strip()
-            if name:
-                trimmed.append(name)
-        with self._lock:
-            self.gov_protected_namespaces = {"found": True, "namespaces": list(trimmed)}
-        return _json_response(HTTPStatus.OK, {"ok": True, "applied": len(trimmed)})
+        for index, name in enumerate(namespaces):
+            if not isinstance(name, str) or re.fullmatch(r"[!-~]+", name) is None:
+                raise ValueError(f"namespaces[{index}] must be a non-empty ASCII token")
+            if name in namespaces[:index]:
+                raise ValueError(f"namespaces contains duplicate namespace `{name}`")
+        # Like Torii, only draft: the stored policy changes through a committed transaction.
+        return _json_response(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "namespace_count": len(namespaces),
+                "submitted": False,
+                "tx_instructions": [
+                    {
+                        "wire_id": "iroha.set_parameter",
+                        "payload_hex": set_protected_namespaces_frame(namespaces).hex(),
+                    }
+                ],
+                "signable_transaction_b64": None,
+            },
+        )
 
     def _gov_protected_get(self) -> _Response:
         with self._lock:
@@ -612,10 +601,8 @@ class _MockState:
     def _gov_unlock_stats(self) -> _Response:
         with self._lock:
             payload = dict(self.gov_unlock_stats)
-        payload.setdefault("height_current", 0)
-        payload.setdefault("expired_locks_now", 0)
-        payload.setdefault("referenda_with_expired", 0)
-        payload.setdefault("last_sweep_height", 0)
+        for name in _UNLOCK_STATS_FIELDS:
+            payload.setdefault(name, 0)
         return _json_response(HTTPStatus.OK, payload)
 
     def _gov_referendum_get(self, referendum_id: str) -> _Response:
@@ -806,7 +793,7 @@ class _MockState:
     # ------------------------------------------------------------------
     # Pipeline endpoints
     # ------------------------------------------------------------------
-    def _pipeline_submit(self, body: bytes) -> _Response:  # noqa: ARG002 - future body inspection
+    def _pipeline_submit(self, headers: Mapping[str, str]) -> _Response:
         plan = self._make_pipeline_plan()
         statuses = [dict(entry) for entry in plan["statuses"]]
         with self._lock:
@@ -817,17 +804,33 @@ class _MockState:
                 "last": None,
             }
             self.pipeline_sequences[hash_value] = sequence
+        identities = {
+            "x-iroha-entrypoint-hash": hash_value,
+            "x-iroha-signed-transaction-hash": hash_value,
+        }
+        if any(
+            part.strip().lower() == "return=minimal"
+            for name, value in headers.items() if name.lower() == "prefer"
+            for part in value.split(",")
+        ):
+            return _Response(plan["submit_status"], headers={
+                **identities, "Preference-Applied": "return=minimal",
+            })
+        literal = _hash_literal(hash_value)
+        # A synthetic transport fixture does not authenticate the receipt signer.
         response_body = {
             "payload": {
-                "entrypoint_hash": hash_value,
-                "signed_transaction_hash": None,
+                "entrypoint_hash": literal,
+                "signed_transaction_hash": literal,
                 "submitted_at_ms": 0,
                 "submitted_at_height": 0,
-                "signer": "mock-signer",
+                "signer": "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A",
             },
-            "signature": "mock-signature",
+            "signature": "11" * 64,
         }
-        return _json_response(plan["submit_status"], response_body)
+        response = _json_response(plan["submit_status"], response_body)
+        response.headers.update(identities)
+        return response
 
     def _pipeline_status(self, params: Mapping[str, List[str]]) -> _Response:
         hashes = params.get("hash")
@@ -860,7 +863,7 @@ class _MockState:
                 sequence["last"] = current
                 if not sequence["repeat_last"]:
                     self.pipeline_sequences.pop(hash_value, None)
-        payload = self._make_status_payload(hash_value, current)
+        payload = self._make_status_payload(hash_value, current, scope)
         return _json_response(HTTPStatus.OK, payload)
 
     def _pipeline_config(self, body: bytes) -> _Response:
@@ -1000,6 +1003,7 @@ class _MockState:
                 {"kind": "Queued"},
                 {"kind": "Approved"},
                 {"kind": "Committed"},
+                {"kind": "Applied"},
             ]
         return {
             "hash": None,
@@ -1047,7 +1051,9 @@ class _MockState:
         raise ValueError("invalid status entry")
 
     @staticmethod
-    def _make_status_payload(hash_value: str, entry: Mapping[str, Any]) -> Dict[str, Any]:
+    def _make_status_payload(
+        hash_value: str, entry: Mapping[str, Any], requested_scope: str
+    ) -> Dict[str, Any]:
         kind = str(entry.get("kind", "Queued"))
         block_height = entry.get("block_height")
         if block_height is None and kind == "Applied":
@@ -1055,9 +1061,8 @@ class _MockState:
         status: Dict[str, Any] = {"kind": kind}
         if block_height is not None:
             status["block_height"] = block_height
-        scope = entry.get("scope")
-        if scope is None:
-            scope = "global"
+        # An explicit scenario override can still exercise a scope mismatch.
+        scope = entry.get("scope", requested_scope)
         resolved_from = entry.get("resolved_from")
         if resolved_from is None:
             resolved_from = (
@@ -1076,7 +1081,8 @@ class _MockState:
 
     def _next_pipeline_hash_locked(self) -> str:
         self._pipeline_submit_seq += 1
-        return f"{self._pipeline_submit_seq:064x}"
+        # Keep the Iroha hash marker set without reusing a status lookup key.
+        return f"{2 * self._pipeline_submit_seq - 1:064x}"
 
     # ------------------------------------------------------------------
     # Attachments

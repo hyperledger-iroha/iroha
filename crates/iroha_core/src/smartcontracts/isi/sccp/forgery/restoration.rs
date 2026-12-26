@@ -101,7 +101,14 @@ fn verification_error(error: ForgeryVerificationError) -> Error {
 /// decoder owns all nested allocation; the restored World policy is never read here.
 fn delay(source: &SccpCarrier, budget: &AllocationBudget) -> Result<Option<u64>, Error> {
     let mut found = None;
-    for transaction in source.block().external_transactions() {
+    let Some(block) = source.current() else {
+        return source
+            .archived_genesis_delay()
+            .filter(|delay| *delay != 0)
+            .map(Some)
+            .ok_or_else(|| invalid("missing signed Taira genesis penalty delay"));
+    };
+    for transaction in block.external_transactions() {
         let Executable::Instructions(instructions) = transaction.instructions() else {
             return Err(invalid("genesis policy is not explicit"));
         };
@@ -273,7 +280,7 @@ impl SccpRestore {
         budget: &AllocationBudget,
         state: &State,
     ) -> Result<(), Error> {
-        let h = source.block().header().height().get();
+        let h = source.header().height().get();
         if self.progress.height == 0 {
             if h != self.parent.map_or(1, |p| p.height + 1) || h > self.tip {
                 return Err(invalid("restoration carrier order differs"));
@@ -296,43 +303,52 @@ impl SccpRestore {
             // Header/source fields remain those of the executing parent until the entire
             // Network source has been consumed. Offence dedup additionally includes earlier
             // successful submissions in this same carrier, matching the actual child World.
-            for (index, entrypoint) in source.block().network_entrypoints().enumerate() {
-                if index < self.progress.network_index {
-                    continue;
-                }
-                let transaction = match entrypoint {
-                    TransactionEntrypoint::External(transaction) => Some(transaction),
-                    TransactionEntrypoint::SealedReveal(reveal) => {
-                        Some(reveal.signed_transaction())
+            // Archived inputs prove that no Submit can have executed. Still replay
+            // all original deltas and compare both cuts, including the maximum
+            // generation even for records that could have zero offenders.
+            if let Some(block) = source.current() {
+                for (index, entrypoint) in block.network_entrypoints().enumerate() {
+                    if index < self.progress.network_index {
+                        continue;
                     }
-                    TransactionEntrypoint::SealedCommitment(_)
-                    | TransactionEntrypoint::AnonymousBallot(_) => None,
-                };
-                if let Some(transaction) = transaction
-                    && let Executable::Instructions(instructions) = transaction.instructions()
-                {
-                    let instructions: &[iroha_data_model::isi::InstructionBox] = instructions;
-                    if let [only] = instructions
-                        && let Some(submit) =
-                            only.as_any().downcast_ref::<SubmitSccpForgeryEvidenceV1>()
+                    let transaction = match entrypoint {
+                        TransactionEntrypoint::External(transaction) => Some(transaction),
+                        TransactionEntrypoint::SealedReveal(reveal) => {
+                            Some(reveal.signed_transaction())
+                        }
+                        TransactionEntrypoint::SealedCommitment(_)
+                        | TransactionEntrypoint::AnonymousBallot(_) => None,
+                    };
+                    if let Some(transaction) = transaction
+                        && let Executable::Instructions(instructions) = transaction.instructions()
                     {
-                        let output_index =
-                            u32::try_from(index).map_err(|_| invalid("Network index overflows"))?;
-                        let (_, output) = source
-                            .block()
-                            .network_execution_output_at(output_index)
-                            .ok_or_else(|| invalid("Submit lacks exact Network output"))?;
-                        if output.result().is_ok() {
-                            transaction
-                                .verify_signature()
-                                .map_err(|_| invalid("Submit signature differs"))?;
-                            let admission =
-                                self.prepare(source, submit, instance, network, budget, state)?;
-                            self.install(admission, h)?;
+                        let instructions: &[iroha_data_model::isi::InstructionBox] = instructions;
+                        if let [only] = instructions
+                            && let Some(submit) =
+                                only.as_any().downcast_ref::<SubmitSccpForgeryEvidenceV1>()
+                        {
+                            let output_index = u32::try_from(index)
+                                .map_err(|_| invalid("Network index overflows"))?;
+                            let (_, output) = block
+                                .network_execution_output_at(output_index)
+                                .ok_or_else(|| invalid("Submit lacks exact Network output"))?;
+                            if output.result().is_ok() {
+                                transaction
+                                    .verify_signature()
+                                    .map_err(|_| invalid("Submit signature differs"))?;
+                                let admission =
+                                    self.prepare(source, submit, instance, network, budget, state)?;
+                                self.install(admission, h)?;
+                            }
                         }
                     }
+                    self.progress.network_index =
+                        index.checked_add(1).ok_or(Preparation::Invariant)?;
                 }
-                self.progress.network_index = index.checked_add(1).ok_or(Preparation::Invariant)?;
+            } else if !self.records.as_slice().is_empty() || self.facts.derived_maximum.is_some() {
+                return Err(invalid(
+                    "archived SCCP input follows an admitted submission",
+                ));
             }
             self.require_offence_delta(source)?;
             self.progress.submits_done = true;
@@ -343,7 +359,17 @@ impl SccpRestore {
             let mut index = 0usize;
             delta::visit::<Error>(source.delta(), |entry| {
                 if index >= self.progress.delta_index {
-                    self.facts.apply(entry, budget)?;
+                    if source.current().is_some() {
+                        self.facts.apply(entry, budget)?;
+                    } else {
+                        // Only the independently commissioned archive may project
+                        // original validator controller commitments. Authenticate
+                        // the delta over its unchanged bytes before projection.
+                        let origin = state.kura().taira_origin().ok_or_else(|| {
+                            invalid("archived SCCP delta lacks its signed origin")
+                        })?;
+                        self.facts.apply_taira(entry, budget, origin)?;
+                    }
                     self.progress.delta_index =
                         index.checked_add(1).ok_or(Preparation::Invariant)?;
                 }
@@ -357,7 +383,10 @@ impl SccpRestore {
             }
             self.progress.delta_done = true;
         }
-        if let Some(effects) = source.block().npos_consensus_effects() {
+        if let Some(effects) = source
+            .current()
+            .and_then(|block| block.npos_consensus_effects())
+        {
             for (index, action) in effects.penalty_actions.iter().enumerate() {
                 if index < self.progress.mark_index {
                     continue;
@@ -389,8 +418,8 @@ impl SccpRestore {
         }
         self.parent = Some(Parent {
             height: h,
-            hash: source.block().hash(),
-            time: source.block().header().creation_time_ms,
+            hash: source.header().hash(),
+            time: source.header().creation_time_ms,
             core: source.core(),
             result: source.result(),
         });
@@ -409,8 +438,8 @@ impl SccpRestore {
         let parent = self
             .parent
             .ok_or_else(|| invalid("Submit has no original executed parent"))?;
-        let h = source.block().header().height().get();
-        let header = source.block().header();
+        let h = source.header().height().get();
+        let header = source.header();
         if h < 3
             || header.prev_block_hash() != Some(parent.hash)
             || header.creation_time_ms <= parent.time
@@ -658,7 +687,7 @@ impl SccpRestore {
     }
     fn require_offence_delta(&self, source: &SccpCarrier) -> Result<(), Error> {
         let mut count = 0usize;
-        let h = source.block().header().height().get();
+        let h = source.header().height().get();
         let originals = self.facts.offences.view();
         let mut previous: Option<&OffenceKey> = None;
         delta::visit::<Error>(self.offence_bytes(source), |entry| {
@@ -759,7 +788,7 @@ fn check_immutable(
     material
         .validate_shape()
         .map_err(|_| invalid("invalid restored SCCP shape"))?;
-    let header = source.block().header();
+    let header = source.header();
     let a = &record.attribution;
     if record.recorded_at_height != header.height().get()
         || record.recorded_at_view != header.view_change_index()

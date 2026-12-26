@@ -79,6 +79,14 @@ path = "tests/nexus_and_streaming.rs"
 name = "torii_load_profile"
 path = "tests/torii_load_profile.rs"
 
+[[test]]
+name = "civic_lifecycle"
+path = "tests/civic_lifecycle.rs"
+
+[[test]]
+name = "account_qr_proof"
+path = "tests/account_qr_proof.rs"
+
 [features]
 default = ["telemetry"]
 dev-tools = []
@@ -100,7 +108,10 @@ privacy-release-evidence = ["iroha_core/privacy-release-evidence"]
 # proof and sixteen-node topology out of ordinary integration-test binaries.
 atomic-private-settlement-release = ["iroha/test-network-private-settlement-evidence"]
 # Explicit ignored N=3 smoke over the canonical CPU/ARM SHA3 privacy prover.
-atomic-private-settlement-smoke = ["atomic-private-settlement-release"]
+atomic-private-settlement-smoke = [
+    "atomic-private-settlement-release",
+    "iroha_torii/test-fixtures",
+]
 # Non-shipping exact-seat threshold-share providers for the dedicated modern
 # Parliament four-validator corridor. The test target is absent unless this
 # feature is explicitly requested, and Core rejects optimized compilation.
@@ -130,9 +141,13 @@ iroha = { workspace = true }
 zk_ace_prover = { path = "../crates/zk_ace_prover", optional = true }
 
 [dev-dependencies]
+sorafs_car = { workspace = true, features = ["da-ipa"] }
+iroha_wallet = { workspace = true }
 iroha_private_settlement = { workspace = true }
 kotodama_lang = { workspace = true }
-irohad_lib = { path = "../crates/irohad", default-features = false, features = ["daemon"] }
+# Exercise the daemon's portable defaults, including its runtime SIMD dispatch.
+# Test-only executor and WebSocket features stay on the edges below.
+irohad_lib = { path = "../crates/irohad" }
 zeroize = { workspace = true }
 iroha_torii = { workspace = true, default-features = false, features = ["node-api", "ws_integration_tests"] }
 iroha_service_model = { workspace = true }
@@ -151,6 +166,7 @@ futures-util = "0.3.31"
 iroha_test_samples = { workspace = true }
 iroha_genesis = { workspace = true }
 iroha_core = { workspace = true, features = ["node", "iroha-core-tests"], default-features = false }
+iroha_core_timed_ovn = { workspace = true }
 iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
 iroha_sumeragi = { workspace = true }
 iroha_sccp = { workspace = true }

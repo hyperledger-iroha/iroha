@@ -6,7 +6,7 @@
 //! verification) lives in the host runtime and the `iroha_zkp_halo2` crate.
 use super::Digest32;
 
-use crate::account::AccountId;
+use crate::account::{AccountId, SignerKeyError};
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_crypto::{PrivateKey, PublicKey, Signature, SignatureOf};
 use iroha_model_base::metadata::Metadata;
@@ -40,8 +40,11 @@ pub enum TicketCommitmentError {
 pub enum TicketSignatureError {
     /// The embedded ticket commitment does not match the body.
     Commitment(Box<TicketCommitmentError>),
-    /// Ticket issuer account is not single-signatory, so the embedded signature has no verifier.
-    MissingIssuerSignatory,
+    /// The carried issuer key does not bind `body.issuer_id`: the issuer is a
+    /// multisig or protocol account, or the key is another account's
+    /// (`specs/account_id_commitment.md` section 6.2). Reported before the
+    /// signature is verified.
+    IssuerKeyMismatch,
     /// The issuer signature is malformed or does not verify.
     Signature(Box<iroha_crypto::Error>),
 }
@@ -49,8 +52,8 @@ impl core::fmt::Display for TicketSignatureError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Commitment(error) => core::fmt::Display::fmt(error, formatter),
-            Self::MissingIssuerSignatory => {
-                formatter.write_str("ticket issuer account has no single signatory")
+            Self::IssuerKeyMismatch => {
+                formatter.write_str("ticket issuer key does not match the issuer")
             }
             Self::Signature(error) => {
                 write!(formatter, "ticket signature verification failed: {error}")
@@ -62,7 +65,7 @@ impl std::error::Error for TicketSignatureError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Commitment(error) => std::error::Error::source(error.as_ref()),
-            Self::MissingIssuerSignatory => None,
+            Self::IssuerKeyMismatch => None,
             // Expose the owned crypto cause, not the Box introduced for compact storage.
             Self::Signature(error) => Some(error.as_ref()),
         }
@@ -171,6 +174,11 @@ pub struct TicketEnvelopeV1 {
     pub zk_proof: Vec<u8>,
     /// Issuer signature sealing the ticket body + commitment.
     pub signature: Signature,
+    /// The issuer's key, carried after the signature and outside the signed
+    /// bytes (`specs/account_id_commitment.md` section 6.2). Private: it is
+    /// read only through [`Self::issuer_key`], which binds it to
+    /// `body.issuer_id`.
+    issuer_key: PublicKey,
     /// Nullifier used to detect replay; actual validation occurs host-side.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub nullifier: Digest32,
@@ -213,7 +221,7 @@ impl TicketEnvelopeV1 {
         private_key: &PrivateKey,
     ) -> Result<Self, iroha_crypto::Error> {
         let issuer_public_key = PublicKey::from(private_key.clone());
-        if body.issuer_id.try_signatory() != Some(&issuer_public_key) {
+        if body.issuer_id.bind_signer_key(&issuer_public_key).is_err() {
             return Err(iroha_crypto::Error::Other(
                 "ticket issuer_id does not match signing private key".to_owned(),
             ));
@@ -229,8 +237,31 @@ impl TicketEnvelopeV1 {
             commitment,
             zk_proof,
             signature,
+            issuer_key: issuer_public_key,
             nullifier,
         })
+    }
+    /// Assemble an envelope from its parts, for a signature produced elsewhere.
+    /// Nothing is checked here: [`Self::verify_signature`] checks the
+    /// commitment, binds the key and verifies the signature, as for a decoded
+    /// envelope.
+    #[must_use]
+    pub fn new(
+        body: TicketBodyV1,
+        commitment: Digest32,
+        zk_proof: Vec<u8>,
+        signature: Signature,
+        issuer_key: PublicKey,
+        nullifier: Digest32,
+    ) -> Self {
+        Self {
+            body,
+            commitment,
+            zk_proof,
+            signature,
+            issuer_key,
+            nullifier,
+        }
     }
     /// Returns `true` if the ticket has expired relative to `timestamp`.
     #[must_use]
@@ -278,24 +309,40 @@ impl TicketEnvelopeV1 {
     pub fn commitment_is_placeholder(&self) -> bool {
         self.verify_commitment().is_err()
     }
-    /// Verifies the issuer signature over the canonical body plus commitment payload.
+    /// Verifies the issuer signature over the canonical body plus commitment payload, in the
+    /// order of `specs/account_id_commitment.md` section 6.2: the commitment, the issuer's class
+    /// and the carried key's binding, then the signature.
     ///
     /// # Errors
     ///
-    /// Returns [`TicketSignatureError`] when the commitment is stale, the issuer account is not
-    /// single-signatory, the signature payload is malformed, or signature verification fails.
+    /// Returns [`TicketSignatureError`] when the commitment is stale, the carried issuer key does
+    /// not bind the issuer, the signature payload is malformed, or signature verification fails.
     pub fn verify_signature(&self) -> Result<(), TicketSignatureError> {
         self.verify_commitment()?;
         let issuer_public_key = self
-            .body
-            .issuer_id
-            .try_signatory()
-            .ok_or(TicketSignatureError::MissingIssuerSignatory)?;
+            .issuer_key()
+            .map_err(|_| TicketSignatureError::IssuerKeyMismatch)?;
         let signature =
             super::signature_for_public_key_algorithm(issuer_public_key, &self.signature)?;
         SignatureOf::<TicketSignaturePayloadV1>::from_signature(signature)
             .verify(issuer_public_key, &self.signature_payload())
             .map_err(TicketSignatureError::from)
+    }
+    /// The carried issuer key, once it binds `body.issuer_id` as
+    /// `AccountId::new(issuer_key) == body.issuer_id`
+    /// (`specs/account_id_commitment.md` section 6.2). The class is checked
+    /// first.
+    ///
+    /// After the commitment check a verifier maps both errors to
+    /// [`TicketSignatureError::IssuerKeyMismatch`] before it verifies the
+    /// signature.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol issuer, and
+    /// [`SignerKeyError::KeyMismatch`] for a key that is not the issuer's.
+    pub fn issuer_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.body.issuer_id.bind_signer_key(&self.issuer_key)
     }
     fn signature_payload(&self) -> TicketSignaturePayloadV1 {
         TicketSignaturePayloadV1 {
@@ -415,6 +462,7 @@ mod tests {
             zk_proof: Vec::new(),
             signature: Signature::try_from_bytes(&[0x42u8; 64])
                 .expect("nonzero ticket signature fixture"),
+            issuer_key: sample_issuer_keypair().public_key().clone(),
             nullifier: [0u8; 32],
         }
     }
@@ -435,6 +483,194 @@ mod tests {
         let mut payload = signature.payload().to_vec();
         payload[..replacement_r.len()].copy_from_slice(replacement_r);
         Signature::from_bytes(&payload)
+    }
+    fn other_issuer_keypair() -> KeyPair {
+        KeyPair::try_from_seed(vec![0xA6; 32], Algorithm::Ed25519)
+            .expect("derive checked second issuer keypair")
+    }
+    fn multisig_issuer() -> AccountId {
+        AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(
+                1,
+                vec![
+                    crate::account::MultisigMember::new(
+                        sample_issuer_keypair().public_key().clone(),
+                        1,
+                    )
+                    .expect("member"),
+                    crate::account::MultisigMember::new(
+                        other_issuer_keypair().public_key().clone(),
+                        1,
+                    )
+                    .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        )
+    }
+    /// The forgery input: an envelope naming the sample issuer, carrying and
+    /// signed by another key over the unchanged signed bytes.
+    fn forged_envelope() -> TicketEnvelopeV1 {
+        let forger = other_issuer_keypair();
+        let body = sample_body();
+        let commitment = body.compute_commitment();
+        let signature = SignatureOf::try_new(
+            forger.private_key(),
+            &TicketSignaturePayloadV1 {
+                body: body.clone(),
+                commitment,
+            },
+        )
+        .expect("the forger signs")
+        .into();
+        TicketEnvelopeV1::new(
+            body,
+            commitment,
+            Vec::new(),
+            signature,
+            forger.public_key().clone(),
+            [0u8; 32],
+        )
+    }
+    #[test]
+    fn ticket_envelope_carries_the_issuer_key_right_after_the_signature() {
+        #[derive(Encode)]
+        struct ExpectedLayout {
+            body: TicketBodyV1,
+            commitment: Digest32,
+            zk_proof: Vec<u8>,
+            signature: Signature,
+            issuer_key: PublicKey,
+            nullifier: Digest32,
+        }
+        let envelope = signed_sample_envelope();
+        let expected = ExpectedLayout {
+            body: envelope.body.clone(),
+            commitment: envelope.commitment,
+            zk_proof: envelope.zk_proof.clone(),
+            signature: envelope.signature.clone(),
+            issuer_key: sample_issuer_keypair().public_key().clone(),
+            nullifier: envelope.nullifier,
+        };
+        assert_eq!(envelope.encode(), expected.encode());
+        let text = norito::json::to_json(&envelope).expect("ticket envelope JSON");
+        let at = |member: &str| {
+            text.find(&format!("\"{member}\""))
+                .unwrap_or_else(|| panic!("ticket envelope JSON lacks `{member}`"))
+        };
+        assert!(at("signature") < at("issuer_key") && at("issuer_key") < at("nullifier"));
+    }
+    #[test]
+    fn try_sign_keeps_the_signed_bytes_and_carries_the_bound_key() {
+        let envelope = signed_sample_envelope();
+        let payload = TicketSignaturePayloadV1 {
+            body: envelope.body.clone(),
+            commitment: envelope.commitment,
+        };
+        // The signed bytes are the body and commitment, without the key.
+        let expected: Signature =
+            SignatureOf::try_new(sample_issuer_keypair().private_key(), &payload)
+                .expect("sign the unchanged payload")
+                .into();
+        assert_eq!(envelope.signature, expected);
+        assert_eq!(
+            envelope.issuer_key(),
+            Ok(sample_issuer_keypair().public_key())
+        );
+        assert_eq!(envelope.verify_signature(), Ok(()));
+    }
+    #[test]
+    fn issuer_key_binds_the_carried_key_to_the_issuer() {
+        let forged = forged_envelope();
+        assert_eq!(forged.issuer_key(), Err(SignerKeyError::KeyMismatch));
+        let mut multisig = signed_sample_envelope();
+        multisig.body.issuer_id = multisig_issuer();
+        assert_eq!(
+            multisig.issuer_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
+        );
+    }
+    #[test]
+    fn verify_signature_refuses_a_key_that_does_not_bind_the_issuer() {
+        // The forger's signature is valid under the carried key, so only the
+        // binding refuses the envelope.
+        let forged = forged_envelope();
+        assert_eq!(
+            forged.verify_commitment(),
+            Ok(()),
+            "the forgery passes the commitment check"
+        );
+        assert_eq!(
+            forged.verify_signature(),
+            Err(TicketSignatureError::IssuerKeyMismatch)
+        );
+        // A multisig issuer is refused by its class with the same error.
+        let mut multisig = signed_sample_envelope();
+        multisig.body.issuer_id = multisig_issuer();
+        multisig.commitment = multisig.body.compute_commitment();
+        assert_eq!(
+            multisig.verify_signature(),
+            Err(TicketSignatureError::IssuerKeyMismatch)
+        );
+    }
+    #[test]
+    fn verify_signature_checks_the_commitment_then_the_binding_then_the_signature() {
+        // The binding is reported before the signature: a mismatched key with
+        // a signature that verifies under no key.
+        let mut unsigned = forged_envelope();
+        unsigned.signature = Signature::from_bytes(&[0u8; 64]);
+        assert_eq!(
+            unsigned.verify_signature(),
+            Err(TicketSignatureError::IssuerKeyMismatch)
+        );
+        // The commitment is reported before the binding.
+        let mut stale = forged_envelope();
+        stale.body.max_uses += 1;
+        assert!(matches!(
+            stale.verify_signature(),
+            Err(TicketSignatureError::Commitment(_))
+        ));
+    }
+    #[test]
+    fn issuer_key_mismatch_reads_as_a_binding_failure() {
+        let error = TicketSignatureError::IssuerKeyMismatch;
+        assert_eq!(
+            error.to_string(),
+            "ticket issuer key does not match the issuer"
+        );
+        assert!(std::error::Error::source(&error).is_none());
+    }
+    #[test]
+    fn ticket_envelope_decoders_and_encoders_agree_and_require_the_issuer_key() {
+        let envelope = signed_sample_envelope();
+        let bytes = envelope.encode();
+        assert_eq!(
+            TicketEnvelopeV1::decode(&mut bytes.as_slice()).expect("decode ticket envelope"),
+            envelope
+        );
+        let (sliced, used) =
+            <TicketEnvelopeV1 as norito::core::DecodeFromSlice>::decode_from_slice(&bytes)
+                .expect("slice-decode ticket envelope");
+        assert_eq!((sliced, used), (envelope.clone(), bytes.len()));
+        for cut in 0..bytes.len() {
+            assert!(
+                TicketEnvelopeV1::decode(&mut &bytes[..cut]).is_err(),
+                "an envelope cut at byte {cut} decodes"
+            );
+        }
+        let value = norito::json::to_value(&envelope).expect("ticket envelope JSON");
+        assert_eq!(
+            norito::json::from_value::<TicketEnvelopeV1>(value.clone()).unwrap(),
+            envelope
+        );
+        let mut missing = value;
+        missing
+            .as_object_mut()
+            .expect("ticket envelope JSON object")
+            .remove("issuer_key");
+        assert!(norito::json::from_value::<TicketEnvelopeV1>(missing).is_err());
     }
     #[test]
     fn detects_expiration_boundaries() {
@@ -506,7 +742,38 @@ mod tests {
             wrong_key.private_key(),
         )
         .expect_err("issuer mismatch must reject before signing");
-        assert!(matches!(err, iroha_crypto::Error::Other(_)));
+        assert!(matches!(
+            err,
+            iroha_crypto::Error::Other(ref message)
+                if message == "ticket issuer_id does not match signing private key"
+        ));
+        // A multisig issuer has no single signing key, even for a member's key.
+        let mut body = sample_body();
+        body.issuer_id = AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(
+                1,
+                vec![
+                    crate::account::MultisigMember::new(
+                        sample_issuer_keypair().public_key().clone(),
+                        1,
+                    )
+                    .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        let err = TicketEnvelopeV1::try_sign(
+            body,
+            Vec::new(),
+            [0u8; 32],
+            sample_issuer_keypair().private_key(),
+        )
+        .expect_err("a multisig issuer must reject before signing");
+        assert!(matches!(
+            err,
+            iroha_crypto::Error::Other(ref message)
+                if message == "ticket issuer_id does not match signing private key"
+        ));
     }
     #[test]
     fn ticket_signature_rejects_all_zero_signature_material() {

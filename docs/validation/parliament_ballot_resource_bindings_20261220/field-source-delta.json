@@ -1,0 +1,62 @@
+{
+  "current_sha256": "d2979567f5e862261413341038f02f7201788c48e18c1f0624b67f819bb63e5c",
+  "previous_sha256": "6bd8298d50a513d29979928f964dcfd3f7de3d12f1950203673d694ad8ca2b1a",
+  "scope": "Zero-based half-open line slices of the pinned field.rs, with their exact previous contents. Source comparison only.",
+  "replacements": [
+    {
+      "start": 22,
+      "end": 25,
+      "previous": [
+        "//! This is the portable implementation; no hardware carry-less multiplier is used.\n",
+        "//! No operation branches on, or indexes memory by, element values. Carry-less\n",
+        "//! multiplication of 64-bit words uses integer multiplication of operands with\n"
+      ]
+    },
+    {
+      "start": 27,
+      "end": 27,
+      "previous": [
+        "// TODO: add carry-less-multiply instruction paths behind the `accel` feature.\n"
+      ]
+    },
+    {
+      "start": 39,
+      "end": 46,
+      "previous": []
+    },
+    {
+      "start": 136,
+      "end": 163,
+      "previous": [
+        "fn mul_limbs(a: &[u64], b: &[u64], out: &mut [u64]) {\n"
+      ]
+    },
+    {
+      "start": 165,
+      "end": 166,
+      "previous": [
+        "            let (low, high) = clmul64(x, y);\n"
+      ]
+    },
+    {
+      "start": 182,
+      "end": 187,
+      "previous": []
+    },
+    {
+      "start": 398,
+      "end": 400,
+      "previous": []
+    },
+    {
+      "start": 916,
+      "end": 919,
+      "previous": []
+    },
+    {
+      "start": 920,
+      "end": 942,
+      "previous": []
+    }
+  ]
+}

@@ -12,7 +12,14 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
-/** Append-only Connect queue journal mirrored across SDKs (IOS-CONNECT-003). */
+/**
+ * Connect queue journal with independent limits per direction (IOS-CONNECT-003).
+ * Handles in one JVM serialize operations on the same session and direction.
+ *
+ * A single encoded record exceeding [JournalConfiguration.maxBytesPerQueue] raises
+ * [ConnectJournalException] without changing the queue. For accepted appends, expired records
+ * are removed before the oldest live records are evicted to meet the count and byte limits.
+ */
 class ConnectQueueJournal @Throws(ConnectJournalException::class) constructor(
     sessionId: ByteArray,
     private val configuration: JournalConfiguration = JournalConfiguration(),
@@ -39,6 +46,9 @@ class ConnectQueueJournal @Throws(ConnectJournalException::class) constructor(
         receivedAtMs: Long,
         ttlOverrideMs: Long?,
     ) {
+        if (ciphertext.size > configuration.maxBytesPerQueue - ConnectJournalRecord.ENCODED_OVERHEAD) {
+            throw ConnectJournalException("encoded journal record exceeds maxBytesPerQueue")
+        }
         val retention = ttlOverrideMs ?: configuration.retentionMillis
         val expiresAt = Math.addExact(receivedAtMs, maxOf(retention, 1L))
         val digest = ConnectJournalRecord.computePayloadHash(ciphertext)
@@ -111,11 +121,11 @@ class ConnectQueueJournal @Throws(ConnectJournalException::class) constructor(
     }
 
     private inner class ConnectJournalFile(
-        private val direction: ConnectDirection,
+        direction: ConnectDirection,
         private val path: Path,
         private val configuration: JournalConfiguration,
     ) {
-        private val lock = ReentrantLock()
+        private val lock = journalLock(path, direction)
 
         @Throws(ConnectJournalException::class)
         fun append(record: ConnectJournalRecord, nowMillis: Long) {
@@ -154,13 +164,11 @@ class ConnectQueueJournal @Throws(ConnectJournalException::class) constructor(
             lock.lock()
             try {
                 val records = readLocked()
-                pruneExpired(records, nowMillis)
+                val expired = pruneExpired(records, nowMillis)
                 val toRemove = minOf(count, records.size)
-                val removed = ArrayList<ConnectJournalRecord>(toRemove)
-                for (i in 0 until toRemove) {
-                    removed.add(records.removeAt(0))
-                }
-                if (toRemove > 0) {
+                val removed = records.take(toRemove)
+                records.subList(0, toRemove).clear()
+                if (expired || toRemove > 0) {
                     writeLocked(records)
                 }
                 return removed
@@ -231,29 +239,32 @@ class ConnectQueueJournal @Throws(ConnectJournalException::class) constructor(
             return changed
         }
 
-        private fun pruneLimits(records: MutableList<ConnectJournalRecord>): Boolean {
-            var changed = false
-            while (records.size > configuration.maxRecordsPerQueue) {
-                records.removeAt(0)
-                changed = true
+        private fun pruneLimits(records: MutableList<ConnectJournalRecord>) {
+            // Count backwards from the newest record to avoid overflowing a sum of frame sizes.
+            val earliest = maxOf(0, records.size - configuration.maxRecordsPerQueue)
+            var first = records.size
+            var remaining = configuration.maxBytesPerQueue
+            while (first > earliest) {
+                val length = records[first - 1].encodedLength()
+                if (length > remaining) break
+                remaining -= length
+                first--
             }
-            while (totalEncodedSize(records) > configuration.maxBytesPerQueue && records.isNotEmpty()) {
-                records.removeAt(0)
-                changed = true
-            }
-            return changed
-        }
-
-        private fun totalEncodedSize(records: List<ConnectJournalRecord>): Int {
-            var total = 0
-            for (record in records) {
-                total += record.encodedLength()
-            }
-            return total
+            if (first > 0) records.subList(0, first).clear()
         }
     }
 
     companion object {
+        // Bound lock storage across sessions. Key on the hashed session directory name so
+        // different paths to the same root still protect the entire read/modify/write cycle.
+        private val locks = Array(64) { ReentrantLock() }
+
+        private fun journalLock(path: Path, direction: ConnectDirection): ReentrantLock {
+            val sessionName = path.parent.fileName.toString()
+            val key = 31 * sessionName.hashCode() + direction.ordinal
+            return locks[Math.floorMod(key, locks.size)]
+        }
+
         private fun timestampNow(): Long = System.currentTimeMillis()
     }
 }

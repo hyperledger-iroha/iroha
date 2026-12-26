@@ -426,7 +426,7 @@ pub fn instantiate(arena: &mut Arena, lemma: &Lemma) -> Result<FormulaId, &'stat
             let FormulaNode::Forall { bound, body } = arena.formula(*forall).clone() else {
                 return Err("not a universal formula");
             };
-            if !arena.is_closed(*forall) {
+            if !arena.check_closed(*forall) {
                 return Err("the universal formula is not closed");
             }
             let mut map = BTreeMap::new();
@@ -614,7 +614,7 @@ pub fn check(
         .iter()
         .chain(core::iter::once(&obligation.goal))
     {
-        if !arena.is_closed(*formula) {
+        if !arena.check_closed(*formula) {
             return Err(Rejection::NotClosed);
         }
     }
@@ -632,7 +632,7 @@ fn check_node(
 ) -> Result<(), Rejection> {
     match certificate {
         Certificate::Split { atom, yes, no } => {
-            if !is_atom(arena, *atom) || !arena.is_closed(*atom) {
+            if !is_atom(arena, *atom) || !arena.check_closed(*atom) {
                 return Err(Rejection::NotAnAtom);
             }
             let previous = decisions.insert(*atom, true);
@@ -648,7 +648,7 @@ fn check_node(
         }
         Certificate::Use { lemma, then } => {
             let formula = instantiate(arena, lemma).map_err(Rejection::BadLemma)?;
-            if !arena.is_closed(formula) {
+            if !arena.check_closed(formula) {
                 return Err(Rejection::NotClosed);
             }
             let added = scope.insert(formula);

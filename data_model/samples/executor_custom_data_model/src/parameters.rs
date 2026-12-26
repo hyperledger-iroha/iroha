@@ -5,7 +5,7 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
     json,
 };
-use std::{string::String, vec::Vec};
+use std::string::String;
 /// Parameter that controls domain limits
 #[derive(PartialEq, Eq, JsonDeserialize, JsonSerialize, IntoSchema)]
 pub struct DomainLimits {

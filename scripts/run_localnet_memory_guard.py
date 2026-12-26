@@ -34,6 +34,9 @@ DEFAULT_LOAD_RUNS = 1
 DEFAULT_DEPLOY_QUEUE_CAPACITY = 4_096
 DEFAULT_KURA_BLOCKS_IN_MEMORY = 16
 EXISTING_IROHAD_EXIT_CODE = 4
+# tx_load.py: the full queues refused every transaction that is missing. The guard fills the queues on
+# purpose, so this load is a complete memory measurement.
+TX_LOAD_QUEUE_REFUSED_EXIT_CODE = 3
 
 
 @dataclass(frozen=True)
@@ -144,13 +147,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--post-load-sample-seconds",
         type=float,
         default=DEFAULT_POST_LOAD_SAMPLE_SECONDS,
-        help="Seconds to keep sampling peer RSS after tx_load.py exits successfully.",
+        help="Seconds to keep sampling peer RSS after tx_load.py ends with success or full queues.",
     )
     parser.add_argument(
         "--load-runs",
         type=int,
         default=DEFAULT_LOAD_RUNS,
-        help="Number of tx_load.py runs to execute against the same localnet process lifetime.",
+        help="Number of tx_load.py runs on one localnet. Logs start at <out-dir>/tx_load_run_1.log.",
     )
     parser.add_argument(
         "--no-status-snapshots",
@@ -682,10 +685,8 @@ def write_report(
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def tx_load_log_path(out_dir: Path, run_index: int, load_runs: int) -> Path:
-    """Return the tx_load log path for a guarded load run."""
-    if load_runs == 1:
-        return out_dir / "tx_load.log"
+def tx_load_log_path(out_dir: Path, run_index: int) -> Path:
+    """Return the numbered tx_load log path for a guarded load run."""
     return out_dir / f"tx_load_run_{run_index}.log"
 
 
@@ -778,7 +779,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         final_returncode = 0
         for run_index in range(1, args.load_runs + 1):
-            tx_log = tx_load_log_path(args.out_dir, run_index, args.load_runs)
+            tx_log = tx_load_log_path(args.out_dir, run_index)
             tx_env = os.environ.copy()
             tx_env["PYTHONUNBUFFERED"] = "1"
             with tx_log.open("w", encoding="utf-8") as log:
@@ -812,7 +813,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     terminate_child(tx_proc)
 
             tx_returncodes.append(tx_proc.returncode)
-            if tx_proc.returncode != 0:
+            if tx_proc.returncode == TX_LOAD_QUEUE_REFUSED_EXIT_CODE:
+                print(
+                    f"load run {run_index}: full queues refused part of the load; see {tx_log}",
+                    file=sys.stderr,
+                )
+            elif tx_proc.returncode != 0:
                 final_returncode = int(tx_proc.returncode or 1)
                 break
 
@@ -844,8 +850,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     timeout_seconds=args.diagnostic_timeout_seconds,
                 )
             )
-        write_memory_report(final_returncode)
-        return int(final_returncode or 0)
+        write_memory_report(tx_returncodes[-1])
+        return final_returncode
     finally:
         stop_localnet(args.out_dir)
 

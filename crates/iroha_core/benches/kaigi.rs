@@ -17,7 +17,7 @@ use iroha_core::{
     state::{State, World},
 };
 use iroha_core_zk::kaigi_client_v1::{
-    KaigiAuthorizationActionV1, KaigiAuthorizationWitnessV1, kaigi_authorization_context_v1,
+    KaigiAuthorizationStateV1, KaigiAuthorizationWitnessV1, kaigi_authorization_context_v1,
     prove_kaigi_authorization_artifacts_v1,
 };
 use iroha_crypto::{Hash, HashOf, MerkleTree};
@@ -199,6 +199,7 @@ fn live_call(count: usize) -> LiveCall {
     let mut tx = block.transaction();
     let mut template = NewKaigi::with_defaults(call.clone(), host.clone());
     template.privacy_mode = KaigiPrivacyMode::Transparent;
+    template.room_policy = iroha_data_model::kaigi::KaigiRoomPolicy::Public;
     CreateKaigi {
         call: template,
         commitment: None,
@@ -395,8 +396,7 @@ fn bench_proof(c: &mut Criterion) {
         &host,
         &host,
         0,
-        KaigiAuthorizationActionV1::HostCreate,
-        &KaigiRecord::compute_roster_root(&[]),
+        KaigiAuthorizationStateV1::HostCreate,
     )
     .expect("host-create context");
     let artifacts = prove_kaigi_authorization_artifacts_v1(context, witness())

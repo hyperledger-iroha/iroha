@@ -82,6 +82,16 @@ impl DefaultHttpTransport {
         }
     }
 
+    /// Retain the request deadline and origin policy, without sharing the account pool.
+    pub(crate) fn isolated_ballot_transport(&self) -> Result<Self> {
+        let isolated = self
+            .inner
+            .isolated_ballot_transport()
+            .filter(|inner| !Arc::ptr_eq(inner, &self.inner))
+            .ok_or_else(|| eyre!("HTTP transport cannot isolate anonymous ballot requests"))?;
+        Ok(self.with_inner(isolated))
+    }
+
     pub(crate) fn with_deadline(&self, deadline: std::time::Instant) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -469,42 +479,51 @@ fn enforce_transport_response_bound(
     Ok(response)
 }
 
+// A private settlement can send a multi-megabyte proof to twelve local
+// validators at once. Let the blocking transport pull each large upload in
+// smaller buffers as the socket becomes writable.
+// The reader owns exactly the original signed bytes. Its known length keeps
+// Content-Length framing and the request still has a single dispatch.
+const LOOPBACK_PROOF_STREAM_THRESHOLD: usize = 1024 * 1024;
+
+fn blocking_body(method: &Method, url: &Url, body: Bytes) -> reqwest::blocking::Body {
+    use iroha_torii_shared::route_catalog::private_settlement::{AVAILABILITY_SHARE, LEG_UPLOAD};
+
+    // These two routes authenticate the entire body before settlement
+    // admission. Keep other requests unchanged because a failure to finish
+    // sending the body can obscure an early HTTP refusal.
+    if method == Method::POST
+        && body.len() > LOOPBACK_PROOF_STREAM_THRESHOLD
+        && crate::config::HttpTransportPolicy::DirectLoopback.permits_url(url)
+        && url.query().is_none()
+        && [AVAILABILITY_SHARE.path(), LEG_UPLOAD.path()].contains(&url.path())
+    {
+        let len = body.len() as u64;
+        return reqwest::blocking::Body::sized(std::io::Cursor::new(body), len);
+    }
+    body.into()
+}
+
+#[cfg(any(
+    feature = "tls-rustls-native-roots",
+    feature = "tls-rustls-webpki-roots"
+))]
+pub(crate) mod scoped_tls;
+
 impl HttpTransport for ReqwestHttpTransport {
+    fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+        Some(Arc::new(Self::default()))
+    }
+
     fn send_blocking(&self, request: TransportRequest) -> Result<Response<Bytes>> {
         let started = std::time::Instant::now();
-        let TransportRequest {
-            method,
-            url,
-            headers,
-            body,
-            timeout,
-            max_response_bytes,
-            direct_loopback,
-        } = request;
-        let client = if direct_loopback {
+        let client = if request.direct_loopback {
             self.blocking_direct_loopback
                 .get_or_init(build_direct_loopback_http_client)
         } else {
             self.blocking.get_or_init(build_http_client)
         };
-        let mut builder = client.request(method.clone(), url.clone());
-        for (name, value) in &headers {
-            builder = builder.header(name.clone(), value.clone());
-        }
-        if !body.is_empty() {
-            builder = builder.body(body);
-        }
-        if let Some(timeout) = remaining_request_timeout(timeout, started)? {
-            builder = builder.timeout(timeout);
-        }
-        let response = builder
-            .send()
-            .wrap_err_with(|| format!("Failed to send http {method} request to {url}"))?;
-        ClientResponse {
-            response,
-            max_response_bytes,
-        }
-        .try_into()
+        dispatch_blocking(client, request, started)
     }
 
     fn send(&self, request: TransportRequest) -> TransportFuture<'_> {
@@ -516,6 +535,40 @@ impl HttpTransport for ReqwestHttpTransport {
             }
         }))
     }
+}
+
+fn dispatch_blocking(
+    client: &BlockingClient,
+    request: TransportRequest,
+    started: std::time::Instant,
+) -> Result<Response<Bytes>> {
+    let TransportRequest {
+        method,
+        url,
+        headers,
+        body,
+        timeout,
+        max_response_bytes,
+        ..
+    } = request;
+    let mut builder = client.request(method.clone(), url.clone());
+    for (name, value) in &headers {
+        builder = builder.header(name.clone(), value.clone());
+    }
+    if !body.is_empty() {
+        builder = builder.body(blocking_body(&method, &url, body));
+    }
+    if let Some(timeout) = remaining_request_timeout(timeout, started)? {
+        builder = builder.timeout(timeout);
+    }
+    let response = builder
+        .send()
+        .wrap_err_with(|| format!("Failed to send http {method} request to {url}"))?;
+    ClientResponse {
+        response,
+        max_response_bytes,
+    }
+    .try_into()
 }
 
 impl ReqwestHttpTransport {
@@ -596,6 +649,12 @@ impl std::fmt::Debug for MockHttpTransport {
 
 #[cfg(test)]
 impl HttpTransport for MockHttpTransport {
+    fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+        Some(Arc::new(Self {
+            responder: Arc::clone(&self.responder),
+        }))
+    }
+
     fn send_blocking(&self, request: TransportRequest) -> Result<Response<Bytes>> {
         (self.responder)(RequestSnapshot::from(&request))
     }
@@ -964,6 +1023,43 @@ mod tests {
     }
 
     #[test]
+    fn ballot_transport_isolates_each_request_and_keeps_policy_and_deadline() {
+        let account = DefaultHttpTransport::new()
+            .with_policy(crate::config::HttpTransportPolicy::DirectLoopback)
+            .with_deadline(Instant::now() + Duration::from_secs(10));
+        let first = account.isolated_ballot_transport().unwrap();
+        let second = account.clone().isolated_ballot_transport().unwrap();
+        assert!(!first.shares_pools_with(&account));
+        assert!(!second.shares_pools_with(&first));
+        assert_eq!(first.deadline(), account.deadline());
+        assert_eq!(first.policy(), account.policy());
+    }
+
+    #[test]
+    fn a_backend_cannot_return_its_own_account_transport_for_ballots() {
+        #[derive(Debug)]
+        struct Reused(std::sync::Weak<Self>);
+
+        impl HttpTransport for Reused {
+            fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+                let same = self.0.upgrade()?;
+                Some(same)
+            }
+
+            fn send_blocking(&self, _: TransportRequest) -> Result<Response<Bytes>> {
+                panic!("shared account transport received a ballot")
+            }
+
+            fn send(&self, _: TransportRequest) -> TransportFuture<'_> {
+                panic!("shared account transport received a ballot")
+            }
+        }
+        let reused = Arc::new_cyclic(|owner| Reused(owner.clone()));
+        let client = DefaultHttpTransport::from_shared(reused);
+        assert!(client.isolated_ballot_transport().is_err());
+    }
+
+    #[test]
     fn operation_deadline_bounds_sequential_blocking_dispatches() {
         use std::sync::Mutex;
         let observed = Arc::new(Mutex::new(Vec::new()));
@@ -1296,6 +1392,83 @@ mod tests {
             assert!(!followed, "one-shot signed body must not be redirected");
         }
     }
+
+    #[test]
+    fn large_loopback_posts_stream_only_the_two_settlement_proof_uploads() {
+        use iroha_torii_shared::route_catalog::private_settlement::{
+            AVAILABILITY_SHARE, LEG_UPLOAD,
+        };
+
+        let limit = LOOPBACK_PROOF_STREAM_THRESHOLD;
+        for path in [AVAILABILITY_SHARE.path(), LEG_UPLOAD.path()] {
+            for (method, endpoint, len, streamed) in [
+                (Method::POST, "http://127.0.0.1", limit, false),
+                (Method::POST, "http://127.0.0.1", limit + 1, true),
+                (Method::POST, "http://[::1]", limit + 1, true),
+                (Method::POST, "http://localhost", limit + 1, true),
+                (Method::PUT, "http://localhost", limit + 1, false),
+                (Method::POST, "https://localhost", limit + 1, false),
+                (Method::POST, "http://localhost.example", limit + 1, false),
+                (Method::POST, "http://localhost/prefix", limit + 1, false),
+            ] {
+                let mut url = Url::parse(&format!("{endpoint}{path}")).unwrap();
+                let body = blocking_body(&method, &url, vec![1; len]);
+                assert_eq!(body.as_bytes().is_none(), streamed);
+                url.set_query(Some("other"));
+                assert!(
+                    blocking_body(&method, &url, vec![1; len])
+                        .as_bytes()
+                        .is_some()
+                );
+            }
+        }
+        let unrelated = Url::parse("http://localhost/transactions").unwrap();
+        let body = blocking_body(&Method::POST, &unrelated, vec![1; limit + 1]);
+        assert!(body.as_bytes().is_some());
+    }
+
+    #[test]
+    fn large_loopback_post_preserves_bytes_length_and_single_dispatch() {
+        use std::io::{BufRead as _, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let path = iroha_torii_shared::route_catalog::private_settlement::AVAILABILITY_SHARE.path();
+        let url = Url::parse(&format!("http://{}{path}", listener.local_addr().unwrap())).unwrap();
+        let body: Vec<u8> = (0..=255).cycle().take(2_527_280).collect();
+        let expected = body.clone();
+        let bound = Duration::from_secs(30);
+        let server = thread::spawn(move || {
+            let stream = accept_within(&listener, bound).expect("loopback request");
+            stream.set_read_timeout(Some(bound)).unwrap();
+            let mut input = BufReader::new(stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(head.len() < 8192 && input.read_line(&mut head).unwrap() > 0);
+            }
+            let head = head.to_ascii_lowercase();
+            assert!(head.starts_with(&format!("post {path} http/1.1\r\n")));
+            assert!(head.contains(&format!("\r\ncontent-length: {}\r\n", expected.len())));
+            assert!(!head.contains("transfer-encoding:"));
+            let mut received = vec![0; expected.len()];
+            input.read_exact(&mut received).unwrap();
+            assert!(received == expected);
+            input.get_mut().write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ).unwrap();
+            drop(input);
+            assert!(accept_within(&listener, Duration::from_millis(250)).is_none());
+        });
+        let response = owned_request_builder(Method::POST, url)
+            .direct_loopback()
+            .timeout(bound)
+            .body(body)
+            .build()
+            .unwrap()
+            .send_blocking()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[test]
     fn owned_http_client_does_not_retry_signed_body_after_server_response() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("test listener");
@@ -1341,7 +1514,10 @@ mod tests {
     }
 
     /// Accept one connection within `bound`, so a client that never connects cannot hang a test.
-    fn accept_within(listener: &TcpListener, bound: Duration) -> Option<std::net::TcpStream> {
+    pub(super) fn accept_within(
+        listener: &TcpListener,
+        bound: Duration,
+    ) -> Option<std::net::TcpStream> {
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
@@ -1746,7 +1922,7 @@ mod tests {
     }
     #[test]
     fn request_snapshot_preserves_utf8_header_bytes_used_by_account_ids() {
-        let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        let account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let request = owned_request_builder(
             crate::http::Method::GET,
             Url::parse("http://127.0.0.1/status").expect("url"),

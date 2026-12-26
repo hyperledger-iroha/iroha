@@ -15,7 +15,7 @@ fn compile(body: &str) -> Vec<u8> {
     let src = format!(
         "seiyaku RoleOperation {{ permission ManageRoles;  kotoage fn main() authorize(ManageRoles) {{\n{body}\n}} }}"
     );
-    let c = KotodamaCompiler::new_c10();
+    let c = KotodamaCompiler::new();
     c.compile_source(&src).expect("compile")
 }
 fn caller_account() -> ivm::mock_wsv::AccountId {
@@ -29,7 +29,7 @@ fn caller_account() -> ivm::mock_wsv::AccountId {
 }
 fn literal_account() -> ivm::mock_wsv::AccountId {
     iroha_data_model::account::AccountId::parse_encoded(
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
     )
     .expect("parse test account literal")
 }
@@ -63,8 +63,8 @@ fn kotodama_revoke_role_denies_mint() {
     // 2) Revoke role then attempt mint (should fail with PermissionDenied)
     let prog_revoke_then_mint = compile(
         r#"
-          ledger::role::revoke(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), role: Name::parse("minter"));
-          ledger::asset::mint(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 1);
+          ledger::role::revoke(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), role: Name::parse("minter"));
+          ledger::asset::mint(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 1);
     "#,
     );
     load(&mut vm, &prog_revoke_then_mint, "revoke role program");
@@ -97,7 +97,7 @@ fn kotodama_delete_role_prevents_grant() {
     let prog_delete_then_grant = compile(
         r#"
           ledger::role::unregister(role: Name::parse("minter"));
-          ledger::role::grant(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), role: Name::parse("minter"));
+          ledger::role::grant(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), role: Name::parse("minter"));
     "#,
     );
     load(
@@ -126,7 +126,7 @@ fn kotodama_delete_role_denied_while_assigned_then_succeeds_after_revoke() {
           ledger::domain::register(domain: DomainId::parse("default.universal"));
           ledger::asset::register(asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), name: "ROSE", spec: NumericSpec::integer(), mintable: Mintable::Once, owning_domain: DomainId::parse("default.universal"));
           ledger::role::register(role: Name::parse("minter"), permissions: Json::parse("{\"perms\":[\"mint_asset:62Fk4FPcMuLvW5QjDGNF2a4jAmjM\"]}"));
-          ledger::role::grant(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), role: Name::parse("minter"));
+          ledger::role::grant(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), role: Name::parse("minter"));
     "#,
     );
     load(&mut vm, &boot, "bootstrap role program");
@@ -142,7 +142,7 @@ fn kotodama_delete_role_denied_while_assigned_then_succeeds_after_revoke() {
     // Revoke then delete -> should succeed
     let revoke_delete = compile(
         r#"
-          ledger::role::revoke(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), role: Name::parse("minter"));
+          ledger::role::revoke(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), role: Name::parse("minter"));
           ledger::role::unregister(role: Name::parse("minter"));
     "#,
     );
@@ -167,7 +167,7 @@ fn kotodama_combined_revoke_then_delete_blocks_grant_and_mint() {
           ledger::domain::register(domain: DomainId::parse("default.universal"));
           ledger::asset::register(asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), name: "ROSE", spec: NumericSpec::integer(), mintable: Mintable::Once, owning_domain: DomainId::parse("default.universal"));
           ledger::role::register(role: Name::parse("minter"), permissions: Json::parse("{\"perms\":[\"mint_asset:62Fk4FPcMuLvW5QjDGNF2a4jAmjM\"]}"));
-          ledger::role::grant(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), role: Name::parse("minter"));
+          ledger::role::grant(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), role: Name::parse("minter"));
     "#,
     );
     load(&mut vm, &boot, "bootstrap role program");
@@ -175,7 +175,7 @@ fn kotodama_combined_revoke_then_delete_blocks_grant_and_mint() {
     // Revoke then delete role
     let revoke_delete = compile(
         r#"
-          ledger::role::revoke(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), role: Name::parse("minter"));
+          ledger::role::revoke(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), role: Name::parse("minter"));
           ledger::role::unregister(role: Name::parse("minter"));
     "#,
     );
@@ -184,7 +184,7 @@ fn kotodama_combined_revoke_then_delete_blocks_grant_and_mint() {
     // Attempt to grant role now fails (role no longer exists)
     let grant_again = compile(
         r#"
-          ledger::role::grant(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), role: Name::parse("minter"));
+          ledger::role::grant(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), role: Name::parse("minter"));
     "#,
     );
     load(&mut vm, &grant_again, "grant deleted role program");
@@ -193,7 +193,7 @@ fn kotodama_combined_revoke_then_delete_blocks_grant_and_mint() {
     // Mint is denied without the role
     let mint = compile(
         r#"
-          ledger::asset::mint(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 1);
+          ledger::asset::mint(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 1);
     "#,
     );
     load(&mut vm, &mint, "mint after role deletion program");

@@ -609,9 +609,6 @@ impl FrameType {
             _ => Err(CodecError::UnknownFrameType(byte)),
         }
     }
-    pub(crate) fn reset_dc(self) -> bool {
-        matches!(self, FrameType::Intra)
-    }
 }
 /// Segment encoding parameters for the baseline profile.
 #[derive(Clone, Debug)]
@@ -662,43 +659,6 @@ impl Default for BaselineEncoderConfig {
             rdo_mode: RdoMode::None,
             rdo_neural_seed: None,
         }
-    }
-}
-impl BaselineEncoderConfig {
-    #[must_use]
-    pub fn with_audio(mut self, audio: AudioEncoderConfig) -> Self {
-        self.audio = Some(audio);
-        self
-    }
-    #[must_use]
-    pub fn with_bundle_tables(mut self, tables: Arc<BundleAnsTables>) -> Self {
-        self.bundle_tables = tables;
-        self
-    }
-    #[must_use]
-    pub fn with_bundle_acceleration(mut self, accel: BundleAcceleration) -> Self {
-        self.bundle_acceleration = accel;
-        self
-    }
-    #[must_use]
-    pub fn with_bundle_context_remap(mut self, remap: Arc<BundleContextRemap>) -> Self {
-        self.bundle_context_remap = Some(remap);
-        self
-    }
-    #[must_use]
-    pub fn with_bundle_prefetch_distance(mut self, distance: u16) -> Self {
-        self.bundle_prefetch_distance = distance;
-        self
-    }
-    #[must_use]
-    pub fn with_rdo_mode(mut self, mode: RdoMode) -> Self {
-        self.rdo_mode = mode;
-        self
-    }
-    #[must_use]
-    pub fn with_rdo_neural_seed(mut self, seed: Hash) -> Self {
-        self.rdo_neural_seed = Some(seed);
-        self
     }
 }
 /// Parameters required to construct a manifest for a baseline segment.
@@ -864,14 +824,6 @@ impl EncodedSegment {
         }
         Ok(())
     }
-    /// Wrap the encoded segment into a portable bundle for RD/decoder tooling.
-    pub fn to_bundle(
-        &self,
-        frame_dimensions: FrameDimensions,
-        frame_duration_ns: u32,
-    ) -> SegmentBundle {
-        self.to_bundle_with_chroma(frame_dimensions, frame_duration_ns, Vec::new())
-    }
     /// Wrap the encoded segment into a portable bundle for RD/decoder tooling, attaching optional chroma sidecars.
     pub fn to_bundle_with_chroma(
         &self,
@@ -916,12 +868,8 @@ pub struct SegmentBundle {
     pub chroma: Vec<Chroma420Frame>,
 }
 impl SegmentBundle {
-    /// Convert the bundle back into an encoded segment, validating chunk commitments.
-    pub fn into_segment(self) -> Result<(EncodedSegment, FrameDimensions, u32), SegmentError> {
-        let (segment, dims, duration, _) = self.into_segment_with_chroma()?;
-        Ok((segment, dims, duration))
-    }
-    /// Convert the bundle back into an encoded segment and return the attached chroma frames.
+    /// Convert the bundle back into an encoded segment, validating chunk commitments, and return
+    /// the attached chroma frames.
     pub fn into_segment_with_chroma(
         self,
     ) -> Result<(EncodedSegment, FrameDimensions, u32, Vec<Chroma420Frame>), SegmentError> {
@@ -1276,10 +1224,6 @@ impl FrameDimensions {
             width: Self::align_component(self.width),
             height: Self::align_component(self.height),
         }
-    }
-    pub const fn block_aligned(self) -> bool {
-        (self.width as usize).is_multiple_of(BLOCK_SIZE)
-            && (self.height as usize).is_multiple_of(BLOCK_SIZE)
     }
     pub const fn block_count(self) -> usize {
         (self.width as usize / BLOCK_SIZE) * (self.height as usize / BLOCK_SIZE)
@@ -5809,44 +5753,30 @@ fn prefetch_bundle_record(record: &BundleRecord) {
 }
 struct BundleRansEncoder<'a> {
     tables: &'a BundleAnsTables,
-    precision_bits: u8,
     state: u32,
     buffer: Vec<u8>,
-    table_cache: [Option<&'a SymbolTable>; MAX_BUNDLE_WIDTH + 1],
 }
 impl<'a> BundleRansEncoder<'a> {
     fn new(tables: &'a BundleAnsTables) -> Self {
-        let mut table_cache: [Option<&'a SymbolTable>; MAX_BUNDLE_WIDTH + 1] =
-            core::array::from_fn(|_| None);
-        for bit_len in 1..=tables.max_width() {
-            table_cache[bit_len as usize] = Some(tables.table_for_bits(bit_len));
-        }
         Self {
             tables,
-            precision_bits: tables.precision_bits(),
             state: BUNDLE_RANS_BYTE_L,
             buffer: Vec::new(),
-            table_cache,
         }
     }
     fn encode_record(&mut self, record: &BundleRecord) {
-        let table = self
-            .table_cache
-            .get(record.bit_len as usize)
-            .and_then(Option::as_ref)
-            .copied()
-            .unwrap_or_else(|| self.tables.table_for_bits(record.bit_len));
-        let symbol = (record.bits & ((1 << record.bit_len) - 1)) as usize;
-        self.encode_symbol(symbol, table);
+        let table = self.tables.table_for_bits(record.bit_len);
+        self.encode_symbol(usize::from(bundle_symbol(record)), table);
     }
     fn encode_symbol(&mut self, symbol: usize, table: &SymbolTable) {
         let freq = table.freq[symbol] as u32;
         let start = table.start[symbol] as u32;
-        while self.state >= (freq << (32 - self.precision_bits)) {
+        let precision_bits = self.tables.precision_bits();
+        while self.state >= (freq << (32 - precision_bits)) {
             self.buffer.push((self.state & 0xFF) as u8);
             self.state >>= 8;
         }
-        self.state = ((self.state / freq) << self.precision_bits) + (self.state % freq) + start;
+        self.state = ((self.state / freq) << precision_bits) + (self.state % freq) + start;
     }
     fn finish(mut self) -> Vec<u8> {
         for _ in 0..4 {
@@ -5907,6 +5837,7 @@ impl<'a> BundleRansDecoder<'a> {
     }
 }
 const SIMD_BUNDLE_MAGIC: [u8; 4] = *b"BR4\x01";
+const SIMD_BUNDLE_LANES: usize = 4;
 #[cfg(test)]
 fn encode_bundle_stream(tables: &BundleAnsTables, bundles: &[BundleRecord]) -> Vec<u8> {
     let (stream, _acceleration) =
@@ -5946,88 +5877,50 @@ fn encode_bundle_stream_with_opts(
         )
     }
 }
-fn encode_bundle_stream_scalar(
+/// Encode `bundles` last to first, dealing them in turn to `N` independent rANS lanes.
+fn encode_bundle_lanes<const N: usize>(
     tables: &BundleAnsTables,
     bundles: &[BundleRecord],
     prefetch_distance: u16,
-) -> Vec<u8> {
-    let mut encoder = BundleRansEncoder::new(tables);
-    let distance = prefetch_distance as usize;
-    for rev_idx in 0..bundles.len() {
-        let idx = bundles.len() - 1 - rev_idx;
+) -> [Vec<u8>; N] {
+    let mut lanes = core::array::from_fn(|_| BundleRansEncoder::new(tables));
+    let distance = usize::from(prefetch_distance);
+    for (rev_idx, idx) in (0..bundles.len()).rev().enumerate() {
         if distance > 0
             && let Some(prefetch_idx) = idx.checked_sub(distance)
         {
             prefetch_bundle_record(&bundles[prefetch_idx]);
         }
-        encoder.encode_record(&bundles[idx]);
+        lanes[rev_idx % N].encode_record(&bundles[idx]);
     }
-    encoder.finish()
+    lanes.map(BundleRansEncoder::finish)
+}
+fn encode_bundle_stream_scalar(
+    tables: &BundleAnsTables,
+    bundles: &[BundleRecord],
+    prefetch_distance: u16,
+) -> Vec<u8> {
+    let [stream] = encode_bundle_lanes(tables, bundles, prefetch_distance);
+    stream
 }
 fn encode_bundle_stream_simd(
     tables: &BundleAnsTables,
     bundles: &[BundleRecord],
     prefetch_distance: u16,
 ) -> Vec<u8> {
-    let mut states = [BUNDLE_RANS_BYTE_L; 4];
-    let mut buffers: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let distance = prefetch_distance as usize;
-    let precision_bits = tables.precision_bits();
-    let mut table_cache: [Option<&SymbolTable>; MAX_BUNDLE_WIDTH + 1] =
-        core::array::from_fn(|_| None);
-    for bit_len in 1..=tables.max_width() {
-        table_cache[bit_len as usize] = Some(tables.table_for_bits(bit_len));
-    }
-    for rev_idx in 0..bundles.len() {
-        let idx = bundles.len() - 1 - rev_idx;
-        if distance > 0
-            && let Some(prefetch_idx) = idx.checked_sub(distance)
-        {
-            prefetch_bundle_record(&bundles[prefetch_idx]);
-        }
-        let lane = rev_idx & 3;
-        let record = &bundles[idx];
-        let table = table_cache[record.bit_len as usize]
-            .unwrap_or_else(|| tables.table_for_bits(record.bit_len));
-        let symbol = (record.bits & ((1 << record.bit_len) - 1)) as usize;
-        let state = &mut states[lane];
-        let buffer = &mut buffers[lane];
-        let freq = table.freq[symbol] as u32;
-        let start = table.start[symbol] as u32;
-        while *state >= (freq << (32 - precision_bits)) {
-            buffer.push((*state & 0xFF) as u8);
-            *state >>= 8;
-        }
-        *state = ((*state / freq) << precision_bits) + (*state % freq) + start;
-    }
-    for (state, buffer) in states.iter_mut().zip(buffers.iter_mut()) {
-        for _ in 0..4 {
-            buffer.push((*state & 0xFF) as u8);
-            *state >>= 8;
-        }
-    }
-    let mut payload_len = SIMD_BUNDLE_MAGIC.len();
-    let mut lane_lengths = [0usize; 4];
-    let mut overflowed = false;
-    for (idx, buf) in buffers.iter().enumerate() {
-        lane_lengths[idx] = buf.len();
-        if lane_lengths[idx] > u32::MAX as usize {
-            overflowed = true;
-        }
-        payload_len = payload_len.saturating_add(4).saturating_add(buf.len());
-    }
-    if overflowed {
-        // SIMD header stores lane lengths as u32, so fall back to scalar on overflow.
-        return encode_bundle_stream_scalar(tables, bundles, prefetch_distance);
-    }
-    let mut out = Vec::with_capacity(payload_len);
+    let lanes: [_; SIMD_BUNDLE_LANES] = encode_bundle_lanes(tables, bundles, prefetch_distance);
+    let lanes_len: usize = lanes.iter().map(|lane| 4 + lane.len()).sum();
+    let mut out = Vec::with_capacity(SIMD_BUNDLE_MAGIC.len() + lanes_len);
     out.extend_from_slice(&SIMD_BUNDLE_MAGIC);
-    for len in lane_lengths {
-        let len_u32 = len as u32;
-        out.extend_from_slice(&len_u32.to_le_bytes());
+    for lane in &lanes {
+        let Ok(len) = u32::try_from(lane.len()) else {
+            // The header stores lane lengths as u32, so an oversized lane takes the scalar form.
+            return encode_bundle_stream_scalar(tables, bundles, prefetch_distance);
+        };
+        out.extend_from_slice(&len.to_le_bytes());
     }
-    for buf in buffers {
-        out.extend_from_slice(&buf);
+    for lane in &lanes {
+        out.extend_from_slice(lane);
     }
     out
 }
@@ -6602,14 +6495,6 @@ pub(super) fn apply_neural_filter(frame: &mut [u8], dims: FrameDimensions) {
         }
     }
     frame[..len].copy_from_slice(&out);
-}
-#[cfg_attr(not(test), allow(dead_code))]
-fn layout_channel_count(layout: AudioLayout) -> usize {
-    match layout {
-        AudioLayout::Mono => 1,
-        AudioLayout::Stereo => 2,
-        AudioLayout::FirstOrderAmbisonics => 4,
-    }
 }
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]

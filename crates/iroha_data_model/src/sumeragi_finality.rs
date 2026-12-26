@@ -13,17 +13,24 @@
 //! resulting commit-finality chain without introducing another result layout or authority source.
 
 mod checked_wire;
+pub use checked_wire::{
+    CheckedWire, ComparedProposal, MeasuredBlockWire, ParentWireCache, QueryBlockWire,
+    QueryWireScope,
+};
 mod schedule;
 pub use schedule::{
     GenesisCommitteeError, ScheduleError, ScheduleSourceError, consensus_key,
     genesis_registrations, global_committee,
 };
 mod epoch_graph;
+mod preparation;
 pub use epoch_graph::{
     ConsensusSchedule, EpochValidationScope, ScheduleOutcome, ScheduledConfig, ScheduledSlot,
     core_epoch,
 };
 mod beacon;
+/// Public verification of hash-committed PQ beacon contributions and openings.
+pub mod pq_beacon;
 pub use beacon::{
     BeaconPulseShapeError, GLOBAL_BEACON_PULSE_PAYLOAD_DOMAIN_V1,
     GLOBAL_BEACON_PULSE_PAYLOAD_LEN_V1, election_seed,
@@ -35,7 +42,7 @@ pub use genesis::{
     AuthenticatedGenesis, AuthenticatedSignedGenesisV1, GenesisReadError,
     MAX_SIGNED_GENESIS_BYTES_V1, OriginalGenesisRead, OriginalGenesisReadError,
     SignedGenesisPinsV1, authenticate_signed_genesis_v1, authenticated_genesis,
-    signed_genesis_consensus_metadata,
+    pq_beacon_parameter_v1, signed_genesis_consensus_metadata,
 };
 mod genesis_dataspace;
 pub use genesis_dataspace::{
@@ -77,6 +84,8 @@ pub use portable_prefix::{
 mod page;
 pub use page::{VerifiedFinalityPage, certified_block_context_id, verify_checkpoint_page};
 pub mod keyed_schema;
+pub mod pq;
+pub mod taira_history;
 pub use keyed_schema::{CarrierStateSchemaError, SelectedStateSchemaV1};
 mod keyed_rows;
 pub use keyed_rows::{
@@ -258,7 +267,7 @@ pub fn consensus_configuration_fingerprint(
     let metadata = signed_genesis_consensus_metadata(genesis)?;
     let parameters = explicit_genesis_chain_parameters(genesis, metadata.block_cadence_ms)?;
     let encoded = norito::encode_canonical(&(crate::sumeragi::PROTOCOL_VERSION, epoch, parameters))
-        .map_err(|error| error.to_string())?;
+        .map_err(GenesisReadError::from_encoding)?;
     Ok(Hash::new_from_chunks(&[
         b"iroha:native-config:v1",
         &encoded,
@@ -543,7 +552,7 @@ pub fn verify_payload_availability_with_admission<E>(
 #[norito(deny_unknown_fields, no_fast_from_json)]
 #[norito_schema(name = "iroha_data_model::sumeragi_finality::FinalityValidator")]
 pub struct FinalityValidator {
-    /// BLS-normal validator key.
+    /// Consensus validator key.
     pub public_key: PublicKey,
     /// Canonical proof of possession for this key.
     pub proof_of_possession: Vec<u8>,
@@ -736,7 +745,7 @@ impl SumeragiFinalityProof {
     fn decode_parts_with_validation(
         &self,
         scope: CertifiedResultScope,
-        mut validation: Option<&mut EpochValidationScope>,
+        validation: Option<&mut EpochValidationScope>,
     ) -> Result<(DecodedSumeragiBlock, Option<Vec<u8>>, ProofCrypto), FinalityReadError> {
         need(
             !self.block_wire.is_empty() && self.block_wire.len() <= MAX_FINALITY_BLOCK_BYTES,
@@ -769,6 +778,75 @@ impl SumeragiFinalityProof {
         let certificate = block
             .commit_certificate()
             .ok_or_else(|| FinalityError("embedded commit certificate missing".into()))?;
+        let CheckedCertificate {
+            header,
+            availability,
+            core_hash,
+            result,
+            certified_result,
+            payload,
+        } = self.check_certificate(
+            scope,
+            validation,
+            certificate,
+            &crypto,
+            &committee,
+            |certified| {
+                let (len, hash) = checked.executed_identity().map_err(malformed)?;
+                let mismatch = "execution commitment differs from canonical result-bearing block";
+                need(
+                    certified.commitment().execution.executed_block_wire_len == len
+                        && certified.commitment().execution.executed_block_wire_hash == hash,
+                    mismatch,
+                )?;
+                need(
+                    certified
+                        .commitment()
+                        .execution
+                        .transaction_input_commitment
+                        == checked_inputs()
+                        && certified
+                            .commitment()
+                            .execution
+                            .transaction_output_commitment
+                            == block.output_merkle_commitment(),
+                    mismatch,
+                )?;
+                Ok(())
+            },
+            || {
+                need(block.has_consensus_work(), "empty blocks are invalid")?;
+                checked.proposal()
+            },
+        )?;
+        Ok((
+            DecodedSumeragiBlock {
+                block: checked.into_block(),
+                header,
+                availability,
+                core_hash,
+                result,
+                certified_result,
+                committee_digest,
+            },
+            payload,
+            crypto,
+        ))
+    }
+
+    // Both current bodies and the explicitly selected Taira archive verify the
+    // same current certificate. Only a fully decoded block can become a receipt.
+    #[allow(clippy::too_many_arguments)]
+    fn check_certificate(
+        &self,
+        scope: CertifiedResultScope,
+        mut validation: Option<&mut EpochValidationScope>,
+        certificate: &crate::block::CommitCertificate,
+        crypto: &ProofCrypto,
+        committee: &Committee,
+        check_execution: impl FnOnce(&CertifiedResultV1) -> Result<(), FinalityReadError>,
+        proposal: impl FnOnce() -> Result<Vec<u8>, FinalityReadError>,
+    ) -> Result<CheckedCertificate, FinalityReadError> {
         let certified_result = validation
             .as_deref_mut()
             .map_or_else(
@@ -783,7 +861,7 @@ impl SumeragiFinalityProof {
             )
             .map_err(FinalityReadError::from)?;
         certified_result
-            .check_block(self.height(), block.header().creation_time_ms)
+            .check_block(self.height(), self.block_header.creation_time_ms)
             .map_err(malformed)?;
         let commitment = certified_result.commitment();
         need(
@@ -792,7 +870,7 @@ impl SumeragiFinalityProof {
         )?;
         need(
             commitment.beacon.as_ref().is_none_or(|pulse| {
-                Some(pulse.finalized_chain_anchor.block_hash) == block.header().prev_block_hash()
+                Some(pulse.finalized_chain_anchor.block_hash) == self.block_header.prev_block_hash()
             }),
             "beacon pulse names another committed parent",
         )?;
@@ -816,19 +894,7 @@ impl SumeragiFinalityProof {
             .map_err(malformed)?;
         let result = result_of_preimage(certificate.result_preimage())
             .ok_or_else(|| FinalityError("invalid certified result preimage".into()))?;
-        let (len, hash) = checked.executed_identity().map_err(malformed)?;
-        let mismatch = "execution commitment differs from canonical result-bearing block";
-        need(
-            commitment.execution.executed_block_wire_len == len
-                && commitment.execution.executed_block_wire_hash == hash,
-            mismatch,
-        )?;
-        need(
-            commitment.execution.transaction_input_commitment == checked_inputs()
-                && commitment.execution.transaction_output_commitment
-                    == block.output_merkle_commitment(),
-            mismatch,
-        )?;
+        check_execution(&certified_result)?;
         let (header, core_hash, availability, payload) = if self.height() == 1 {
             need(
                 certificate.consensus_header().is_empty()
@@ -836,9 +902,13 @@ impl SumeragiFinalityProof {
                     && certificate.availability().is_empty(),
                 "genesis requires a result-only certificate",
             )?;
-            (None, Hash32(Hash::from(block.hash()).into()), None, None)
+            (
+                None,
+                Hash32(Hash::from(self.block_header.hash()).into()),
+                None,
+                None,
+            )
         } else {
-            need(block.has_consensus_work(), "empty blocks are invalid")?;
             let header: CoreHeader = norito::decode_canonical_for_admission(
                 certificate.consensus_header(),
                 norito::canonical_decode_limits(certificate.consensus_header().len()),
@@ -858,14 +928,14 @@ impl SumeragiFinalityProof {
                 availability.has_valid_structure(),
                 "availability table structure is invalid",
             )?;
-            let payload = checked.proposal()?;
-            let core_hash = header.hash(&crypto);
+            let payload = proposal()?;
+            let core_hash = header.hash(crypto);
             need(
                 header.height == self.height()
                     && header.epoch == epoch.id
                     && qc.epoch == epoch.id
                     && usize::try_from(header.payload_len).ok() == Some(payload.len())
-                    && header.payload_hash == payload_hash(&crypto, &payload)
+                    && header.payload_hash == payload_hash(crypto, &payload)
                     && qc.kind == VoteKind::Commit
                     && qc.height == header.height
                     && qc.instance == header.instance
@@ -883,26 +953,35 @@ impl SumeragiFinalityProof {
                 }),
                 "beacon pulse names another native consensus context",
             )?;
+            if commitment.schedule.current.authorization.beacon
+                == crate::sumeragi::epoch::BeaconEpochBindingV1::PqV1
+            {
+                pq_beacon::validate_control(commitment, &header)?;
+            }
             // Exact quorum signatures authenticate the execution commitment.
-            iroha_sumeragi::crypto::Verifier::new(&crypto, &header.instance, &epoch.id, &committee)
+            iroha_sumeragi::crypto::Verifier::new(crypto, &header.instance, &epoch.id, committee)
                 .verify_qc(&qc)
                 .map_err(|error| FinalityError(format!("commit certificate: {error:?}")))?;
             (Some(header), core_hash, Some(availability), Some(payload))
         };
-        Ok((
-            DecodedSumeragiBlock {
-                block: checked.into_block(),
-                header,
-                availability,
-                core_hash,
-                result,
-                certified_result,
-                committee_digest,
-            },
+        Ok(CheckedCertificate {
+            header,
+            availability,
+            core_hash,
+            result,
+            certified_result,
             payload,
-            crypto,
-        ))
+        })
     }
+}
+
+struct CheckedCertificate {
+    header: Option<CoreHeader>,
+    availability: Option<AvailabilityFrame>,
+    core_hash: Hash32,
+    result: Hash32,
+    certified_result: CertifiedResultV1,
+    payload: Option<Vec<u8>>,
 }
 
 /// Execution authenticated by the verifier's independently anchored contiguous prefix.
@@ -1001,6 +1080,7 @@ impl VerifiedSumeragiBlock {
         // certificate-verification authority is created by this hash-only adapter value.
         let crypto = ProofCrypto {
             keys: BTreeMap::new(),
+            pq: Default::default(),
         };
         let expected = crate::block::consensus::SumeragiRootScope::Global
             .instance_id(&crypto, expected_network, expected_chain)
@@ -1114,6 +1194,41 @@ impl VerifiedSumeragiBlock {
     }
 }
 
+// The retained pulse is a single typed choice. An ordinary decision carries
+// no beacon. A BLS proof and a PQ seed pair can never coexist in a checkpoint.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    norito::NoritoSchema,
+    iroha_schema::IntoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::sumeragi_finality::DecisionBeacon")]
+#[allow(
+    variant_size_differences,
+    clippy::large_enum_variant,
+    reason = "bounded by the fixed-size signed pulse and copied without allocation"
+)]
+enum DecisionBeacon {
+    Threshold(crate::consensus::FinalizedGlobalThresholdBeaconPulseV1),
+    Pq([[u8; 32]; 2]),
+}
+
+impl DecisionBeacon {
+    fn project(decoded: &DecodedSumeragiBlock) -> Option<Self> {
+        decoded
+            .certified_result
+            .commitment()
+            .beacon
+            .map(Self::Threshold)
+            .or_else(|| pq_beacon::certified_seeds(decoded).map(Self::Pq))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Decision {
     block_hash: HashOf<BlockHeader>,
@@ -1121,16 +1236,15 @@ struct Decision {
     result: Hash32,
     committee_digest: [u8; 32],
     schedule: ScheduleOutcome,
-    beacon: Option<crate::consensus::FinalizedGlobalThresholdBeaconPulseV1>,
+    beacon: Option<DecisionBeacon>,
     executed_hash: Hash,
     executed_len: u64,
 }
 
-// Selected-roster and root-instance checks shared only by the two canonical genesis
-// owners. Callers first run their original ProofCrypto/authentication order; this private
-// borrowed kernel creates no authority token, body clone or second metadata decoder.
+// Callers first authenticate the selected genesis in its original format. This
+// kernel only checks the exact ordered roster and derives the bound instance.
 fn authenticated_genesis_instance(
-    trusted_genesis: &SignedBlock,
+    genesis_hash: HashOf<BlockHeader>,
     chain_id: &str,
     validators: &[FinalityValidator],
     crypto: &ProofCrypto,
@@ -1151,7 +1265,7 @@ fn authenticated_genesis_instance(
     root_scope
         .instance_id(
             crypto,
-            crate::NetworkId::from_genesis_hash(trusted_genesis.hash()),
+            crate::NetworkId::from_genesis_hash(genesis_hash),
             chain_id,
         )
         .map_err(malformed)
@@ -1179,17 +1293,39 @@ impl SumeragiCheckpointWitness {
     }
 }
 
+// A historical header can anchor its own authenticated prefix. It cannot supply
+// the current signed body or metadata needed for a generic restart or light reader.
+#[derive(Debug, Clone)]
+enum GenesisOrigin {
+    Current {
+        block: std::sync::Arc<SignedBlock>,
+        metadata: crate::parameter::system::ConsensusHandshakeMetadata,
+    },
+    TairaArchive(std::sync::Arc<BlockHeader>),
+}
+
+impl GenesisOrigin {
+    fn hash(&self) -> HashOf<BlockHeader> {
+        match self {
+            Self::Current { block, .. } => block.hash(),
+            Self::TairaArchive(header) => header.hash(),
+        }
+    }
+}
+
 /// Independent current-certificate verifier retaining only authenticated prefix decisions.
 #[derive(Debug, Clone)]
 pub struct SumeragiFinalityVerifier {
-    genesis: std::sync::Arc<SignedBlock>,
+    genesis: GenesisOrigin,
     chain_id: String,
     genesis_committee: Vec<FinalityValidator>,
     instance: Hash32,
     genesis_committee_digest: [u8; 32],
     genesis_epoch: crate::sumeragi::epoch::ValidatorEpochContextV1,
-    genesis_metadata: crate::parameter::system::ConsensusHandshakeMetadata,
     decisions: BTreeMap<u64, Decision>,
+    // A preparation can outlive the entire contiguous witness window. This earlier
+    // selecting decision does not make the missing intervening history queryable.
+    prior_selection: Option<Box<Decision>>,
     export_witness: std::sync::Weak<SumeragiCheckpointWitness>,
 }
 impl SumeragiFinalityVerifier {
@@ -1221,7 +1357,7 @@ impl SumeragiFinalityVerifier {
         let genesis_metadata = authenticated.metadata();
         let (genesis_epoch, root_scope) = authenticated.into_parts();
         let instance = authenticated_genesis_instance(
-            trusted_genesis,
+            trusted_genesis.hash(),
             chain_id,
             &validators,
             &crypto,
@@ -1229,16 +1365,71 @@ impl SumeragiFinalityVerifier {
             root_scope,
         )?;
         Ok(Self {
-            genesis: std::sync::Arc::new(trusted_genesis.clone()),
+            genesis: GenesisOrigin::Current {
+                block: std::sync::Arc::new(trusted_genesis.clone()),
+                metadata: genesis_metadata,
+            },
             chain_id: chain_id.to_owned(),
             genesis_committee: validators,
             genesis_epoch,
-            genesis_metadata,
             instance,
             genesis_committee_digest: chain_hash(&committee_digest_preimage(&committee)).0,
             decisions: BTreeMap::new(),
+            prior_selection: None,
             export_witness: std::sync::Weak::new(),
         })
+    }
+    // Only the Taira history reader authenticates this original signed body.
+    // Its genesis execution still has to be verified and inserted separately.
+    fn from_taira_origin(
+        header: BlockHeader,
+        epoch: crate::sumeragi::epoch::ValidatorEpochContextV1,
+        validators: Vec<FinalityValidator>,
+    ) -> Result<Self, FinalityReadError> {
+        use crate::{
+            block::consensus::SumeragiRootScope, parameter::system::ConsensusMode,
+            sumeragi::epoch::ValidatorEpochDecisionV1,
+        };
+        let hash = header.hash();
+        let network = NetworkId::from_genesis_hash(hash);
+        need(
+            header.is_genesis()
+                && network.as_bytes() == &pq::TAIRA_NETWORK_ID_V1
+                && epoch.network_id == network
+                && epoch.mode == ConsensusMode::Npos
+                && epoch.authorization.decision == ValidatorEpochDecisionV1::Genesis
+                && epoch.validator_algorithm().map_err(malformed)? == Algorithm::BlsNormal,
+            "historical genesis requires Taira's original BLS NPoS authority",
+        )?;
+        epoch.validate().map_err(malformed)?;
+        let (crypto, committee) = ProofCrypto::new(&validators)?;
+        let instance = authenticated_genesis_instance(
+            hash,
+            pq::TAIRA_CHAIN_ID_V1,
+            &validators,
+            &crypto,
+            &epoch,
+            SumeragiRootScope::Global,
+        )?;
+        Ok(Self {
+            genesis: GenesisOrigin::TairaArchive(std::sync::Arc::new(header)),
+            chain_id: pq::TAIRA_CHAIN_ID_V1.into(),
+            genesis_committee: validators,
+            genesis_epoch: epoch,
+            instance,
+            genesis_committee_digest: chain_hash(&committee_digest_preimage(&committee)).0,
+            decisions: BTreeMap::new(),
+            prior_selection: None,
+            export_witness: std::sync::Weak::new(),
+        })
+    }
+    fn signed_genesis(&self) -> Result<&SignedBlock, FinalityError> {
+        match &self.genesis {
+            GenesisOrigin::Current { block, .. } => Ok(block),
+            GenesisOrigin::TairaArchive(_) => Err(FinalityError(
+                "operation requires the original current-format signed genesis".into(),
+            )),
+        }
     }
     /// Exact chain label selected with this owner's authenticated signed genesis.
     /// This immutable value participates in the consensus instance binding.
@@ -1271,11 +1462,15 @@ impl SumeragiFinalityVerifier {
     /// This never fills omitted fields with local defaults, changes the selected root,
     /// or grants global scope.
     pub fn initial_chain_parameters(&self) -> Result<ChainParamsRecord, GenesisReadError> {
-        #[cfg(not(all(test, sumeragi_model_mutation = "DM14")))]
-        let metadata = self.genesis_metadata;
+        let GenesisOrigin::Current { block, metadata } = &self.genesis else {
+            return Err("archived Taira genesis has no current signed parameters".into());
+        };
         #[cfg(all(test, sumeragi_model_mutation = "DM14"))]
-        let metadata = signed_genesis_consensus_metadata(&self.genesis)?;
-        explicit_genesis_chain_parameters(&self.genesis, metadata.block_cadence_ms)
+        let metadata = {
+            let _ = metadata;
+            signed_genesis_consensus_metadata(block)?
+        };
+        explicit_genesis_chain_parameters(block, metadata.block_cadence_ms)
     }
     /// Immutable root ownership from the original independently selected signed genesis.
     ///
@@ -1284,9 +1479,12 @@ impl SumeragiFinalityVerifier {
     /// This returns the same constructor-authenticated scalar; it performs no decoding.
     #[must_use]
     pub const fn root_scope(&self) -> crate::block::consensus::SumeragiRootScope {
-        self.genesis_metadata.sumeragi_context.root_scope
+        match &self.genesis {
+            GenesisOrigin::Current { metadata, .. } => metadata.sumeragi_context.root_scope,
+            GenesisOrigin::TairaArchive(_) => crate::block::consensus::SumeragiRootScope::Global,
+        }
     }
-    /// Keep only the newest `count` authenticated decisions in memory.
+    /// Keep the newest `count` decisions plus at most one earlier frozen election.
     ///
     /// Always retain at least the three decisions required by checkpoint export, or
     /// all decisions if fewer exist. The count includes the tip and witness parents:
@@ -1295,13 +1493,16 @@ impl SumeragiFinalityVerifier {
     /// increasing this count. The independently selected genesis and instance stay intact.
     ///
     /// This prunes the current prefix only; call again after verifying more proofs to
-    /// bound memory. It does not change verification rules or checkpoint encoding:
-    /// exporting and importing a checkpoint still restores only its three-decision
-    /// restart context, not this larger in-memory window.
+    /// bound memory. Checkpoints restore only the three-decision restart window
+    /// and any earlier selecting decision needed to settle a frozen election.
     pub fn retain_recent_decisions(&mut self, count: usize) {
         let count = count.max(3);
         while self.decisions.len() > count {
-            self.decisions.pop_first();
+            if let Some((_, decision)) = self.decisions.pop_first()
+                && let Some(boundary) = &decision.schedule.boundary
+            {
+                self.prior_selection = boundary.preparation.is_some().then(|| Box::new(decision));
+            }
         }
     }
     /// Start another proof walk from this owner's same independently selected signed genesis.
@@ -1317,6 +1518,7 @@ impl SumeragiFinalityVerifier {
     #[must_use]
     pub fn into_genesis_verifier(mut self) -> Self {
         self.decisions.clear();
+        self.prior_selection = None;
         self
     }
     /// Oldest decision still retained from this authenticated contiguous prefix.
@@ -1480,7 +1682,7 @@ impl SumeragiFinalityVerifier {
                 && decoded.result == expected.result
                 && decoded.committee_digest == expected.committee_digest
                 && decoded.certified_result.commitment().schedule == expected.schedule
-                && decoded.certified_result.commitment().beacon == expected.beacon
+                && DecisionBeacon::project(decoded) == expected.beacon
                 && decoded
                     .certified_result
                     .commitment()
@@ -1504,7 +1706,7 @@ impl SumeragiFinalityVerifier {
             result: value.result,
             committee_digest: value.committee_digest,
             schedule: value.certified_result.commitment().schedule.clone(),
-            beacon: value.certified_result.commitment().beacon,
+            beacon: DecisionBeacon::project(value),
             executed_hash: value
                 .certified_result
                 .commitment()
@@ -1530,17 +1732,13 @@ impl SumeragiFinalityVerifier {
     // Borrow the original proposal and crypto owners through the same last RS16 check; callers
     // release them at the original check boundary before comparing retained decision fields.
     #[inline(never)]
-    #[expect(
-        clippy::suspicious_operation_groupings,
-        reason = "the child header intentionally binds the parent's core hash and result"
-    )]
     fn check_trusted(
         &self,
         proof: &SumeragiFinalityProof,
         decoded: &DecodedSumeragiBlock,
         proposal: Option<&[u8]>,
         crypto: &ProofCrypto,
-        mut validation: Option<&mut EpochValidationScope>,
+        validation: Option<&mut EpochValidationScope>,
     ) -> Result<(), FinalityReadError> {
         let height = proof.height();
         need(
@@ -1549,6 +1747,7 @@ impl SumeragiFinalityVerifier {
             "a non-global root carries an active finality header",
         )?;
         if height == 1 {
+            let signed_genesis = self.signed_genesis()?;
             need(
                 proof.block_header.hash() == self.genesis.hash()
                     && decoded
@@ -1557,8 +1756,7 @@ impl SumeragiFinalityVerifier {
                         .map_err(malformed)?
                         .encode_wire()
                         .map_err(malformed)?
-                        == self
-                            .genesis
+                        == signed_genesis
                             .canonical_resultless_proposal()
                             .map_err(malformed)?
                             .encode_wire()
@@ -1568,7 +1766,6 @@ impl SumeragiFinalityVerifier {
                 "genesis proof differs from independently selected signed root",
             )?;
             validation
-                .as_deref_mut()
                 .map_or_else(
                     || {
                         ConsensusSchedule::from_genesis_outcome(
@@ -1584,109 +1781,154 @@ impl SumeragiFinalityVerifier {
                 )
                 .map_err(malformed)?;
         } else {
-            let parent = self
-                .decisions
-                .get(&(height - 1))
-                .ok_or_else(|| FinalityError("authenticated parent is missing".into()))?;
-            validation
-                .as_deref_mut()
-                .map_or_else(
-                    || {
-                        parent
-                            .schedule
-                            .validate_successor(&decoded.certified_result.commitment().schedule)
-                    },
-                    |validation| {
-                        parent.schedule.validate_successor_with_validation(
-                            &decoded.certified_result.commitment().schedule,
-                            validation,
-                        )
-                    },
-                )
-                .map_err(malformed)?;
-            if let Some(boundary) = &decoded.certified_result.commitment().schedule.boundary {
-                need(
-                    boundary.selection_anchor == parent.block_hash,
-                    "boundary selection anchor differs from certified parent",
-                )?;
-                let pulse = parent.beacon.as_ref().ok_or_else(|| {
-                    FinalityError("boundary predecessor omits its certified selection pulse".into())
-                })?;
-                need(
-                    boundary.next.leader_seed
-                        == global_threshold_beacon_npos_successor_seed_v1(
-                            pulse,
-                            height,
-                            boundary.next.authorization.epoch,
-                        ),
-                    "boundary leader seed differs from certified fresh pulse",
-                )?;
-                if let Some(preparation) = &boundary.preparation {
-                    need(
-                        preparation.election_seed
-                            == election_seed(
-                                decoded
-                                    .certified_result
-                                    .commitment()
-                                    .schedule
-                                    .current
-                                    .network_id,
-                                decoded
-                                    .certified_result
-                                    .commitment()
-                                    .schedule
-                                    .current
-                                    .authorization
-                                    .epoch,
-                                pulse,
-                            )
-                            .map_err(malformed)?,
-                        "frozen election seed differs from certified fresh pulse",
-                    )?;
-                }
-            }
             let header = decoded
                 .header
                 .as_ref()
                 .ok_or_else(|| FinalityError("current header missing".into()))?;
-            need(
-                header.instance == self.instance
-                    && header.parent_hash == parent.core_hash
-                    && header.parent_result == parent.result
-                    && decoded.block.header().prev_block_hash() == Some(parent.block_hash),
-                "proof breaks authenticated instance, parent/result or authenticated epoch binding",
-            )?;
-            let ScheduledSlot::Ready(scheduled) = &parent.schedule.next else {
-                return Err(FinalityError(
-                    "parent has no authenticated next-height configuration".into(),
-                )
-                .into());
-            };
-            need(
-                scheduled.height == height,
-                "availability configuration height differs",
-            )?;
-            let config = validation
-                .map_or_else(
-                    || scheduled.height_config(),
-                    |validation| scheduled.height_config_with_validation(validation),
-                )
-                .map_err(malformed)?;
             let availability = decoded
                 .availability
                 .as_ref()
                 .ok_or_else(|| FinalityError("mandatory availability frame is absent".into()))?;
             let payload = proposal
                 .ok_or_else(|| FinalityError("canonical proposal image is absent".into()))?;
-            verify_payload_availability(
-                self.instance,
-                &config,
+            self.check_successor(
+                height,
+                &decoded.block.header(),
                 header,
+                &decoded.certified_result,
                 availability,
                 payload,
                 crypto,
+                validation,
             )?;
         }
+        Ok(())
+    }
+
+    // Both readers first verify the original executed bytes and certificate.
+    // This is the single parent, epoch and availability check on either format.
+    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::suspicious_operation_groupings,
+        reason = "the child header intentionally binds the parent's core hash and result"
+    )]
+    fn check_successor(
+        &self,
+        height: u64,
+        block_header: &BlockHeader,
+        header: &CoreHeader,
+        certified_result: &CertifiedResultV1,
+        availability: &AvailabilityFrame,
+        proposal: &[u8],
+        crypto: &ProofCrypto,
+        mut validation: Option<&mut EpochValidationScope>,
+    ) -> Result<(), FinalityReadError> {
+        need(
+            height > 1
+                && block_header.height().get() == height
+                && header.height == height
+                && certified_result.commitment().height == height,
+            "successor heights differ",
+        )?;
+        let schedule = &certified_result.commitment().schedule;
+        let parent = self
+            .decisions
+            .get(&(height - 1))
+            .ok_or_else(|| FinalityError("authenticated parent is missing".into()))?;
+        validation
+            .as_deref_mut()
+            .map_or_else(
+                || parent.schedule.validate_successor(schedule),
+                |validation| {
+                    parent
+                        .schedule
+                        .validate_successor_with_validation(schedule, validation)
+                },
+            )
+            .map_err(malformed)?;
+        if let Some(boundary) = &schedule.boundary {
+            let current = &schedule.current;
+            let selection = self.selection_for(current);
+            preparation::validate_outcome(
+                current,
+                &boundary.next,
+                selection
+                    .and_then(|selected| selected.schedule.boundary.as_ref())
+                    .and_then(|boundary| boundary.preparation.as_ref()),
+            )?;
+            need(
+                boundary.selection_anchor == parent.block_hash,
+                "boundary selection anchor differs from certified parent",
+            )?;
+            let [leader, election] = if current.authorization.beacon
+                == crate::sumeragi::epoch::BeaconEpochBindingV1::PqV1
+            {
+                let Some(DecisionBeacon::Pq(seeds)) = parent.beacon else {
+                    return Err(FinalityError(
+                        "boundary predecessor omits the certified PQ draw".into(),
+                    )
+                    .into());
+                };
+                seeds
+            } else {
+                let Some(DecisionBeacon::Threshold(pulse)) = parent.beacon.as_ref() else {
+                    return Err(FinalityError(
+                        "boundary predecessor omits its certified selection pulse".into(),
+                    )
+                    .into());
+                };
+                [
+                    global_threshold_beacon_npos_successor_seed_v1(
+                        pulse,
+                        height,
+                        boundary.next.authorization.epoch,
+                    ),
+                    election_seed(current.network_id, current.authorization.epoch, pulse)
+                        .map_err(malformed)?,
+                ]
+            };
+            need(
+                boundary.next.leader_seed == leader,
+                "boundary leader seed differs from certified fresh pulse",
+            )?;
+            if let Some(preparation) = &boundary.preparation {
+                need(
+                    preparation.election_seed == election,
+                    "frozen election seed differs from certified fresh pulse",
+                )?;
+            }
+        }
+        need(
+            header.instance == self.instance
+                && header.parent_hash == parent.core_hash
+                && header.parent_result == parent.result
+                && block_header.prev_block_hash() == Some(parent.block_hash),
+            "proof breaks authenticated instance, parent/result or authenticated epoch binding",
+        )?;
+        let ScheduledSlot::Ready(scheduled) = &parent.schedule.next else {
+            return Err(FinalityError(
+                "parent has no authenticated next-height configuration".into(),
+            )
+            .into());
+        };
+        need(
+            scheduled.height == height,
+            "availability configuration height differs",
+        )?;
+        let config = validation
+            .map_or_else(
+                || scheduled.height_config(),
+                |validation| scheduled.height_config_with_validation(validation),
+            )
+            .map_err(malformed)?;
+        verify_payload_availability(
+            self.instance,
+            &config,
+            header,
+            availability,
+            proposal,
+            crypto,
+        )?;
         Ok(())
     }
 }
@@ -1714,7 +1956,7 @@ pub struct SumeragiFinalityAttestationBody {
     pub observed_at_unix_ms: u64,
     /// Genesis-derived selected network.
     pub network_id: NetworkId,
-    /// Signing node's BLS identity.
+    /// Signing node's consensus identity.
     pub node_id: PeerId,
     /// Hash of canonical encoded node identity.
     pub node_fingerprint: Hash,
@@ -1752,7 +1994,10 @@ impl SumeragiFinalityAttestationBody {
             self.challenge != [0; 32]
                 && self.observed_at_unix_ms != 0
                 && self.node_fingerprint == Hash::new(self.node_id.encode())
-                && self.node_id.public_key().algorithm() == Algorithm::BlsNormal
+                && matches!(
+                    self.node_id.public_key().try_algorithm(),
+                    Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+                )
                 && self.network_id == NetworkId::from_genesis_hash(self.genesis_block_hash)
                 && self.genesis_finality_proof.height() == 1
                 && self.genesis_finality_proof.block_header.hash() == self.genesis_block_hash
@@ -1803,7 +2048,7 @@ impl SumeragiFinalityAttestationBody {
     }
 }
 
-/// BLS node signature over one exact current finality capture.
+/// Validator signature over one exact current finality capture.
 #[derive(
     Debug,
     Clone,
@@ -1828,7 +2073,7 @@ impl SumeragiFinalityAttestation {
     /// Check body consistency and its declared node's signature; callers must select that node independently.
     ///
     /// # Errors
-    /// Malformed body or invalid BLS signature.
+    /// Malformed body or invalid validator signature.
     pub fn verify(&self, scope: CertifiedResultScope) -> Result<(), FinalityReadError> {
         self.body.validate_consistency(scope)?;
         Ok(self
@@ -1838,10 +2083,11 @@ impl SumeragiFinalityAttestation {
     }
 }
 
-/// BLS-normal crypto over one proof-of-possession-verified committee, in canonical order.
+/// Suite-pinned crypto over one proof-of-possession-verified committee, in canonical order.
 /// Shared with the AMX foreign-committee tracker (`crate::sumeragi_amx`).
 pub(crate) struct ProofCrypto {
     keys: BTreeMap<CoreKey, BlsNormalPopVerifiedKey>,
+    pq: std::collections::BTreeSet<CoreKey>,
 }
 impl ProofCrypto {
     pub(crate) fn new(
@@ -1863,19 +2109,26 @@ impl ProofCrypto {
             "committee must have exact first-release global voting geometry",
         )?;
         let mut keys = BTreeMap::new();
+        let mut pq = std::collections::BTreeSet::new();
         let mut ordered = Vec::with_capacity(validators.len());
         for (public_key, proof) in validators {
             let (algorithm, bytes) = public_key.try_to_bytes().map_err(malformed)?;
-            need(
-                algorithm == Algorithm::BlsNormal,
-                "committee key is not BLS-normal",
-            )?;
             let key = CoreKey::new(bytes.to_vec()).map_err(malformed)?;
-            let verified = BlsNormalPopVerifiedKey::new(public_key, proof).map_err(malformed)?;
-            need(
-                keys.insert(key.clone(), verified).is_none(),
-                "duplicate committee key",
-            )?;
+            match algorithm {
+                Algorithm::BlsNormal if pq.is_empty() => {
+                    let verified =
+                        BlsNormalPopVerifiedKey::new(public_key, proof).map_err(malformed)?;
+                    need(
+                        keys.insert(key.clone(), verified).is_none(),
+                        "duplicate committee key",
+                    )?;
+                }
+                Algorithm::MlDsa if keys.is_empty() => {
+                    iroha_crypto::consensus_pop_verify(public_key, proof).map_err(malformed)?;
+                    need(pq.insert(key.clone()), "duplicate committee key")?;
+                }
+                _ => return Err(FinalityError("mixed or unsupported committee keys".into())),
+            }
             ordered.push(key);
         }
         need(
@@ -1883,7 +2136,7 @@ impl ProofCrypto {
             "committee is not in canonical consensus key order",
         )?;
         let committee = Committee::new(ordered).map_err(malformed)?;
-        Ok((Self { keys }, committee))
+        Ok((Self { keys, pq }, committee))
     }
 }
 impl Crypto for ProofCrypto {
@@ -1894,19 +2147,35 @@ impl Crypto for ProofCrypto {
         Hash32(Hash::new_from_chunks(chunks).into())
     }
     fn verify(&self, pk: &CoreKey, msg: &[u8], signature: &Signature) -> bool {
+        if pk.is_mldsa() {
+            return !self.pq.is_empty()
+                && iroha_sumeragi::crypto::mldsa::verify(pk, msg, signature);
+        }
+        if !self.pq.is_empty() {
+            return false;
+        }
+        let Some(signature) = signature.bls() else {
+            return false;
+        };
         let Some(digest) = ConsensusDigest::from_preimage(msg) else {
             return false;
         };
         if let Some(admitted) = self.keys.get(pk) {
-            return consensus::verify(admitted, &digest, &signature.0);
+            return consensus::verify(admitted, &digest, signature);
         }
         let Ok(key) = <&[u8; 48]>::try_from(pk.as_bytes()) else {
             return false;
         };
-        iroha_crypto::bls::consensus::verify_public_key(key, &digest, &signature.0)
+        iroha_crypto::bls::consensus::verify_public_key(key, &digest, signature)
     }
     fn aggregate(&self, signatures: &[Signature]) -> Result<AggregateSignature, AggregationError> {
-        consensus::aggregate(signatures.iter().map(|signature| &signature.0))
+        if !self.pq.is_empty() {
+            return iroha_sumeragi::crypto::mldsa::aggregate(signatures);
+        }
+        if signatures.iter().any(|s| s.bls().is_none()) {
+            return Err(AggregationError::InvalidInput);
+        }
+        consensus::aggregate(signatures.iter().filter_map(Signature::bls))
             .map(AggregateSignature)
             .map_err(|_| AggregationError::Refused)
     }
@@ -1917,6 +2186,13 @@ impl Crypto for ProofCrypto {
         message: &[u8],
         signature: &AggregateSignature,
     ) -> bool {
+        if !self.pq.is_empty() {
+            return keys.iter().all(|key| self.pq.contains(*key))
+                && iroha_sumeragi::crypto::mldsa::verify_aggregate(keys, message, signature);
+        }
+        let Some(signature) = signature.bls() else {
+            return false;
+        };
         let Some(digest) = ConsensusDigest::from_preimage(message) else {
             return false;
         };
@@ -1926,7 +2202,7 @@ impl Crypto for ProofCrypto {
         consensus::verify_fast_aggregate_iter(
             keys.iter().filter_map(|key| self.keys.get(*key)),
             &digest,
-            &signature.0,
+            signature,
         )
     }
     fn verify_aggregate_multi(
@@ -1934,6 +2210,15 @@ impl Crypto for ProofCrypto {
         groups: &[(Vec<&CoreKey>, Vec<u8>)],
         signature: &AggregateSignature,
     ) -> bool {
+        if !self.pq.is_empty() {
+            return groups
+                .iter()
+                .all(|(keys, _)| keys.iter().all(|key| self.pq.contains(*key)))
+                && iroha_sumeragi::crypto::mldsa::verify_aggregate_multi(groups, signature);
+        }
+        let Some(signature) = signature.bls() else {
+            return false;
+        };
         if groups.iter().any(|(keys, message)| {
             ConsensusDigest::from_preimage(message).is_none()
                 || keys.iter().any(|key| !self.keys.contains_key(*key))
@@ -1945,7 +2230,7 @@ impl Crypto for ProofCrypto {
                 ConsensusDigest::from_preimage(message)
                     .map(|digest| (keys.iter().filter_map(|key| self.keys.get(*key)), digest))
             }),
-            &signature.0,
+            signature,
         )
     }
 }

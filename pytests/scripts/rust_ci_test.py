@@ -86,6 +86,28 @@ def test_checked_in_manifest_exhaustively_maps_locked_workspace() -> None:
     assert len(packages) == sum(len(packages) for packages in manifest.lanes.values())
 
 
+def test_adoption_import_runs_as_standalone_tooling() -> None:
+    """The one-time importer needs coverage without launching a node."""
+
+    manifest = rust_ci.load_lane_manifest()
+    for package in ("iroha_adoption_import", "iroha_claim_issuer"):
+        assert package in manifest.lanes["tooling"]
+        assert package not in manifest.package_binaries
+
+
+@pytest.mark.parametrize("name", ["", "-option", "nested/path", "two words", "a;b", "bad\n"])
+def test_manifest_rejects_invalid_matrix_lane_names(tmp_path: Path, name: str) -> None:
+    """Names must be valid for both artifact and cache keys."""
+
+    path = tmp_path / "rust_lanes.toml"
+    path.write_text(
+        f'version = 1\n[lanes.{json.dumps(name)}]\npackages = ["base"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(rust_ci.ClassificationError, match="lane name must match"):
+        rust_ci.load_lane_manifest(path)
+
+
 def test_every_active_vendor_patch_routes_to_workspace_validation() -> None:
     """Each patched source owner selects its package closure or the full workspace."""
 
@@ -163,14 +185,18 @@ def test_vendored_foundation_owner_selects_real_http_consumers(
 
 @pytest.mark.parametrize("package, directory, lane, consumers", (
     ("aes", "vendor/aes", "foundation", {"aes", "iroha_zkp_vole", "iroha_parliament_ballot_proof", "iroha_sccp_rpc"}),
+    ("iroha_aigis", "crates/iroha_aigis", "foundation", {"iroha_aigis", "iroha_crypto"}),
+    ("iroha_private_swap_math", "crates/iroha_private_swap_math", "execution", {"iroha_private_swap_math", "iroha_core_privacy", "iroha_core"}),
     ("iroha_zkp_vole", "crates/iroha_zkp_vole", "execution", {"iroha_zkp_vole", "iroha_parliament_ballot_proof"}),
     ("iroha_parliament_ballot_proof", "crates/iroha_parliament_ballot_proof", "execution", {"iroha_parliament_ballot_proof"}),
+    ("iroha_parliament_ballot", "crates/iroha_parliament_ballot", "execution", {"iroha_parliament_ballot"}),
+    ("iroha_private_settlement", "crates/iroha_private_settlement", "services", {"iroha_private_settlement", "integration_tests"}),
 ))
 @pytest.mark.parametrize("relative_path", ("src/lib.rs", "Cargo.toml"))
-def test_current_aes_and_ballot_proof_owners_select_real_consumers(
+def test_current_crypto_and_proof_owners_select_real_consumers(
     package: str, directory: str, lane: str, consumers: set[str], relative_path: str,
 ) -> None:
-    """New proof owners and their AES backend retain their real dependency checks."""
+    """Crypto and proof changes retain their actual consumer checks."""
 
     metadata = rust_ci.load_cargo_metadata(root=ROOT)
     manifest = rust_ci.load_lane_manifest()
@@ -184,7 +210,7 @@ def test_current_aes_and_ballot_proof_owners_select_real_consumers(
     assert consumers <= set(result.impacted_packages)
     assert package in result.lane_packages[lane]
     assert {"iroha_zkp_vole", "iroha_parliament_ballot_proof"}.intersection(consumers) <= set(
-        result.lane_packages["execution"]
+        result.lane_packages.get("execution", ())
     )
 
 
@@ -203,15 +229,11 @@ def test_native_filesystem_owner_selects_real_custody_consumers() -> None:
         "iroha_fs", "iroha_contract_deploy", "iroha_deploy",
         "iroha_kagami", "iroha_storage_client",
     } <= set(result.impacted_packages)
-    # Configuration and Windows telemetry custody depend on iroha_fs, and the closure
-    # follows iroha_derive's dev-only iroha_config_base edge into the derive users.
-    # TODO: stop reverse propagation at dev-only edges (the dependant's own tests are
-    # impacted, its library dependants are not); this selection then narrows to
-    # iroha_config_base, iroha_derive, iroha_fs, iroha_operation_journal and iroha_telemetry.
+    # Include the Windows crypto custody edge and its model consumer.
+    # The derive tests also use iroha_config_base.
     assert result.lane_packages["foundation"] == (
-        "iroha_config_base", "iroha_crypto", "iroha_derive", "iroha_fs", "iroha_macro",
-        "iroha_model_base", "iroha_operation_journal", "iroha_primitives",
-        "iroha_primitives_derive", "iroha_telemetry", "iroha_version",
+        "iroha_config_base", "iroha_crypto", "iroha_derive", "iroha_fs",
+        "iroha_model_base", "iroha_operation_journal", "iroha_telemetry",
     )
     assert "iroha_storage_client" in result.lane_packages["services"]
     assert "iroha_deploy" in result.lane_packages["node"]
@@ -262,6 +284,26 @@ def test_operation_journal_foundation_change_selects_real_storage_consumers(chan
         assert "irohad" not in command and "irohad_lib" not in command
         assert "iroha_test_network" not in command and "integration_tests" not in command
         assert "--workspace" not in command
+
+
+@pytest.mark.parametrize("kinds,propagate", [
+    (["dev"], False), (["dev", "dev"], False), (["dev", None], True),
+    (["dev", "build"], True), ([], True),
+])
+def test_only_dev_edges_stop_at_the_test_owner(tmp_path: Path, kinds, propagate) -> None:
+    """Mixed build and target-specific uses must still select downstream packages."""
+
+    metadata = _metadata(tmp_path)
+    edge = metadata["resolve"]["nodes"][1]["deps"][0]
+    edge["dep_kinds"] = [{"kind": kind} for kind in kinds]
+    packages = rust_ci.workspace_packages(metadata, root=tmp_path)
+    expected = {"base", "node"}
+    if propagate:
+        expected.add("integration")
+    assert rust_ci.impacted_packages({"base"}, metadata, packages) == expected
+    assert rust_ci.impacted_packages({"base", "node"}, metadata, packages) == {
+        "base", "node", "integration"
+    }
 
 
 def test_package_change_expands_reverse_dependency_closure(tmp_path: Path) -> None:
@@ -1276,19 +1318,23 @@ def test_torii_test_commands_keep_explicit_integration_fixtures(workspace: bool)
 
 @pytest.mark.parametrize("workspace", (False, True))
 def test_gated_executable_owners_test_their_dev_tools_targets(workspace: bool) -> None:
-    """Test routes compile `dev-tools` executables whose unit tests live in the binary."""
+    """Test routes compile optional executables whose unit tests live in the binary."""
 
     build, test = rust_ci.commands_for_checks(
-        ("iroha_core", "iroha_native_source_delivery", "iroha_release_bundle", "iroha_torii"),
+        ("iroha_core", "iroha_native_source_delivery", "iroha_release_bundle", "iroha_torii",
+         "iroha_adoption_import"),
         ("build", "test"), workspace=workspace,
     )
     assert "--features" not in build
     assert test[test.index("--features") + 1] == (
         "iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,"
-        "iroha_native_source_delivery/dev-tools,iroha_core/dev-tools"
+        "iroha_native_source_delivery/dev-tools,iroha_core/dev-tools,"
+        "iroha_adoption_import/adoption-tools"
     )
     only, = rust_ci.commands_for_checks(("iroha_release_bundle",), ("test",), workspace=workspace)
     assert only[only.index("--features") + 1] == "iroha_release_bundle/dev-tools"
+    adoption, = rust_ci.commands_for_checks(("iroha_adoption_import",), ("test",), workspace=workspace)
+    assert adoption[adoption.index("--features") + 1] == "iroha_adoption_import/adoption-tools"
 
 
 @pytest.mark.parametrize("inventory", ({}, {"iroha_data_model": ("mutation-testing",)},
@@ -1461,7 +1507,7 @@ def test_execution_swap_jobs_preserve_packages_and_supported_features() -> None:
     document = result.as_dict()
     rows = document["swap_matrix"]["include"]
     assert {row["lane"] for row in rows} == {
-        "execution-model", "execution-vm", "execution-kagemusha",
+        "execution-model", "execution-vm", "execution-kagemusha", "execution-ballot",
     }
     assert document["standard_matrix"] == document["binary_matrix"] == {"include": []}
     assert document["has_swap_rust"] and not document["has_standard_rust"]
@@ -1488,6 +1534,20 @@ def test_execution_swap_jobs_preserve_packages_and_supported_features() -> None:
         assert sorted(f for cmd in pieces for group in arguments(cmd, "--features") for f in group.split(",")) == sorted(
             f for group in arguments(initial, "--features") for f in group.split(",")
         )
+
+
+def test_ballot_proofs_are_also_tested_on_their_instruction_paths() -> None:
+    """A focused ballot change selects the job that repeats its tests with `accel`."""
+    packages = ("iroha_parliament_ballot", "iroha_parliament_ballot_proof", "iroha_zkp_vole")
+    document = rust_ci.Classification(
+        changed_paths=(), changed_packages=packages, impacted_packages=packages,
+        lane_packages={"execution": packages}, full=False, reasons=(),
+    ).as_dict()
+    row, = document["swap_matrix"]["include"]
+    assert (row["lane"], row["packages"].split(",")) == ("execution-ballot", list(packages))
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    step = workflow.split("if: matrix.lane == 'execution-ballot'")[1].split("\n  rust_privacy:\n")[0]
+    assert all(f"{package}/accel" in step and f"-p {package}" in step for package in packages)
 
 
 @pytest.mark.parametrize("binary_packages", [(), ("iroha_core",), ("ivm",), ("ivm", "iroha_core")])

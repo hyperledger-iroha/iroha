@@ -51,7 +51,6 @@ use super::{
 use crate::smartcontracts::isi::triggers::specialized::{
     LoadedAction, LoadedActionTrait, SpecializedAction, SpecializedTrigger, TimeTriggerRetryState,
 };
-use core::cmp::min;
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     events::EventFilter,
@@ -69,7 +68,7 @@ use iroha_model_base::metadata::Metadata;
 use iroha_primitives::const_vec::ConstVec;
 use ivm::VMError;
 use mv::storage::{
-    Block as StorageBlock, Storage, StorageReadOnly, Transaction as StorageTransaction,
+    Block as StorageBlock, DeferredTransaction as StorageTransaction, Storage, StorageReadOnly,
     View as StorageView,
 };
 use norito::codec::{Decode, Encode};
@@ -219,6 +218,72 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 /// Registration rejects excess work before it can acquire an autonomous progress obligation.
 pub const MAX_TIME_TRIGGERS_TOTAL: usize = 4_096;
 
+/// Original eligible date of the canonical one-shot billing program. A signed
+/// date can elapse while the owner signs or while an earlier charge is pending.
+fn billing_date(action: &LoadedAction<TimeEventFilter>) -> Option<u64> {
+    use iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM;
+    use std::sync::LazyLock;
+
+    static BILLING: LazyLock<HashOf<IvmBytecode>> = LazyLock::new(|| {
+        HashOf::new(&IvmBytecode::from_compiled(
+            SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+        ))
+    });
+
+    let ExecutionTime::Schedule(schedule) = action.filter.0 else {
+        return None;
+    };
+    if schedule.period_ms.is_some()
+        || action.repeats != Repeats::Exactly(1)
+        || action.retry_policy.is_some()
+        || action.retry_state.is_some()
+        || action.extract_blob_hash() != Some(*BILLING)
+    {
+        return None;
+    }
+    let registered = action
+        .metadata()
+        .get("__registered_at_ms")?
+        .try_into_any_norito::<u64>()
+        .ok()?;
+    Some(schedule.start_ms.max(registered))
+}
+
+/// Only a matched one-shot can have crossed the right-open interval in
+/// which it became eligible. Reject invalid markers on either snapshot image.
+fn validate_stored_time(action: &LoadedAction<TimeEventFilter>) -> Result<(), &'static str> {
+    super::progress::validate_stored(action.metadata())?;
+    if let Some(value) = action.metadata().get(super::BILLING_DEFERRED_AT_MS) {
+        let original = billing_date(action).ok_or("billing boundary on a non-billing action")?;
+        let deferred = value
+            .try_into_any_norito::<u64>()
+            .map_err(|_| "malformed billing boundary")?;
+        if deferred <= original {
+            return Err("billing boundary does not follow the first eligible time");
+        }
+    }
+    Ok(())
+}
+
+/// Shift only the matcher. The signed filter and subscription's accounting
+/// date stay intact. The marker is an exact interval boundary, never a blanket
+/// instruction to repeat past-due work after an unsuccessful invocation.
+pub(crate) fn effective_time_filter(action: &LoadedAction<TimeEventFilter>) -> TimeEventFilter {
+    let Some(start) = billing_date(action) else {
+        return action.filter;
+    };
+    let deferred = action
+        .metadata()
+        .get(super::BILLING_DEFERRED_AT_MS)
+        .and_then(|value| value.try_into_any_norito::<u64>().ok());
+    TimeEventFilter(ExecutionTime::Schedule(
+        iroha_data_model::events::time::Schedule {
+            start_ms: deferred.map_or(start, |at| at.max(start)),
+            period_ms: None,
+        },
+    ))
+}
+
 /// Earliest candidate block time that includes an original scheduled invocation.
 /// Scheduled intervals are right-open; retries use their inclusive persisted deadline.
 /// A height of zero denotes a fee classification over an already captured parent.
@@ -230,7 +295,7 @@ fn scheduled_progress_at_ms<'a>(
     actions
         .filter_map(|action| {
             scheduled_action_deadline(
-                &action.filter,
+                &effective_time_filter(action),
                 action.metadata(),
                 action.repeats,
                 action.retry_state.map(|retry| retry.next_retry_at_ms),
@@ -281,6 +346,72 @@ pub(crate) fn scheduled_action_deadline(
     };
     first.checked_add(1)
 }
+/// One matched registration, before materializing its bounded occurrences.
+#[derive(Clone, Copy)]
+pub(crate) enum TimeMatch {
+    Retry,
+    DeferredBilling(u64),
+    Billing,
+    Scheduled(u32),
+}
+
+impl TimeMatch {
+    /// A pending retry suppresses ordinary ticks. A capacity-deferred bill
+    /// precedes new work, with its first eligible time preserved across blocks.
+    fn priority(self) -> (u8, u64) {
+        match self {
+            Self::Retry => (0, 0),
+            Self::DeferredBilling(first) => (1, first),
+            Self::Billing | Self::Scheduled(_) => (2, 0),
+        }
+    }
+
+    pub(crate) fn occurrences(self) -> usize {
+        match self {
+            Self::Scheduled(count) => count as usize,
+            _ => 1,
+        }
+    }
+}
+
+/// Sort borrowed registrations once, including any C10 registrations, without
+/// expanding periodic ticks or cloning action bodies.
+pub(crate) fn order_time_matches(matches: &mut [(&TriggerId, TimeMatch)]) {
+    matches.sort_unstable_by_key(|(id, matched)| (matched.priority(), *id));
+}
+
+pub(crate) fn time_trigger_match(
+    action: &LoadedAction<TimeEventFilter>,
+    event: &TimeEvent,
+    current_block_height: u64,
+    current_block_time_ms: u64,
+) -> Option<TimeMatch> {
+    if !trigger_is_enabled(action.metadata())
+        || action.repeats.is_depleted()
+        || !trigger_was_registered_before_block(action.metadata(), current_block_height)
+    {
+        return None;
+    }
+    if let Some(retry) = action.retry_state {
+        return (current_block_time_ms >= retry.next_retry_at_ms).then_some(TimeMatch::Retry);
+    }
+    let mut count = effective_time_filter(action).count_matches(event);
+    if let Repeats::Exactly(repeats) = action.repeats {
+        count = count.min(repeats);
+    }
+    if count == 0 {
+        return None;
+    }
+    if let Some(first) = billing_date(action) {
+        return Some(if first < event.interval.since_ms {
+            TimeMatch::DeferredBilling(first)
+        } else {
+            TimeMatch::Billing
+        });
+    }
+    Some(TimeMatch::Scheduled(count))
+}
+
 /// Revalidate a time-trigger action immediately before invocation.
 pub(crate) fn time_trigger_action_is_due(
     action: &LoadedAction<TimeEventFilter>,
@@ -288,16 +419,7 @@ pub(crate) fn time_trigger_action_is_due(
     current_block_height: u64,
     current_block_time_ms: u64,
 ) -> bool {
-    if !trigger_is_enabled(action.metadata())
-        || action.repeats.is_depleted()
-        || !trigger_was_registered_before_block(action.metadata(), current_block_height)
-    {
-        return false;
-    }
-    action.retry_state.map_or_else(
-        || action.filter.count_matches(event) > 0,
-        |retry_state| current_block_time_ms >= retry_state.next_retry_at_ms,
-    )
+    time_trigger_match(action, event, current_block_height, current_block_time_ms).is_some()
 }
 /// Revalidate a pipeline-trigger action immediately before invocation.
 pub(crate) fn pipeline_trigger_action_matches(
@@ -436,11 +558,12 @@ fn hash_world_contract(entry: &IvmBytecodeEntry) -> core::result::Result<Hash, S
 /// [`IvmBytecode`]s keyed by contract hash.
 /// Stored together with usage counts so triggers sharing the same blob can be deduplicated.
 type TriggerContractStore = Storage<HashOf<IvmBytecode>, IvmBytecodeEntry>;
-type TriggerContractStoreTransaction<'block> =
-    StorageTransaction<'block, HashOf<IvmBytecode>, IvmBytecodeEntry>;
+type TriggerContractStoreTransaction<'block, 'set> =
+    StorageTransaction<'block, 'set, HashOf<IvmBytecode>, IvmBytecodeEntry>;
 type TriggerContractStoreView<'set> = StorageView<'set, HashOf<IvmBytecode>, IvmBytecodeEntry>;
 type ActiveTriggerIdStore = Storage<TriggerId, ()>;
-type ActiveTriggerIdStoreTransaction<'block> = StorageTransaction<'block, TriggerId, ()>;
+type ActiveTriggerIdStoreTransaction<'block, 'set> =
+    StorageTransaction<'block, 'set, TriggerId, ()>;
 type ActiveTriggerIdStoreView<'set> = StorageView<'set, TriggerId, ()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -508,6 +631,9 @@ impl DataTriggerIndex {
         triggers: &impl StorageReadOnly<TriggerId, LoadedAction<DataEventFilter>>,
     ) -> Self {
         let mut index = Self::default();
+        if triggers.is_empty() {
+            return index;
+        }
         for (id, action) in triggers.iter() {
             index.insert(id, &action.filter);
         }
@@ -1195,11 +1321,9 @@ impl Set {
                 });
             }
             for (_, action) in history.current().iter().chain(history.iter_before_block()) {
-                super::progress::validate_stored(action.metadata()).map_err(|message| {
-                    json::Error::InvalidField {
-                        field: "time_triggers".into(),
-                        message: message.into(),
-                    }
+                validate_stored_time(action).map_err(|message| json::Error::InvalidField {
+                    field: "time_triggers".into(),
+                    message: message.into(),
                 })?;
             }
         }
@@ -1715,7 +1839,7 @@ mod merge_write_set_tests {
     }
 }
 /// Trigger set for transaction's aggregated changes
-pub struct SetTransaction<'block> {
+pub struct SetTransaction<'block, 'set> {
     lifecycle_block_work: &'block std::cell::Cell<lifecycle_journal::LifecycleWorkBudget>,
     /// Enabled only by the committed lifecycle services selection (or test admission).
     lifecycle_journal: Option<lifecycle_journal::LifecycleJournal>,
@@ -1738,26 +1862,27 @@ pub struct SetTransaction<'block> {
     /// Deterministic, transaction-local postings for bounded data-event matching.
     data_trigger_index: DataTriggerIndex,
     /// Triggers using [`DataEventFilter`]
-    data_triggers: StorageTransaction<'block, TriggerId, LoadedAction<DataEventFilter>>,
+    data_triggers: StorageTransaction<'block, 'set, TriggerId, LoadedAction<DataEventFilter>>,
     /// Triggers using [`PipelineEventFilterBox`]
-    pipeline_triggers: StorageTransaction<'block, TriggerId, LoadedAction<PipelineEventFilterBox>>,
+    pipeline_triggers:
+        StorageTransaction<'block, 'set, TriggerId, LoadedAction<PipelineEventFilterBox>>,
     /// Triggers using [`TimeEventFilter`]
-    time_triggers: StorageTransaction<'block, TriggerId, LoadedAction<TimeEventFilter>>,
+    time_triggers: StorageTransaction<'block, 'set, TriggerId, LoadedAction<TimeEventFilter>>,
     /// Triggers using [`ExecuteTriggerEventFilter`]
     by_call_triggers:
-        StorageTransaction<'block, TriggerId, LoadedAction<ExecuteTriggerEventFilter>>,
+        StorageTransaction<'block, 'set, TriggerId, LoadedAction<ExecuteTriggerEventFilter>>,
     /// Trigger ids with type of events they process
-    ids: StorageTransaction<'block, TriggerId, TriggeringEventType>,
+    ids: StorageTransaction<'block, 'set, TriggerId, TriggeringEventType>,
     /// Active data trigger ids.
-    active_data_trigger_ids: ActiveTriggerIdStoreTransaction<'block>,
+    active_data_trigger_ids: ActiveTriggerIdStoreTransaction<'block, 'set>,
     /// Active pipeline trigger ids.
-    active_pipeline_trigger_ids: ActiveTriggerIdStoreTransaction<'block>,
+    active_pipeline_trigger_ids: ActiveTriggerIdStoreTransaction<'block, 'set>,
     /// Active time trigger ids.
-    active_time_trigger_ids: ActiveTriggerIdStoreTransaction<'block>,
+    active_time_trigger_ids: ActiveTriggerIdStoreTransaction<'block, 'set>,
     /// Active by-call trigger ids.
-    active_by_call_trigger_ids: ActiveTriggerIdStoreTransaction<'block>,
+    active_by_call_trigger_ids: ActiveTriggerIdStoreTransaction<'block, 'set>,
     /// Original [`IvmBytecode`]s by [`TriggerId`] for querying purposes.
-    contracts: TriggerContractStoreTransaction<'block>,
+    contracts: TriggerContractStoreTransaction<'block, 'set>,
 }
 /// Consistent point in time view of the [`Set`]
 pub struct SetView<'set> {
@@ -1911,7 +2036,7 @@ impl TryFrom<IvmBytecodeEntryDto> for IvmBytecodeEntry {
 #[cfg_attr(test, derive(iroha_schema::IntoSchema))]
 #[norito_schema(name = "iroha_core::smartcontracts::isi::triggers::set::LoadedActionDto")]
 #[derive(Encode, Decode, Clone)]
-struct LoadedActionDto<F> {
+pub(crate) struct LoadedActionDto<F> {
     executable: ExecutableRefDto,
     repeats: Repeats,
     authority: AccountId,
@@ -2022,7 +2147,7 @@ pub trait SetReadOnly {
             ));
         }
         for (_, action) in self.time_triggers().iter() {
-            super::progress::validate_stored(action.metadata()).map_err(str::to_owned)?;
+            validate_stored_time(action).map_err(str::to_owned)?;
         }
         contract_relation::validate_current(self)
     }
@@ -2257,8 +2382,8 @@ pub trait SetReadOnly {
     }
     /// Returns a bounded iterator of trigger ids matching a given time event.
     ///
-    /// Retry attempts are selected first. Scheduled matches beyond `max_invocations` are discarded
-    /// with the elapsed interval and are not carried into a later block.
+    /// Read-only preview in production order. Only the applying Time phase
+    /// persists capacity deferrals for unselected one-shot bills.
     fn match_time_event(
         &self,
         event: TimeEvent,
@@ -2266,53 +2391,20 @@ pub trait SetReadOnly {
         current_block_time_ms: u64,
         max_invocations: usize,
     ) -> impl Iterator<Item = TriggerId> + '_ {
-        // Retry invocations retain their existing priority over ordinary
-        // schedule matches, but both categories share one consensus resource
-        // cap so an elapsed interval can never allocate an unbounded clone list.
-        let mut due_retries = Vec::with_capacity(max_invocations.min(self.time_triggers().len()));
-        for (id, action) in self.time_triggers().iter() {
-            if due_retries.len() == max_invocations {
-                break;
-            }
-            if !time_trigger_action_is_due(
-                action,
-                &event,
-                current_block_height,
-                current_block_time_ms,
-            ) {
-                continue;
-            }
-            if action.retry_state.is_some() {
-                due_retries.push(id.clone());
-            }
-        }
-        let scheduled_capacity = max_invocations.saturating_sub(due_retries.len());
-        let mut scheduled = Vec::with_capacity(scheduled_capacity);
-        for (id, action) in self.time_triggers().iter() {
-            if scheduled.len() == scheduled_capacity {
-                break;
-            }
-            if !time_trigger_action_is_due(
-                action,
-                &event,
-                current_block_height,
-                current_block_time_ms,
-            ) || action.retry_state.is_some()
-            {
-                continue;
-            }
-            let mut count = action.filter.count_matches(&event);
-            if let Repeats::Exactly(repeats) = action.repeats {
-                count = min(repeats, count);
-            }
-            let count = usize::try_from(count)
-                .unwrap_or(usize::MAX)
-                .min(scheduled_capacity - scheduled.len());
-            for _ in 0..count {
-                scheduled.push(id.clone());
-            }
-        }
-        due_retries.into_iter().chain(scheduled)
+        let mut matches = self
+            .time_triggers()
+            .iter()
+            .filter_map(|(id, action)| {
+                time_trigger_match(action, &event, current_block_height, current_block_time_ms)
+                    .map(|matched| (id, matched))
+            })
+            .collect::<Vec<_>>();
+        order_time_matches(&mut matches);
+        matches
+            .into_iter()
+            .flat_map(|(id, matched)| std::iter::repeat_n(id, matched.occurrences()))
+            .take(max_invocations)
+            .cloned()
     }
     /// Returns trigger ids matching a deterministic pipeline event.
     ///
@@ -2576,7 +2668,7 @@ macro_rules! impl_set_ro {
     )*};
 }
 impl_set_ro! {
-    SetBlock<'_>, SetTransaction<'_>, SetView<'_>
+    SetBlock<'_>, SetTransaction<'_, '_>, SetView<'_>
 }
 impl Set {
     /// Retain inert original slots before acquiring any trigger writer.
@@ -2671,7 +2763,7 @@ impl Set {
         removed
     }
 }
-impl SetBlock<'_> {
+impl<'set> SetBlock<'set> {
     /// Scheduled deadline from the exact original parent, before this block's mutations.
     pub(crate) fn scheduled_progress_before_block_ms(
         &self,
@@ -2686,8 +2778,9 @@ impl SetBlock<'_> {
             next_height,
         )
     }
-    /// Create struct to apply transaction's changes
-    pub fn transaction(&mut self) -> SetTransaction<'_> {
+    /// Admit all ten stores in order. Read-only slots borrow the original
+    /// block writers. Each first edit opens its own rollback journal.
+    pub fn transaction(&mut self) -> SetTransaction<'_, 'set> {
         let data_trigger_index = DataTriggerIndex::from_triggers(&self.data_triggers);
         let fields = self.fields.as_mut().expect("original trigger block fields");
         SetTransaction {
@@ -2699,16 +2792,16 @@ impl SetBlock<'_> {
             registration_generations: BTreeMap::new(),
             data_trigger_eligibility_generations: BTreeMap::new(),
             data_trigger_index,
-            data_triggers: fields.data_triggers.transaction(),
-            pipeline_triggers: fields.pipeline_triggers.transaction(),
-            time_triggers: fields.time_triggers.transaction(),
-            by_call_triggers: fields.by_call_triggers.transaction(),
-            ids: fields.ids.transaction(),
-            active_data_trigger_ids: fields.active_data_trigger_ids.transaction(),
-            active_pipeline_trigger_ids: fields.active_pipeline_trigger_ids.transaction(),
-            active_time_trigger_ids: fields.active_time_trigger_ids.transaction(),
-            active_by_call_trigger_ids: fields.active_by_call_trigger_ids.transaction(),
-            contracts: fields.contracts.transaction(),
+            data_triggers: fields.data_triggers.deferred_transaction(),
+            pipeline_triggers: fields.pipeline_triggers.deferred_transaction(),
+            time_triggers: fields.time_triggers.deferred_transaction(),
+            by_call_triggers: fields.by_call_triggers.deferred_transaction(),
+            ids: fields.ids.deferred_transaction(),
+            active_data_trigger_ids: fields.active_data_trigger_ids.deferred_transaction(),
+            active_pipeline_trigger_ids: fields.active_pipeline_trigger_ids.deferred_transaction(),
+            active_time_trigger_ids: fields.active_time_trigger_ids.deferred_transaction(),
+            active_by_call_trigger_ids: fields.active_by_call_trigger_ids.deferred_transaction(),
+            contracts: fields.contracts.deferred_transaction(),
         }
     }
     /// Publish all original trigger journals before retiring any one journal.
@@ -2746,7 +2839,43 @@ impl TriggeringEventFilter for DataEventFilter {}
 impl TriggeringEventFilter for PipelineEventFilterBox {}
 impl TriggeringEventFilter for TimeEventFilter {}
 impl TriggeringEventFilter for ExecuteTriggerEventFilter {}
-impl<'block> SetTransaction<'block> {
+impl<'block, 'set> SetTransaction<'block, 'set> {
+    /// Count distinct keys touched in each persistent trigger store by this child.
+    #[cfg(test)]
+    pub(crate) fn family_write_touch_count_for_testing(&self) -> usize {
+        // Destructure exhaustively so a new store requires an explicit decision.
+        let Self {
+            lifecycle_block_work: _,
+            lifecycle_journal: _,
+            lifecycle_sealed: _,
+            lifecycle_requires_transfer: _,
+            next_registration_generation: _,
+            registration_generations: _,
+            data_trigger_eligibility_generations: _,
+            data_trigger_index: _,
+            data_triggers,
+            pipeline_triggers,
+            time_triggers,
+            by_call_triggers,
+            ids,
+            active_data_trigger_ids,
+            active_pipeline_trigger_ids,
+            active_time_trigger_ids,
+            active_by_call_trigger_ids,
+            contracts,
+        } = self;
+        data_triggers.touched_entries().len()
+            + pipeline_triggers.touched_entries().len()
+            + time_triggers.touched_entries().len()
+            + by_call_triggers.touched_entries().len()
+            + ids.touched_entries().len()
+            + active_data_trigger_ids.touched_entries().len()
+            + active_pipeline_trigger_ids.touched_entries().len()
+            + active_time_trigger_ids.touched_entries().len()
+            + active_by_call_trigger_ids.touched_entries().len()
+            + contracts.touched_entries().len()
+    }
+
     /// Scheduled deadline from the original parent, including transaction preimages.
     pub(crate) fn scheduled_progress_before_block_ms(
         &self,
@@ -2837,7 +2966,7 @@ impl<'block> SetTransaction<'block> {
         .then_some(generation)
     }
     fn set_active_id(
-        active_ids: &mut ActiveTriggerIdStoreTransaction<'block>,
+        active_ids: &mut ActiveTriggerIdStoreTransaction<'block, 'set>,
         id: &TriggerId,
         active: bool,
     ) {
@@ -3158,7 +3287,7 @@ impl<'block> SetTransaction<'block> {
         &mut self,
         trigger: SpecializedTrigger<F>,
         event_type: TriggeringEventType,
-        map: impl FnOnce(&mut Self) -> &mut StorageTransaction<'block, TriggerId, LoadedAction<F>>,
+        map: impl FnOnce(&mut Self) -> &mut StorageTransaction<'block, 'set, TriggerId, LoadedAction<F>>,
     ) -> Result<bool> {
         let SpecializedTrigger {
             id: trigger_id,
@@ -3408,8 +3537,8 @@ impl<'block> SetTransaction<'block> {
     ///
     /// Returns `true` if trigger was removed and `false` otherwise.
     fn remove_from<F: mv::Value + EventFilter>(
-        contracts: &mut TriggerContractStoreTransaction<'block>,
-        triggers: &mut StorageTransaction<'block, TriggerId, LoadedAction<F>>,
+        contracts: &mut TriggerContractStoreTransaction<'block, 'set>,
+        triggers: &mut StorageTransaction<'block, 'set, TriggerId, LoadedAction<F>>,
         trigger_id: TriggerId,
         journal: Option<(
             &mut lifecycle_journal::LifecycleJournal,
@@ -3582,10 +3711,10 @@ impl<'block> SetTransaction<'block> {
     /// Remove actions with zero execution count from `triggers`
     fn remove_zeros<F: mv::Value + EventFilter>(
         removed: &mut Vec<TriggerId>,
-        ids: &mut StorageTransaction<'block, TriggerId, TriggeringEventType>,
-        active_ids: &mut ActiveTriggerIdStoreTransaction<'block>,
-        contracts: &mut TriggerContractStoreTransaction<'block>,
-        triggers: &mut StorageTransaction<'block, TriggerId, LoadedAction<F>>,
+        ids: &mut StorageTransaction<'block, 'set, TriggerId, TriggeringEventType>,
+        active_ids: &mut ActiveTriggerIdStoreTransaction<'block, 'set>,
+        contracts: &mut TriggerContractStoreTransaction<'block, 'set>,
+        triggers: &mut StorageTransaction<'block, 'set, TriggerId, LoadedAction<F>>,
     ) {
         let mut to_remove: Vec<TriggerId> = triggers
             .iter()
@@ -3772,15 +3901,18 @@ mod tests {
         let bytecode = IvmBytecode::from_compiled(vec![0x01, 0x02, 0x03]);
         HashOf::new(&bytecode)
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("trigger-set JSON fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("trigger-set JSON fixture key generation should succeed")
     }
     fn sample_authority() -> AccountId {
         AccountId::new(checked_keypair().public_key().clone())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn borrowed_enum_variants_preserve_the_owned_frame_identity() {
@@ -4734,6 +4866,9 @@ impl TryFrom<SetDto> for Set {
             &mut duplicate_ids,
             &mut missing_contracts,
         )?;
+        for (_, action) in &time {
+            validate_stored_time(action).map_err(str::to_owned)?;
+        }
         let by_call = load_trigger_entries(
             by_call,
             TriggeringEventType::ExecuteTrigger,
@@ -4892,7 +5027,11 @@ mod dto_tests {
         });
         let copied = copied.unwrap().unwrap();
         let exact = usage.total_allocated_bytes();
-        assert!(exact > source.trigger_id().unwrap().name().as_ref().len());
+        // The 50-byte authority commitment is inline. Only the long trigger
+        // name needs independent storage in this filter.
+        let name = source.trigger_id().unwrap().name();
+        assert_eq!(exact, name.admission_clone_layout().unwrap().size());
+        assert_eq!(exact, name.as_ref().len());
         assert_eq!(norito::encode_canonical(&copied).unwrap(), original);
         let exact_copy = with_decode_limits_measured(limits(exact), || {
             BorrowedTriggerFilter::ExecuteTrigger(&source).try_own_without_staging()
@@ -4981,15 +5120,18 @@ mod dto_tests {
     use norito::json;
     use std::collections::BTreeMap;
     use std::num::NonZeroU64;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("trigger-set DTO fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("trigger-set DTO fixture key generation should succeed")
     }
     fn checked_account_id() -> dm::AccountId {
         dm::AccountId::new(checked_keypair().public_key().clone())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     fn sample_set() -> Set {
         let authority = checked_account_id();

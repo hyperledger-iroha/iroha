@@ -200,16 +200,7 @@ pub(super) fn apply_genesis_with_fastpq_target(
 ) -> Result<GenesisTip, StartupError> {
     let (signed_epoch, root_scope) = super::epoch::authenticated_genesis(&genesis)
         .map(iroha_data_model::sumeragi_finality::AuthenticatedGenesis::into_parts)
-        .map_err(|error| {
-            match crate::execution_attempt::genesis_read_attempt_error(error, |error| {
-                StartupError::Schedule(error.to_string())
-            }) {
-                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
-                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                    StartupError::Deferred(reason)
-                }
-            }
-        })?;
+        .map_err(startup_genesis_read_error)?;
     let committee = genesis_committee_peers(&genesis)?;
     let topology = Topology::new(committee.clone());
     let block_hash = core_hash_of(&genesis);
@@ -229,7 +220,7 @@ pub(super) fn apply_genesis_with_fastpq_target(
         root_scope,
     )
     .unpack(|_| {})
-    .map_err(|(_, error)| StartupError::InvalidGenesis(error))?;
+    .map_err(|(_, error)| startup_validation_error(error))?;
     finish_genesis(
         state,
         (committee, valid, overlay),
@@ -239,6 +230,35 @@ pub(super) fn apply_genesis_with_fastpq_target(
         stored,
         fastpq_target,
     )
+}
+
+/// Keep an unfinished execution distinct from a completed genesis verdict.
+/// Leave a completed failure in its original allocation.
+fn startup_validation_error(error: Box<crate::block::BlockValidationError>) -> StartupError {
+    match *error {
+        crate::block::BlockValidationError::ExecutionDeferred(reason) => {
+            StartupError::Deferred(reason)
+        }
+        _ => StartupError::InvalidGenesis(error),
+    }
+}
+
+/// The startup answer to a refused signed-genesis read, which runs before Core validates the
+/// genesis block. A refusal of this node (a missing implementation, or a signed message it could
+/// not encode within its memory or encode-work allowance) defers startup with that cause; only a
+/// verdict on the genesis is a schedule error. Both readers keep a local encode refusal typed as
+/// `GenesisReadError::MessageUnencoded` (unit B9).
+fn startup_genesis_read_error(
+    error: iroha_data_model::sumeragi_finality::GenesisReadError,
+) -> StartupError {
+    match crate::execution_attempt::genesis_read_attempt_error(error, |error| {
+        StartupError::Schedule(error.to_string())
+    }) {
+        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
+        crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+            StartupError::Deferred(reason)
+        }
+    }
 }
 
 /// Retire validation before reserving the late result, certificate and publication frame.
@@ -291,7 +311,7 @@ fn finish_genesis(
             CutError::Invalid(reason) => StartupError::Local(reason),
         })?;
     let verified = overlay
-        .verified_execution_output(valid.as_ref())
+        .verified_valid_execution_output(&valid)
         .map_err(StartupError::Local)?;
     let retained_result = execution_result(
         &mut witness,
@@ -382,6 +402,7 @@ fn finish_genesis(
             valid.as_ref(),
             &retained_result,
             &witness,
+            None,
         )
         .map_err(archive_error)?;
     let shell = iroha_data_model::block::SharedSignedBlock::reserve(&budget)
@@ -547,6 +568,58 @@ mod tests {
                 .with_instructions(instructions)
                 .sign(genesis_key.private_key());
         SignedBlock::genesis(vec![transaction], genesis_key.private_key(), None, None)
+    }
+
+    /// Unit B9 (review finding 2): startup reads the signed genesis before Core validates the
+    /// block. A valid genesis whose signed message this node cannot encode within its
+    /// encode-work allowance or memory defers startup with the encoder's own cause; it is never
+    /// an invalid schedule. A message with no canonical encoding, which every node finds, and any
+    /// other verdict on the genesis stay schedule errors. The reader's real output for the
+    /// refused allowance is checked in the data model
+    /// (`a_signed_message_this_node_cannot_encode_stays_a_local_refusal`).
+    #[test]
+    fn a_genesis_message_this_node_cannot_encode_defers_startup() {
+        use iroha_data_model::{
+            sumeragi_finality::GenesisReadError, transaction::signed::EncodeRefusal,
+        };
+        use ivm::error::ExecutionDeferral;
+        for (refusal, expected) in [
+            (
+                EncodeRefusal::EncodeWork,
+                ExecutionDeferral::ActiveMemoryCapacity,
+            ),
+            (
+                EncodeRefusal::Allocation,
+                ExecutionDeferral::AllocationUnavailable,
+            ),
+        ] {
+            let StartupError::Deferred(reason) =
+                startup_genesis_read_error(GenesisReadError::MessageUnencoded(refusal))
+            else {
+                panic!("a local encode refusal is not a verdict on the genesis");
+            };
+            assert_eq!(reason.reason(), expected);
+            let later = startup_validation_error(Box::new(
+                crate::block::BlockValidationError::ExecutionDeferred(reason),
+            ));
+            assert!(matches!(later, StartupError::Deferred(reason) if reason.reason() == expected));
+        }
+        let completed = Box::new(crate::block::BlockValidationError::InvalidGenesis(
+            crate::block::InvalidGenesisError::CryptoPolicy("invalid original".into()),
+        ));
+        assert!(matches!(
+            startup_validation_error(completed),
+            StartupError::InvalidGenesis(_)
+        ));
+        for verdict in [
+            GenesisReadError::Invalid("signed genesis transaction signature is invalid".into()),
+            GenesisReadError::MessageUnencoded(EncodeRefusal::NoCanonicalEncoding),
+        ] {
+            assert!(matches!(
+                startup_genesis_read_error(verdict),
+                StartupError::Schedule(_)
+            ));
+        }
     }
 
     /// Every caller of the removed `signed_genesis_voting_peers` (kagami, irohad, the test

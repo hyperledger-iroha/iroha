@@ -109,7 +109,7 @@ _VERIFIED = """fn verified(&self) -> VerifiedManifest<'_> {
             shape: self.shape.expect("prepare authenticated immutable fields"),
             block_hash: self.source.block_hash(),
         },
-        frame: &self.manifest.availability, config: self.source.config(),
+        frame: &self.manifest.availability, config: self.source.manifest_config(),
     }
 }"""
 

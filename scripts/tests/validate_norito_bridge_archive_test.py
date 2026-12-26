@@ -226,6 +226,23 @@ class NoritoBridgeArchiveTests(unittest.TestCase):
                         archive_owner.authenticate_archive(self.root, self.archive, self.lockfile, expected_sha256=digest)
             extract.assert_not_called()
 
+    def test_demo_source_drift_log_refuses_before_reading_the_archive(self) -> None:
+        for consumer in (False, True):
+            with (
+                self.subTest(consumer=consumer),
+                mock.patch.dict(os.environ, MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG="/external/drift.jsonl"),
+                mock.patch.object(archive_owner, "validate_archive") as read,
+                self.assertRaisesRegex(
+                    archive_owner.ArchiveValidationError, "refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG"
+                ),
+            ):
+                archive_owner.authenticate_archive(
+                    self.root, self.archive, self.lockfile, consumer=consumer,
+                    expected_sha256="a" * 64 if consumer else None,
+                    expected_source_commit="b" * 40 if consumer else None,
+                )
+            read.assert_not_called()
+
     def test_verified_archive_without_install_keeps_no_generated_stage(self) -> None:
         digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
         with mock.patch.object(archive_owner, "_validate_native_contents", side_effect=self.native_fixture):

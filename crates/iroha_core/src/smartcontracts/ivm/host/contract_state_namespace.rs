@@ -8,6 +8,20 @@ pub(crate) fn validate_reserve_durable_state_path(path: &StatePath) -> Result<()
             "native multisig state cannot be mutated by a contract durable-state artifact".into(),
         ));
     }
+    let citizens = crate::governance::pause_panel::RESTRICTION_ROOT;
+    if path.as_ref() == citizens.trim_end_matches('/') || path.as_ref().starts_with(citizens) {
+        return Err(ValidationFail::NotPermitted(
+            "native Parliament restrictions cannot be mutated by a contract durable-state artifact"
+                .into(),
+        ));
+    }
+    let returns = iroha_data_model::isi::NativePaymentReturnLink::STATE_ROOT;
+    if path.as_ref() == returns.trim_end_matches('/') || path.as_ref().starts_with(returns) {
+        return Err(ValidationFail::NotPermitted(
+            "native payment return limits cannot be mutated by a contract durable-state artifact"
+                .into(),
+        ));
+    }
     if iroha_data_model::escrow::scoped::is_native_scope_key(path.as_ref()) {
         return Err(ValidationFail::NotPermitted(
             "native escrow scope cannot be mutated by a contract durable-state artifact".into(),

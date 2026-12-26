@@ -60,9 +60,19 @@ impl StateTransaction<'_, '_> {
         };
         let transaction_hash = transaction.hash();
         let entrypoint_hash = transaction.hash_as_entrypoint();
-        if transaction.network_id() != Some(self.network_id())
-            || transaction.verify_signature().is_err()
-            || self.current_tx_hash != Some(transaction_hash)
+        if transaction.network_id() != Some(self.network_id()) {
+            return;
+        }
+        if let Err(error) = transaction.verify_signature() {
+            // This node's own refusal (an absent implementation, or a signed message it could
+            // not encode) defers the transaction; reading it as an unbound Load would commit a
+            // rejection other nodes do not (`specs/account_id_commitment.md` section 9.4, B5).
+            if let Some(deferral) = crate::tx::signature_deferral(&error) {
+                self.world.record_execution_deferral(deferral);
+            }
+            return;
+        }
+        if self.current_tx_hash != Some(transaction_hash)
             || self.current_network_entrypoint_hash != Some(entrypoint_hash)
             || self.tx_call_hash != Some(Hash::from(entrypoint_hash))
         {
@@ -349,6 +359,64 @@ mod tests {
         }
     }
 
+    /// A Load source whose signed message this node could not encode binds nothing and
+    /// records a local deferral, so the transaction defers instead of committing the unbound
+    /// Load's rejection (`specs/account_id_commitment.md` section 9.4, B5).
+    #[test]
+    fn direct_load_binding_defers_when_this_node_cannot_encode_its_source() {
+        let state = state();
+        let mut block = state.block(BlockHeader::new(
+            core::num::NonZeroU64::MIN,
+            None,
+            None,
+            0,
+            0,
+        ));
+        let load = load(1);
+        let source = signed(
+            &state,
+            Executable::Instructions(vec![load.clone().into()].into()),
+        );
+        // Admission leaves the identities memoized; only the signature check encodes.
+        let _ = source.hash();
+        let mut transaction = block.transaction();
+        bind(&mut transaction, source.clone());
+        let exhausted = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: usize::MAX,
+        };
+        let _ = norito::core::with_bounded_encode_work(exhausted, || {
+            transaction.bind_kagemusha_load_entrypoint_v1(Some(&source));
+            Ok(())
+        });
+        transaction.current_direct_kagemusha_load_instruction_index = Some(0);
+        assert!(
+            transaction
+                .require_direct_kagemusha_load(&load, &ALICE_ID)
+                .is_err(),
+            "nothing is bound"
+        );
+        let retained = transaction
+            .take_execution_deferral()
+            .expect("the local refusal reaches its retry owner");
+        assert_eq!(
+            retained.reason(),
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        );
+        drop(transaction);
+        let mut retry = block.transaction();
+        bind(&mut retry, source);
+        retry.current_direct_kagemusha_load_instruction_index = Some(0);
+        assert!(
+            retry
+                .require_direct_kagemusha_load(&load, &ALICE_ID)
+                .is_ok(),
+            "outside the scope the same source binds"
+        );
+    }
+
     #[test]
     fn direct_load_binding_does_not_survive_rebinding_or_a_new_overlay() {
         let state = state();
@@ -424,7 +492,11 @@ mod tests {
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([load.clone()])
-        .build_with_signature(iroha_crypto::Signature::from_bytes(&[0; 64]));
+        .try_build_with_signature(
+            iroha_crypto::Signature::from_bytes(&[0; 64]),
+            ALICE_KEYPAIR.public_key(),
+        )
+        .expect("Alice's key controls her account");
         assert!(forged.verify_signature().is_err());
         let foreign = TransactionBuilder::new(
             iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(

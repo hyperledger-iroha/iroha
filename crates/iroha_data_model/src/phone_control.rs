@@ -35,8 +35,8 @@ use crate::{
     ram_lfe::{RamLfeProgramId, RamLfeReceiptV1, RamLfeReplayDomainV1},
 };
 use iroha_crypto::{
-    Hash, KeyPair, PhoneControlError, PhoneControlProviderKeyIdV1, PhoneNumberCommitmentV1,
-    PublicKey, RamLfePolicyCommitmentV1, Signature, phone_control_provider_sign,
+    KeyPair, PhoneControlError, PhoneControlProviderKeyIdV1, PhoneNumberCommitmentV1, PublicKey,
+    RamLfePolicyCommitmentV1, Signature, phone_control_provider_sign,
     phone_control_provider_verify,
 };
 use iroha_schema::IntoSchema;
@@ -47,7 +47,7 @@ const PROVIDER_POLICY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.phone_control.provider_
 const CHALLENGE_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.phone_control.challenge";
 const CREDENTIAL_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.phone_control.credential";
 
-/// Blake2b and signature domains owned by the data model for provider-backed
+/// SHA3-384 and signature domains owned by the data model for provider-backed
 /// phone control.
 ///
 /// They extend `iroha_crypto::PHONE_CONTROL_V1_CRYPTO_DOMAINS` and the RAM-LFE
@@ -73,8 +73,13 @@ fn canonical_frame<T: norito::NoritoSerialize>(value: &T) -> Result<Vec<u8>, Pho
 fn canonical_commitment<T: norito::NoritoSerialize>(
     domain: &[u8],
     value: &T,
-) -> Result<Hash, PhoneControlError> {
-    Ok(Hash::new_from_chunks(&[domain, &canonical_frame(value)?]))
+) -> Result<[u8; 48], PhoneControlError> {
+    use sha3::{Digest as _, Sha3_384};
+    Ok(Sha3_384::new()
+        .chain_update(domain)
+        .chain_update(canonical_frame(value)?)
+        .finalize()
+        .into())
 }
 
 /// Lifecycle state of one provider key.
@@ -126,7 +131,7 @@ pub enum PhoneControlProviderKeyStateV1 {
 )]
 #[norito_schema(name = "iroha_data_model::phone_control::PhoneControlProviderKeyV1")]
 pub struct PhoneControlProviderKeyV1 {
-    /// Provider verification key: Ed25519 or ML-DSA-65.
+    /// Provider verification key: ML-DSA-87.
     pub public_key: PublicKey,
     /// First instant, in milliseconds, at which the key may issue a
     /// credential. It is kept in every state.
@@ -139,7 +144,7 @@ impl PhoneControlProviderKeyV1 {
     /// Return the identity of this key.
     ///
     /// # Errors
-    /// Rejects a key that is neither Ed25519 nor ML-DSA-65.
+    /// Rejects a key that is outside the ML-DSA-87 suite.
     pub fn id(&self) -> Result<PhoneControlProviderKeyIdV1, PhoneControlError> {
         PhoneControlProviderKeyIdV1::commit(&self.public_key)
     }
@@ -219,12 +224,12 @@ impl PhoneControlProviderKeyV1 {
     norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_data_model::phone_control::PhoneControlProviderPolicyCommitmentV1")]
-pub struct PhoneControlProviderPolicyCommitmentV1(Hash);
+pub struct PhoneControlProviderPolicyCommitmentV1([u8; 48]);
 
 impl PhoneControlProviderPolicyCommitmentV1 {
-    /// Borrow the marked Iroha Blake2b digest.
+    /// Borrow the complete SHA3-384 digest.
     #[must_use]
-    pub const fn as_hash(&self) -> &Hash {
+    pub const fn as_hash(&self) -> &[u8; 48] {
         &self.0
     }
 }
@@ -620,12 +625,12 @@ impl PhoneControlProviderPolicyV1 {
     norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_data_model::phone_control::PhoneControlChallengeIdV1")]
-pub struct PhoneControlChallengeIdV1(Hash);
+pub struct PhoneControlChallengeIdV1([u8; 48]);
 
 impl PhoneControlChallengeIdV1 {
-    /// Borrow the marked Iroha Blake2b digest.
+    /// Borrow the complete SHA3-384 digest.
     #[must_use]
-    pub const fn as_hash(&self) -> &Hash {
+    pub const fn as_hash(&self) -> &[u8; 48] {
         &self.0
     }
 }

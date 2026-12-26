@@ -83,7 +83,7 @@ max_parallel_fetches = 32
 max_pins = 10_000
 por_sample_interval_secs = 600
 pdp_sample_window = 64
-pdp_tree_memory_limit_bytes = "512 MiB"
+pdp_tree_memory_limit_bytes = "2 GiB"
 reputation_trust_policy_path = "/etc/iroha/sorafs-reputation-trust-policy.to"
 hedging_feed_trust_policy_path = "/etc/iroha/sorafs-hedging-feed-trust-policy.to"
 moderation_screening_enabled = false
@@ -311,7 +311,11 @@ from one finalized state view. Before it claims or signs a ready delivery, it
 also requires the runtime signer's account to hold the exact
 provider-scoped `CanRecordSorafsProofOutcome` permission, directly or through
 a role, in finalized state. A missing or differently scoped grant defers the
-delivery without consuming a retry. The standard `irohad` launcher never
+delivery without consuming a retry. Under the
+[reliability rules](pin_registry_plan.md#governed-reliability-rules) the ledger
+itself requires this permission for every PDP archive, because the provider
+signs the proof but nobody signs the decision around it. Any account may still
+relay a PoTR receipt, whose status both parties signed. The standard `irohad` launcher never
 derives this signer from validator key material or adapts its node key at this
 boundary. For a configured binding, the launcher resolves the
 governed signer through its authenticated runtime-provider broker and qualifies
@@ -402,7 +406,30 @@ payloads round-trip cleanly alongside the Torii APIs.【crates/sorafs_node/tests
    the payload digest, and rebuilds both PoR and PDP trees from those bytes. It
    rejects any mismatch in manifest/profile geometry, persisted PoR state, PDP
    roots/counts, sample window, or seal timestamp before serving data, and sums
-   all rebuilt PDP trees against the configured aggregate memory budget.
+   all rebuilt PDP trees against the configured aggregate memory budget. Startup
+   warns if that budget cannot hold the trees of a full store.
+   - The index is the commit point of every admission and removal. It consists of
+   up to 256 files, `index/<xx>.norito`, one for each first byte of a manifest
+   digest. A change replaces the one file of its manifest, so its cost does not
+   follow the size of the whole store. Each file is created empty, durably,
+   before the first payload that belongs to it moves into place. If a stored or
+   retired payload exists without its index file, startup stops, because an
+   empty file would forget stored replicas. Put back the last version of that
+   file, or move the data directory away and ingest the assignments again. Never
+   put back an older version of one file: startup deletes every payload that the
+   index does not name, so it would delete everything stored since. A backup is
+   usable only as a copy of the whole data directory from one moment.
+   - An evicted payload that cannot be deleted stays in `gc_trash/`. The next
+   eviction, the next ingest of the same manifest and the next start try again.
+   The manifest is not stored again while its old copy exists.
+   - Startup removes staging files that an interrupted write left behind.
+   - A missing or unreadable chunk, or one with the wrong length or digest, puts
+   its own manifest into quarantine. The other manifests stay available. This
+   includes a manifest whose `chunks` directory cannot be opened.
+   - A chunk file whose metadata changes during a read is read again, up to three
+   times. A backup tool that touches a healthy file therefore does no harm.
+   - A passing host condition, such as too many open files, says nothing about
+   the stored bytes. Startup stops with that error and can simply be repeated.
    - Restore bounded auxiliary runtime state from
      `runtime-state/auxiliary-snapshot-v5.to`. A canonical
      `runtime-state/initialized-v5` marker closes initialization. Earlier
@@ -442,6 +469,9 @@ payloads round-trip cleanly alongside the Torii APIs.【crates/sorafs_node/tests
      ensure the chunk plan matches the manifest metadata.
    - Check quotas. If capacity/pin limits would be exceeded respond with a
      policy error (Norito structured).
+   - Check the free space of the volume. Admission refuses a payload that would
+     leave less than 256 MiB, so index, journal and garbage collection writes
+     still succeed on a nearly full disk.
    - Stream chunk data into the `ChunkStore`, verifying digests as we ingest.
      Update PoR trees and store manifest metadata in the registry.
 4. **Fetch Workflow**:
@@ -488,9 +518,15 @@ payloads round-trip cleanly alongside the Torii APIs.【crates/sorafs_node/tests
   exact `(policy_id, revision, predecessor_digest, policy_digest)` tuple:
   revision one has no predecessor, same-identity rotation advances exactly one
   revision and names the prior leaf digest, and a replacement identity restarts
-  at revision one. Orders begin at assignment revision one; a governed
-  reassignment is an exact compare-and-set successor and is forbidden after
-  completion processing starts.
+  at revision one. Each assignment change advances one revision by compare-and-set.
+  A certified block may contain several manual revisions before completion
+  processing begins. The archive retains the block's final revision and verifies
+  all other order fields. Under the reliability selection an automatic order
+  permits one replacement per block, preserving completed slots and their
+  evidence. A ticket-authorized supplemental order keeps its original spare.
+  An approved pin can change its alias through `BindManifestAlias`. The archive
+  verifies the changed proof against the same content root and the pin's
+  approval and retention bounds. A retired pin retains its final binding.
 - The supervised provider-ingest runtime reads one bounded immutable finalized
   snapshot, stores verified content, and builds `CompleteReplicationOrder` with
   the exact expected owner/policy, order assignment revision, and one-based
@@ -570,9 +606,13 @@ payloads round-trip cleanly alongside the Torii APIs.【crates/sorafs_node/tests
   reader as native signer authority, including its retained-committee trust
   boundary. The runtime pages that immutable archive rather than scanning the
   live head. Capture authenticates network/genesis, block hash, block time and
-  executed result against one frozen durable boundary. Startup reconciles only
-  an exact replay or one missing committed successor after current consensus
-  replay; a larger gap fails. Retention binds the certified block id (header
+  executed result against one frozen durable boundary. Startup reconciles an
+  exact replay or one missing committed successor directly. A longer suffix
+  requires isolated re-execution from signed genesis with the node’s original
+  native startup inputs. Each restored height must match its certified Kura
+  key and result. Recovery cannot cross a learned history boundary. Missing
+  source material or a failed replay keeps provider ingestion suspended.
+  Retention binds the certified block id (header
   and result), independent of the local quorum's signature subset. No retired
   sidecar receipt or pending-V2 replay path authorizes archive capture. Typed
   below-retention-floor failures and generation/key/finality-fenced compaction
@@ -584,10 +624,18 @@ payloads round-trip cleanly alongside the Torii APIs.【crates/sorafs_node/tests
   its prefix. Manual mode is the default and rejects every checkpoint candidate
   at startup; authority mode recovers only the exact approved checkpoint and
   rejects missing, substituted, stale, or test-marked providers.
-  A capture refused at the archive's entry or byte bound holds its committed
-  decision, so a bound reached stops that node committing, and a network whose
-  provider seats reach it together loses quorum. In authority mode one
-  supervised `irohad` worker prevents this. When either bound is three quarters
+  Local archive capacity, projection-size and file I/O refusals suspend provider
+  ingest. The executor continues authenticating certified cuts and acknowledging
+  decisions. The last durable archive record and certified Kura suffix identify
+  missing work across restart. A supervised worker catches up in bounded steps.
+  Assignment reads and activation resume only after matching the exact live
+  projection at zero lag. Damaged certificates and noncanonical state remain
+  hard errors. By default each anchor allows 4,096 assignment rows, with at most
+  4,096 for one provider. Each replica counts separately. Capture meters actual
+  canonical bytes before copying orders across assignments, and enforces the
+  final record byte limit. A row or record bound too small for the certified
+  history requires sizing the archive to fit before ingestion can resume.
+  In authority mode, when either retention bound is three quarters
   used it starts a retention cycle, which compacts down to half of that bound
   and ends. Each step prunes at most 1,024 records or 64 MiB. A step prunes only
   anchors this process already proved, through its fresh walk at open and its
@@ -617,7 +665,15 @@ payloads round-trip cleanly alongside the Torii APIs.【crates/sorafs_node/tests
   all obligation pins and ignores only advisory continuation hints recorded while
   admission was blocked. A poisoned registry refuses admission and retention until
   restart reauthenticates the sealed outbox and archive. Recent scan continuations retain
-  separate two-hour hints; their expiry never releases an admission lease.
+  separate two-hour hints. Their expiry never releases an admission lease.
+  Each complete, validated provider page covers the interval after its input
+  cursor through its continuation key, or through the end for a final page.
+  A strictly later leased page that omits an active order in that interval
+  records an assignment withdrawal and releases the old admission anchor.
+  Missing pages and errors provide no such evidence. A later reassignment
+  must match the same immutable job and starts fresh without old signing or
+  source material. Terminal capacity protects prior outcomes and can postpone
+  a withdrawal until another scan.
   A fence's generation is the one its checkpoint binds: preparation requires it
   exactly, and installation and recovery accept a later one, because captures
   only append above the fence and the base and prefix are compared directly.
@@ -628,8 +684,8 @@ payloads round-trip cleanly alongside the Torii APIs.【crates/sorafs_node/tests
   retained lock move into the node, with path, policy and authority binding
   rechecked rather than reopened. At capacity, startup may compact bounded
   prefixes under the qualified authority while preserving those pending anchors
-  and retry the exact held commit. If active obligations prevent enough space
-  being reclaimed, startup still refuses without dropping jobs or lowering caps.
+  and retry the missing certified capture. If active obligations prevent enough
+  space being reclaimed, provider ingest stays suspended with its jobs and caps intact.
   Manual mode cannot compact without a qualified retention authority; its worker
   warns from the high watermark onward. Long-lived active obligations can still
   exhaust capacity; preserve their history and the pending jobs when resolving it.
@@ -663,8 +719,8 @@ The persisted storage boundary is fail-closed in v1:
   attempt directory before publishing the completed directory atomically;
   rejected or failed attempts can clean only their own staging state;
 - startup resolves interrupted transactions deterministically: it restores a
-  manifest moved to GC while the old index is still authoritative, purges GC
-  data after the new index is authoritative, and removes stale staging or
+  manifest moved to GC while its index file still names it, purges GC data once
+  that file no longer does, and removes stale staging or
   unindexed ingest directories. Unknown transaction names and symlinked
   transaction directories fail startup instead of being traversed;
 - atomic index and metadata replacement pins the opened parent identity before
@@ -690,7 +746,16 @@ The persisted storage boundary is fail-closed in v1:
   process-local access sequence. They never serialize, write, or sync the global
   index or manifest metadata. Access recency can reset after restart; it is
   advisory and cannot authorize deletion. Admission and eviction publish index
-  mutations in the order established by the storage-state write lock;
+  changes one after another, in the order of the store's commit lock;
+- CID requests use a derived metadata index sorted by site rank and separately by
+  digest. Generic hex CID references select the lowest digest. Exact-CID lookup takes logarithmic comparisons and never scans other
+  manifests or file layouts. Site preference remains root `index.html`, file count,
+  manifest digest, then manifest ID. Startup rebuilds the index from authenticated
+  canonical metadata, including quarantined manifests; it is never persisted as
+  a second authority. Ingest reserves and prepares the entry before publication,
+  and ingest/eviction update it under the same storage writer as the authoritative
+  manifest map. Repair changes runtime proof availability without changing CID
+  selection. No fallback inventory scan is used;
 - chunk files belong to individual manifest directories. Expired manifests can
   retire even if their digests occur in another manifest or repeat within the
   same manifest. GC decrements every occurrence, deletes only the retiring
@@ -735,7 +800,7 @@ The persisted storage boundary is fail-closed in v1:
   do not align exactly with the canonical chunk plan;
 - index, manifest, and metadata reads open regular files without following the
   leaf symlink and enforce structural byte ceilings before allocation (64 MiB
-  for the index and per-manifest metadata, 16 MiB for a manifest envelope);
+  for each index file and per-manifest metadata, 16 MiB for a manifest envelope);
 - the filesystem Governance DAG publisher fully qualifies bounded encoded and
   JSON sources (64 MiB each), digest sidecars, canonical chunk plans, and CAR
   archives before publishing one authoritative
@@ -811,9 +876,16 @@ chunk (4 MiB protocol maximum).
 
 Sources persist under `.publisher-sources`, outside the serving index. The
 configured `max_capacity_bytes` separately bounds reserved source payload plus
-metadata, and `max_pins` bounds session count. Reservations survive restart;
-expired reservations are reclaimed when another reservation is admitted. A new
+metadata, and `max_pins` bounds session count. Reservations survive restart.
+Another reservation, garbage collection and a restart each reclaim the expired
+ones. A session whose header no longer verifies is discarded, because its
+publisher can send it again. A chunk that no longer verifies is requested
+again, and one that is found during the ingest discards the session. A new
 finalized assignment revision removes the previous revision's staged chunks.
+A new reservation needs free space for twice its size, because the ingest
+writes a second copy. Each staged write and each ingest also leaves 256 MiB
+free for the index, the journals and garbage collection. Otherwise it is
+refused with `DiskSpaceExhausted`, which Torii reports as status 503.
 A metadata cache retains at most 32 verified sessions and 16 MiB of canonical
 metadata, further limited by the configured session and capacity quotas. Decoded
 plans remain bounded by these limits and the per-header decoder limits; the byte
@@ -884,8 +956,7 @@ assignment revision and exact completion payload. Expiration checks use both
 finalized consensus time and local UTC; completion epochs remain consensus-bound.
 
 Complete publisher staging is the initial source. While a payload is still being staged,
-the outbox persists the next poll and the number of actual source failures. A timed-out
-fetch or a rejected payload consumes the configured retry budget. Optional
+the outbox persists the next poll and the number of actual source failures. Optional
 `native_source_origins` maps canonical provider-id hex to explicit HTTPS origins;
 only numeric loopback HTTP origins are permitted for local networks. Redirects,
 environment proxies and encoded HTTP response bodies are disabled.
@@ -893,16 +964,114 @@ environment proxies and encoded HTTP response bodies are disabled.
 `SorafsAssignedSourceRequestV1`. It authenticates the assigned target's owner and
 completion permission, both native admissions, exact pending assignment and
 unexpired approved pin against current durable finality and the request's floor.
+Normally both peers must belong to the same assignment. For a governed
+one-copy supplemental order, the native worker can also pull from a completed
+original replica or a completed spare for another loss on this pin. Both ends
+recheck the active recovery index, failed or escalated ticket, completed
+receipts and spare independence. They also check the per-pin loss index for
+each original source, so an expired replacement cannot make a failed copy
+eligible again. See [replacement planning](pin_registry_plan.md#planning-a-replacement)
+for the authenticated read and separate issuance step.
+An origin alone grants no access. If no eligible peer is configured, ingestion
+continues to wait for local staging. A recovery worker validates the complete
+bounded list before applying the per-fetch limit. If the list spans multiple
+pages, the durable claim generation rotates through them across deferrals and
+restarts. Each visit to a page rotates the first metadata peer. This also
+applies to a single page and to ordinary assignments. The canonical identities
+in the authorization stay sorted. An invalid or busy response leaves the other peers
+eligible, and the next chunk starts with the last successful peer.
+
+Transfers run beside the scan. A scan only claims an assignment and starts its
+transfer, so a slow source holds up no other assignment. When a transfer ends,
+the worker scans again at once and completes the order from a fresh finalized
+row. `max_source_jobs_per_tick` (default 16) bounds how many transfers run at
+one time. Each holds one blocking worker and at most one verified response of
+4 MiB. It also holds one pin place (`max_parallel_fetches`, default 32) until it
+ends, so keep that limit above `max_source_jobs_per_tick` to leave room for other
+pins. If all transfers are in use, the next scan starts with the first order that
+found none free. Shutdown stops waiting transfers and joins the running writers.
+
+A transfer has two time limits:
+
+- The budget for the whole transfer is `source_operation_timeout_ms` plus one second for each
+  MiB of payload. It includes time waiting for a blocking worker.
+- One request takes at most 60 seconds and shares the remaining time with the
+  untried peers. A peer that falls behind this pace gives way to one that was
+  not tried or was faster. If no peer answers, the transfer waits and asks them
+  again. It ends as interrupted once no verified chunk has arrived for
+  `source_operation_timeout_ms`.
+
+The end of an attempt decides whether it consumes the retry budget:
+
+| End of the attempt | Retry budget |
+|---|---|
+| No source could be reached or answered in time, or the transfer was interrupted, also by node shutdown | Unchanged |
+| This node could not finish reading its own certified state | Unchanged |
+| Another writer still holds the manifest | Unchanged |
+| Every pin place of the node is taken | Unchanged |
+| The store has no room: disk space, capacity, pin count or PDP tree memory | Unchanged |
+| The transfer used up its whole time budget | One attempt |
+| Every source offered the payload but refused its chunks | One attempt |
+| The payload failed verification, or another storage error occurred | One attempt |
+
+An unchanged row is tried again after 30 seconds, within the configured limits
+of the retry delay. Verified chunks of an unfinished attempt are not kept for
+the next one.
+
 The source repeats authorization after reading. Its sole canonical response is
 `ProviderSourceResponseV1::Metadata(header)` for a metadata request or
-`ProviderSourceResponseV1::Chunk(upload)` for an exact ordinal request, bounded to
-4 MiB plus 4 KiB of framing. Metadata is authenticated once; subsequent chunk
-responses carry only the ordinal and bytes. Indexed storage reads retain the
+`ProviderSourceResponseV1::Chunks(uploads)` for an ordinal request. The latter
+holds the requested chunk and the chunks that directly follow it, at most 64
+chunks and 4 MiB of payload plus the framing bound. One authorization round trip
+therefore covers a full response instead of one small chunk. The receiver
+rejects the whole response if any chunk is out of order or fails its commitment.
+Metadata is authenticated once; subsequent chunk
+responses carry only ordinals and bytes. Indexed storage reads retain the
 manifest lifecycle lease without cloning or scanning its full plan. The receiver
 checks each chunk against the retained ordinal, length and digest, buffers one
-verified chunk, rechecks authority before and after every read including EOF, and makes
-deadline, revocation and read failures terminal for that ingest stream. Final
-admission still rebuilds the complete CAR, PoR and PDP commitments.
+verified response and rechecks authority before and after every read, including EOF.
+Each check covers the metadata provider and every peer that contributed a verified
+chunk on a single certified view. Failed attempts add no contributor. Loss of
+authority, timeout or a failed read permanently closes that stream. After the
+CAR, PoR and PDP checks and staging sync, the receiver rechecks contributors
+before publication without reading the transport again. Malformed metadata and
+a wrong whole-payload digest consume bounded retries if no alternative succeeds.
+
+The local probe may commit a complete publisher upload. Both that operation and
+a remote write keep renewing the claim past a soft storage timeout until the
+writer returns. Cancellation joins the writer before releasing the operation.
+A slow probe that finds an incomplete upload can still fetch from peers. On node
+shutdown the copy of a staged upload stops at the next chunk, and the upload stays
+staged. The worker runs one transfer per manifest. A second order for the same
+manifest, such as a Musubi purpose order beside the automatic one, waits and then
+takes the stored payload. If the lease expires,
+the worker discards the result and continues scanning within its tick budget.
+The next claim charges the expiry and rechecks local storage before signing.
+
+One assignment cannot stop the others. If the ledger, signer, source or storage
+refuses a single row, the worker counts it as failed, releases its claim and
+continues with the next row. A full outbox defers new rows until space is free.
+A job that needs a terminal slot while none is free keeps its state and waits.
+A tick that fails as a whole is repeated after a pause that doubles up to one
+minute. The worker then reports itself as unready. It never ends the node.
+
+These cases need an operator:
+
+| State | What to do |
+|---|---|
+| The outbox store reports poisoned durability | Repair the volume and restart the node. |
+| Rows keep waiting because the store is full | Free disk space or raise the limit that the log names. No restart of the assignment is needed. |
+| A row is a dead letter | Repair its cause. The row blocks only its own assignment. The issuer can revise that assignment to another provider before the deadline. |
+| A configured dependency has another identity | Correct the configuration and restart the node. |
+
+The other optional SoraFS services follow the same rule. PoR reputation repeats a
+failed step after a growing pause. Provider attestation, reserve transparency,
+stream-token reconciliation and deferred reputation assembly stop on a refused
+binding or damaged record. The node and its consensus duties continue, and the
+log repeats the reason every ten minutes. Restart the node after repairing the
+cause. The [recovery issuer](#automatic-replacement-issuance) keeps running when a
+journal record is damaged. It logs the failed check on every scan of that copy and
+continues with the others. An invalid issuer configuration refuses node startup.
 
 The native checkpoint adapter retains a process lock and serializes exact
 predecessor CAS under an owner-only directory, bounded canonical records,
@@ -910,6 +1079,78 @@ predecessor CAS under an owner-only directory, bounded canonical records,
 writers and process crashes. Restored state must still reconcile with authenticated
 finalized ledger replay; filesystem persistence is not a hardware rollback seal.
 
+### Automatic replacement issuance
+
+On Unix and Windows, `irohad` supervises an optional issuer configured by
+[`[sorafs.repair.recovery]`](../references/configuration.md). It runs independently
+of `sorafs.repair.enabled`, local storage and provider identity. Flat node
+configurations require `--sora`. Emergency Fast startup skips the issuer.
+Provision a separate signing account and an existing owner-only `journal_dir`.
+Use one durable journal per issuer and a single issuer for each authorized copy.
+
+Each interval scans one page of up to 16 repair tasks and considers at most
+one candidate for [replacement planning](pin_registry_plan.md#planning-a-replacement).
+Certified ledger time and host UTC must both lie in the authorized window.
+The signed transaction lives at most two minutes and must expire strictly
+before both the authorization end and the order deadline.
+
+The journal keeps one chain of signed attempts for each network, issuer,
+manifest digest and lost provider. It records dispatch before queue submission
+and hands each attempt to the queue at most once, even across ticket changes
+and restarts. It marks an attempt applied only after verifying the exact native
+transaction result and the current order record on certified state. A restart
+after pin retirement can still verify the historical loss and record issuance.
+This does not revive a route or a storage assignment.
+
+A fresh attempt starts only when the previous one can no longer issue its order:
+
+| End of the attempt | Required proof |
+|---|---|
+| Unsent | The journal never dispatched it and its lifetime ended on the local clock. |
+| Lapsed | Certified ledger time passed its lifetime and no certified block includes it. |
+| Rejected | A certified block includes it with a failed execution. |
+| Expired | The order it issued expired on certified state without a completion. |
+
+An ambiguous submission therefore needs no manual step. It waits until the
+ledger settles it. An idle network certifies no later time, so a lost
+submission waits for the next block. The issuer pauses for `interval_secs`
+after the first attempt and doubles the pause each time, up to one hour. One
+copy gets at most 16 attempts.
+
+These cases need an operator:
+
+- The ledger or the configured window permits no order. The issuer logs the
+  cause, such as no independent spare with free capacity, no surviving admitted
+  source, a missing permission or an authorization that has ended. It plans again
+  on every scan, so it continues once the cause is gone.
+- A replacement order expired without a completion. Its ticket is used up, so
+  the issuer waits. Report a new repair failure of the same copy. Once that
+  ticket has failed or been escalated, the issuer plans a fresh order.
+- All 16 attempts ended without a replacement. The issuer logs an error and
+  leaves the copy to manual issuance. It is quiet again once the ledger records
+  a pending or completed replacement of the copy, whoever issued it.
+- A completed replacement is lost. Authorize the pair of the manifest and that
+  replacement provider in the configuration. The issuer never widens its own
+  authorization.
+- The journal was rolled back or lost. Stop issuance and reconcile against the
+  ledger. Software custody cannot reconstruct the dispatch history.
+- The node no longer holds the block that carries a dispatched attempt, for
+  example after its block store was replaced. The committed transaction index
+  still prevents a second order, but the issuer cannot certify the first one and
+  logs a failed check on every scan. Restore the block, or reconcile against the
+  ledger.
+- Two issuers cover the same copy. They can submit duplicates. The ledger
+  accepts only one live replacement, but both pay transaction fees.
+
+The issuer continues to check applied orders when their tickets recur in the scan.
+A missing completion after the inclusive deadline on either clock triggers a warning.
+A separate notice requires a certified completion for the spare with its finalized
+anchor on the current chain. As in Core, the signed anchor may name any committed
+prefix before completion. The issuer verifies order execution separately.
+The issuer repeats a notice once an hour while its cause may need an operator.
+Every notice names the manifest and the lost provider. These notifications can
+repeat after restart and never trigger another submission. A completion alone does not establish
+that the provider is currently reachable.
 
 ### Authenticated remote repair sources
 
@@ -932,7 +1173,10 @@ an approved unexpired pin, and authenticated finalized ancestry. They repeat
 these checks after payload I/O. Missing/corrupt payload, expiry, revocation and
 stale leases refuse the request. The ordinary source read verifies the chunk
 commitment; the receiving worker verifies it again before atomic replacement,
-and only full CAR/PoR verification can clear quarantine. This source capability
+and only full CAR/PoR verification can clear quarantine. The worker divides the
+time left for a chunk among the sources it has not asked yet, so one stalled
+source cannot use up the repair. The source that answered is asked first for the
+next chunk. This source capability
 authorizes repair only; initial replication has its own assignment authority.
 
 The UTC checks describe configured software clock assumptions. The remote

@@ -6,7 +6,7 @@
 
 use super::{
     admitted::admit,
-    block::TransactionTouches,
+    block::TransactionChanges,
     touches::{PreparedTouch, SortedTouches},
     *,
 };
@@ -15,7 +15,7 @@ use concread::bptree::{
 };
 use iroha_allocation::AllocationBudget;
 
-// Keep this as the LAST Transaction field, after both checkpoints and touches.
+// Inside the last Transaction field, this guard follows the owned touches.
 // Transaction::drop records whether unwinding began before field cleanup. The
 // original checkpoints can still roll back a failed ordinary child. A new cleanup
 // panic poisons the parent; an already armed edit/apply failure stays sticky.
@@ -73,6 +73,9 @@ where
     /// before returning. Empty ordered touch storage allocates nothing. Applying
     /// the transaction keeps its edits in this block; dropping it restores both
     /// original parent roots and preserves the parent's previous dirty state.
+    /// Both checkpoints advance their prepaid generations here. Only the
+    /// rollback cuts, touch set and cleanup guard wait for the first attempted edit.
+    #[inline]
     pub fn try_transaction_admitted(
         &mut self,
     ) -> Result<Transaction<'_, K, V, Prepaid<P>>, AdmittedStorageError> {
@@ -85,14 +88,14 @@ where
             .expect("original admitted block pool");
         self.failed = true;
         let OriginalWriters { revert, blocks } = self.writers.as_mut();
-        let blocks = match blocks.checkpoint() {
+        let blocks = match blocks.deferred_checkpoint() {
             Ok(blocks) => blocks,
             Err(error) => {
                 self.failed = false;
                 return Err(AdmittedStorageError::Planning(error));
             }
         };
-        let revert = match revert.checkpoint() {
+        let revert = match revert.deferred_checkpoint() {
             Ok(revert) => revert,
             Err(error) => {
                 drop(blocks);
@@ -105,13 +108,12 @@ where
         Ok(Transaction {
             blocks: Some(blocks),
             revert: Some(revert),
-            touched: TransactionTouches::Admitted(SortedTouches::new()),
             parent_dirty: &mut self.dirty,
             parent_applied_transactions: &mut self.applied_transactions,
             dirty,
             failed: false,
             allocation: Some(allocation),
-            parent_failure: Some(ParentFailure::new(&mut self.failed)),
+            changes: TransactionChanges::Unopened(Some(&mut self.failed)),
         })
     }
 }
@@ -163,11 +165,7 @@ where
             "admitted transaction edit unwound; abandon the parent block"
         );
         assert!(
-            !self
-                .parent_failure
-                .as_ref()
-                .expect("original admitted parent")
-                .is_failed(),
+            !self.changes.parent_failed(),
             "admitted parent block is unusable"
         );
         self.blocks
@@ -182,18 +180,12 @@ where
 
     pub(super) fn arm(&mut self) {
         self.failed = true;
-        self.parent_failure
-            .as_mut()
-            .expect("original admitted parent")
-            .arm();
+        self.changes.admitted_parent_mut().arm();
     }
 
     pub(super) fn resolve(&mut self) {
         self.failed = false;
-        self.parent_failure
-            .as_mut()
-            .expect("original admitted parent")
-            .resolve();
+        self.changes.admitted_parent_mut().resolve();
     }
 
     /// Insert through both original checkpoints and retain one ordered touch.
@@ -216,7 +208,7 @@ where
         let mut prepared = None;
         let current = self.blocks.as_mut().expect("original current checkpoint");
         let undo = self.revert.as_mut().expect("original undo checkpoint");
-        let touches = self.touched.admitted_mut();
+        let touches = self.changes.admitted_mut();
         let prepared_slot = &mut prepared;
         let result = current
             .try_insert_with_undo_admitted(undo, key, value, move |pair, key| {
@@ -262,7 +254,7 @@ where
         let mut prepared = None;
         let current = self.blocks.as_mut().expect("original current checkpoint");
         let undo = self.revert.as_mut().expect("original undo checkpoint");
-        let touches = self.touched.admitted_mut();
+        let touches = self.changes.admitted_mut();
         let prepared_slot = &mut prepared;
         let result = current
             .try_remove_with_undo_admitted(undo, key, move |pair, key| {
@@ -335,7 +327,7 @@ where
     ) -> impl DoubleEndedIterator<Item = TouchedEntry<'_, K, V>> + ExactSizeIterator {
         self.assert_admitted_operable();
         let current = self.blocks.as_ref().expect("original current checkpoint");
-        self.touched.admitted().iter().map(move |key| TouchedEntry {
+        self.changes.admitted_iter().map(move |key| TouchedEntry {
             key,
             before: current.get_before(key),
             after: current.get(key),
@@ -365,12 +357,38 @@ where
     /// Release transaction-local touch keys while both rollback guards are still
     /// armed. Only after both checkpoint applies and their cleanup succeed does
     /// the original parent become usable. This publishes no storage generation.
+    #[inline]
     pub fn apply(mut self) {
         self.assert_admitted_operable();
+        if let TransactionChanges::Unopened(parent) = &mut self.changes {
+            // Both original cursors passed their checks above. Each attempted
+            // edit arms the owning variant first, even on admission refusal.
+            // With no such loan neither checkpoint can own a displaced buffer,
+            // and the parent's dirty bit still equals the child's. As for
+            // edited children, keep the pair poisoned through count overflow.
+            let failed = parent.take().expect("original admitted parent");
+            *failed = true;
+            self.blocks
+                .take()
+                .expect("original current checkpoint")
+                .apply_reserved();
+            self.revert
+                .take()
+                .expect("original undo checkpoint")
+                .apply_reserved();
+            super::advance_unopened(failed, self.parent_applied_transactions);
+            *failed = false;
+            return;
+        }
+        self.apply_edited_admitted();
+    }
+
+    #[inline(never)]
+    fn apply_edited_admitted(mut self) {
         self.arm();
         drop(core::mem::replace(
-            &mut self.touched,
-            TransactionTouches::Admitted(SortedTouches::new()),
+            self.changes.admitted_mut(),
+            SortedTouches::new(),
         ));
         let current_retirement = self
             .blocks

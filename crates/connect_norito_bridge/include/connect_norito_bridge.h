@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define CONNECT_NORITO_BRIDGE_ABI_VERSION 33
+#define CONNECT_NORITO_BRIDGE_ABI_VERSION 34
 
 #define CONNECT_NORITO_ERR_ACCOUNT_ADDRESS -200
 #define CONNECT_NORITO_ERR_UNSUPPORTED_ALGORITHM -21
@@ -35,6 +35,13 @@ extern "C" {
 #define CONNECT_NORITO_ERR_INSTRUCTION_UNREGISTERED -516
 #define CONNECT_NORITO_ERR_INSTRUCTION_PAYLOAD -517
 #define CONNECT_NORITO_ERR_TRANSACTION_ARCHIVE -518
+#define CONNECT_NORITO_ERR_KAIGI_INVALID_INPUT -701
+#define CONNECT_NORITO_ERR_KAIGI_INVALID_STATEMENT -702
+#define CONNECT_NORITO_ERR_KAIGI_BLINDING_MISMATCH -703
+#define CONNECT_NORITO_ERR_KAIGI_PROOF_REJECTED -704
+#define CONNECT_NORITO_ERR_KAIGI_KEY_MISMATCH -705
+#define CONNECT_NORITO_ERR_KAIGI_UNAVAILABLE -706
+#define CONNECT_NORITO_ERR_KAIGI_INTERNAL -707
 
 /* Explicit Norito layout selectors; nothing infers a layout from payload bytes. */
 #define CONNECT_NORITO_LAYOUT_CURRENT 0
@@ -114,6 +121,79 @@ typedef struct ConnectNoritoSorafsReferenceBundlePayload {
 
 // ---------------- Bridge ABI ----------------
 uint32_t connect_norito_bridge_abi_version(void);
+
+// Local Parliament wallet. Import the ABI-34 bridge and require wallet revision 1.
+// UTF-8 strings are length-delimited, without a terminator. Body, authenticated
+// seal and current whole board are canonical Norito bytes. Inputs are borrowed
+// only for the call. No signing key, credential, intent or proving tape crosses
+// this boundary. No function performs network I/O or grants production authority.
+// Register/vote return a positive single-use job or zero. At most four jobs are
+// live at once. Always finish or close. Buffer calls return zero on success,
+// nonzero on refusal, and clear both valid output slots on failure. Use
+// connect_norito_free on success. All output slots must be disjoint and writable.
+uint32_t connect_norito_parliament_wallet_revision_v1(void);
+int64_t connect_norito_parliament_wallet_register_v1(
+    const uint8_t* directory, size_t directory_len, const uint8_t* network, size_t network_len,
+    const uint8_t* account, size_t account_len, const uint8_t* body, size_t body_len,
+    const uint8_t* assignment_hex, size_t assignment_len);
+int32_t connect_norito_parliament_wallet_registration_frame_v1(
+    const uint8_t* json, size_t json_len, uint8_t** out, size_t* out_len);
+int32_t connect_norito_parliament_wallet_disclosure_v1(
+    const uint8_t* network, size_t network_len, const uint8_t* seal, size_t seal_len,
+    const uint8_t* board, size_t board_len, uint8_t** out, size_t* out_len);
+// Acknowledgement must echo the complete disclosure explicitly accepted by the voter.
+int64_t connect_norito_parliament_wallet_vote_v1(
+    const uint8_t* directory, size_t directory_len, const uint8_t* network, size_t network_len,
+    const uint8_t* seal, size_t seal_len, const uint8_t* board, size_t board_len,
+    const uint8_t* choice, size_t choice_len, const uint8_t* ack, size_t ack_len);
+// Finish waits and consumes the job, yielding the public registration JSON or
+// the stamped ballot frame. Cancel returns 1 if publication was suppressed.
+// Close drops the handle, cancelling outstanding work. If another thread is
+// finishing the job, join that call before assuming the worker has stopped.
+int32_t connect_norito_parliament_wallet_finish_v1(int64_t job, uint8_t** out, size_t* out_len);
+int32_t connect_norito_parliament_wallet_cancel_v1(int64_t job);
+void connect_norito_parliament_wallet_close_v1(int64_t job);
+
+// Private Kaigi proofs. Import the ABI-34 bridge and require proof revision 1.
+// A statement is one canonical KaigiStatementV1 Norito frame built from certified
+// call state. The blinding is exactly 32 canonical nonzero Pasta Fp bytes; it is
+// borrowed for the call and every native copy is cleared. Artifacts are the
+// commitment, the nullifier (or usage commitment) and the pre-state digest, 32
+// bytes each, followed by the canonical proof envelope. Calls with output slots
+// return zero and the result, or a CONNECT_NORITO_ERR_KAIGI_* code and its UTF-8
+// text. Release every non-null buffer with connect_norito_free. A verified proof
+// does not establish call state, nullifier freshness or ledger acceptance.
+uint32_t connect_norito_kaigi_proof_revision_v1(void);
+// Fills exactly 32 caller-owned bytes; reports only a code.
+int32_t connect_norito_kaigi_blinding_generate_v1(uint8_t* out, size_t out_len);
+// Authorization hash then usage hash of the keys this build proves with, 64 bytes.
+int32_t connect_norito_kaigi_verifying_key_hashes_v1(uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_derive_v1(
+    const uint8_t* statement, size_t statement_len, const uint8_t* blinding, size_t blinding_len,
+    uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_prove_v1(
+    const uint8_t* statement, size_t statement_len, const uint8_t* blinding, size_t blinding_len,
+    uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_verify_v1(
+    const uint8_t* statement, size_t statement_len, const uint8_t* artifacts, size_t artifacts_len,
+    const uint8_t* verifying_key_hash, size_t verifying_key_hash_len,
+    uint8_t** out, size_t* out_len);
+// Media key IDs and usage vouchers of typed Kaigi calls, with the same codes and
+// buffers. A public key is its canonical multihash text, a body or voucher one
+// canonical KaigiUsageVoucherBodyV1 or KaigiUsageVoucherV1 Norito frame, and a seed
+// a 32-byte Ed25519 private key whose native copies are cleared.
+int32_t connect_norito_kaigi_media_key_id_v1(
+    const uint8_t* public_key, size_t public_key_len, uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_voucher_key_v1(
+    const uint8_t* seed, size_t seed_len, uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_voucher_digest_v1(
+    const uint8_t* body, size_t body_len, uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_voucher_sign_v1(
+    const uint8_t* body, size_t body_len, const uint8_t* seed, size_t seed_len,
+    uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_voucher_verify_v1(
+    const uint8_t* voucher, size_t voucher_len, const uint8_t* voucher_key, size_t voucher_key_len,
+    uint8_t** out, size_t* out_len);
 
 // Independently signed runtime selects all six inputs. Authenticates historical Global tip only.
 // Output is bounded JSON {height:decimal-string,context_id:hex,block_hash:hex}; free with connect_norito_free.
@@ -266,9 +346,11 @@ int32_t connect_norito_committed_transaction_candidate_block_hash_v1(
 // FindTransactions with canonical AND(authority_eq, entry_eq), default selector
 // and params, a caller-supplied unique 32-byte nonce, and fixed 100-second TTL.
 // The external Ed25519 signer signs the returned exact 32-byte payload hash.
-// Both calls must receive identical arguments; finalization verifies the
-// signature against the authority's single controller. The signed query is
-// versioned Norito for one POST /v1/query; Torii nonce replay rules prohibit retry.
+// Both calls must receive identical arguments. Finalization also takes the
+// authority's 32-byte Ed25519 public key, which the signed query carries as its
+// single-key witness: it must control the authority, and the signature is
+// verified under it. The signed query is versioned Norito for one
+// POST /v1/query; Torii nonce replay rules prohibit retry.
 int32_t connect_norito_committed_transaction_query_payload_hash_v1(
     const uint8_t* network_id,
     unsigned long network_id_len,
@@ -281,7 +363,7 @@ int32_t connect_norito_committed_transaction_query_payload_hash_v1(
     unsigned long nonce_len,
     uint8_t* out_payload_hash_32);
 
-int32_t connect_norito_committed_transaction_query_finalize_v1(
+int32_t connect_norito_committed_transaction_query_finalize_with_authority_key_v1(
     const uint8_t* network_id,
     unsigned long network_id_len,
     const uint8_t* authority_utf8,
@@ -291,6 +373,8 @@ int32_t connect_norito_committed_transaction_query_finalize_v1(
     uint64_t creation_time_ms,
     const uint8_t* nonce_32,
     unsigned long nonce_len,
+    const uint8_t* authority_public_key_32,
+    unsigned long authority_public_key_len,
     const uint8_t* signature_64,
     unsigned long signature_len,
     uint8_t** out_signed_query,
@@ -423,6 +507,22 @@ int32_t connect_norito_private_settlement_committee_proof_response_verify_v1(
     const uint8_t* requested_payload_digest,
     unsigned long requested_payload_digest_len);
 
+// Verify a retained proof against its exact POST request, network and leg digest.
+// Request JSON is bounded to 12 MiB, response JSON to 32 MiB. Returns 0 or -507.
+int32_t connect_norito_private_settlement_retained_proof_response_verify_v1(
+    const uint8_t* response_json, unsigned long response_json_len,
+    const uint8_t* request_json, unsigned long request_json_len,
+    const uint8_t* expected_network_id, unsigned long expected_network_id_len,
+    const uint8_t* requested_payload_digest, unsigned long requested_payload_digest_len);
+
+// Verify a retained capsule against its exact POST request, network and leg digest.
+// Request JSON is bounded to 12 MiB, response JSON to 32 MiB. Returns 0 or -507.
+int32_t connect_norito_private_settlement_retained_capsule_response_verify_v1(
+    const uint8_t* response_json, unsigned long response_json_len,
+    const uint8_t* request_json, unsigned long request_json_len,
+    const uint8_t* expected_network_id, unsigned long expected_network_id_len,
+    const uint8_t* requested_payload_digest, unsigned long requested_payload_digest_len);
+
 // Verifies one exact policy-bearing auditor capsule POST request and its
 // response, including responder attestation, governed auditor signing-key
 // membership, request-policy equality, and consensus/auditor key separation.
@@ -455,6 +555,15 @@ int32_t connect_norito_private_settlement_audit_approval_response_verify_v1(
     const char* auditor_signing_key,
     unsigned long auditor_signing_key_len);
 
+// Writes the exact purpose-domain bytes that begin every approval signing
+// preimage this bridge verifies and returns their length (59). Returns -507
+// without writing when `out` is null or `out_capacity` is too small. Wrappers
+// compare the bytes with their own constant and refuse a bridge that lacks
+// this export or reports other bytes.
+int32_t connect_norito_private_settlement_audit_approval_signature_domain_v1(
+    uint8_t* out,
+    unsigned long out_capacity);
+
 // ---------------- Chain discriminant helpers ----------------
 // Thread-scoped overrides must be exited on the same thread and in LIFO order.
 // enter returns zero on failure; exit returns zero on success and -1 on misuse.
@@ -473,7 +582,7 @@ int32_t connect_norito_domain_id_validate_v1(const char* input, unsigned long in
 // No normalization is performed. Returns 0 when valid, 1 when invalid, -1 for
 // null input, -2 for invalid UTF-8, and -3 for a native panic. Lengths outside
 // 1..255 are rejected before input is read. No output allocation is returned.
-// This additive ABI-33 export must be admitted explicitly by native consumers.
+// Native consumers must admit this export explicitly, not by ABI version alone.
 int32_t connect_norito_name_validate_v1(const char* input, unsigned long input_len);
 
 // ---------------- Account address helpers ----------------
@@ -498,6 +607,13 @@ int32_t connect_norito_account_address_render(
     unsigned long* out_i105_len,
     uint8_t** out_error_json_ptr,
     unsigned long* out_error_json_len);
+
+// Admit one account controller key without building an account: curve_id is
+// the account curve identifier, key the algorithm's canonical public-key bytes.
+// Returns 0 when admitted, -1 for a null key, and otherwise -200 with the
+// account-address error JSON object in out_error_json (free it with
+// connect_norito_free). This replaces validating a key by building an account.
+int32_t connect_norito_account_public_key_admit_v1(uint8_t curve_id, const uint8_t* key, unsigned long key_len, uint8_t** out_error_json_ptr, unsigned long* out_error_json_len);
 
 // ---------------- Ciphertext frame ----------------
 int32_t connect_norito_encode_ciphertext_frame(
@@ -679,6 +795,9 @@ int32_t connect_norito_public_key_from_private(
     uint8_t** out_public_key_ptr,
     unsigned long* out_public_key_len);
 
+// connect_norito_free does not clear memory. Before you free *out_private_key_ptr,
+// overwrite its *out_private_key_len bytes with a call that the compiler cannot
+// remove, such as memset_s or explicit_bzero.
 int32_t connect_norito_keypair_from_seed(
     uint8_t algorithm_code,
     const uint8_t* seed_ptr,
@@ -1166,6 +1285,14 @@ int32_t connect_norito_decode_control_approve_account(
     const uint8_t* inp, unsigned long inp_len,
     uint8_t** out_ptr, unsigned long* out_len);
 
+// Return the Approve frame's account public key as one canonical Norito
+// PublicKey frame (free with connect_norito_free). The Connect approval exports
+// take that key in the same form after account_id; it must control the
+// single-key account, and is checked before any signature.
+int32_t connect_norito_decode_control_approve_public_key(
+    const uint8_t* inp, unsigned long inp_len,
+    uint8_t** out_ptr, unsigned long* out_len);
+
 int32_t connect_norito_decode_control_approve_signature_bytes(
     const uint8_t* inp, unsigned long inp_len,
     uint8_t** out_ptr, unsigned long* out_len);
@@ -1238,6 +1365,7 @@ int32_t connect_norito_connect_approval_preimage(
     const uint8_t* nonce, unsigned long nonce_len,
     const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id, unsigned long account_id_len,
+    const uint8_t* account_public_key, unsigned long account_public_key_len,
     const uint8_t* permissions_json, unsigned long permissions_len,
     const uint8_t* proof_json, unsigned long proof_len,
     const char* relay_token, unsigned long relay_token_len,
@@ -1250,6 +1378,7 @@ int32_t connect_norito_connect_verify_approval(
     const uint8_t* nonce, unsigned long nonce_len,
     const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id, unsigned long account_id_len,
+    const uint8_t* account_public_key, unsigned long account_public_key_len,
     const uint8_t* permissions_json, unsigned long permissions_len,
     const uint8_t* proof_json, unsigned long proof_len,
     const char* relay_token, unsigned long relay_token_len,
@@ -1297,6 +1426,9 @@ int32_t connect_norito_encode_control_open_ext(
     const uint8_t* permissions_json, unsigned long permissions_len,
     uint8_t** out_ptr, unsigned long* out_len);
 
+// account_public_key is one canonical Norito PublicKey frame (-3 if malformed).
+// A key that does not control account_id, or whose algorithm is not alg, is
+// refused (-411) before any frame is produced.
 int32_t connect_norito_encode_control_mlkem768_approve_with_alg(
     const uint8_t* sid,
     uint8_t dir,
@@ -1304,6 +1436,8 @@ int32_t connect_norito_encode_control_mlkem768_approve_with_alg(
     const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id,
     unsigned long account_len,
+    const uint8_t* account_public_key,
+    unsigned long account_public_key_len,
     const char* permissions_json,
     unsigned long permissions_json_len,
     const char* proof_json,
@@ -1405,13 +1539,20 @@ int32_t connect_norito_open_confidential_memo_v1(
 // -34  missing or invalid typed fee-payment JSON
 /* One wallet-signed CanReadAccountData(authority) grant (change=1) or revoke
  * (change=2) to an exact reporting account. The authority must be a 1-of-1
- * multisig account controlled by the supplied Ed25519 key. The output is a
+ * multisig account. authority_policy is its MultisigPolicy as one exact
+ * canonical Norito frame (at most 4096 bytes; malformed or not 1-of-1: -4); a
+ * policy that is not the authority's own is refused (-32) before any signature
+ * is read. The signer is the policy's member at index 0, an Ed25519 key; the
+ * signing exports refuse a private key whose public key is not that member
+ * (-32), as the single-key exports refuse a key that does not control the
+ * authority. The output is a
  * canonical versioned SignedTransaction and its 32-byte transaction hash.
  * fee_payment_json is required and must contain explicit signed charge limits;
  * the reviewed release policy selects the exact authority or sponsor payer. */
 int32_t connect_norito_account_read_permission_multisig_payload_hash(
     const char* network_id, unsigned long network_id_len,
     const char* authority, unsigned long authority_len,
+    const uint8_t* authority_policy, unsigned long authority_policy_len,
     const char* reporting_account, unsigned long reporting_account_len,
     uint8_t change, uint64_t creation_time_ms,
     const uint8_t* fee_payment_json, unsigned long fee_payment_json_len,
@@ -1420,6 +1561,7 @@ int32_t connect_norito_account_read_permission_multisig_payload_hash(
 int32_t connect_norito_account_read_permission_multisig_finalize(
     const char* network_id, unsigned long network_id_len,
     const char* authority, unsigned long authority_len,
+    const uint8_t* authority_policy, unsigned long authority_policy_len,
     const char* reporting_account, unsigned long reporting_account_len,
     uint8_t change, uint64_t creation_time_ms,
     const uint8_t* fee_payment_json, unsigned long fee_payment_json_len,
@@ -1430,6 +1572,7 @@ int32_t connect_norito_account_read_permission_multisig_finalize(
 int32_t connect_norito_encode_account_read_permission_multisig_signed_transaction(
     const char* network_id, unsigned long network_id_len,
     const char* authority, unsigned long authority_len,
+    const uint8_t* authority_policy, unsigned long authority_policy_len,
     const char* reporting_account, unsigned long reporting_account_len,
     uint8_t change, uint64_t creation_time_ms,
     const uint8_t* fee_payment_json, unsigned long fee_payment_json_len,
@@ -1440,6 +1583,7 @@ int32_t connect_norito_encode_account_read_permission_multisig_signed_transactio
 int32_t connect_norito_encode_account_read_permission_multisig_signed_transaction_alg(
     const char* network_id, unsigned long network_id_len,
     const char* authority, unsigned long authority_len,
+    const uint8_t* authority_policy, unsigned long authority_policy_len,
     const char* reporting_account, unsigned long reporting_account_len,
     uint8_t change, uint64_t creation_time_ms,
     const uint8_t* fee_payment_json, unsigned long fee_payment_json_len,
@@ -2057,7 +2201,7 @@ uint32_t connect_norito_kagemusha_wallet_revision_v1(void);
 
 /* Canonical Load transport DATA only. Does not verify finality/proofs or change value.
  * Three selectors are exactly32 bytes; payer is strict canonical I105 UTF-8<=1024;
- * unsigned canonical receipt<=512, canonical native LoadFinality original<=262144.
+ * unsigned canonical receipt<=512, canonical native LoadFinality original<=1064960.
  * Zero means exact canonical data/selection/payer/receipt-digest binding only.
  * out_height is a writable untrusted DATA locator, zeroed on failure.
  * No pointer is retained. Native wallet Load independently authorizes all value. */
@@ -2067,7 +2211,10 @@ int32_t connect_norito_kagemusha_wallet_load_original_validate_v1(
     const uint8_t *receipt, size_t receipt_length,
     const uint8_t *finality, size_t finality_length, uint64_t *out_height);
 
-/* Native startup supplies the runtime handle. Foreign originals do not select trust pins. */
+/* Native startup supplies the runtime handle. Foreign originals do not select trust pins.
+ * account_public_key is the account's 32-byte Ed25519 key (length exactly 32, else -1): Native
+ * requires a single-key account, clear curve 0x01, a canonical Ed25519 key and
+ * AccountId::new(key) == account before it retains or uses the key. */
 typedef struct {
     const uint8_t* credential;
     size_t credential_length;
@@ -2075,9 +2222,11 @@ typedef struct {
     size_t certificates_length;
     const uint8_t* account;
     size_t account_length;
+    const uint8_t* account_public_key;
+    size_t account_public_key_length;
     const uint8_t* asset;
     size_t asset_length;
-} connect_norito_kagemusha_wallet_open_request_v1;
+} connect_norito_kagemusha_wallet_open_request_with_account_key_v1;
 /* Kind15: fresh account challenge32; kind16: admitted wallet handle in sequence_low. */
 /** Experimental Spartan owner. Installation consumes the same authenticated runtime,
  * never foreign root/genesis authority. 81 installed, 82 reviewed (291-byte projection),
@@ -2091,8 +2240,11 @@ typedef struct {
  * account original: the signed selected owner supplies its own asset and Enrollment certificate
  * and verifies the result against its retained E5, hardware key and evidence before retaining
  * the admission. A partial tuple, or a non-null pointer with zero length, is invalid (-1). */
-int32_t connect_norito_kagemusha_spartan_begin_account_v1(uint64_t handle, const connect_norito_kagemusha_wallet_open_request_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
-int32_t connect_norito_kagemusha_spartan_authorize_account_v1(uint64_t handle, const uint8_t* signature, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
+int32_t connect_norito_kagemusha_spartan_begin_account_with_account_key_v1(uint64_t handle, const connect_norito_kagemusha_wallet_open_request_with_account_key_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
+/* Both begin forms carry the account key; a retry must present the same key. Authorize takes
+ * the account's 32-byte key (length exactly 32, else -1) before the signature: Native refuses
+ * an unbound key or one other than the key begin retained (-1) before verifying the signature. */
+int32_t connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1(uint64_t handle, const uint8_t* account_public_key, size_t account_public_key_length, const uint8_t* signature, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
 /* Install has two argument forms. Bundle, manifest and signature all null with zero length
  * open the programs the owner authenticated from its installed carrier: only an owner of the
  * signed Spartan profile answers 81 with its parameter32, and every other owner refuses.
@@ -2141,8 +2293,11 @@ int32_t connect_norito_kagemusha_spartan_output_v1(uint64_t handle, const uint8_
 int32_t connect_norito_kagemusha_spartan_verify_payment_v1(uint64_t handle, const uint8_t* payment, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
 int32_t connect_norito_kagemusha_spartan_discard_v1(uint64_t handle, uint64_t token, connect_norito_kagemusha_wallet_result_v1* out);
 
-int32_t connect_norito_kagemusha_wallet_open_begin_v1(uint64_t runtime, const connect_norito_kagemusha_wallet_open_request_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
-int32_t connect_norito_kagemusha_wallet_open_finish_v1(uint64_t runtime, const uint8_t* signature, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
+int32_t connect_norito_kagemusha_wallet_open_begin_with_account_key_v1(uint64_t runtime, const connect_norito_kagemusha_wallet_open_request_with_account_key_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
+/* Finish takes the account's 32-byte key (length exactly 32, else -1 without touching the
+ * challenge) before the signature. Native refuses an unbound key or one other than the key begin
+ * retained (-1) before verifying the signature, and keeps the same pending challenge. */
+int32_t connect_norito_kagemusha_wallet_open_finish_with_account_key_v1(uint64_t runtime, const uint8_t* account_public_key, size_t account_public_key_length, const uint8_t* signature, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
 int32_t connect_norito_kagemusha_wallet_open_cancel_v1(uint64_t runtime);
 int32_t connect_norito_kagemusha_wallet_close_v1(uint64_t handle);
 int32_t connect_norito_kagemusha_wallet_activity_v1(uint64_t handle, uint8_t foreground, uint8_t charging);
@@ -2196,6 +2351,10 @@ typedef struct {
 // native selected-tip authentication and durable exact payout acknowledgement. No caller checkpoints/verdicts accepted.
 // FeeClaimTransport26(first retained pair <=21,092, second canonical beneficiary AccountId <=16,384)
 // returns kind36 canonical FeeClaim <=16,384 after exact schedule/beneficiary binding; DATA only, not payout confirmation.
+// HeldFeeClaimTransport60 takes a caller-held canonical Payment and completed Request
+// (first and second <=10,034 each) plus a canonical beneficiary AccountId (third <=16,384).
+// All three are mandatory. It returns the same kind36 DATA after native binding checks.
+// It never extracts a private Payment, signs, submits or acknowledges a payout.
 // LedgerLoad27(nonzero setup_id, positive amount, no originals) returns kind40 canonical instruction <=65536.
 // Native freezes its selected next ordinal and returns the same original on exact request retries.
 // Retired selectors28/31/32 and result kinds41/43 are not reused. Wallets verify received Load
@@ -2211,11 +2370,11 @@ typedef struct {
 // authority is inferred. Unsupported earlier DATA layouts are preserved and rejected, never reset.
 // ActivationOutcome37 (same input) reads that attempt's retained outcome and never writes.
 // ActivationFinality36(first exact signed Activate <=65536, second KagemushaWalletLedgerFinalityV1
-// original <=1,327,104) verifies the inclusion block's CommitQC certificate, the exact entrypoint's
+// original <=2,113,536) verifies the inclusion block's CommitQC certificate, the exact entrypoint's
 // network-input membership and its joined Network output, and retains the first authenticated
 // outcome of the attempt with its exact original.
 // UnloadOutcome33(zero setup_id, first exact Unload claim <=16,384, second exact signed transaction
-// <=65536) reads, and UnloadFinality34(third ledger finality original <=1,327,104) ingests, one
+// <=65536) reads, and UnloadFinality34(third ledger finality original <=2,113,536) ingests, one
 // envelope's outcome. Any account may relay the exact claim; the claim itself binds the paid account.
 // Results: kind46 Awaiting (zero sequence/detail; bytes32 = the entrypoint hash Native derived from the
 // retained wire, which only selects the attempt's finality route), kind70 Confirmed and kind69 Rejected
@@ -2286,7 +2445,7 @@ typedef struct {
 // EpochProgress52(no inputs) returns kind57: sequence_low=epoch, sequence_high/detail=0,
 // bytes16=LE64first_height || LE64boundary_height. These heights select transport, not value.
 // EpochBoundary53 takes expected u64 epoch in amount (high64 zero; epoch0 is valid), first
-// canonical commit certificate <=262144, all other inputs zero/empty. Native authenticates
+// canonical commit certificate <=1048576, all other inputs zero/empty. Native authenticates
 // its incumbent from protected custody, verifies the exact boundary and atomically retains
 // the successor. Exact retries reconcile publication uncertainty and never regress progress.
 // Older epoch checkpoints remain available for delayed Load receipts. Both return kind57.
@@ -2316,7 +2475,7 @@ typedef struct {
     size_t third_length;
 } connect_norito_kagemusha_wallet_setup_request_v1;
 // exchange_id is mandatory and separate from setup_id/time/review tokens. It must be zero only for
-// selectors8..10/12..14/16..18/20..22/24/26/29/33/37/38/40/42..45/47/50/52/55/57/58.
+// selectors8..10/12..14/16..18/20..22/24/26/29/33/37/38/40/42..45/47/50/52/55/57/58/60.
 // All other live setup routes require an actual exchange. Cleanup6/51 checks the issuing exchange
 // of its genuine capability and remains callable after end; it cannot execute fresh work.
 // Setup results: Bootstrap preserves completion statuses; CancelTime returns idle6.
@@ -2369,18 +2528,24 @@ typedef struct connect_norito_kagemusha_wallet_enrollment_item_v1 {
     const uint8_t* bytes;
     size_t length;
 } connect_norito_kagemusha_wallet_enrollment_item_v1;
-typedef struct connect_norito_kagemusha_wallet_enrollment_request_v1 {
+/* account_public_key: the account's 32-byte Ed25519 key, exactly 32 bytes for selectors
+ * 0/1/5/8/12 (after the account original of 0 and 12) and null with zero length for every other
+ * selector (-1 otherwise). Native refuses a key that does not bind the account, or that differs
+ * from the key the pending dispatch retained, before records or signatures are used. */
+typedef struct connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1 {
     uint32_t selector;
     const uint8_t* first;
     size_t first_length;
     const uint8_t* second;
     size_t second_length;
+    const uint8_t* account_public_key;
+    size_t account_public_key_length;
     const uint8_t* third;
     size_t third_length;
     const connect_norito_kagemusha_wallet_enrollment_item_v1* certificates;
     size_t certificate_count;
-} connect_norito_kagemusha_wallet_enrollment_request_v1;
-int32_t connect_norito_kagemusha_wallet_enrollment_v1(uint64_t runtime, const connect_norito_kagemusha_wallet_enrollment_request_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
+} connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1;
+int32_t connect_norito_kagemusha_wallet_enrollment_with_account_key_v1(uint64_t runtime, const connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
 /* Closed E1 refusal table (design 2.4). Returns the holder class of a relayed issuer code:
  * 1 Phone, 2 App, 3 Attempt, 4 Account. android is 1 (Android) or 0 (Apple). Zero, unknown and
  * platform-inapplicable codes, and any other android value, return -1. Pure: no handle or state. */
@@ -2517,7 +2682,7 @@ int32_t connect_norito_kagemusha_wallet_suffix_unload_attempt_outcome_v1(uint64_
     const uint8_t *request_id32, uint64_t ordinal_low, uint64_t ordinal_high,
     const uint8_t *signed_wire, size_t signed_wire_length,
     connect_norito_kagemusha_wallet_result_v1 *out);
-/** Nonempty ledger finality<=1327104 is checked against the signed validators. A Core submission
+/** Nonempty ledger finality<=2113536 is checked against the signed validators. A Core submission
  * is not finality. Confirm Begin before Advance, all Appends before Finalize, and credit only70. */
 int32_t connect_norito_kagemusha_wallet_suffix_unload_ingest_finality_v1(uint64_t handle,
     uint64_t exchange_id, const uint8_t *request_id32, uint64_t ordinal_low, uint64_t ordinal_high,
@@ -2528,7 +2693,7 @@ int32_t connect_norito_kagemusha_wallet_suffix_unload_ingest_finality_v1(uint64_
 // Mandatory original base authenticated under public build-selected Ed25519 trust.
 // Whole app manifest <=8MiB; envelope <=2048; wallet runtime <=128KiB;
 // signed genesis <=64MiB; root UTF-8 <=4096. Verifier pack/catalog retain Native caps.
-// Four signed base originals are mandatory. BPNG signed financialOriginals:null
+// Four signed base originals are mandatory. BOI signed financialOriginals:null
 // with an absent financial trio returns -4/no attempt after authenticating that base.
 // Partial offers or signed full selections without all originals return -1.
 typedef struct {
@@ -2566,6 +2731,102 @@ int32_t connect_norito_kagemusha_wallet_installation_close_v1(
 int32_t connect_norito_kagemusha_wallet_registration_source_relocate_v1(
     const uint8_t* source, size_t source_length, const uint8_t* root, size_t root_length,
     connect_norito_kagemusha_wallet_result_v1* out);
+
+/* First-release C/JNI payment ownership contract. Original Rust workflow ownership.
+ * All spans must remain readable and immutable for the synchronous call.
+ * All output handles are reset to zero before admission. Handles are positive,
+ * type checked, bounded and never reused; each returned owner must be closed.
+ * 0=success, -1=invalid, -2=closed/wrong owner, -3=local resource refusal,
+ * -4=already consumed/busy, -100=internal. Never infer payment success from status.
+ */
+
+uint32_t connect_norito_native_payment_revision_v1(void);
+/* Config contains explicit network, chain, authority, endpoint, key algorithm,
+ * journal/checkpoint paths, original byte-pool size, retained decisions,
+ * max accepted calls and max blocking workers. Key, token and the independent 32-byte finality key stay separate runtime
+ * secrets; canonical JSON contains no key and is never persisted by the bridge.
+ */
+int32_t connect_norito_native_payment_session_open_v1(
+    const uint8_t *config, unsigned long config_len,
+    const uint8_t *genesis, unsigned long genesis_len,
+    const uint8_t *pins, unsigned long pins_len,
+    const uint8_t *key, unsigned long key_len,
+    const uint8_t *token, unsigned long token_len,
+    const uint8_t *finality_key, unsigned long finality_key_len, uint64_t *session);
+int32_t connect_norito_native_payment_session_close_v1(uint64_t session);
+int32_t connect_norito_native_payment_operation_create_v1(uint64_t session,
+    const uint8_t *intent, unsigned long intent_len,
+    const uint8_t *fees, unsigned long fees_len, uint64_t *operation);
+int32_t connect_norito_native_payment_operation_id_v1(uint64_t operation, uint64_t *bytes);
+int32_t connect_norito_native_payment_operation_close_v1(uint64_t operation);
+/* Construct one original future; no paid action occurs until wait starts.
+ * Only submit may authorize a replacement attempt after authenticated rejection.
+ */
+int32_t connect_norito_native_payment_start_submit_v1(uint64_t operation,
+    const uint8_t *options, unsigned long options_len, uint64_t *call);
+int32_t connect_norito_native_payment_start_resume_v1(uint64_t operation,
+    const uint8_t *options, unsigned long options_len, uint64_t *call);
+int32_t connect_norito_native_payment_start_recover_v1(uint64_t operation,
+    const uint8_t *options, unsigned long options_len, uint64_t *call);
+/* wait blocks only the caller-supplied executor thread. cancel requests observation
+ * cancellation; wait may continue joining already accepted blocking workers.
+ * Admission and original pool custody survive close/cancel until actual completion.
+ */
+int32_t connect_norito_native_payment_call_wait_v1(uint64_t call, uint64_t *outcome);
+int32_t connect_norito_native_payment_call_cancel_v1(uint64_t call);
+int32_t connect_norito_native_payment_call_close_v1(uint64_t call);
+int32_t connect_norito_native_payment_outcome_info_v1(uint64_t outcome, uint64_t *bytes);
+/* Absent receipt is zero and is not an error. Only successful native verification
+ * can yield a nonzero receipt. Original typed failures stay in outcome until close.
+ */
+int32_t connect_norito_native_payment_outcome_receipt_v1(uint64_t outcome, uint64_t *receipt);
+int32_t connect_norito_native_payment_outcome_close_v1(uint64_t outcome);
+/* projection: 0=transaction hash, 1=settlement JSON, 2=fee JSON, 3=execution Norito.
+ * Every projection is informational and cannot reconstitute a receipt capability.
+ */
+int32_t connect_norito_native_payment_receipt_bytes_v1(uint64_t receipt, uint8_t projection, uint64_t *bytes);
+int32_t connect_norito_native_payment_receipt_close_v1(uint64_t receipt);
+/* Receiver options contain exact expected hash (optional), byte budget and account
+ * discriminant. Pins/complete expected intent are independently caller selected.
+ */
+int32_t connect_norito_native_payment_receiver_open_v1(
+    const uint8_t *options, unsigned long options_len,
+    const uint8_t *genesis, unsigned long genesis_len,
+    const uint8_t *pins, unsigned long pins_len,
+    const uint8_t *intent, unsigned long intent_len, uint64_t *receiver);
+int32_t connect_norito_native_payment_receiver_verify_next_v1(uint64_t receiver,
+    const uint8_t *proof, unsigned long proof_len, uint64_t *outcome);
+int32_t connect_norito_native_payment_receiver_receipt_v1(uint64_t receiver,
+    const uint8_t *evidence, unsigned long evidence_len, uint64_t *outcome);
+int32_t connect_norito_native_payment_receiver_close_v1(uint64_t receiver);
+int32_t connect_norito_native_payment_inbox_open_v1(
+    const uint8_t *options, unsigned long options_len, uint64_t *inbox);
+int32_t connect_norito_native_payment_inbox_credit_v1(uint64_t inbox, uint64_t receipt,
+    const uint8_t *customer, unsigned long customer_len,
+    const uint8_t *destination, unsigned long destination_len, uint8_t *credit_status);
+int32_t connect_norito_native_payment_inbox_notification_v1(uint64_t inbox, uint64_t receipt,
+    const uint8_t *customer, unsigned long customer_len,
+    const uint8_t *destination, unsigned long destination_len, uint64_t *bytes);
+int32_t connect_norito_native_payment_inbox_acknowledge_v1(uint64_t inbox, uint64_t receipt,
+    const uint8_t *customer, unsigned long customer_len,
+    const uint8_t *destination, unsigned long destination_len);
+int32_t connect_norito_native_payment_inbox_close_v1(uint64_t inbox);
+/* Output snapshots retain their original WorkflowBytes pool. Read never allocates
+ * a second Rust backing. A short caller buffer reports required length without copy.
+ */
+int32_t connect_norito_native_payment_bytes_read_v1(uint64_t bytes,
+    uint8_t *destination, unsigned long capacity, unsigned long *required);
+int32_t connect_norito_native_payment_bytes_close_v1(uint64_t bytes);
+
+/* Canonical full returns retain the original successful payment unchanged. */
+int32_t connect_norito_native_payment_full_return_create_v1(uint64_t id, uint64_t original, const uint8_t* expiry, unsigned long expiry_len, const uint8_t* fees, unsigned long fees_len, uint64_t* out);
+int32_t connect_norito_native_payment_operation_return_terms_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_outcome_linked_return_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_linked_return_original_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_linked_return_reverse_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_linked_return_link_v1(uint64_t id, uint64_t* out);
+int32_t connect_norito_native_payment_full_return_verify_v1(uint64_t original, uint64_t reverse, const uint8_t* expiry, unsigned long expiry_len, const uint8_t* fees, unsigned long fees_len, uint64_t* out);
+int32_t connect_norito_native_payment_linked_return_close_v1(uint64_t id);
 
 #ifdef __cplusplus
 } // extern "C"

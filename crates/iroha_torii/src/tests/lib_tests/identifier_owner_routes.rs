@@ -8,6 +8,7 @@ mod identifier_owner_routes {
         route_catalog::application_api::SPACE_DIRECTORY_MANIFESTS_REVOKE_POST,
         route_catalog::application_api::RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST,
         route_catalog::application_api::RAM_LFE_RECEIPTS_VERIFY_POST,
+        route_catalog::application_api::RAM_LFE_TAIRA_AFFINE_POST,
         route_catalog::application_api::ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
         route_catalog::application_api::IDENTIFIERS_RESOLVE_POST,
     ];
@@ -123,6 +124,55 @@ mod identifier_owner_routes {
             .await
             .expect("body")
             .to_bytes()
+    }
+
+    #[tokio::test]
+    async fn mounted_phone_claim_and_resolution_accept_both_full_ml_dsa_87_statements() {
+        let (app, owner, key, beneficiary, policy) = identifier_beneficiary_fixture(true, true);
+        let signer = identifier_attestation_signer(0x54);
+        let attestor = identifier_attestation_signer(0x56);
+        let router = owner_router(app.clone(), 32_768);
+        let uri: axum::http::Uri = format!("/v1/accounts/{beneficiary}/identifiers/claim-receipt")
+            .parse()
+            .unwrap();
+        let mut request = identifier_beneficiary_prepare(&policy);
+        let body = norito::json::to_vec(&request).unwrap();
+        let headers = owner_headers(&app, &owner, &key, &uri, &body);
+        let response = post(&router, &uri, headers, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let prepared: routing::IdentifierPrfPrepareResponseDto =
+            norito::json::from_slice(&response_bytes(response).await).unwrap();
+        prepared
+            .output_opening
+            .verify_signature(signer.public_key())
+            .unwrap();
+        let payload = prepared.phone_retail_canonicality_payload.unwrap();
+        request.phase = "claim".to_owned();
+        request.output_opening = Some(prepared.output_opening);
+        request.phone_retail_canonicality = Some(
+            iroha_data_model::identifier::PhoneRetailCanonicalityAttestationV1 {
+                signature: payload.sign_attestation(attestor.private_key()).unwrap(),
+                payload,
+            },
+        );
+        let body = norito::json::to_vec(&request).unwrap();
+        assert!(body.len() > OWNER_EXECUTE_MAX_BODY_BYTES);
+        assert!(body.len() <= IDENTIFIER_OWNER_MAX_BODY_BYTES);
+        let headers = owner_headers(&app, &owner, &key, &uri, &body);
+        let response = post(&router, &uri, headers, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_private(&response);
+        let receipt: routing::IdentifierResolveResponseDto =
+            norito::json::from_slice(&response_bytes(response).await).unwrap();
+        assert_eq!(
+            receipt.phone_retail_canonicality,
+            request.phone_retail_canonicality
+        );
+        // The valid claim request reaches ledger lookup, but issuance alone did not register it.
+        let uri = "/v1/identifiers/resolve".parse().unwrap();
+        let headers = owner_headers(&app, &owner, &key, &uri, &body);
+        let response = post(&router, &uri, headers, body).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -25,10 +25,10 @@ pub(super) fn retain(
     request: &DaIngestRequest,
     store: &ChunkStore,
     payload: &[u8],
-    manifest: &DaManifestV1,
-    manifest_hash: &[u8; 32],
+    (manifest, manifest_hash): (&DaManifestV1, &[u8; 32]),
     // Retention starts at the original frozen assignment. Only the finalized clock enables expiry.
     (assigned, finalized, budget): (u64, u64, u64),
+    on_admit: impl FnOnce() -> io::Result<()>,
 ) -> Result<Lease, (StatusCode, String)> {
     let storage_error = |error: io::Error| {
         (
@@ -45,8 +45,19 @@ pub(super) fn retain(
             "missing DA source directory",
         )));
     }
-    let lease = quota::reserve(spool, manifest, *manifest_hash, assigned, finalized, budget)
-        .map_err(storage_error)?;
+    let lease = quota::reserve(
+        spool,
+        manifest,
+        *manifest_hash,
+        assigned,
+        finalized,
+        budget,
+        on_admit,
+    )
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => (StatusCode::CONFLICT, error.to_string()),
+        _ => storage_error(error),
+    })?;
     let ticket = hex::encode(manifest.storage_ticket.as_bytes());
     let root = OwnerDirectory::open_or_create(spool).map_err(storage_error)?;
     let ticket_dir = root
@@ -148,6 +159,22 @@ pub(super) fn verify_completion(
     expected: &[u8; 32],
     assigned: u64,
 ) -> io::Result<VerifiedSource> {
+    verify_retained(spool, manifest, expected, assigned)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DA source retention has expired",
+        )
+    })
+}
+
+/// Return `None` only for a deadline already retired by the durable quota
+/// journal. Missing, incomplete or corrupt live custody remains an error.
+pub(super) fn verify_retained(
+    spool: &Path,
+    manifest: &DaManifestV1,
+    expected: &[u8; 32],
+    assigned: u64,
+) -> io::Result<Option<VerifiedSource>> {
     use super::rs16::{
         MAX_CANONICAL_PAYLOAD_BYTES, MAX_CHUNK_SIZE_BYTES, MAX_ERASURE_GENERATED_BYTES,
     };
@@ -157,7 +184,9 @@ pub(super) fn verify_completion(
     {
         return Err(invalid_source("invalid DA source inventory bounds"));
     }
-    let lease = quota::verify_lease(spool, manifest, expected, assigned)?;
+    let Some(lease) = quota::verify_lease(spool, manifest, expected, assigned)? else {
+        return Ok(None);
+    };
     let name = hex::encode(manifest.storage_ticket.as_bytes());
     let source = OwnerDirectory::open(spool)?
         .open_child("artifacts")?
@@ -249,5 +278,5 @@ pub(super) fn verify_completion(
         }
     }
     verified.revalidate()?;
-    Ok(verified)
+    Ok(Some(verified))
 }

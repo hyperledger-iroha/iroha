@@ -1130,8 +1130,9 @@ fn measured_trained_frames_fit_the_budget_and_match_recompression() {
 
 #[test]
 fn first_donor_restores_later_window_dictionaries_without_reading_other_records() {
-    // Preserve the recurring spans while exercising windows with ordinary byte records.
-    let ordinary = HISTORY.map(|w| w.iter().map(|b| b ^ 0x02).collect::<Vec<_>>());
+    // Feed the packed history back as ordinary records. Windows that pack
+    // most records during the write deliberately skip the first donor.
+    let ordinary = HISTORY.map(|wire| runs::pack(wire).unwrap().unwrap());
     let rows: Vec<_> = ordinary
         .iter()
         .map(Vec::as_slice)

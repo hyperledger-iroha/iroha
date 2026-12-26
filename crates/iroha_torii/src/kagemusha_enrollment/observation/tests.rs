@@ -1,5 +1,6 @@
 //! Actual local TLS exchanges, bounded responses and retained credential mutation cases.
 
+use super::super::test_fixture::{change_original, private_directory};
 use super::*;
 use std::{
     io::Write as _,
@@ -26,11 +27,11 @@ fn credential(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let owner = iroha_fs::PrivateDirectory::open(directory.path()).unwrap();
+    let owner = private_directory(&directory);
     owner
         .write_atomic("transport", bytes, iroha_fs::PublishMode::CreateNew)
         .unwrap();
-    let path = directory.path().join("transport");
+    let path = owner.path().join("transport");
     (directory, path)
 }
 
@@ -286,8 +287,8 @@ fn configured_tls_root_is_one_bounded_der_original_and_never_creates_missing_cus
         TlsRoot::open(Path::new("relative.der")),
         Err(Error::Selection)
     ));
-    // Even a same-byte write changes the selected original's metadata.
-    std::fs::write(&path, der).unwrap();
+    // A metadata change invalidates even the same bytes.
+    change_original(&path, der);
     assert!(root.revalidate().is_err());
 }
 
@@ -324,7 +325,7 @@ fn configured_tls_root_change_during_response_discards_observation() {
     let (_root, path) = credential(b"test-only-token");
     let selected = path.with_file_name("root.der");
     let server = Server::start(ok(b"must-not-return"), move || {
-        std::fs::write(selected, b"changed-root").unwrap();
+        change_original(&selected, b"changed-root");
     });
     let (owner, provider) = configured_root(&server, &path);
     let (asset, request) = valid_observation(&provider);
@@ -454,14 +455,14 @@ fn credentials_are_required_bounded_private_and_stable_before_and_after_io() {
         Credential::open(Path::new("relative")),
         Err(Error::Selection)
     ));
-    // Same inode, length and permissions: immutable source contents still cannot be replaced.
-    std::fs::write(&path, b"changed--token!").unwrap();
+    // In-place mutation must invalidate the original even when the name remains pinned.
+    change_original(&path, b"changed--token!");
     assert!(owner.authorization().is_err());
 
     let (_root, path) = credential(b"test-only-token");
     let changed = path.clone();
     let server = Server::start(ok(b"response"), move || {
-        std::fs::write(changed, b"changed--token!").unwrap();
+        change_original(&changed, b"changed--token!");
     });
     assert!(
         server

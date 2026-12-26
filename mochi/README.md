@@ -7,6 +7,12 @@ native bundle contains matching `mochi`, `kagami` and `iroha3d` executables.
 `mochi --workspace <directory>` selects the workspace; no user-supplied TOML,
 source build, PATH discovery or project-local secret export is involved.
 
+Localnet startup has a 30-second budget. Use `mochi --localnet-timeout 180`
+to allow more time for preparation and readiness on a slower workstation.
+The option takes a whole number of seconds from 1 through 600. The selected
+budget applies to each startup in the desktop session. It leaves the managed
+network's protocol parameters unchanged.
+
 ## Desktop tour
 
 - **Home** offers Quickstart: one click creates and starts a four-validator

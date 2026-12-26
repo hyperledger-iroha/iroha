@@ -1,5 +1,9 @@
 //! Direct checked output for already-validated JSON documents.
-use super::{BoundedJsonError, JsonWriteSink};
+use super::{
+    BoundedJsonError, JsonWriteSink,
+    bounded::begin_value_container,
+    structure::{Boundary, container_boundaries},
+};
 /// Stream one already-validated JSON document into a checked sink.
 ///
 /// Unlike a single [`JsonWriteSink::push_str`] call, this preserves structural depth accounting for
@@ -12,54 +16,30 @@ pub fn write_validated_json_to(
 ) -> Result<(), BoundedJsonError> {
     let bytes = value.as_bytes();
     let mut chunk_start = 0;
-    let mut in_string = false;
-    let mut escaped = false;
     let mut entered_containers = 0_usize;
     let result = (|| {
-        for (index, byte) in bytes.iter().copied().enumerate() {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else {
-                    match byte {
-                        b'\\' => escaped = true,
-                        b'"' => in_string = false,
-                        _ => {}
-                    }
-                }
-                continue;
+        for (index, boundary) in container_boundaries(value) {
+            if chunk_start != index {
+                output.push_str(&value[chunk_start..index])?;
             }
-            match byte {
-                b'"' => in_string = true,
-                b'{' | b'[' => {
-                    if chunk_start != index {
-                        output.push_str(&value[chunk_start..index])?;
-                    }
-                    output.begin_container()?;
-                    entered_containers += 1;
-                    output.push(char::from(byte))?;
-                    chunk_start = index + 1;
-                }
-                b'}' | b']' => {
-                    if chunk_start != index {
-                        output.push_str(&value[chunk_start..index])?;
-                    }
-                    output.push(char::from(byte))?;
-                    output.end_container();
-                    entered_containers -= 1;
-                    chunk_start = index + 1;
-                }
-                _ => {}
+            if let Boundary::Open { empty } = boundary {
+                begin_value_container(output, empty)?;
+                entered_containers += 1;
             }
+            output.push(char::from(bytes[index]))?;
+            if let Boundary::Close = boundary {
+                output.end_container();
+                entered_containers -= 1;
+            }
+            chunk_start = index + 1;
         }
         if chunk_start != bytes.len() {
             output.push_str(&value[chunk_start..])?;
         }
         Ok(())
     })();
-    while entered_containers != 0 {
+    for _ in 0..entered_containers {
         output.end_container();
-        entered_containers -= 1;
     }
     result
 }

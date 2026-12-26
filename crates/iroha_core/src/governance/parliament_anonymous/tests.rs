@@ -721,6 +721,56 @@ fn a_narrow_approval_without_fresh_capacity_ends_the_attempt_atomically() {
 }
 
 #[test]
+fn confirmation_snapshot_refusals_leave_the_narrow_approval_retryable() {
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+
+    let mut driver = Driver::at_policy_reflection(RiskTierV1::Standard);
+    let record = driver.close_record(ParliamentBody::PolicyJury, (13, 12, 0));
+    let original = driver.state.clone();
+    let id = driver.id();
+    // A bad snapshot source is not evidence of insufficient disjoint capacity.
+    let mut reversed = driver.citizens.clone();
+    reversed.reverse();
+    assert_eq!(
+        driver
+            .state
+            .close_ballot(id, record, &network(), || reversed),
+        Err(AnonymousParliamentErrorV1::CandidateSnapshot)
+    );
+    assert_eq!(driver.state, original);
+
+    // Refuse measurement of the first candidate at the encoder. The sticky outer
+    // work refusal and the inner codec error must both survive the capacity check.
+    let mut result = None;
+    let limits = EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations: 0,
+        max_depth: 64,
+    };
+    let refused = with_bounded_encode_work(limits, || {
+        result = Some(driver.state.register_confirmation(
+            &network(),
+            record.closure_anchor,
+            driver.citizens.clone(),
+        ));
+        Ok(())
+    });
+    assert!(refused.is_err());
+    assert!(matches!(
+        result,
+        Some(Err(AnonymousParliamentErrorV1::ProposalFrame(_)))
+    ));
+    assert_eq!(driver.state, original);
+    assert_eq!(
+        driver
+            .state
+            .close_ballot(id, record, &network(), || driver.citizens.clone()),
+        Ok(AnonymousBallotDecisionV1::ConfirmationRequired)
+    );
+}
+
+#[test]
 fn any_other_closure_rejects_the_attempt_for_good() {
     for (counts, outcome) in [
         ((5, 20, 0), BallotOutcomeV1::Rejected),

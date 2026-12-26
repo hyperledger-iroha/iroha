@@ -19,21 +19,20 @@ use std::time::Duration;
 pub(super) fn signed(profile: &str) -> SignedTransaction {
     let first = KeyPair::from_seed(vec![0x91; 32], Algorithm::Ed25519);
     let second = KeyPair::from_seed(vec![0x92; 32], Algorithm::Ed25519);
-    let multisig = profile.starts_with("multisig-");
-    let authority = if multisig {
-        AccountId::new_multisig(
-            MultisigPolicy::new(
-                1,
-                vec![
-                    MultisigMember::new(first.public_key().clone(), 1).unwrap(),
-                    MultisigMember::new(second.public_key().clone(), 1).unwrap(),
-                ],
-            )
-            .unwrap(),
+    let policy = profile.starts_with("multisig-").then(|| {
+        MultisigPolicy::new(
+            1,
+            vec![
+                MultisigMember::new(first.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(second.public_key().clone(), 1).unwrap(),
+            ],
         )
-    } else {
-        AccountId::new(first.public_key().clone())
-    };
+        .unwrap()
+    });
+    let authority = policy.as_ref().map_or_else(
+        || AccountId::new(first.public_key().clone()),
+        |policy| AccountId::new_multisig(policy.clone()),
+    );
     let network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
         b"standalone fixed-V1 wire fixture",
     )));
@@ -102,12 +101,15 @@ pub(super) fn signed(profile: &str) -> SignedTransaction {
         builder = builder.with_metadata(metadata);
     }
     builder.set_creation_time(Duration::from_millis(42_001));
-    if multisig {
-        builder.sign_multisig([if profile == "multisig-b" {
-            second.private_key()
-        } else {
-            first.private_key()
-        }])
+    if let Some(policy) = &policy {
+        builder.sign_multisig_with_policy(
+            policy,
+            [if profile == "multisig-b" {
+                second.private_key()
+            } else {
+                first.private_key()
+            }],
+        )
     } else {
         builder.sign(first.private_key())
     }

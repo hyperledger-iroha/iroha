@@ -113,7 +113,7 @@ final class UpdatePlainConvictionRustGoldenTests: XCTestCase {
             privateKey: Data(repeating: 1, count: 32)
         )
         let signingAccount = try AccountAddress
-            .fromAccount(publicKey: signingKey.publicKey())
+            .fromAccount(publicKey: signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
             .toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         XCTAssertEqual(signingAccount, owner)
         let request = UpdatePlainConvictionRequest(
@@ -136,6 +136,10 @@ final class UpdatePlainConvictionRustGoldenTests: XCTestCase {
         _ = try signedReader.readCompactField() // SignatureSet
         let transactionPayload = try signedReader.readCompactField()
         XCTAssertEqual(try signedReader.readCompactField(), Data([0]))
+        XCTAssertEqual(
+            try signedReader.readCompactField(),
+            try SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey).encode()
+        )
         XCTAssertEqual(signedReader.remaining(), 0)
         var payloadReader = CanonicalNoritoReader(data: transactionPayload)
         var fields: [Data] = []

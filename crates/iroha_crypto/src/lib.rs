@@ -8,7 +8,13 @@ pub mod bfv_test_fixtures;
 mod bls_decode_cache;
 #[cfg(test)]
 mod captured_schema_tests;
+mod codec_refusal;
 mod confidential;
+mod consensus_signatures;
+pub use codec_refusal::LocalCodecRefusal;
+pub use consensus_signatures::{ConsensusContext, consensus_pop_prove, consensus_pop_verify};
+#[cfg(feature = "pqc")]
+pub use consensus_signatures::{consensus_sign_mldsa, consensus_verify_mldsa};
 #[cfg(feature = "pqc")]
 pub mod confidential_memo;
 /// Authenticated, process-local spooling for bounded confidential chunks.
@@ -31,17 +37,26 @@ pub mod kex;
 mod merkle;
 mod merkle_map;
 #[cfg(feature = "pqc")]
-mod mldsa_seed;
-pub use soranet_pq::MlDsaSuite;
-/// ML-DSA-65 typed-key operations with the shared portable `AArch64` fallback.
+mod mldsa_batch;
 #[cfg(feature = "pqc")]
-pub use soranet_pq::{sign_mldsa65_detached, verify_mldsa65_detached};
+mod mldsa_seed;
+pub use public_ip::is_public_ip;
+pub use soranet_pq::MlDsaSuite;
+/// CPU verification split by signer or, for one short message, by matrix rows.
+#[cfg(all(feature = "pqc", feature = "rayon"))]
+pub use soranet_pq::verify_mldsa_batch_split;
+/// Cooperative ML-DSA-87 verification, prepared keys and typed ML-DSA-65 operations.
+#[cfg(feature = "pqc")]
+pub use soranet_pq::{
+    MlDsa87Verifier, MlDsaPreparedVerifyingKey, sign_mldsa65_detached, verify_mldsa65_detached,
+};
 mod multihash;
 /// Canonical native commitment framing and its frozen semantic profile.
 pub mod native_commitment;
 /// Lane privacy commitment registry (NX-10).
 pub mod privacy;
-mod protocol_key;
+mod public_ip;
+mod public_key_text;
 /// RAM-LFE commitment and evaluation interfaces.
 pub mod ram_lfe;
 pub(crate) mod rng;
@@ -131,6 +146,15 @@ pub use self::signature::bls::{
     BlsSmallPublicKey, ETHEREUM_BLS_POP_DST, ethereum_bls_pop_fast_aggregate_verify,
     ethereum_bls_pop_validate_public_key,
 };
+#[cfg(all(feature = "bls", feature = "pqc"))]
+/// ML-DSA-65 consensus signatures of the hybrid post-quantum Sumeragi suite
+/// (`specs/sumeragi_pq_finality.md` §4.2): deterministic FIPS 204 signing over the same
+/// allowlisted preimages as [`bls::consensus`], under the context `"sumeragi/consensus"`.
+pub use self::signature::mldsa_consensus;
+#[cfg(feature = "pqc")]
+/// ML-DSA-65 signatures of private-settlement committee members: deterministic FIPS 204
+/// signing over settlement purpose domains, under the context `"iroha/private-settlement"`.
+pub use self::signature::mldsa_settlement;
 pub use blake2;
 mod prepared_decode;
 pub use prepared_decode::{
@@ -181,7 +205,7 @@ pub use hash::*;
 pub use hybrid::{
     DerivedSecret as HybridDerivedSecret, HybridError, HybridKemCiphertext, HybridKeyPair,
     HybridPublicKey, HybridSecretKey, HybridSuite, decapsulate as hybrid_decapsulate,
-    encapsulate as hybrid_encapsulate,
+    encapsulate as hybrid_encapsulate, encapsulate_from_opening as hybrid_encapsulate_from_opening,
 };
 use iroha_primitives::const_vec::ConstVec;
 use iroha_schema::{Declaration, IntoSchema, MetaMap, Metadata, NamedFieldsMeta, TypeId};
@@ -203,7 +227,7 @@ pub use privacy::{
     CommitmentScheme, LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment, MerkleWitness,
     PrivacyError, PrivacyWitness, lane_merkle_leaf_hash, lane_merkle_node_hash,
 };
-pub use protocol_key::derive_non_signing_ed25519_public_key;
+pub use public_key_text::{PublicKeyText, public_key_text_parts};
 pub use ram_lfe::*;
 #[cfg(feature = "sm")]
 pub use sm::{Sm2PrivateKey, Sm2PublicKey, Sm2Signature, Sm3Digest, Sm4Key};
@@ -289,6 +313,28 @@ pub const MAX_PRIVATE_KEY_FILE_BYTES: usize = 10 * 1024;
 /// feature-independent so admission and transport geometry cannot vary with
 /// compiled algorithms.
 pub const MAX_PUBLIC_KEY_PAYLOAD_BYTES: usize = 2 + (u16::MAX as usize / 8) + 65;
+
+/// Check that `payload` has the structural envelope of an `algorithm` public key,
+/// without decoding it.
+///
+/// This is the check that account-ID witnesses pass before any key is decoded
+/// (`specs/account_id_commitment.md` section 5.3, step W3): the exact length
+/// of every fixed-length algorithm and its non-zero material, the secp256k1
+/// compression prefix, the Aigis-Sig2-SM3 envelope, and for SM2 the
+/// identifier length prefix, the UTF-8 identifier, the total length and the
+/// SEC1 tag. It needs no cryptographic implementation, so its verdict is the
+/// same in every build. A payload that passes may still fail to decode; only
+/// [`PublicKey::from_bytes`] establishes cryptographic validity.
+///
+/// # Errors
+///
+/// [`ParseError::Invalid`] naming the envelope rule that `payload` breaks.
+pub fn validate_public_key_structure(
+    algorithm: Algorithm,
+    payload: &[u8],
+) -> Result<(), ParseError> {
+    validate_public_key_structural_envelope(algorithm, payload)
+}
 
 /// Validate only the structural wire envelope of a compact public key.
 /// Successful checks allocate no backing; ordinary failure diagnostics own text.
@@ -433,8 +479,7 @@ impl KeyPair {
             #[cfg(feature = "pqc")]
             Algorithm::MlDsa | Algorithm::MlDsa87 => mldsa_seed::derivation::random_keypair(
                 MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
-            )
-            .and_then(|(public_key, private_key)| KeyPair::new(public_key, private_key)),
+            ),
             #[cfg(feature = "gost")]
             Algorithm::Gost3410_2012_256ParamSetA
             | Algorithm::Gost3410_2012_256ParamSetB
@@ -564,9 +609,7 @@ impl KeyPair {
                 let parameters =
                     MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm");
                 let seed = Zeroizing::new(seed);
-                let (public, private) =
-                    mldsa_seed::derivation::keypair_from_seed(parameters, seed.as_slice())?;
-                KeyPair::new(public, private)
+                mldsa_seed::derivation::keypair_from_seed(parameters, seed.as_slice())
             }
             #[cfg(feature = "gost")]
             Algorithm::Gost3410_2012_256ParamSetA
@@ -1180,6 +1223,8 @@ pub fn ed25519_verify_batch_deterministic(
 /// # Errors
 /// Returns `Err(Error::BadSignature)` if any tuple fails verification, if signatures have invalid
 /// length, if the input slices have mismatched lengths, or if the input is empty.
+/// Returns `Err(Error::LocalAllocation)` if two or more uncached tuples need scratch that this
+/// node cannot reserve; that refusal says nothing about the signatures.
 pub fn ed25519_verify_batch_preparsed_deterministic(
     messages: &[&[u8]],
     signatures: &[&[u8]],
@@ -1203,6 +1248,8 @@ pub fn ed25519_verify_batch_preparsed_deterministic(
 /// # Errors
 /// Returns `Err(Error::BadSignature)` if any tuple fails verification, if signatures have invalid
 /// length, if the input slices have mismatched lengths, or if the input is empty.
+/// Returns `Err(Error::LocalAllocation)` if two or more uncached tuples need scratch that this
+/// node cannot reserve: no tuple was verified or refused, and none is remembered as verified.
 pub fn ed25519_verify_batch_preparsed_deterministic_with_scratch<'a>(
     messages: &[&'a [u8]],
     signatures: &[&[u8]],
@@ -1294,15 +1341,15 @@ fn ed25519_verify_batch_inner<'a>(
         scratch
             .signatures
             .try_reserve(1)
-            .map_err(|_| Error::BadSignature)?;
+            .map_err(|_| Error::LocalAllocation)?;
         scratch
             .public_keys
             .try_reserve(1)
-            .map_err(|_| Error::BadSignature)?;
+            .map_err(|_| Error::LocalAllocation)?;
         scratch
             .miss_messages
             .try_reserve(1)
-            .map_err(|_| Error::BadSignature)?;
+            .map_err(|_| Error::LocalAllocation)?;
         scratch.signatures.push(parsed);
         scratch.public_keys.push(*key.as_dalek());
         scratch.miss_messages.push(message);
@@ -1328,7 +1375,11 @@ fn ed25519_verify_batch_inner<'a>(
 ///
 /// The search uses the same deterministic batch verifier as
 /// [`ed25519_verify_batch_preparsed_deterministic_with_scratch`] and keeps
-/// `scratch` reusable across bisection probes.
+/// `scratch` reusable across bisection probes. A range whose scratch cannot be
+/// reserved ([`Error::LocalAllocation`]) is split like a failing one, and a
+/// single tuple reserves none, so the search always finishes: `None` means
+/// that no tuple fails its own equation, even when the whole batch was refused
+/// locally.
 #[must_use]
 pub fn ed25519_first_bad_preparsed_deterministic_with_scratch<'a>(
     messages: &[&'a [u8]],
@@ -1413,10 +1464,29 @@ pub fn secp256k1_verify_batch_deterministic(
 /// Verify a nonempty batch of detached FIPS 204 signatures for the selected suite.
 /// Select [`MlDsaSuite::MlDsa44`], [`MlDsaSuite::MlDsa65`], or [`MlDsaSuite::MlDsa87`].
 /// Each signature is checked against its corresponding message and key with an empty context.
+/// Runs of two or more byte-identical keys share one prepared public matrix
+/// for the duration of that run (at most 65,600 bytes of heap storage).
+/// Singletons can be paired by message length for SHAKE calls while retaining
+/// independent public matrices, challenge checks and fixed-size scratch.
+/// Up to 1,024 singleton keys can share a window when every message is
+/// shorter than 70 bytes. Other windows hold up to 128 signatures and
+/// 8 MiB of messages. A larger message runs alone. With the `rayon` feature,
+/// up to eight participants can start at three singleton keys or 16
+/// signatures under a prepared key. An installed multi-worker Rayon pool
+/// can also split two short messages under different keys. Larger batches
+/// of short messages mix pairs and single checks to balance worker loads.
+/// On Apple silicon macOS, `mldsa-metal` can dispatch large short-message
+/// windows to the GPU. The host checks each recomputed commitment. A busy
+/// or unavailable accelerator, incomplete sampling or a failed check sends
+/// the unverified suffix through the CPU verifier.
+/// Work in flight can finish after another pair fails.
+/// For recurring signers, `pqc_verify_prepared_batch_deterministic` also
+/// reuses each signer's public matrix across batches.
 ///
 /// # Errors
 /// Returns [`Error::BadSignature`] for empty or mismatched inputs, malformed keys, or
-/// invalid signatures. A valid key with a disabled verifier yields a capability error.
+/// invalid signatures. With a disabled verifier a batch inside the key and signature
+/// envelopes yields a capability error.
 pub fn pqc_verify_batch_deterministic(
     suite: MlDsaSuite,
     messages: &[&[u8]],
@@ -1429,27 +1499,23 @@ pub fn pqc_verify_batch_deterministic(
     {
         return Err(Error::BadSignature);
     }
+    // Every member must have the selected suite's wire geometry even when this
+    // build cannot check the equations. The first key alone cannot establish that.
+    if public_keys.iter().zip(signatures).any(|(key, signature)| {
+        key.len() != suite.public_key_len()
+            || signature.len() != suite.signature_len()
+            || key.iter().all(|&byte| byte == 0)
+            || signature.iter().all(|&byte| byte == 0)
+    }) {
+        return Err(Error::BadSignature);
+    }
     #[cfg(feature = "pqc")]
     {
-        for ((message, signature), key) in messages.iter().zip(signatures).zip(public_keys) {
-            // Keep malformed widths on the same allocation-free rejection path as invalid signatures.
-            if key.len() != suite.public_key_len() || signature.len() != suite.signature_len() {
-                return Err(Error::BadSignature);
-            }
-            soranet_pq::verify_mldsa(suite, key, &[], message, signature)
-                .map_err(|_| Error::BadSignature)?;
-        }
-        Ok(())
+        mldsa_batch::verify(suite, messages, signatures, public_keys)
     }
 
     #[cfg(not(feature = "pqc"))]
     {
-        // As for individual verification, reject a malformed key before reporting
-        // that its signature relation is unavailable.
-        let key = public_keys[0];
-        if key.len() != suite.public_key_len() || key.iter().all(|&byte| byte == 0) {
-            return Err(Error::BadSignature);
-        }
         let algorithm = match suite {
             MlDsaSuite::MlDsa65 => Algorithm::MlDsa,
             MlDsaSuite::MlDsa87 => Algorithm::MlDsa87,
@@ -1463,6 +1529,38 @@ pub fn pqc_verify_batch_deterministic(
         ))
     }
 }
+
+/// Verify detached ML-DSA signatures with caller-owned prepared public keys.
+///
+/// Every position binds one message, signature and key with an empty context.
+/// Keys may all be different. Keep the immutable keys across batches and
+/// borrow them in the order of the current signers. Preparation is useful
+/// when a signer returns. For one-off keys use [`pqc_verify_batch_deterministic`].
+///
+/// # Errors
+/// Returns [`Error::BadSignature`] for an empty batch, mismatched lengths,
+/// a key from another suite or any malformed or invalid signature.
+#[cfg(feature = "pqc")]
+pub fn pqc_verify_prepared_batch_deterministic(
+    suite: MlDsaSuite,
+    messages: &[&[u8]],
+    signatures: &[&[u8]],
+    public_keys: &[&MlDsaPreparedVerifyingKey],
+) -> Result<(), Error> {
+    if messages.is_empty()
+        || messages.len() != signatures.len()
+        || messages.len() != public_keys.len()
+        || public_keys.iter().zip(signatures).any(|(key, signature)| {
+            key.suite() != suite
+                || signature.len() != suite.signature_len()
+                || signature.iter().all(|&byte| byte == 0)
+        })
+    {
+        return Err(Error::BadSignature);
+    }
+    mldsa_batch::verify_prepared(messages, signatures, |i| public_keys[i])
+}
+
 /// Deterministic BLS (normal) batch verification wrapper.
 /// Verifies each signature independently using `w3f_bls` (public key in G1, signature in G2).
 ///
@@ -2101,7 +2199,8 @@ mod bls_retained_relation_tests {
 /// certificate: its signers grouped by the view of the certificate they carried).
 ///
 /// The keys of each group are aggregated and one multi-pairing checks
-/// `e(σ, g) = Π_i e(Σ_{pk ∈ group_i} pk, H(m_i))` (cost: one Miller loop per group plus one).
+/// `e(σ, g) = Π_i e(Σ_{pk ∈ group_i} pk, H(m_i))`.
+/// One pairing term per group and one signature term share Miller-loop squarings.
 /// Every key carries a verified `PoP` ([`BlsNormalPopVerifiedKey`]), which makes the
 /// per-group (same-message) aggregation rogue-key safe; distinct messages across groups need
 /// no further precondition.
@@ -2638,9 +2737,7 @@ impl fmt::Debug for PublicKey {
 impl fmt::Display for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Ok((algorithm, payload)) = self.structural_components() {
-            fmt_lower_varint_hex(multihash::public_key_digest_function(algorithm), f)?;
-            fmt_lower_varint_hex(payload.len() as u64, f)?;
-            multihash::fmt_upper_hex(payload, f)
+            fmt::Display::fmt(&PublicKeyText::new(algorithm, payload), f)
         } else {
             f.write_str("invalid-public-key:")?;
             for byte in self.0.algorithm_and_payload.as_ref() {
@@ -2860,8 +2957,16 @@ impl<const N: usize> MlDsaSecretKeyInner<N> {
 #[cfg(feature = "pqc")]
 impl MlDsaSecretKey {
     fn from_bytes(parameters: MlDsaParameters, bytes: &[u8]) -> Result<Self, ParseError> {
-        soranet_pq::validate_mldsa_secret_key(parameters.backend(), bytes)
+        // Recovery includes strict secret validation. Check Iroha's public
+        // envelope on the same result, without retaining a second key.
+        let public = soranet_pq::mldsa_public_key_from_secret_key(parameters.backend(), bytes)
             .map_err(|err| ParseError::Invalid(err.to_string()))?;
+        parse_public_key_material(parameters.algorithm(), &public)
+            .map_err(|err| ParseError::Invalid(Error::KeyGen(err.to_string()).to_string()))?;
+        Self::copy_validated(parameters, bytes)
+    }
+    // Only after strict import above or directly from the checked backend generator.
+    fn copy_validated(parameters: MlDsaParameters, bytes: &[u8]) -> Result<Self, ParseError> {
         match parameters {
             MlDsaParameters::Dsa65 => MlDsaSecretKeyInner::from_slice(bytes).map(Self::Dsa65),
             MlDsaParameters::Dsa87 => MlDsaSecretKeyInner::from_slice(bytes).map(Self::Dsa87),
@@ -2906,17 +3011,9 @@ impl MlDsaSecretKey {
         payload: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        self.public_key()
-            .map_err(|err| Error::Signing(err.to_string()))?;
-        soranet_pq::sign_mldsa_from_rng(
-            self.parameters().backend(),
-            self.as_secret(),
-            context,
-            payload,
-            rng,
-        )
-        .map(soranet_pq::MlDsaSignature::into_bytes)
-        .map_err(|err| Error::Signing(err.to_string()))
+        self.sign_with(context, |suite, secret| {
+            soranet_pq::sign_mldsa_from_rng(suite, secret, context, payload, rng)
+        })
     }
     fn try_sign_with_context_and_hedged_rng(
         &self,
@@ -2924,17 +3021,35 @@ impl MlDsaSecretKey {
         payload: &[u8],
         rng: &mut soranet_pq::HedgedChaCha20Rng,
     ) -> Result<Vec<u8>, Error> {
-        self.public_key()
-            .map_err(|err| Error::Signing(err.to_string()))?;
-        soranet_pq::sign_mldsa(
-            self.parameters().backend(),
-            self.as_secret(),
-            context,
-            payload,
-            rng,
-        )
-        .map(soranet_pq::MlDsaSignature::into_bytes)
-        .map_err(|err| Error::Signing(err.to_string()))
+        self.sign_with(context, |suite, secret| {
+            soranet_pq::sign_mldsa(suite, secret, context, payload, rng)
+        })
+    }
+    fn sign_with(
+        &self,
+        context: &[u8],
+        sign: impl FnOnce(
+            soranet_pq::MlDsaSuite,
+            &[u8],
+        ) -> Result<soranet_pq::MlDsaSignature, soranet_pq::MlDsaError>,
+    ) -> Result<Vec<u8>, Error> {
+        let secret = self.as_secret();
+        // Both backend signers check the secret before drawing coins. The
+        // public seed rho starts both FIPS 204 encodings, so only a zero rho
+        // can require Iroha's additional all-zero public-key rejection.
+        // On overlong contexts keep the original key-first error precedence.
+        if secret.starts_with(&[0; 32]) || context.len() > usize::from(u8::MAX) {
+            self.public_key()
+                .map_err(|err| Error::Signing(err.to_string()))?;
+        }
+        sign(self.parameters().backend(), secret)
+            .map(soranet_pq::MlDsaSignature::into_bytes)
+            .map_err(|err| match err {
+                soranet_pq::MlDsaError::SecretKeyMismatch { .. } => {
+                    Error::Signing(Error::KeyGen(err.to_string()).to_string())
+                }
+                _ => Error::Signing(err.to_string()),
+            })
     }
     #[cfg(test)]
     fn strong_count(&self) -> usize {
@@ -3065,12 +3180,7 @@ impl PrivateKey {
                 MlDsaParameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm"),
                 payload,
             )
-            .and_then(|secret| {
-                secret
-                    .public_key()
-                    .map_err(|err| ParseError::Invalid(err.to_string()))?;
-                Ok(PrivateKeyInner::MlDsa(secret))
-            }),
+            .map(PrivateKeyInner::MlDsa),
             #[cfg(feature = "gost")]
             Algorithm::Gost3410_2012_256ParamSetA
             | Algorithm::Gost3410_2012_256ParamSetB
@@ -3627,6 +3737,10 @@ pub mod error {
         Signing(String),
         /// Returned when an error occurs during the signature verification process
         BadSignature,
+        /// Local working memory for the operation could not be reserved. This is
+        /// a fact about this node at this moment, not about the input: nothing
+        /// was verified or refused, and a caller defers instead of rejecting.
+        LocalAllocation,
         /// Returned when an error occurs during key generation
         KeyGen(String),
         /// A General purpose error message that doesn't fit in any category
@@ -3648,6 +3762,9 @@ pub mod error {
                 Self::Parse(error) => write!(f, "Key could not be parsed. {error}"),
                 Self::Signing(message) => write!(f, "Signing failed. {message}"),
                 Self::BadSignature => f.write_str("Signature verification failed"),
+                Self::LocalAllocation => {
+                    f.write_str("Local working memory for the operation could not be reserved")
+                }
                 Self::KeyGen(message) => write!(f, "Key generation failed. {message}"),
                 Self::Other(message) => write!(f, "General error. {message}"),
             }

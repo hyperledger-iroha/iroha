@@ -33,7 +33,7 @@ fn block_payload_detects_npos_consensus_effect_blocks() {
     let mut block = empty_block(2);
     block.set_npos_consensus_effects(Some(NposConsensusEffects {
         parent_service_commit_qc: None,
-        evidence_admissions: Vec::new(),
+        evidence_admissions: Default::default(),
         penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(vec![
             NposPenaltyAction::MarkConsensusEvidenceApplied(
                 NposMarkConsensusEvidenceAppliedAction {

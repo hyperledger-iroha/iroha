@@ -97,10 +97,18 @@ pub fn with_prepaid_validation(
 /// Refuses the exact box layout before construction if counters or allocation fail.
 #[doc(hidden)]
 pub fn try_box_for_decode<T>(value: T) -> Result<Box<T>, Error> {
-    // SAFETY: alloc_checked returns a non-null pointer correctly aligned for T,
-    // including the allocation-free ZST case, after charging the exact layout.
-    let (allocation, _) = unsafe { super::alloc_checked(std::alloc::Layout::new::<T>()) }?;
-    let allocation = allocation.cast::<T>();
+    super::reserve_decode_box_allocation::<T>()?;
+    let layout = std::alloc::Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new(value));
+    }
+    // SAFETY: this nonzero layout is exactly the layout Box<T> deallocates.
+    let allocation = unsafe { std::alloc::alloc(layout) }.cast::<T>();
+    if allocation.is_null() {
+        return Err(Error::AllocationFailed {
+            bytes: super::limit_to_u64(layout.size()),
+        });
+    }
     // SAFETY: this is the sole uninitialized T allocation. Initialize it exactly
     // once and immediately transfer it to Box, which owns destruction/deallocation.
     unsafe {
@@ -312,6 +320,28 @@ mod tests {
             with_prepaid_validation(&original, &context, || reserve_decode_allocation(1)).is_err()
         );
         assert!(!prepaid_validation_active());
+    }
+
+    #[test]
+    fn aligned_zero_sized_box_drops_once_without_spending_credit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        #[repr(align(64))]
+        struct Aligned;
+        impl Drop for Aligned {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let context = DecodeBudgetContext::new(DecodeLimits::new(0, 0, 0, 0, 1));
+        let value = context.with(|| try_box_for_decode(Aligned)).unwrap();
+        assert!(std::ptr::from_ref(value.as_ref()).is_aligned());
+        assert_eq!(context.consumed_allocated_bytes(), 0);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+        drop(value);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 1);
     }
 
     #[test]

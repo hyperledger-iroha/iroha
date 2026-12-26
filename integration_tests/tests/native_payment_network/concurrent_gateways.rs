@@ -114,7 +114,8 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
             network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
         let second_gateway =
             network.validators()[1].client_for(&payer, key(0x76).private_key().clone());
-        let initial_height = rt.block_on(first_gateway.client().status().get())?.blocks;
+        let initial_height = status_poll::read_client(&rt, &first_gateway)?.blocks;
+        ensure!(initial_height == 1, "the payment race must follow genesis");
         let request = NativePaymentRequest::new(
             SettleAtomic::new(
                 network.network_id(),
@@ -217,6 +218,11 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
                 .count()
                 == 1
         );
+        let other = signed
+            .iter()
+            .copied()
+            .find(|identity| identity.signed_transaction_hash != *original_hash.as_ref())
+            .ok_or_else(|| eyre!("missing competing signed transaction"))?;
         for settled in [&first_settled, &second_settled] {
             let attempts = &settled.carrier.steps[0].identities;
             ensure!(
@@ -248,6 +254,15 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
         drop(signed);
         rt.block_on(network.ensure_blocks(original_height))?;
         rt.block_on(wait_for_applied_height(&network, original_height))?;
+        let original_context = first_settled.receipt.context_id();
+        let live_context = rt.block_on(allowance::audit(
+            &network,
+            allowance::Phase::BeforeRestart,
+            allowance::Expected::Racing {
+                original: &first_settled.receipt,
+                other,
+            },
+        ))?;
         let bank_root = root.join("bank");
         let customer: Name = "same-customer".parse()?;
         let destination = AssetId::of(principal(), recipient.clone());
@@ -277,9 +292,10 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
         // Stop all validators and both local operations. A loser may have an authenticated
         // rejected block or remain unresolved; neither is allowed to become another payment.
         rt.block_on(network.shutdown());
-        rt.block_on(network.start_all())?;
-        rt.block_on(network.ensure_blocks(original_height))?;
-        rt.block_on(wait_for_applied_height(&network, original_height))?;
+        rt.block_on(network.restart_with_first_validator_layer(&Default::default()))?;
+        let last_height = original_height + u64::from(live_context != original_context);
+        rt.block_on(network.ensure_blocks(last_height))?;
+        rt.block_on(wait_for_applied_height(&network, last_height))?;
         let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(bank_root)?))?;
         for (index, directory) in ["gateway-a", "gateway-b"].into_iter().enumerate() {
             let gateway =
@@ -297,7 +313,21 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
             ensure!(
                 receipt.transaction_hash() == original_hash
                     && receipt.settlement() == &original_receipt
+                    && receipt.context_id() == original_context
             );
+            if index == 0 {
+                let restored_context = rt.block_on(allowance::audit(
+                    &network,
+                    allowance::Phase::AfterRestart,
+                    allowance::Expected::Racing {
+                        original: &receipt,
+                        other,
+                    },
+                ))?;
+                // An unresolved losing carrier can still land at H3 after an H2 cut.
+                // A previously certified H3 must itself survive restart.
+                ensure!(live_context == original_context || restored_context == live_context);
+            }
             ensure!(
                 recovery
                     .carrier
@@ -318,7 +348,7 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
             let client = peer.client();
             // There are exactly two submitted carriers. A later block may contain the real
             // losing carrier; no traffic is manufactured to deliver either receipt.
-            let height = rt.block_on(client.client().status().get())?.blocks;
+            let height = status_poll::read_client(&rt, &client)?.blocks;
             ensure!((original_height..=original_height + 1).contains(&height));
             let payer_asset = client
                 .client()

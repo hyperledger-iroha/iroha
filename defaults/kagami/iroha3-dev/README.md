@@ -22,5 +22,7 @@ a complete signed genesis and matching validator configuration.
 
 Wallet loads are ordinary transactions authenticated by finalized blocks.
 
-Regenerate:
-- cargo xtask kagami-profiles --profile iroha3-dev --out <PRIVATE_OUTPUT_DIR>
+Regenerate outside the checkout with `iroha3-dev.json` in the allocations
+directory and an explicit nonzero genesis creation time in milliseconds.
+
+`cargo xtask kagami-profiles --profile iroha3-dev --xor-allocations-dir <DIR> --genesis-creation-time-ms <MILLISECONDS> --out <PRIVATE_OUTPUT_DIR>`

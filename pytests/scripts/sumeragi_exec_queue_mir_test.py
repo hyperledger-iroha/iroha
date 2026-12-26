@@ -9,6 +9,7 @@ synthetic MIR and always run. No test compiles Rust.
 import importlib
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,46 @@ KERNEL = "&mut driver::Kernel"
 COMMITS = r"VecDeque::<std::sync::Arc<exec::Commit>>::"
 # the first call of a driver body that no exec or Kernel analysis reads
 WAKE_CALL = "_1 = std::sync::OnceLock::<Thread>::new() -> [return: bb1, unwind continue];"
+
+
+def test_scheduler_constructor_follows_done_and_checks_the_whole_signature(gate):
+    owner = "exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:901:1: 901:15>"
+    done = gate.Fn(owner + "::done", [(1, EXEC), (2, "u64"), (3, "ExecDone")],
+                   "std::option::Option<u64>", {}, {})
+    new = gate.Fn(owner + "::new", [(1, "u64"), (2, "Backoff"), (3, "ExecutionRegistrations")],
+                  "ExecSched", {}, {})
+    foreign = replace(new, name=new.name.replace("901:", "902:"))
+    assert gate.scheduler_constructor([foreign, done, new], done) is new
+    for candidates in (
+        [foreign], [new, new], [replace(new, ret="RetryGate")],
+        [replace(new, params=new.params[:2])],
+        [replace(new, params=[(1, "u64"), (2, "Backoff"), (3, "OtherRegistrations")])],
+    ):
+        with pytest.raises(gate.Unsupported, match="ExecSched::new"):
+            gate.scheduler_constructor(candidates, done)
+
+
+def test_publication_debug_span_follows_the_reviewed_derive(gate, monkeypatch, tmp_path):
+    path = gate.DRIVER_DIR + "traits.rs"
+    source = tmp_path / path
+    source.parent.mkdir(parents=True)
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    header = "#[derive(Debug, thiserror::Error)]\npub enum PublicationError {\n}\n"
+    source.write_text("// Earlier documentation\n" + header, encoding="utf-8")
+    assert gate.publication_debug_span() == f"{path}:2:10: 2:15"
+    for changed in (header + header, header.replace("Debug, ", ""), header.replace("PublicationError", "Other")):
+        source.write_text(changed, encoding="utf-8")
+        with pytest.raises(gate.Unsupported, match="expected one reviewed PublicationError derive"):
+            gate.publication_debug_span()
+
+
+def test_publication_debug_span_must_match_the_emitted_formatter(production):
+    gate, mir = production
+    span = gate.publication_debug_span()
+    changed = replace_once(mir, span + ">::fmt(_1: &driver::traits::PublicationError",
+                           span + "0>::fmt(_1: &driver::traits::PublicationError")
+    with pytest.raises(gate.Unsupported, match="Debug impl of driver::traits::PublicationError: 0 candidates"):
+        gate.generate_all(changed)
 
 
 def test_generated_programs_are_current(production):

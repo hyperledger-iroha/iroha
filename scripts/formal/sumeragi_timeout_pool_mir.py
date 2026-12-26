@@ -171,10 +171,9 @@ def writers(mir):
     for header in lines:
         if not header.startswith("fn "):
             continue
-        fn = re.fullmatch(r"fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{", header)
-        require(fn, f"function header {header[:80]}")
-        locals_ = {"_0": signing._writer_type(fn[3])}
-        for m in re.finditer(r"(?:^|, )(_\d+): (.*?)(?=, _\d+: |$)", fn[2]):
+        owner, params, result = reader.function_header(header)
+        locals_ = {"_0": signing._writer_type(result)}
+        for m in re.finditer(r"(?:^|, )(_\d+): (.*?)(?=, _\d+: |$)", params):
             locals_[m[1]] = signing._writer_type(m[2])
         in_block = False
         effects = set()
@@ -192,13 +191,13 @@ def writers(mir):
             if not in_block:
                 continue
             st = line.strip()
-            require(not re.search(r"\bas \*mut\b|&raw mut ", st), f"raw mutable pointer in {_short(fn[1])}")
+            require(not re.search(r"\bas \*mut\b|&raw mut ", st), f"raw mutable pointer in {_short(owner)}")
             if dropped := re.fullmatch(r"drop\((.+)\) -> .+;", st):
                 _, touched = _place(dropped[1], locals_, layouts)
                 effects.update("write " + f for f in touched)
                 continue
             if " = " not in st:
-                require(_INSTRUCTION.fullmatch(st), f"unknown instruction in {_short(fn[1])}: {st}")
+                require(_INSTRUCTION.fullmatch(st), f"unknown instruction in {_short(owner)}: {st}")
                 continue
             dst, rhs = st.removesuffix(";").split(" = ", 1)
             rhs = rhs.split(" -> ", 1)[0]
@@ -213,7 +212,7 @@ def writers(mir):
         else:
             raise Unsupported(f"timeout pool MIR: unterminated {header[:80]}")
         if effects:
-            short = _short(fn[1])
+            short = _short(owner)
             require(short not in found, f"duplicate writer {short}")
             found[short] = effects
     return found
@@ -252,7 +251,7 @@ def insert_callers(mir):
 
 INSERT_CALLERS = [
     "on_timeout bb27 | move _59",
-    "restore_round bb60 | copy _123",
+    "restore_round bb62 | copy _125",
     "sign_timeout bb35 | move _62",
 ]
 
@@ -272,22 +271,22 @@ OWN_PROGRAMS = {
 }
 FREE_PROGRAMS = {"usizeOf": ("usize_of", "_1: u32")}
 RESTORE = ("restart.rs", "restore_round", "_1: &mut Core, _2: SafetyRecord")
-RESTORE_BLOCKS = ("bb5", "bb36", "bb37", "bb58", "bb59", "bb60")
+RESTORE_BLOCKS = ("bb5", "bb36", "bb37", "bb60", "bb61", "bb62")
 # Every use of the locals carrying the restored timeout, by block.
 RESTORE_LOCALS = {
-    "_8": ("bb5", "bb37", "bb44"),
-    "_65": ("bb37", "bb42", "bb58"),
+    "_8": ("bb5", "bb37", "bb45"),
+    "_65": ("bb37", "bb43", "bb60"),
     "_66": ("bb36", "bb37"),
-    "_117": ("bb58", "bb59", "bb60"),
-    "_118": ("bb58",),
-    "_123": ("bb60",),
+    "_119": ("bb60", "bb61", "bb62"),
+    "_120": ("bb60",),
+    "_125": ("bb62",),
 }
 ENTER = ("round.rs", "enter_height", "_1: &mut Core, _2: u64, _3: bool")
 ENTER_BLOCKS = ("bb33", "bb35", "bb36", "bb37")
 # `Core::blank` (the only `Core { … }` aggregate): `timeouts: vec![None; cfg.committee.n()]`.
 BLANK = ("restart.rs", "blank", None)
 BLANK_BLOCKS = ("bb22", "bb37")
-BLANK_LOCALS = {"_49": ("bb22", "bb36", "bb37"), "_84": ("bb31", "bb45"), "_112": ("bb37", "bb45"),
+BLANK_LOCALS = {"_49": ("bb22", "bb36", "bb37"), "_84": ("bb31", "bb46"), "_112": ("bb37", "bb46"),
                 "_113": ("bb37",)}
 BLANK_FIELDS = ("timeouts: move _112", "cfg: move _84")
 # Programs whose reviewed templates are `sumeragi_learn_mir.LEARN_EXPECTED`'s.
@@ -339,9 +338,9 @@ RAW_ROWS = {
     },
     # `on_verified_tc(tc, _)` hands `tc.high_pqc` to `on_qc` and computes from `tc.view`.
     ("timeout.rs", "on_verified_tc", "_1: &mut Core, _2: TimeoutCert, _3: bool"): {
-        "bb7": ("_13 = &(_2.6: std::option::Option<message::Qc>);",),
-        "bb10": ("_20 = copy (_2.3: u64);",),
-        "bb12": ("_23 = copy (_2.3: u64);",),
+        "bb0": ("_6 = copy (_2.3: u64);",),
+        "bb10": ("_17 = &(_2.6: std::option::Option<message::Qc>);",),
+        "bb13": ("_23 = copy (_2.3: u64);",),
     },
 }
 # Parameters never assigned or mutably borrowed in these functions (normal and cleanup blocks).
@@ -452,8 +451,8 @@ bb11: switchInt(move _21) -> [0: bb28, otherwise: bb12];
 bb12: _28 = &Core.timeouts; _27 = <@Vec<@Option<TimeoutVote>> as Deref>::deref(move _28) => bb13;
 bb13: _26 = core::slice::<impl [@Option<TimeoutVote>]>::iter(copy _27) => bb14;
 bb14: _25 = <std::slice::Iter<'_, @Option<TimeoutVote>> as Iterator>::flatten(move _26) => bb15;
-bb15: _24 = <Flatten<std::slice::Iter<'_, @Option<TimeoutVote>>> as Iterator>::map::<u64, {closure timeout_insert::{closure#1}}>(move _25, const ZeroSized: {closure timeout_insert::{closure#1}}) => bb16;
-bb16: _23 = <std::iter::Map<Flatten<std::slice::Iter<'_, @Option<TimeoutVote>>>, {closure timeout_insert::{closure#1}}> as Iterator>::collect::<@Vec<u64>>(move _24) => bb17;
+bb15: _24 = <std::iter::Flatten<std::slice::Iter<'_, @Option<TimeoutVote>>> as Iterator>::map::<u64, {closure timeout_insert::{closure#1}}>(move _25, const ZeroSized: {closure timeout_insert::{closure#1}}) => bb16;
+bb16: _23 = <std::iter::Map<std::iter::Flatten<std::slice::Iter<'_, @Option<TimeoutVote>>>, {closure timeout_insert::{closure#1}}> as Iterator>::collect::<@Vec<u64>>(move _24) => bb17;
 bb17: _31 = &mut _23; _30 = <@Vec<u64> as DerefMut>::deref_mut(move _31) => bb18;
 bb18: _29 = core::slice::<impl [u64]>::sort_unstable_by::<{closure timeout_insert::{closure#2}}>(copy _30, const ZeroSized: {closure timeout_insert::{closure#2}}) => bb19;
 bb19: _34 = &_23; _33 = <@Vec<u64> as Deref>::deref(move _34) => bb20;
@@ -475,7 +474,7 @@ bb0: _3 = copy TimeoutVote.view; _5 = no_retag copy (_1.0: &u64); _4 = copy (*_5
     'insertView': """u64
 bb0: _0 = copy TimeoutVote.view; return;""",
     'insertOrder': """std::cmp::Ordering
-bb0: _0 = <u64 as Ord>::cmp(copy _3, copy _2) => bb1;
+bb0: _0 = <u64 as std::cmp::Ord>::cmp(copy _3, copy _2) => bb1;
 bb1: return;""",
     'insertBelow': """bool
 bb0: _4 = no_retag copy (_1.0: &u64); _3 = copy (*_4); _0 = Lt(copy _2, move _3); return;""",
@@ -497,9 +496,9 @@ bb2: return;""",
     'restoreInsert': """bb5: _8 = copy ((_9 as Some).0: machine::Me); _15 = &SafetyRecord.lock; _14 = @Option::<Qc>::iter(move _15) => bb6;
 bb36: _67 = &SafetyRecord.timeout; _66 = <@Option<RecordedTimeout> as Clone>::clone(move _67) => bb37;
 bb37: _69 = &_8; _68 = {closure restore_round::{closure#2}} { self: copy _1, me: move _69 }; _65 = @Option::<RecordedTimeout>::and_then::<TimeoutVote, {closure restore_round::{closure#2}}>(move _66, move _68) => bb38;
-bb58: _130 = const false; _118 = move _65; _120 = &(*_1); _121 = &_99; _119 = {closure restore_round::{closure#7}} { self: move _120, h0: move _121 }; _117 = @Option::<TimeoutVote>::filter::<{closure restore_round::{closure#7}}>(move _118, move _119) => bb59;
-bb59: _122 = discriminant(_117); switchInt(move _122) -> [1: bb60, 0: bb61, otherwise: bb12];
-bb60: _123 = move ((_117 as Some).0: message::TimeoutVote); _124 = timeout::<impl Core>::timeout_insert(copy _1, copy _123) => bb83;""",
+bb60: _133 = const false; _120 = move _65; _122 = &(*_1); _123 = &_100; _121 = {closure restore_round::{closure#7}} { self: move _122, h0: move _123 }; _119 = @Option::<TimeoutVote>::filter::<{closure restore_round::{closure#7}}>(move _120, move _121) => bb61;
+bb61: _124 = discriminant(_119); switchInt(move _124) -> [1: bb62, 0: bb63, otherwise: bb12];
+bb62: _125 = move ((_119 as Some).0: message::TimeoutVote); _126 = timeout::<impl Core>::timeout_insert(copy _1, copy _125) => bb89;""",
     'enterReset': """bb33: Core.votes = move _54; _103 = const true; _58 = @Option::<TimeoutVote>::None; _60 = &HeightConfig.committee; _59 = Committee::n(move _60) => bb35;
 bb35: _103 = const false; _57 = std::vec::from_elem::<@Option<TimeoutVote>>(move _58, move _59) => bb36;
 bb36: _103 = const false; drop(Core.timeouts) => bb37;

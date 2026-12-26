@@ -1,0 +1,558 @@
+--- a/src/fri/oracle.rs
++++ b/src/fri/oracle.rs
+@@ -1,25 +1,23 @@
+ #[cfg(not(feature = "std"))]
+ use alloc::{format, vec, vec::Vec};
+
+-use hashbrown::HashMap;
+ use itertools::Itertools;
+ use plonky2_field::types::Field;
+ use plonky2_maybe_rayon::*;
+
+-use crate::field::extension::Extendable;
++use crate::field::extension::{Extendable, FieldExtension};
+ use crate::field::fft::FftRootTable;
+ use crate::field::packed::PackedField;
+ use crate::field::polynomial::{PolynomialCoeffs, PolynomialValues};
+ use crate::fri::proof::FriProof;
+ use crate::fri::prover::fri_proof;
+-use crate::fri::structure::{FriBatchInfo, FriCoefficient, FriInstanceInfo, FriOpeningExpression};
++use crate::fri::structure::{FriBatchInfo, FriCoefficient, FriInstanceInfo};
+ use crate::fri::FriParams;
+ use crate::hash::hash_types::RichField;
+ use crate::hash::merkle_tree::MerkleTree;
+ use crate::iop::challenger::Challenger;
+ use crate::plonk::config::GenericConfig;
+ use crate::timed;
+-use crate::util::reducing::ReducingFactor;
+ use crate::util::timing::TimingTree;
+ use crate::util::{
+     cached_point_power, log2_strict, reverse_bits, reverse_index_bits_in_place, transpose,
+@@ -74,97 +72,71 @@
+         }
+     }
+
+-    fn repeated_opening_expression_polys(
+-        instance: &FriInstanceInfo<F, D>,
+-    ) -> HashMap<(usize, usize), usize> {
+-        let mut counts = HashMap::new();
+-        for batch in &instance.batches {
+-            for expression in &batch.openings {
+-                for term in &expression.terms {
+-                    let key = (
+-                        term.polynomial.oracle_index,
+-                        term.polynomial.polynomial_index,
+-                    );
+-                    *counts.entry(key).or_insert(0) += 1;
+-                }
+-            }
+-        }
+-        counts.retain(|_, count| *count > 1);
+-        counts
+-    }
+-
+-    fn opening_expression_poly(
+-        expression: &FriOpeningExpression<F, D>,
+-        oracles: &[&Self],
+-        point: F::Extension,
+-        point_power_cache: &mut Vec<(usize, F::Extension)>,
+-        repeated_poly_counts: &HashMap<(usize, usize), usize>,
+-        converted_poly_cache: &mut HashMap<(usize, usize), PolynomialCoeffs<F::Extension>>,
+-    ) -> PolynomialCoeffs<F::Extension> {
+-        expression
+-            .terms
+-            .iter()
+-            .map(|term| {
+-                let coefficient =
+-                    Self::eval_coefficient(&term.coefficient, point, point_power_cache);
+-                let key = (
+-                    term.polynomial.oracle_index,
+-                    term.polynomial.polynomial_index,
+-                );
+-                let poly = &oracles[key.0].polynomials[key.1];
+-                let mut scaled = if repeated_poly_counts.contains_key(&key) {
+-                    converted_poly_cache
+-                        .entry(key)
+-                        .or_insert_with(|| poly.to_extension::<D>())
+-                        .clone()
+-                } else if coefficient == F::Extension::ONE {
+-                    poly.to_extension::<D>()
+-                } else {
+-                    poly.mul_extension::<D>(coefficient)
+-                };
+-                if repeated_poly_counts.contains_key(&key) && coefficient != F::Extension::ONE {
+-                    scaled *= coefficient;
+-                }
+-                scaled
+-            })
+-            .sum()
+-    }
+-
++    // Transpose each expression once. The tensor basis reuses almost every
++    // polynomial, so caching extension copies would retain 126 * 32768 * 16
++    // bytes in the wallet. Keep one coefficient per source column instead.
+     fn reduce_openings_to_unmasked_final_poly(
+         instance: &FriInstanceInfo<F, D>,
+         oracles: &[&Self],
+         challenger: &mut Challenger<F, C::Hasher>,
+         timing: &mut TimingTree,
+     ) -> PolynomialCoeffs<F::Extension> {
+-        assert!(D > 1, "Not implemented for D=1.");
++        assert!(D > 1);
+         let alpha = challenger.get_extension_challenge::<D>();
+-        let mut alpha = ReducingFactor::new(alpha);
+-        let repeated_poly_counts = Self::repeated_opening_expression_polys(instance);
+-        let mut converted_poly_cache = HashMap::with_capacity(repeated_poly_counts.len());
+-
+         let mut final_poly = PolynomialCoeffs::empty();
+         for FriBatchInfo { point, openings } in &instance.batches {
+-            let mut point_power_cache = Vec::new();
+-            let composition_poly = timed!(
+-                timing,
+-                &format!("reduce batch of {} opening expressions", openings.len()),
+-                alpha.reduce_polys(openings.iter().map(|expr| {
+-                    Self::opening_expression_poly(
+-                        expr,
+-                        oracles,
+-                        *point,
+-                        &mut point_power_cache,
+-                        &repeated_poly_counts,
+-                        &mut converted_poly_cache,
+-                    )
+-                }))
+-            );
+-            let mut quotient = composition_poly.divide_by_linear(*point);
+-            quotient.coeffs.push(F::Extension::ZERO); // pad back to power of two
+-            alpha.shift_poly(&mut final_poly);
++            let mut cache = Vec::new();
++            let mut terms: Vec<_> = oracles
++                .iter()
++                .map(|o| vec![None; o.polynomials.len()])
++                .collect();
++            let mut power = F::Extension::ONE;
++            for expression in openings {
++                for term in &expression.terms {
++                    let p = term.polynomial;
++                    let scalar = Self::eval_coefficient(&term.coefficient, *point, &mut cache);
++                    let slot = &mut terms[p.oracle_index][p.polynomial_index];
++                    *slot.get_or_insert(F::Extension::ZERO) += power * scalar;
++                }
++                power *= alpha;
++            }
++            let columns: Vec<_> = oracles
++                .iter()
++                .zip(terms)
++                .flat_map(|(o, weights)| {
++                    o.polynomials
++                        .iter()
++                        .zip(weights)
++                        .filter_map(|(p, w)| w.map(|w| (p.coeffs.as_slice(), w)))
++                })
++                .collect();
++            let len = columns
++                .iter()
++                .map(|(p, _)| p.len())
++                .max()
++                .expect("nonempty batch");
++            let mut composition = PolynomialCoeffs::zero(len);
++            timed!(timing, "reduce projected columns", {
++                const STRIPE: usize = 1024;
++                composition
++                    .coeffs
++                    .par_chunks_mut(STRIPE)
++                    .enumerate()
++                    .for_each(|(i, out)| {
++                        for &(column, weight) in &columns {
++                            if let Some(tail) = column.get(i * STRIPE..) {
++                                for (dst, &src) in out.iter_mut().zip(tail) {
++                                    *dst += weight.scalar_mul(src);
++                                }
++                            }
++                        }
++                    });
++            });
++            let mut quotient = composition.divide_by_linear(*point);
++            quotient.coeffs.push(F::Extension::ZERO);
++            final_poly *= power;
+             final_poly += quotient;
+         }
+-
+         final_poly
+     }
+
+--- a/src/fri/recursive_verifier.rs
++++ b/src/fri/recursive_verifier.rs
+@@ -112,7 +112,8 @@
+     pub fn verify_fri_proof<C: GenericConfig<D, F = F>>(
+         &mut self,
+         instance: &FriInstanceInfoTarget<F, D>,
+-        openings: &FriOpeningsTarget<D>,
++        openings: FriOpeningsTarget<D>,
++        tensor: &crate::plonk::tensor::Plan<ExtensionTarget<D>>,
+         challenges: &FriChallengesTarget<D>,
+         initial_merkle_caps: &[MerkleCapTarget],
+         proof: &FriProofTarget<D>,
+@@ -149,10 +150,11 @@
+         let precomputed_reduced_evals = with_context!(
+             self,
+             "precompute reduced evaluations",
+-            PrecomputedReducedOpeningsTarget::from_os_and_alpha(
++            crate::plonk::tensor::circuit::Reduction::new(
++                self,
++                tensor,
+                 openings,
+                 challenges.fri_alpha,
+-                self
+             )
+         );
+
+@@ -472,7 +474,7 @@
+         &mut self,
+         instance: &FriInstanceInfoTarget<F, D>,
+         challenges: &FriChallengesTarget<D>,
+-        precomputed_reduced_evals: &PrecomputedReducedOpeningsTarget<D>,
++        precomputed_reduced_evals: &crate::plonk::tensor::circuit::Reduction<D>,
+         initial_merkle_caps: &[MerkleCapTarget],
+         proof: &FriProofTarget<D>,
+         _query_round_index: usize,
+@@ -517,12 +519,11 @@
+         let mut old_eval = with_context!(
+             self,
+             "combine initial oracles",
+-            self.fri_combine_initial(
++            precomputed_reduced_evals.combine(
++                self,
+                 instance,
+                 &round_proof.initial_trees_proof,
+-                challenges.fri_alpha,
+                 subgroup_x,
+-                precomputed_reduced_evals,
+                 params,
+             )
+         );
+--- a/src/plonk/get_challenges.rs
++++ b/src/plonk/get_challenges.rs
+@@ -26,18 +26,14 @@
+ };
+ use crate::util::reverse_bits;
+
+-fn get_challenges<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
++fn plonk_prefix<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
+     public_inputs_hash: <<C as GenericConfig<D>>::InnerHasher as Hasher<F>>::Hash,
+     wires_cap: &MerkleCap<F, C::Hasher>,
+     plonk_zs_partial_products_cap: &MerkleCap<F, C::Hasher>,
+     quotient_polys_cap: &MerkleCap<F, C::Hasher>,
+-    openings: &OpeningSet<F, D>,
+-    commit_phase_merkle_caps: &[MerkleCap<F, C::Hasher>],
+-    final_poly: &PolynomialCoeffs<F::Extension>,
+-    pow_witness: F,
+     circuit_digest: &<<C as GenericConfig<D>>::Hasher as Hasher<C::F>>::Hash,
+     common_data: &CommonCircuitData<F, D>,
+-) -> anyhow::Result<ProofChallenges<F, D>> {
++) -> (Challenger<F, C::Hasher>, super::proof::PlonkPrefix<F, D>) {
+     let config = &common_data.config;
+     let num_challenges = config.num_challenges;
+
+@@ -77,9 +73,58 @@
+     challenger.observe_cap::<C::Hasher>(quotient_polys_cap);
+     let plonk_zeta = challenger.get_extension_challenge::<D>();
+
++    (
++        challenger,
++        super::proof::PlonkPrefix {
++            plonk_betas,
++            plonk_gammas,
++            plonk_alphas,
++            plonk_deltas,
++            plonk_zeta,
++        },
++    )
++}
++
++fn get_challenges<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
++    public_inputs_hash: <<C as GenericConfig<D>>::InnerHasher as Hasher<F>>::Hash,
++    wires_cap: &MerkleCap<F, C::Hasher>,
++    plonk_zs_partial_products_cap: &MerkleCap<F, C::Hasher>,
++    quotient_polys_cap: &MerkleCap<F, C::Hasher>,
++    openings: &OpeningSet<F, D>,
++    commit_phase_merkle_caps: &[MerkleCap<F, C::Hasher>],
++    final_poly: &PolynomialCoeffs<F::Extension>,
++    pow_witness: F,
++    circuit_digest: &<<C as GenericConfig<D>>::Hasher as Hasher<C::F>>::Hash,
++    common_data: &CommonCircuitData<F, D>,
++) -> anyhow::Result<ProofChallenges<F, D>> {
++    let config = &common_data.config;
++    let (
++        mut challenger,
++        super::proof::PlonkPrefix {
++            plonk_betas,
++            plonk_gammas,
++            plonk_alphas,
++            plonk_deltas,
++            plonk_zeta,
++        },
++    ) = plonk_prefix::<F, C, D>(
++        public_inputs_hash,
++        wires_cap,
++        plonk_zs_partial_products_cap,
++        quotient_polys_cap,
++        circuit_digest,
++        common_data,
++    );
+     challenger.observe_openings(&openings.to_fri_openings());
+
+-    Ok(ProofChallenges {
++    let tensor = super::tensor::bind(
++        &mut challenger,
++        common_data,
++        plonk_zeta,
++        &openings.to_fri_openings(),
++    )?;
++    let challenges = ProofChallenges {
++        tensor,
+         plonk_betas,
+         plonk_gammas,
+         plonk_alphas,
+@@ -94,7 +139,12 @@
+             None,
+             None,
+         ),
+-    })
++    };
++    anyhow::ensure!(
++        challenges.fri_challenges.fri_alpha != <F::Extension as crate::field::types::Field>::ZERO,
++        "zero FRI alpha"
++    );
++    Ok(challenges)
+ }
+
+ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
+@@ -109,6 +159,24 @@
+             .get_challenges(self.get_public_inputs_hash(), circuit_digest, common_data)?
+             .fri_challenges
+             .fri_query_indices)
++    }
++
++    /// PLONK challenges through zeta, before reading any opening claims.
++    pub fn plonk_prefix(
++        &self,
++        public_inputs_hash: <<C as GenericConfig<D>>::InnerHasher as Hasher<F>>::Hash,
++        circuit_digest: &<<C as GenericConfig<D>>::Hasher as Hasher<C::F>>::Hash,
++        common_data: &CommonCircuitData<F, D>,
++    ) -> super::proof::PlonkPrefix<F, D> {
++        plonk_prefix::<F, C, D>(
++            public_inputs_hash,
++            &self.proof.wires_cap,
++            &self.proof.plonk_zs_partial_products_cap,
++            &self.proof.quotient_polys_cap,
++            circuit_digest,
++            common_data,
++        )
++        .1
+     }
+
+     /// Computes all Fiat-Shamir challenges used in the Plonk proof.
+@@ -206,13 +274,13 @@
+         // Holds the indices that have already been seen at each reduction depth.
+         let mut seen_indices_by_depth =
+             vec![HashSet::new(); common_data.fri_params.reduction_arity_bits.len()];
+-        let precomputed_reduced_evals = PrecomputedReducedOpenings::from_os_and_alpha(
+-            &self.proof.openings.to_fri_openings(),
+-            *fri_alpha,
+-        );
++        let mut fri_instance = common_data.get_fri_instance(*plonk_zeta);
++        let mut projected = self.proof.openings.to_fri_openings();
++        challenges.tensor.apply(&mut fri_instance, &mut projected)?;
++        let precomputed_reduced_evals =
++            PrecomputedReducedOpenings::from_os_and_alpha(&projected, *fri_alpha);
+         let log_n =
+             common_data.public_initial_degree_bits() + common_data.config.fri_config.rate_bits;
+-        let fri_instance = common_data.get_fri_instance(*plonk_zeta);
+         // Simulate the proof verification and collect the inferred elements.
+         // The content of the loop is basically the same as the `fri_verifier_query_round` function.
+         for &(mut x_index) in fri_query_indices.iter() {
+@@ -332,7 +400,15 @@
+
+         challenger.observe_openings(&openings.to_fri_openings());
+
++        let tensor = super::tensor::circuit::bind(
++            self,
++            &mut challenger,
++            inner_common_data,
++            plonk_zeta,
++            &openings.to_fri_openings(),
++        );
+         ProofChallengesTarget {
++            tensor,
+             plonk_betas,
+             plonk_gammas,
+             plonk_alphas,
+--- a/src/plonk/mod.rs
++++ b/src/plonk/mod.rs
+@@ -7,11 +7,13 @@
+ pub mod circuit_data;
+ pub mod config;
+ pub(crate) mod copy_constraint;
++pub mod dot;
+ mod get_challenges;
+ pub(crate) mod permutation_argument;
+ pub mod plonk_common;
+ pub mod proof;
+ pub mod prover;
++pub mod tensor;
+ mod validate_shape;
+ pub(crate) mod vanishing_poly;
+ pub mod vars;
+--- a/src/plonk/proof.rs
++++ b/src/plonk/proof.rs
+@@ -164,7 +164,11 @@
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
+             openings,
+-            opening_proof: opening_proof.decompress(challenges, fri_inferred_elements, params),
++            opening_proof: opening_proof.decompress(
++                &challenges.core(),
++                fri_inferred_elements,
++                params,
++            ),
+         }
+     }
+ }
+@@ -255,9 +259,75 @@
+ }
+
+ // Re-export proof challenge types from core
+-pub use qp_plonky2_core::proof::{FriInferredElements, ProofChallenges};
++pub use qp_plonky2_core::proof::FriInferredElements;
++
++/// Prefix available before restoring the compact PLONK opening set.
++#[derive(Debug)]
++pub struct PlonkPrefix<F: RichField + Extendable<D>, const D: usize> {
++    /// Random values used in Plonk's permutation argument.
++    pub plonk_betas: Vec<F>,
++
++    /// Random values used in Plonk's permutation argument.
++    pub plonk_gammas: Vec<F>,
++
++    /// Random values used to combine PLONK constraints.
++    pub plonk_alphas: Vec<F>,
++
++    /// Lookup challenges.
++    pub plonk_deltas: Vec<F>,
++
++    /// Point at which the PLONK polynomials are opened.
++    pub plonk_zeta: F::Extension,
++}
++
++/// Challenges derived from the proof using Fiat-Shamir.
++#[derive(Debug)]
++pub struct ProofChallenges<F: RichField + Extendable<D>, const D: usize> {
++    /// Random values used in Plonk's permutation argument.
++    pub plonk_betas: Vec<F>,
++
++    /// Random values used in Plonk's permutation argument.
++    pub plonk_gammas: Vec<F>,
++
++    /// Random values used to combine PLONK constraints.
++    pub plonk_alphas: Vec<F>,
++
++    /// Lookup challenges.
++    pub plonk_deltas: Vec<F>,
++
++    /// Point at which the PLONK polynomials are opened.
++    pub plonk_zeta: F::Extension,
++
++    /// FRI challenges.
++    pub fri_challenges: crate::fri::proof::FriChallenges<F, D>,
++
++    /// Two projections per committed column block, derived before FRI alpha.
++    pub tensor: super::tensor::Plan<F::Extension>,
++}
++
++impl<F: RichField + Extendable<D>, const D: usize> ProofChallenges<F, D> {
++    // The core Merkle decompressor takes the full set of ordinary challenges.
++    // The tensor plan was already applied while inferring the missing elements.
++    fn core(&self) -> qp_plonky2_core::proof::ProofChallenges<F, D> {
++        let fri = &self.fri_challenges;
++        qp_plonky2_core::proof::ProofChallenges {
++            plonk_betas: self.plonk_betas.clone(),
++            plonk_gammas: self.plonk_gammas.clone(),
++            plonk_alphas: self.plonk_alphas.clone(),
++            plonk_deltas: self.plonk_deltas.clone(),
++            plonk_zeta: self.plonk_zeta,
++            fri_challenges: crate::fri::proof::FriChallenges {
++                fri_alpha: fri.fri_alpha,
++                fri_betas: fri.fri_betas.clone(),
++                fri_pow_response: fri.fri_pow_response,
++                fri_query_indices: fri.fri_query_indices.clone(),
++            },
++        }
++    }
++}
+
+ pub(crate) struct ProofChallengesTarget<const D: usize> {
++    pub tensor: super::tensor::Plan<ExtensionTarget<D>>,
+     pub plonk_betas: Vec<Target>,
+     pub plonk_gammas: Vec<Target>,
+     pub plonk_alphas: Vec<Target>,
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -202,12 +202,11 @@
+     );
+
+     // Seed only this proof. Keep the original commitment and challenge order.
+-    let [wire_salts, product_salts, quotient_salts] =
+-        PolynomialBatch::<F, C, D>::proof_salts([
+-            config.zero_knowledge && PlonkOracle::WIRES.blinding,
+-            config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
+-            config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
+-        ])?;
++    let [wire_salts, product_salts, quotient_salts] = PolynomialBatch::<F, C, D>::proof_salts([
++        config.zero_knowledge && PlonkOracle::WIRES.blinding,
++        config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
++        config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
++    ])?;
+     let wires_commitment = timed!(
+         timing,
+         "compute wires commitment",
+@@ -360,7 +359,10 @@
+         )
+     );
+     challenger.observe_openings(&openings.to_fri_openings());
+-    let instance = common_data.get_fri_instance(zeta);
++    let mut instance = common_data.get_fri_instance(zeta);
++    let mut projected = openings.to_fri_openings();
++    let tensor = super::tensor::bind(&mut challenger, common_data, zeta, &projected)?;
++    tensor.apply(&mut instance, &mut projected)?;
+
+     let opening_proof = timed!(
+         timing,
+--- a/src/plonk/verifier.rs
++++ b/src/plonk/verifier.rs
+@@ -105,9 +105,12 @@
+         proof.quotient_polys_cap,
+     ];
+
++    let mut instance = common_data.get_fri_instance(challenges.plonk_zeta);
++    let mut projected = proof.openings.to_fri_openings();
++    challenges.tensor.apply(&mut instance, &mut projected)?;
+     verify_fri_proof::<F, C, D>(
+-        &common_data.get_fri_instance(challenges.plonk_zeta),
+-        &proof.openings.to_fri_openings(),
++        &instance,
++        &projected,
+         &challenges.fri_challenges,
+         merkle_caps,
+         &proof.opening_proof,
+--- a/src/recursion/recursive_verifier.rs
++++ b/src/recursion/recursive_verifier.rs
+@@ -126,7 +126,8 @@
+             "verify FRI proof",
+             self.verify_fri_proof::<C>(
+                 &fri_instance,
+-                &proof.openings.to_fri_openings(),
++                proof.openings.to_fri_openings(),
++                &challenges.tensor,
+                 &challenges.fri_challenges,
+                 merkle_caps,
+                 &proof.opening_proof,

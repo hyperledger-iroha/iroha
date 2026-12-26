@@ -1,18 +1,167 @@
 import Amx.Coordinator
+import Iroha.Isi.Amx.Backing
+import Iroha.Isi.Amx.Balances
 
 /-! Safety at different times and conditional settlement of a finite group of Yes escrows.
-Delivery is an attempt to execute Settle. Its certificate checks and the resource and
-policy checks on the custody transfer are explicit inputs to progress. -/
+Delivery is an attempt to execute Settle. Its certificate, transcript, fees and
+checked custody transfer are explicit inputs to progress. -/
 
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn retain_escrow(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn release_removed<T>(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::pub(super) fn finish(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/native.rs::pub fn validate(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn entry(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_leg_supported(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_funding_amount(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn admit_native_amx_fee(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn payment_asset(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn pending_native_amx_fees(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(super) fn pending_assessments(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::pub fn retained_account(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn commit_native_amx_payment(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prepare<E: AmxEscrow>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle_prepared<E: AmxEscrow>(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn fits_after_pruning<T>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn hold(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_settle_original(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(
 
 namespace Amx
 open Iroha Iroha.Isi.Amx
+
+namespace Resident
+
+/-! The ISI trace keeps settled escrows as logical history for agreement and
+solvency. At publication the participant stores only the projection below.
+Restore checks the supplied rows directly, without applying this projection. -/
+
+private def keep (p : Participant) (s : Escrow) : Bool :=
+  s.settled.isNone || p.prepared.any fun e => e.tx == s.tx
+
+/-- Candidate publication after the authenticated height has pruned prepared entries.
+An orphaned open record must reach validation so that the candidate is rejected. -/
+def rows (p : Participant) : List Escrow := p.escrows.filter (keep p)
+
+/-- Only closed records whose prepared row has disappeared can be reclaimed. -/
+theorem retained_iff (p : Participant) (s : Escrow) :
+    s ∈ rows p ↔ s ∈ p.escrows ∧ (s.settled = none ∨ ∃ e ∈ p.prepared, e.tx = s.tx) := by
+  simp [rows, keep, List.any_eq_true]
+
+/-- This applies to the candidate after a settlement marks its outcome, including
+when the previously authenticated Global watermark exceeds the decision height. -/
+theorem observed_iff (p : Participant) (height : Nat) (s : Escrow) :
+    s ∈ rows (p.observe height) ↔ s ∈ p.escrows ∧
+      (s.settled = none ∨ ∃ e ∈ p.prepared,
+        (max p.globalHeight height ≤ e.deadline ∨ e.open = true) ∧ e.tx = s.tx) := by
+  rw [retained_iff]
+  simp [Participant.observe, and_assoc]
+
+/-- Dropping closed history does not change the backing required for any asset. -/
+theorem preserves_backing (p : Participant) (k : AssetKey) :
+    openTotal k (rows p) = openTotal k p.escrows := by
+  unfold rows
+  generalize p.escrows = xs
+  induction xs with
+  | nil => rfl
+  | cons s xs ih =>
+    cases h : keep p s with
+    | true => simp [h, openTotal, ih]
+    | false =>
+      have closed : s.settled.isNone = false := by
+        cases hs : s.settled with
+        | none => simp [keep, hs] at h
+        | some o => rfl
+      simp [h, closed, openTotal, ih]
+
+def yesRows (p : Participant) : List PEntry := p.prepared.filter fun e => e.vote.isSome
+
+/-- The fields compared for each pair in the native ordered scan. -/
+def escrowBinding (s : Escrow) : Nat × Option Nat × Option Outcome :=
+  (s.tx, some s.effects, s.settled)
+
+def voteBinding (e : PEntry) : Nat × Option Nat × Option Outcome :=
+  (e.tx, e.vote, e.settled)
+
+/-- Exhaust both iterators together. The enclosing graph checks account identities,
+scope and strict key ordering. We model the ordered scan on the supplied sequences. -/
+private def scan (effects : TransferLeg → Nat) : List Escrow → List PEntry → Bool
+  | [], [] => true
+  | s :: xs, e :: es =>
+    escrowBinding s == voteBinding e && s.effects == effects s.leg &&
+      s.leg.assessmentMatches && scan effects xs es
+  | _, _ => false
+
+private theorem scan_iff (effects : TransferLeg → Nat) (xs : List Escrow) (es : List PEntry) :
+    scan effects xs es = true ↔ xs.map escrowBinding = es.map voteBinding ∧
+      ∀ s ∈ xs, s.effects = effects s.leg ∧ s.leg.assessmentMatches = true := by
+  induction xs generalizing es with
+  | nil => cases es <;> simp [scan]
+  | cons s xs ih => cases es <;> simp [scan, ih, and_assoc, and_left_comm, and_comm]
+
+def validate (effects : TransferLeg → Nat) (p : Participant) (xs : List Escrow) : Bool :=
+  decide (p.prepared.length ≤ maxPending) && scan effects xs (yesRows p)
+
+/-- Every resident escrow, even when closed, must match a current Yes. The ordered
+bindings agree on transaction, effect and outcome, and each effect binds its full leg. -/
+theorem validate_iff (effects : TransferLeg → Nat) (p : Participant) (xs : List Escrow) :
+    validate effects p xs = true ↔ p.prepared.length ≤ maxPending ∧
+      xs.map escrowBinding = (yesRows p).map voteBinding ∧
+      ∀ s ∈ xs, s.effects = effects s.leg ∧ s.leg.assessmentMatches = true := by
+  simp only [validate, Bool.and_eq_true, decide_eq_true_eq, scan_iff]
+
+/-- Exact resident count for a published candidate or restored snapshot. -/
+theorem exact_bound {effects : TransferLeg → Nat} {p : Participant} {xs : List Escrow}
+    (valid : validate effects p xs = true) :
+    xs.length = (yesRows p).length ∧ xs.length ≤ p.prepared.length ∧
+      p.prepared.length ≤ maxPending := by
+  obtain ⟨limit, bindings, _⟩ := (validate_iff ..).mp valid
+  have eq := congrArg List.length bindings
+  simp only [List.length_map] at eq
+  refine ⟨eq, ?_, limit⟩
+  rw [eq]
+  unfold yesRows
+  exact List.length_filter_le _ _
+
+end Resident
+
+/-- The prospective size test is equivalent to the native short circuit. A full table
+needs one reclaimable row. Even a reclaimable row cannot excuse a pre-existing overflow. -/
+theorem fits_after_pruning {α : Type} (rows : List α) (keep : α → Bool) :
+    (rows.length ≤ maxPending ∧ (rows.filter keep).length < maxPending) ↔
+      rows.length < maxPending ∨
+        (rows.length = maxPending ∧ ∃ row ∈ rows, keep row = false) := by
+  have le := List.length_filter_le keep rows
+  have same : (rows.filter keep).length = rows.length ↔
+      ¬ ∃ row ∈ rows, keep row = false := by
+    rw [List.length_filter_eq_length_iff]
+    simp
+  have drops : (∃ row ∈ rows, keep row = false) ↔ (rows.filter keep).length ≠ rows.length := by
+    rw [Ne, same, Classical.not_not]
+  rw [drops]
+  omega
+
+/-- A full Prepare table may admit a new vote exactly when the authenticated watermark
+passes a deadline of an entry with no open Yes. Equality still retains the entry. -/
+theorem prepare_space_iff (p : Participant) (height : Nat) :
+    prepareSpace p height = true ↔ p.prepared.length < maxPending ∨
+      (p.prepared.length = maxPending ∧ ∃ e ∈ p.prepared,
+        e.deadline < max p.globalHeight height ∧ e.open = false) := by
+  simpa [prepareSpace, Participant.observe, Nat.not_le] using
+    fits_after_pruning p.prepared (fun e => decide (max p.globalHeight height ≤ e.deadline) || e.open)
+
+/-- A held decision stays protected throughout the last possible Prepare height. -/
+theorem hold_space_iff (p : Participant) (height : Nat) :
+    holdSpace p height = true ↔ p.held.length < maxPending ∨
+      (p.held.length = maxPending ∧ ∃ e ∈ p.held,
+        e.height + maxWindow < max p.globalHeight height) := by
+  simpa [holdSpace, Participant.observe, Nat.not_le] using
+    fits_after_pruning p.held (fun e => decide (max p.globalHeight height ≤ e.height + maxWindow))
 
 /-- The leg on this root has received its final custody disposition. -/
 def Closed {A : Type} (S : Sys A) (root : Nat) (d : Decision) : Prop :=
@@ -38,7 +187,7 @@ theorem Trace.settlement_agreement (r : Trace A c) (inj : ∀ a b, c.txId a = c.
   have d₂ := r.decided_later (Nat.le_max_right i j) (closed_written (r.consistent inj initial j) h₂)
   exact (r.consistent inj initial _).coord.unique tx o₁ o₂ d₁ d₂
 
-/-- The leg's settled outcome is stable across all future successful instructions and retries. -/
+/-- The logical outcome survives later instructions and retries, even after row reclamation. -/
 theorem Trace.closed_later (r : Trace A c) (inj : ∀ a b, c.txId a = c.txId b → a = b)
     (initial : Consistent c (r.atStep 0)) {i j p d} (h : i ≤ j)
     (done : Closed (r.atStep i) p d) : Closed (r.atStep j) p d := by
@@ -47,13 +196,17 @@ theorem Trace.closed_later (r : Trace A c) (inj : ∀ a b, c.txId a = c.txId b �
     settled_once inj (r.consistent inj initial i) (r.reaches h) hs ho
   exact ⟨t, ht, continues.tx.trans hx, outcome⟩
 
-/-- The fee transfers can be paid, the movement passes the current asset policy and
-transcript checks, and the custody debit and destination credit can be posted. -/
-def MovementReady (ctx : PCtx A) (w : World (PState A)) (move : Move) : Prop :=
+/-- The fee transfers can be paid, the transcript can be recorded, and the custody
+debit and destination credit can be posted. -/
+def MovementReady (ctx : PCtx A) (w : World (PState A)) (s : Escrow) (o : Outcome) : Prop :=
+  let move := releaseMove s o
   let fees := ctx.kernel.charges w.fam.asset w.ledger move
   ∃ charged posted, replay (fees.1.map moveEvent) w.ledger = .ok charged ∧ move.2.2 ≠ 0 ∧
-    ctx.kernel.admit false fees.2 charged move = true ∧ ctx.kernel.transcript false fees.2 move = true ∧
-    charged.move move.1 move.2.1 move.2.2 = .ok posted
+    ctx.kernel.transcript false fees.2 move = true ∧
+    charged.move move.1 move.2.1 move.2.2 = .ok posted ∧
+    (∃ a, collectPayment ctx s o (ctx.kernel.apply false fees.2 move) = some a) ∧
+    ((feeMove s o).2.2 ≠ 0 → (feeMove s o).2.1.account ≠ s.custody ∧
+      ∃ paid, posted.move (feeMove s o).1 (feeMove s o).2.1 (feeMove s o).2.2 = .ok paid)
 
 /-- Applied result of a submitted settlement attempt. Rejected transactions leave the
 private root's ledger and escrow at the state preceding this instruction. -/
@@ -70,7 +223,7 @@ structure Ready (ctx : PCtx A) (args : SettleArgs) (w : World (PState A)) (d : D
   checks : Settles ctx args w p d
   escrow : p.escrow d.tx = some s
   matched : escrowMatches ctx p d.tx s = true
-  movement : MovementReady ctx w (releaseMove s d.outcome)
+  movement : MovementReady ctx w s d.outcome
 
 /-- Executing a ready attempt closes this particular escrow in the original handler model. -/
 theorem ready_closes {ctx : PCtx A} {args : SettleArgs} {w : World (PState A)} {d p s}
@@ -84,9 +237,11 @@ theorem ready_closes {ctx : PCtx A} {args : SettleArgs} {w : World (PState A)} {
       (show (p.entry d.tx).any (fun e => e.vote == some s.effects) = true from
         (Bool.and_eq_true_iff.mp matched).2)
   have yes : closes p d.tx = true := by simp [closes, he, hv]
-  obtain ⟨charged, posted, fees, nonzero, admit, transcript, movement⟩ := funds
+  obtain ⟨charged, posted, fees, nonzero, transcript, movement, ⟨asset, receipt⟩, payment⟩ := funds
+  obtain ⟨l, hl⟩ := fee_posted_of_ready payment
   have released : ∃ m, Released ctx p d w m :=
-    ⟨_, .inr ⟨yes, s, es, matched, charged, posted, fees, nonzero, admit, transcript, movement, rfl⟩⟩
+    ⟨_, .inr ⟨yes, s, es, matched, _, ⟨charged, posted, fees, nonzero, rfl, transcript,
+      movement, rfl⟩, asset, l, receipt, hl, rfl⟩⟩
   obtain ⟨m, released⟩ := released
   have ok := (settle_ok (u := ())).2 ⟨p, d, m, checks, released, rfl⟩
   simp only [attempt, ok, escrowsOf, settledState, Option.elim_some, settledNext,
@@ -117,8 +272,8 @@ private theorem finite_completion {P : Nat → Nat → Prop} (roots : List Nat) 
     · exact ht j (Nat.le_trans (Nat.le_max_right _ _) hj) root hm
 
 /-- All specified Yes escrows eventually and permanently close in the global direction.
-Every unsettled leg must eventually receive an admissible certified attempt. This is a
-service, funding and policy assumption, which can fail even on a live root. -/
+Every unsettled leg must eventually receive a certified attempt with the resources
+and funding to post its movement. A live root alone cannot ensure this. -/
 theorem Trace.all_serviced_settle (r : Trace A c) (inj : ∀ a b, c.txId a = c.txId b → a = b)
     (initial : Consistent c (r.atStep 0)) (roots : List Nat) {i d}
     (decided : Decided (r.atStep i).coordinator.fam d.tx d.outcome)

@@ -16,6 +16,7 @@ import {
   normalizeAssetHoldingId,
   normalizeIdentifierInput,
   normalizeToriiAccountReference,
+  parseAssetBalanceScope,
   tryNormalizeAccountAliasFqn,
   tryExtractAssetDefinitionId,
   tryNormalizeAssetDefinitionId,
@@ -136,6 +137,38 @@ test("validates canonical asset definition ids and asset holdings", () => {
   );
   assert.equal(assetReferencesMatch(assetId, `${assetId}#${accountId}`), true);
   assert.equal(tryNormalizeAssetDefinitionId("66owaQmAQMuHxPzxUN3bqZ6FJfDb"), null);
+});
+
+test("asset balance scopes require a canonical decimal u64", () => {
+  assert.equal(parseAssetBalanceScope("dataspace:0"), 0n);
+  assert.equal(parseAssetBalanceScope("dataspace:18446744073709551615"), (1n << 64n) - 1n);
+  for (const scope of [
+    null, "", "42", "global", "dataspace:01", "dataspace:+1", "dataspace:１", "dataspace:1\n",
+    "dataspace:18446744073709551616", "dataspace:" + "9".repeat(5000),
+  ]) {
+    assert.equal(parseAssetBalanceScope(scope), null);
+  }
+});
+
+test("asset holding composition rejects unsafe numbers and preserves exact data space IDs", () => {
+  const assetId = "66owaQmAQMuHxPzxUN3bqZ6FJfDa";
+  const accountId = AccountAddress.fromAccount({
+    algorithm: "ed25519", publicKey: deterministicPublicKey(0x11),
+  }).toI105();
+  const global = `${assetId}#${accountId}`;
+  assert.equal(composeAssetHoldingId(assetId, accountId), global);
+  for (const id of [0, 42, "18446744073709551615"]) {
+    const expected = `${global}#dataspace:${id}`;
+    assert.equal(composeAssetHoldingId(assetId, accountId, id), expected);
+    assert.equal(normalizeAssetHoldingId(expected), expected);
+  }
+  for (const id of ["", "01", "+1", "18446744073709551616"]) {
+    assert.throws(() => composeAssetHoldingId(assetId, accountId, id), { code: ValidationErrorCode.INVALID_ASSET_ID });
+    assert.throws(() => normalizeAssetHoldingId(`${global}#dataspace:${id}`), { code: ValidationErrorCode.INVALID_ASSET_ID });
+  }
+  assert.throws(() => composeAssetHoldingId(assetId, accountId, Number.MAX_SAFE_INTEGER + 1), {
+    code: ValidationErrorCode.INVALID_ASSET_ID,
+  });
 });
 
 test("rejects malformed asset definitions and holdings instead of matching by shape", () => {

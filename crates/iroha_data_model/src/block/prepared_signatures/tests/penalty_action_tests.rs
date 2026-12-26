@@ -30,7 +30,7 @@ fn penalty_fixture() -> SignedBlock {
     );
     block.payload.npos_consensus_effects = Some(NposConsensusEffects {
         parent_service_commit_qc: None,
-        evidence_admissions: Vec::new(),
+        evidence_admissions: NposEvidenceAdmissions::default(),
         penalty_actions: NposPenaltyActions::from_untrusted(vec![
             NposPenaltyAction::MarkConsensusEvidenceApplied(
                 NposMarkConsensusEvidenceAppliedAction {

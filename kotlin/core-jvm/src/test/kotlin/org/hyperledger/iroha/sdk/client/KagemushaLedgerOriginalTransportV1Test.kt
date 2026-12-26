@@ -23,7 +23,7 @@ class KagemushaLedgerOriginalTransportV1Test {
     private val seed = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     private val publicKey = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
     // Existing RFC8032 vector: python/iroha_torii_client/tests/client_test_support.py.
-    private val account = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+    private val account = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 
     private fun selection() = ToriiKagemushaWalletLedgerSelectionV1(
         ByteArray(32) { 0xab.toByte() }, ByteArray(32) { 0xcd.toByte() }, ByteArray(32) { 0x0f })
@@ -34,7 +34,7 @@ class KagemushaLedgerOriginalTransportV1Test {
             update(message, 0, message.size)
             generateSignature()
         }
-    })
+    }, publicKey)
 
     private class Executor : HttpTransportExecutor {
         val requests = ArrayList<TransportRequest>()
@@ -67,9 +67,9 @@ class KagemushaLedgerOriginalTransportV1Test {
             client.getKagemushaWalletLedgerAttemptEpochV1(selection(), BigInteger.TEN, auth(), Runnable {}).join())
         val (finality, epoch) = executor.requests
         assertEquals(selection().path + "/finality", finality.uri.path.removePrefix("/torii"))
-        assertEquals(1_327_104L, finality.maximumResponseBytes)
+        assertEquals(2_113_536L, finality.maximumResponseBytes)
         assertEquals(selection().path + "/epochs/10", epoch.uri.path.removePrefix("/torii"))
-        assertEquals(262_144L, epoch.maximumResponseBytes)
+        assertEquals(1_048_576L, epoch.maximumResponseBytes)
         for (request in executor.requests) {
             assertEquals("GET", request.method); assertTrue(request.body.isEmpty())
             val timestamp = request.headers[CanonicalRequestSigner.HEADER_TIMESTAMP_MS]!!.single().toLong()
@@ -86,6 +86,22 @@ class KagemushaLedgerOriginalTransportV1Test {
             }
         }
         assertEquals(2, executor.requests.size)
+    }
+
+    @Test fun ledgerReadsAdmitTheExactOriginalButRejectOneAdditionalByte() {
+        for ((epoch, limit) in listOf(false to 2_113_536, true to 1_048_576)) {
+            for (size in listOf(limit, limit + 1)) {
+                val executor = Executor()
+                val original = ByteArray(size) { 7 }
+                executor.reply = { request -> CompletableFuture.completedFuture(TransportResponse(
+                    200, original, "", mapOf("Content-Type" to listOf("application/x-norito")), request.uri, false)) }
+                val read = if (epoch) client(executor).getKagemushaWalletLedgerAttemptEpochV1(
+                    selection(), BigInteger.TEN, auth(), Runnable {})
+                else client(executor).getKagemushaWalletLedgerAttemptFinalityV1(selection(), auth(), Runnable {})
+                if (size == limit) assertEquals(KagemushaWalletLedgerReadV1.Original(original), read.join())
+                else assertFailsWith<CompletionException> { read.join() }
+            }
+        }
     }
 
     @Test fun onlyTheTypedRejectCodeHeaderMakesAWait() {
@@ -119,7 +135,7 @@ class KagemushaLedgerOriginalTransportV1Test {
                 if (mode == 0) live = false
                 val headers = mapOf("Content-Type" to listOf(if (mode == 2) "application/json" else "application/x-norito")) +
                     if (mode == 3) mapOf("Content-Encoding" to listOf("gzip")) else emptyMap()
-                val body = if (mode == 4) ByteArray(1_327_105) else byteArrayOf(1)
+                val body = if (mode == 4) ByteArray(2_113_537) else byteArrayOf(1)
                 CompletableFuture.completedFuture(TransportResponse(200, body, "", headers,
                     if (mode == 1) URI.create("https://other.test/") else r.uri, mode == 1))
             }
@@ -130,7 +146,7 @@ class KagemushaLedgerOriginalTransportV1Test {
         val executor = Executor()
         assertFailsWith<IllegalStateException> {
             client(executor).getKagemushaWalletLedgerAttemptFinalityV1(selection(),
-                ToriiCanonicalRequestAuth("unadmitted", RequestSigner { error("must not sign") }), Runnable { error("retired") })
+                ToriiCanonicalRequestAuth("unadmitted", RequestSigner { error("must not sign") }, publicKey), Runnable { error("retired") })
         }
         assertTrue(executor.requests.isEmpty())
     }

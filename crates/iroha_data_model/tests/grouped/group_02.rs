@@ -20,6 +20,8 @@ mod musubi_sdk_fixture;
 mod musubi_sdk_fixture_values;
 #[path = "../mutators.rs"]
 mod mutators;
+#[path = "../native_contract_call_fixture.rs"]
+mod native_contract_call_fixture;
 #[path = "../nft_market_v1_codec.rs"]
 mod nft_market_v1_codec;
 #[path = "../norito_chain_layout.rs"]
@@ -44,6 +46,8 @@ mod precomputed;
 mod print_asset_norito;
 #[path = "../privacy_generated_schema_identity.rs"]
 mod privacy_generated_schema_identity;
+#[path = "../private_settlement_base_signed_frames.rs"]
+mod private_settlement_base_signed_frames;
 #[path = "../query_accessors.rs"]
 mod query_accessors;
 #[path = "../query_batch_invariants.rs"]

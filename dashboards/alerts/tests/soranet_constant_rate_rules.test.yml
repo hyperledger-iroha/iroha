@@ -1,0 +1,57 @@
+rule_files:
+  - ../soranet_constant_rate_rules.yml
+evaluation_interval: 1m
+tests:
+  # 12,000 slots a minute is one core circuit. Twelve skipped slots are exactly 0.1%.
+  - interval: 1m
+    input_series:
+      - series: 'soranet_constant_rate_cells_total{mode="entry", constant_rate_profile="core", kind="cover"}'
+        values: '0+11988x40'
+      - series: 'soranet_constant_rate_skipped_slots_total{mode="entry", constant_rate_profile="core", cause="late"}'
+        values: '0+11x40'
+    alert_rule_test:
+      - alertname: SoranetConstantRateSlotsSkipped
+        eval_time: 30m
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'soranet_constant_rate_cells_total{mode="entry", constant_rate_profile="core", kind="cover"}'
+        values: '0+11900x40'
+      - series: 'soranet_constant_rate_skipped_slots_total{mode="entry", constant_rate_profile="core", cause="late"}'
+        values: '0+10x40'
+      - series: 'soranet_constant_rate_skipped_slots_total{mode="entry", constant_rate_profile="core", cause="blocked"}'
+        values: '0+10x40'
+    alert_rule_test:
+      - alertname: SoranetConstantRateSlotsSkipped
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoranetConstantRateSlotsSkipped
+        eval_time: 30m
+        exp_alerts:
+          - exp_labels:
+              mode: entry
+              constant_rate_profile: core
+              severity: warning
+            exp_annotations:
+              summary: "SoraNet constant-rate slots are skipped"
+              description: "entry/core sends no cell in more than 0.1% of its slots. An observer of the link can see each gap. Cause `late` means that the host is short of CPU time, `blocked` that the uplink is."
+  - interval: 1m
+    input_series:
+      - series: 'soranet_constant_rate_closures_total{mode="exit", constant_rate_profile="core", reason="closed"}'
+        values: '0+100x40'
+      - series: 'soranet_constant_rate_closures_total{mode="exit", constant_rate_profile="core", reason="path_overloaded"}'
+        values: '0+1x40'
+      - series: 'soranet_constant_rate_closures_total{mode="exit", constant_rate_profile="core", reason="peer_silent"}'
+        values: '0 1 1 1x37'
+    alert_rule_test:
+      - alertname: SoranetConstantRateCircuitsFailing
+        eval_time: 30m
+        exp_alerts:
+          - exp_labels:
+              mode: exit
+              constant_rate_profile: core
+              reason: path_overloaded
+              severity: warning
+            exp_annotations:
+              summary: "SoraNet strict circuits keep failing"
+              description: "Strict circuits of exit/core keep ending with `path_overloaded`. See the limits in specs/soranet/constant_rate_profiles.md."

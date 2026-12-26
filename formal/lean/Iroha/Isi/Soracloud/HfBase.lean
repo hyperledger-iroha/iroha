@@ -121,8 +121,7 @@ theorem ordered_perm (ms : List Member) (p : Nat) : (ordered ms p).Perm (activeI
 
 /-- `SoraHfSharedLeaseMemberV1::validate`. -/
 def _root_.Iroha.Isi.Soracloud.Member.valid (m : Member) : Bool :=
-  decide (0 < m.joinedAt) && decide (m.joinedAt ≤ m.updatedAt) && decide (m.refunded ≤ m.paid) &&
-  decide (m.lastCharge ≤ m.paid)
+  decide (0 < m.joinedAt) && decide (m.joinedAt ≤ m.updatedAt) && decide (m.lastCharge ≤ m.paid)
 
 /-- `SoraHfSharedLeasePoolV1::validate`. -/
 def _root_.Iroha.Isi.Soracloud.Pool.valid (p : Pool) : Bool :=

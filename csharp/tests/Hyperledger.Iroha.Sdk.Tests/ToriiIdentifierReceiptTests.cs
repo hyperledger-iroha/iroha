@@ -138,7 +138,7 @@ public sealed class ToriiIdentifierReceiptTests
     [InlineData("payload.opaque_id", " opaque-1 ")]
     [InlineData("payload.receipt_hash", " receipt-1 ")]
     [InlineData("payload.uaid", " uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ")]
-    [InlineData("payload.account_id", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT ")]
+    [InlineData("payload.account_id", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK ")]
     [InlineData("payload.execution.backend", " bfv-programmed-v1 ")]
     [InlineData("attestation.signature", " ABCD ")]
     public void IdentifierResolveResponseRejectsPaddedReceiptFields(string field, string value)
@@ -284,7 +284,7 @@ public sealed class ToriiIdentifierReceiptTests
             "opaque_id" => valid with { OpaqueId = "opaque-2" },
             "receipt_hash" => valid with { ReceiptHash = "receipt-2" },
             "uaid" => valid with { Uaid = "uaid:1111111111111111111111111111111111111111111111111111111111111111" },
-            "account_id" => valid with { AccountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV" },
+            "account_id" => valid with { AccountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ" },
             "resolved_at_ms" => valid with { ResolvedAtMilliseconds = 1710000000001L },
             "expires_at_ms" => valid with { ExpiresAtMilliseconds = 1710003600001L },
             "backend" => valid with { Backend = "bfv-programmed-sha3-256-v2" },
@@ -336,7 +336,7 @@ public sealed class ToriiIdentifierReceiptTests
         Assert.Equal("phone#retail", receipt.PolicyId);
         Assert.Equal("opaque-1", receipt.OpaqueId);
         Assert.Equal("receipt-1", receipt.ReceiptHash);
-        Assert.Equal("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", receipt.AccountId);
+        Assert.Equal("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", receipt.AccountId);
         Assert.Equal(1710000000000L, receipt.ResolvedAtMilliseconds);
         Assert.Equal(1710003600000L, receipt.ExpiresAtMilliseconds);
         Assert.Equal("bfv-programmed-v1", receipt.Backend);
@@ -577,7 +577,7 @@ public sealed class ToriiIdentifierReceiptTests
 
     [Theory]
     [InlineData("policy_id", " phone#retail ")]
-    [InlineData("owner", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT ")]
+    [InlineData("owner", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK ")]
     [InlineData("normalization", " phone_e164 ")]
     [InlineData("resolver_public_key", " ed25519:0123456789abcdef ")]
     [InlineData("backend", " bfv-programmed-v1 ")]
@@ -684,7 +684,7 @@ public sealed class ToriiIdentifierReceiptTests
         return new JsonObject
         {
             ["policy_id"] = "phone#retail",
-            ["owner"] = "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+            ["owner"] = "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
             ["active"] = true,
             ["normalization"] = "phone_e164",
             ["program_id"] = "identifier_lookup_retail",
@@ -704,7 +704,7 @@ public sealed class ToriiIdentifierReceiptTests
         return """
             {
               "policy_id": "phone#retail",
-              "owner": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "owner": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "active": true,
               "normalization": "phone_e164",
               "program_id": "identifier_lookup_retail",
@@ -743,7 +743,7 @@ public sealed class ToriiIdentifierReceiptTests
         return $$"""
             {
                 "policy_id": "phone#retail",
-                "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+                "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
                 "opaque_id": "opaque-1",
                 "receipt_hash": "receipt-1",
                 "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -783,7 +783,7 @@ public sealed class ToriiIdentifierReceiptTests
         return """
             {
                 "policy_id": "phone#retail",
-                "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+                "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
                 "opaque_id": "opaque-1",
                 "receipt_hash": "receipt-1",
                 "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

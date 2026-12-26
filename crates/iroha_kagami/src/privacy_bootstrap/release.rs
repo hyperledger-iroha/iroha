@@ -31,9 +31,10 @@ const MAX_TEMPLATE_BYTES_V1: u64 = 8 * 1024 * 1024;
 const MAX_BROKER_EXPORT_BYTES_V1: u64 = 4 * 1024 * 1024;
 const CHAIN_ID_V1: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 const CHAIN_DISCRIMINANT_V1: u64 = 369;
-const GENESIS_AUTHORITY_V1: &str = "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A";
+const GENESIS_AUTHORITY_V1: &str =
+    "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F";
 const GENESIS_ALIAS_BOOTSTRAP_AUTHORITY_V1: &str =
-    "testuﾛ1NヰﾋhM25ｳﾙﾁUｺﾂxｼqPﾙPﾅPdNｼﾖ2oﾉﾀdJﾘZﾖ3pTｳ1MLRWYG";
+    "testQｹｦﾜvﾓﾖﾙ7e91G9FｼaTEﾋﾒQojrﾈmpiｳkﾜDNﾗﾀZﾈwヰｦﾃVｱｿ5BYヱヰﾌﾃ5MHRヱﾛf27CW1C";
 const GENESIS_ALIAS_BOOTSTRAP_ROLE_ID_V1: &str = "nevo_taira_alias_bootstrap";
 const NEVO_PUBLIC_INPUT_SCHEMA_V1: &str = "iroha.taira.nevo-reset-public-inputs.v2";
 const NEVO_FEE_ASSET_DEFINITION_ID_V1: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
@@ -47,7 +48,7 @@ const POLICY_ID_DOMAIN_V1: &[u8] = b"iroha.taira.privacy.bootle-lantern.policy.v
 const BROKER_EXPORT_SCHEMA_V1: &str = "iroha.taira.privacy.bootle-lantern-broker-public.v1";
 const ROLLOUT_PLAN_PATH_V1: &str = "configs/soranexus/taira/privacy_rollout_plan_v1.json";
 const ROLLOUT_PLAN_SHA256_V1: &str =
-    "6bc2d0b91a7897e11ea6a2f8ae8adbc5c1f5f2f42f2b94ea6ce6614eac0b5b69";
+    "77727de57cf33c8af5289baa8718d5dfd779ca46efaa5247480fcc90c744b245";
 const CANONICAL_ROLLOUT_PLAN_V1: &[u8] =
     include_bytes!("../../../../configs/soranexus/taira/privacy_rollout_plan_v1.json");
 const CANONICAL_CARGO_LOCK_V1: &[u8] = include_bytes!("../../../../Cargo.lock");
@@ -65,10 +66,14 @@ const GOLDEN_NEVO_UNSIGNED_V2: &[u8] =
 #[cfg(test)]
 const GOLDEN_NEVO_REVIEW_V2: &[u8] =
     include_bytes!("../../tests/fixtures/taira_nevo_v2/review.json");
-const GOLDEN_NEVO_ONBOARDING_V2: &str = "testuﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP";
-const GOLDEN_NEVO_API_SIGNER_V2: &str = "testuﾛ1NﾑﾅpﾐTm5Yfﾕ3ｦSヰﾏBｶA5ｻﾔｽｱｼDkDｸkVZBｳﾈyｽﾜヰ9NA1NP";
-const GOLDEN_NEVO_INORI_V2: &str = "testuﾛ1QDｺ4ヰｶtBﾂSAﾐﾒｱK8jW7yﾔfｵﾒzｴiﾕｿtﾅFQ4ﾏvヰAｴ3MF4N9";
-const GOLDEN_NEVO_EPR_GUARD_V2: &str = "testuﾛ1Q1ヰﾁﾏ3ﾕmヰGmdLbﾜｦｦﾜF3qﾗﾇ2heEQ6vYｽ9tbEQLuCMJYJT";
+const GOLDEN_NEVO_ONBOARDING_V2: &str =
+    "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1";
+const GOLDEN_NEVO_API_SIGNER_V2: &str =
+    "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB";
+const GOLDEN_NEVO_INORI_V2: &str =
+    "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV";
+const GOLDEN_NEVO_EPR_GUARD_V2: &str =
+    "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79";
 /// Inputs for native validation of one reviewed Taira NEVO genesis source template.
 #[derive(Debug, ClapArgs)]
 pub(super) struct ValidateTairaNevoReviewV1Args {
@@ -1948,9 +1953,10 @@ mod tests {
         include_bytes!("../../../../configs/soranexus/taira/config.toml");
     const GENESIS_TEMPLATE_V1: &[u8] =
         include_bytes!("../../../../configs/soranexus/taira/genesis.template.json");
-    const NEVO_ONBOARDING_ACCOUNT_V1: &str = "testuﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP";
+    const NEVO_ONBOARDING_ACCOUNT_V1: &str =
+        "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1";
     const NEVO_API_SIGNER_ACCOUNT_V1: &str =
-        "testuﾛ1NﾑﾅpﾐTm5Yfﾕ3ｦSヰﾏBｶA5ｻﾔｽｱｼDkDｸkVZBｳﾈyｽﾜヰ9NA1NP";
+        "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB";
     const GOLDEN_NEVO_IS2_TOKEN_HASH_V2: &str =
         "blake3:11590239c854c8e1033a98997443be5280c3a883ef97b8999ee45539a8d4197e";
     const GOLDEN_NEVO_DPN_TOKEN_HASH_V2: &str =

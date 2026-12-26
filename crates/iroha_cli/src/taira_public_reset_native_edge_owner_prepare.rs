@@ -8,7 +8,7 @@ use super::*;
 
 #[derive(clap::Args, Debug)]
 pub struct PrepareNativeEdgeOwner {
-    /// Independently admitted `MacStadium` host pair.
+    /// Independently admitted `OVH` host pair.
     #[arg(long, value_name = "PATH")]
     host_pair: PathBuf,
     /// Independent SHA-256 pin of the exact host-pair bytes.

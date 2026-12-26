@@ -46,7 +46,7 @@ fn blob(value: &Value, maximum: usize) -> Result<BlobV1> {
         bytes,
     })
 }
-fn finality(
+pub(super) fn finality(
     app: &Map,
     input: &RuntimeOriginals<'_>,
     scheme: &KagemushaWalletSchemeV1,
@@ -64,12 +64,14 @@ fn finality(
         return Err(invalid());
     }
     let public = PublicKey::from_str(text(app, "genesisPublicKey")?).map_err(|_| invalid())?;
+    // The pinned key must be the single key of the genesis authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2).
     if public.algorithm() != Algorithm::Ed25519
         || genesis
             .external_transactions()
             .next()
-            .and_then(|tx| tx.authority().try_signatory())
-            != Some(&public)
+            .is_none_or(|tx| tx.authority().bind_signer_key(&public).is_err())
     {
         return Err(invalid());
     }
@@ -282,7 +284,6 @@ fn load_with_registration(
         android_enrollment: android,
         apple_enrollment: apple,
         fi_sessions: sessions,
-        bpng_session: None,
         boi_sessions: Vec::new(),
     })
 }

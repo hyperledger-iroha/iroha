@@ -24,9 +24,9 @@ import org.hyperledger.iroha.android.crypto.export.InMemoryKeyExportStore;
 import org.hyperledger.iroha.android.crypto.keystore.KeyGenParameters;
 import org.hyperledger.iroha.android.model.Executable;
 import org.hyperledger.iroha.android.model.InstructionBox;
-import org.hyperledger.iroha.android.model.zk.VerifyingKeyBackendTag;
 import org.hyperledger.iroha.android.testing.TestEd25519Keys;
 import org.hyperledger.iroha.android.testing.TestNetworkIds;
+import org.hyperledger.iroha.sdk.core.model.zk.VerifyingKeyBackendTag;
 import org.junit.Test;
 
 public final class Java8CompatibilitySurfaceTests {
@@ -65,71 +65,7 @@ public final class Java8CompatibilitySurfaceTests {
   }
 
   @Test
-  public void parserListResponsesCopyItemsAndPublicKeyCodecDropsBlankLiteral() {
-    final List<IdentifierPolicySummary> identifierItems = new ArrayList<>();
-    final IdentifierPolicySummary identifierSummary =
-        new IdentifierPolicySummary(
-            "identifier_policy",
-            "identifier_lookup_retail",
-            "owner",
-            true,
-            IdentifierNormalization.EXACT,
-            "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
-            "ed01208FC2E4882B20ABCCBFADB4E44268206E187AEB235A51252F159B3B24D5BB6661",
-            "backend",
-            null,
-            null,
-            null,
-            null,
-            null);
-    identifierItems.add(identifierSummary);
-    final IdentifierPolicyListResponse identifierResponse =
-        new IdentifierPolicyListResponse(1, identifierItems);
-    identifierItems.clear();
-
-    assertTrue(
-        "identifier policy response must defensively copy items",
-        identifierResponse.items().size() == 1);
-    assertTrue(
-        "identifier policy item must be preserved",
-        identifierResponse.items().get(0) == identifierSummary);
-    try {
-      identifierResponse.items().add(identifierSummary);
-      fail("identifier policy response items must be immutable");
-    } catch (final UnsupportedOperationException expected) {
-      // Expected immutable list behavior.
-    }
-
-    final List<RamLfeProgramPolicySummary> ramLfeItems = new ArrayList<>();
-    final RamLfeProgramPolicySummary ramLfeSummary =
-        new RamLfeProgramPolicySummary(
-            "program",
-            "owner",
-            true,
-            "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
-            "backend",
-            "verification",
-            null,
-            null,
-            null,
-            null);
-    ramLfeItems.add(ramLfeSummary);
-    final RamLfeProgramPolicyListResponse ramLfeResponse =
-        new RamLfeProgramPolicyListResponse(1, ramLfeItems);
-    ramLfeItems.clear();
-
-    assertTrue(
-        "RAM-LFE policy response must defensively copy items",
-        ramLfeResponse.items().size() == 1);
-    assertTrue(
-        "RAM-LFE policy item must be preserved", ramLfeResponse.items().get(0) == ramLfeSummary);
-    try {
-      ramLfeResponse.items().add(ramLfeSummary);
-      fail("RAM-LFE policy response items must be immutable");
-    } catch (final UnsupportedOperationException expected) {
-      // Expected immutable list behavior.
-    }
-
+  public void publicKeyCodecDropsBlankLiteral() {
     assertTrue(
         "blank public key literals must return null",
         PublicKeyCodec.decodePublicKeyLiteral(" \t\n") == null);
@@ -177,36 +113,13 @@ public final class Java8CompatibilitySurfaceTests {
   }
 
   @Test
-  public void bfvJava8SurfaceCopiesLists() {
-    final List<Long> b = new ArrayList<>();
-    final List<Long> a = new ArrayList<>();
-    b.add(Long.valueOf(11L));
-    a.add(Long.valueOf(17L));
-
-    final IdentifierBfvPublicParameters.PublicKey publicKey =
-        new IdentifierBfvPublicParameters.PublicKey(b, a);
-    b.clear();
-    a.clear();
-
-    assertTrue("BFV public key b polynomial must be copied", publicKey.b().size() == 1);
-    assertTrue("BFV public key a polynomial must be copied", publicKey.a().size() == 1);
-    try {
-      publicKey.b().add(Long.valueOf(23L));
-      fail("BFV public key polynomial lists must be immutable");
-    } catch (final UnsupportedOperationException expected) {
-      // Expected immutable list behavior.
-    }
-
-  }
-
-  @Test
   public void verifierParserAndFakeTransportJava8SurfaceRejectsDrift() throws Exception {
     assertTrue(
         "retired IVM binding profile must be rejected",
         !VerifyingKeyBackendTag.isVerifierBackendRegistryLabelV1(
             "halo2/pasta/ivm-execution-v1"));
     try {
-      VerifyingKeyBackendTag.requireVerifierBackendRegistryLabelV1(" halo2/ipa", "backend");
+      VerifyingKeyBackendTag.requireVerifierBackendRegistryLabelV1(" pipa-r/pasta", "backend");
       fail("verifier-registry labels must reject padding");
     } catch (final IllegalArgumentException expected) {
       assertTrue(expected.getMessage().contains("unsupported verifier-registry label"));
@@ -346,7 +259,7 @@ public final class Java8CompatibilitySurfaceTests {
         + "\"tunnel_addresses\":[\"10.208.0.2/32\"],"
         + "\"mtu_bytes\":1280,"
         + "\"display_billing_label\":\"standard XOR\","
-        + "\"operator_account_id\":\"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\","
+        + "\"operator_account_id\":\"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\","
         + "\"lease_fee\":\"1000000.25\","
         + "\"settlement_grace_secs\":120,"
         + "\"flow_label_bits\":24,"

@@ -54,12 +54,14 @@ function noncanonicalStandardBase64PadBitAlias(encoded) {
   return chars.join("");
 }
 
+const multihash = (key) => `ed0120${Buffer.from(key).toString("hex").toUpperCase()}`;
+
 function sampleSpec() {
   return new MultisigSpecBuilder()
-    .setQuorum(2)
+    .setThreshold(2)
     .setTransactionTtlMs(60_000)
-    .addSignatory(ALICE_ID, 1)
-    .addSignatory(BOB_ID, 1)
+    .addMember(multihash(ALICE_KEY), 1)
+    .addMember(multihash(BOB_KEY), 1)
     .build();
 }
 
@@ -161,7 +163,7 @@ test("buildMultisigExecuteTriggerInstruction enforces strict signer checks when 
     (error) =>
       error instanceof ValidationError &&
       error.code === ValidationErrorCode.INVALID_ACCOUNT_ID &&
-      /not present in multisigSpec\.signatories/.test(error.message),
+      /not a member of multisigSpec\.policy/.test(error.message),
   );
 });
 

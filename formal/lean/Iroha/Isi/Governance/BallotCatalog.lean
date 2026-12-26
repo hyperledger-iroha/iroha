@@ -1,4 +1,4 @@
-import Iroha.Isi.Governance.Ballots
+import Iroha.Isi.Governance.SignedBallot
 
 /-! Registered ballot instructions: one position per account and referendum, and conviction that
 only grows. -/
@@ -36,14 +36,14 @@ theorem voted_lock (act : Action) (a : AccountId) (b : Ballot) (f : Referendum) 
 namespace CastPlainBallot
 
 def exec (K : Kernel P) (n : Names) (a : AccountId) (b : Ballot) : Prog (State P) Unit :=
-  vote K n .cast a b
+  vote K n .permission .cast a b
 
 theorem ok_iff (K : Kernel P) (n : Names) (a : AccountId) (b : Ballot) (w w' : World (State P)) :
     (exec K n a b).run w = .ok ((), w') ↔
-      (∀ g ∈ checks n .cast a b w, g.1 = true) ∧ Voted K .cast a b w w' := vote_ok ..
+      (∀ g ∈ checks n .permission .cast a b w, g.1 = true) ∧ Voted K .cast a b w w' := vote_ok ..
 
 theorem within (K : Kernel P) (n : Names) (a : AccountId) (b : Ballot) :
-    (exec K n a b).Within Effects.transfers := vote_within K n _ a b
+    (exec K n a b).Within Effects.transfers := vote_within K n _ _ a b
 
 theorem authority {K : Kernel P} {n a b w w'} (h : (exec K n a b).run w = .ok ((), w')) :
     b.owner = a ∧ w.authz.holds a (canSubmitBallot b.rid) = true ∧ citizenOk w.fam a = true :=
@@ -82,28 +82,36 @@ theorem one_shot {K : Kernel P} {n a b w w'} (h : (exec K n a b).run w = .ok (()
   obtain ⟨f, p, _, _, _, pol, l, rfl⟩ := vote_policy h
   exact ⟨he.2, by simp [voted, hs, he.2]⟩
 
+/-- A transaction that signs this ballot does not stop its block. The tail knows the ballot before it
+runs, and an accepted one leaves every lock under its owner, so the next ballot is known too. -/
+theorem signed {K : Kernel P} {n a b w w'} (ho : Owned w.fam)
+    (h : (exec K n a b).run w = .ok ((), w')) :
+    tail w.fam a (some (.cast b)) ≠ .fault ∧ Owned w'.fam :=
+  ⟨tail_known ho a rfl, vote_owned ho h⟩
+
 isi "iroha.instruction.v1::governance::CastPlainBallot" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CastPlainBallot", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn execute_plain_ballot_position(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_preconditions(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_action_preconditions(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_referendum_open(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn apply_plain_ballot_lock(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn lock_voting_bond(", "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn plain_governance_tally_v1(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_tally_replacement_capacity_v1(", "crates/iroha_data_model/src/governance/conviction.rs::pub fn conviction_weight_from_units_v1("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CastPlainBallot", "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(in crate::smartcontracts::isi) fn cast_plain_ballot(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn execute_plain_ballot_position(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_preconditions(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_action_preconditions(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_referendum_open(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn apply_plain_ballot_lock(", "crates/iroha_core/src/state.rs::pub fn of_plain_ballots(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn lock_voting_bond(", "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn plain_governance_tally_v1(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_tally_replacement_capacity_v1(", "crates/iroha_data_model/src/governance/conviction.rs::pub fn conviction_weight_from_units_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn governance_ballot_selector(", "crates/iroha_core/src/state.rs::pub(crate) fn standalone_governance_ballot_instruction_v1(", "crates/iroha_core/src/executor_fastpq_rejection_tail.rs::fn check(", "crates/iroha_core/src/state/fastpq_governance_source.rs::pub(super) fn validate_retained<'a>("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
   conservation := [conserved]
-  invariant := [first, no_double_vote, window, one_shot]
+  invariant := [first, no_double_vote, window, one_shot, signed]
 
 end CastPlainBallot
 
 namespace UpdatePlainConviction
 
 def exec (K : Kernel P) (n : Names) (a : AccountId) (b : Ballot) : Prog (State P) Unit :=
-  vote K n .update a b
+  vote K n .permission .update a b
 
 theorem ok_iff (K : Kernel P) (n : Names) (a : AccountId) (b : Ballot) (w w' : World (State P)) :
     (exec K n a b).run w = .ok ((), w') ↔
-      (∀ g ∈ checks n .update a b w, g.1 = true) ∧ Voted K .update a b w w' := vote_ok ..
+      (∀ g ∈ checks n .permission .update a b w, g.1 = true) ∧ Voted K .update a b w w' := vote_ok ..
 
 theorem within (K : Kernel P) (n : Names) (a : AccountId) (b : Ballot) :
-    (exec K n a b).Within Effects.transfers := vote_within K n _ a b
+    (exec K n a b).Within Effects.transfers := vote_within K n _ _ a b
 
 theorem authority {K : Kernel P} {n a b w w'} (h : (exec K n a b).run w = .ok ((), w')) :
     b.owner = a ∧ w.authz.holds a (canSubmitBallot b.rid) = true ∧ citizenOk w.fam a = true :=
@@ -137,14 +145,22 @@ theorem grows {K : Kernel P} {n a b w w'} (h : (exec K n a b).run w = .ok ((), w
     h₂, Nat.le_max_left _ _, h₄.imp id (fun h => ?_)⟩
   exact Nat.lt_of_lt_of_le h (Nat.le_max_right _ _)
 
+/-- A transaction that signs this ballot does not stop its block. The tail knows the ballot before it
+runs, and an accepted one leaves every lock under its owner, so the next ballot is known too. -/
+theorem signed {K : Kernel P} {n a b w w'} (ho : Owned w.fam)
+    (h : (exec K n a b).run w = .ok ((), w')) :
+    tail w.fam a (some (.update b)) ≠ .fault ∧ Owned w'.fam :=
+  ⟨tail_known ho a rfl, vote_owned ho h⟩
+
 isi "iroha.instruction.v1::governance::UpdatePlainConviction" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UpdatePlainConviction", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn execute_plain_ballot_position(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_action_preconditions(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn apply_plain_ballot_lock(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn lock_voting_bond(", "crates/iroha_data_model/src/governance/conviction.rs::pub fn validate_conviction_update_v1("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UpdatePlainConviction", "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(in crate::smartcontracts::isi) fn update_plain_conviction(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn execute_plain_ballot_position(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_action_preconditions(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn apply_plain_ballot_lock(", "crates/iroha_core/src/state.rs::pub fn of_plain_ballots(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn lock_voting_bond(", "crates/iroha_data_model/src/governance/conviction.rs::pub fn validate_conviction_update_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn governance_ballot_selector(", "crates/iroha_core/src/state.rs::pub(crate) fn standalone_governance_ballot_instruction_v1(", "crates/iroha_core/src/executor_fastpq_rejection_tail.rs::fn check(", "crates/iroha_core/src/state/fastpq_governance_source.rs::pub(super) fn validate_retained<'a>("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
   conservation := [conserved]
-  invariant := [grows, window]
+  invariant := [grows, window, signed]
 
 end UpdatePlainConviction
 
@@ -161,7 +177,12 @@ end RegisterCitizen
 
 namespace UnregisterCitizen
 isi "iroha.instruction.v1::governance::UnregisterCitizen" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UnregisterCitizen", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_citizenship_bond_releasable(", "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_verified_governance_numeric_movement("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UnregisterCitizen",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_citizenship_bond_releasable(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn open_referendum_of<'world>(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_verified_governance_numeric_movement("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

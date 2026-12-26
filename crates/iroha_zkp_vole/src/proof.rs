@@ -411,17 +411,6 @@ fn vole_hash<F: LambdaField>(
     Ok(hasher.finalize(&last))
 }
 
-/// Feed the field elements serialised in `bytes` to `hasher`.
-fn feed_elements<F: LambdaField>(
-    hasher: &mut VoleHasher<F>,
-    bytes: &[u8],
-) -> Result<(), ProofError> {
-    for chunk in bytes.chunks_exact(F::BYTES) {
-        hasher.update(F::from_bytes(chunk)?);
-    }
-    Ok(())
-}
-
 /// Prove that `witness` satisfies `relation` for `public`.
 ///
 /// `mu` is `2 * lambda / 8` bytes and `witness` is `ell / 8` bytes with bit `i` at
@@ -580,7 +569,7 @@ fn prove_bounded<F: LambdaField, R: Relation<F> + ?Sized>(
         let masks = vole::elements::<F>(vole, commitment.v_masks())?;
         vole_hash::<F>(
             &challenge_1,
-            |hasher| feed_elements(hasher, commitment.v()),
+            |hasher| Ok(hasher.update_bytes(commitment.v())?),
             &masks,
         )?
     };
@@ -740,7 +729,7 @@ fn grinder_of<F: LambdaField, R: Relation<F> + ?Sized>(
     let masks = vole::elements::<F>(vole, opened.q_masks())?;
     let mut d_tilde = vole_hash::<F>(
         &challenge_1,
-        |hasher| feed_elements(hasher, opened.q()),
+        |hasher| Ok(hasher.update_bytes(opened.q())?),
         &masks,
     )?;
     for (slot, bytes) in d_tilde.iter_mut().zip(fields.u_tilde.chunks_exact(lb)) {
@@ -1180,8 +1169,12 @@ mod tests {
         assert_eq!(bytes.len(), 32);
         assert_eq!(bytes[0], 100);
         assert_eq!(bytes[16], 101);
-        let hashed = vole_hash::<F>(&challenge, |hasher| feed_elements(hasher, &bytes), &masks)
-            .expect("valid challenge");
+        let hashed = vole_hash::<F>(
+            &challenge,
+            |hasher| Ok(hasher.update_bytes(&bytes)?),
+            &masks,
+        )
+        .expect("valid challenge");
         let mut x0 = rows.to_vec();
         x0.extend_from_slice(&masks[..6]);
         let x1: [F; 4] = masks[6..].try_into().expect("four elements");

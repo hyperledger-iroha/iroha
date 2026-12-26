@@ -136,6 +136,7 @@ fn archive(directory: &Path, chain: &[SumeragiFinalityProof], label: &str) {
         message::{
             BlockHeader, PayloadChunk, PayloadManifest, Qc, SyncEntry, SyncResponse, WireMessage,
         },
+        types::AggregateSignature,
     };
     let genesis = decode_framed_signed_block(&chain[0].block_wire).unwrap();
     let (epoch, _) = authenticated_genesis(&genesis).unwrap().into_parts();
@@ -196,7 +197,13 @@ fn archive(directory: &Path, chain: &[SumeragiFinalityProof], label: &str) {
     let mut expected = Vec::new();
     let mut decision = Vec::new();
     let mut authority = epoch;
-    for (index, proof) in chain.iter().enumerate().skip(1) {
+    // The first boundary retains the genesis committee during preparation.
+    // Challenge the first activated height, or H4 for the retention-only case.
+    let challenge_height = chain
+        .iter()
+        .find(|proof| proof.committee != chain[0].committee)
+        .map_or(4, SumeragiFinalityProof::height);
+    for proof in chain.iter().skip(1) {
         let wire = &proof.block_wire;
         let block = decode_framed_signed_block(wire).unwrap();
         let verified = verifier
@@ -236,8 +243,8 @@ fn archive(directory: &Path, chain: &[SumeragiFinalityProof], label: &str) {
             .encode()
             .unwrap()
         };
-        if index == 3 {
-            // A full quorum from the expired generation signs the correct H4 vote.
+        if header.height == challenge_height {
+            // A full quorum from the original generation signs this exact vote.
             let mut old = (1..=u8::try_from(incumbent_size).unwrap())
                 .map(|i| KeyPair::try_from_seed(vec![i; 32], Algorithm::BlsNormal).unwrap())
                 .collect::<Vec<_>>();
@@ -259,8 +266,8 @@ fn archive(directory: &Path, chain: &[SumeragiFinalityProof], label: &str) {
                     .unwrap()
                 })
                 .collect::<Vec<_>>();
-            obsolete.commit_qc.agg_sig.0 =
-                iroha_crypto::bls::consensus::aggregate(&shares).unwrap();
+            obsolete.commit_qc.agg_sig =
+                AggregateSignature(iroha_crypto::bls::consensus::aggregate(&shares).unwrap());
             fs::write(
                 directory.join("old-roster-response.nrt"),
                 response(obsolete),

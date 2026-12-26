@@ -270,93 +270,107 @@ async fn genesis_transactions_are_validated_by_executor() -> Result<()> {
         &placeholder,
         register_domain.into(),
         "Repetition(RepetitionError { instruction: Register, id: DomainId(DomainId { name: Name(\"kingdom\"), dataspace: Name(\"universal\") }) })",
-        Duration::from_secs(30),
     )
     .await
 }
-fn get_assets(iroha: &Client, id: &AccountId) -> Vec<Asset> {
-    iroha
-        .client()
-        .query(FindAssets::new())
-        .execute_all()
-        .expect("Failed to execute request.")
-        .into_iter()
-        .filter(|asset| asset.id().account() == id)
-        .collect()
+// The authority has funds for fees but owns neither the fixture definition nor Bob's units.
+fn assert_asset_debit_refused(
+    context: &'static str,
+    debit: impl FnOnce(AssetId, Quantity) -> InstructionBox,
+) -> Result<()> {
+    use crate::native_payment_network::account_snapshot;
+    use iroha::client::{AccountTransactionDraft, FeeQuoteRequest, TransactionFinalityFailure};
+
+    let signer = KeyPair::try_from_seed(vec![0xa6; 32], iroha::crypto::Algorithm::Ed25519)?;
+    let actor = AccountId::new(signer.public_key().clone());
+    let fee_asset = AssetId::new(
+        iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?,
+        actor.clone(),
+    );
+    let builder = NetworkBuilder::new()
+        .with_peers(4)
+        .with_genesis_instruction(Register::account(Account::new(actor.clone())))
+        .with_genesis_post_bootstrap_isi(vec![
+            Mint::asset_quantity(1_000_000_u32, fee_asset.clone()).into(),
+        ]);
+    let Some((network, _rt)) = start_network_with_builder(builder, context) else {
+        return Ok(());
+    };
+    let peer = &network.peers()[0];
+    let alice = peer.client();
+    let sender = peer.client_for(&actor, signer.private_key().clone());
+    let domain = DomainId::try_new("wonderland", "universal")?;
+    let definition =
+        AssetDefinitionId::derive_from_components(domain.clone(), "permissiondebit".parse()?);
+    let source = AssetId::new(definition.clone(), BOB_ID.clone());
+    let quantity = Quantity::from(200_u32);
+    alice.submit(
+        Register::asset_definition(AssetDefinition::numeric(
+            definition,
+            "permissiondebit".to_owned(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            Some(domain),
+        )),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    alice.submit(
+        Mint::asset_quantity(quantity.clone(), source.clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    let alice_before = account_snapshot(&alice, &ALICE_ID)?;
+    let bob_before = account_snapshot(&alice, &BOB_ID)?;
+    assert_eq!(bob_before.get(&source), Some(&quantity));
+    assert_eq!(
+        account_snapshot(&alice, &actor)?.get(&fee_asset),
+        Some(&Quantity::from(1_000_000_u32))
+    );
+
+    // Use the signer's own authenticated client for the fee quote and rejection details.
+    let account = sender.account_client();
+    let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
+        [debit(source, quantity)],
+        FeePaymentIntent::authority(Vec::new(), None),
+        Metadata::default(),
+    ))?;
+    let quote = sender.quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })?;
+    assert!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent)
+    );
+    payload.fee_payment = quote.intent;
+    let signed = account.sign_transaction(payload)?;
+    let error = sender
+        .submit_transaction_and_wait(&signed)
+        .expect_err("a stranger cannot debit Bob's asset");
+    assert_eq!(
+        error
+            .downcast_ref::<TransactionFinalityFailure>()
+            .expect("terminal transaction status")
+            .response()
+            .status
+            .kind,
+        "Rejected"
+    );
+    assert!(
+        matches!(
+            error.downcast_ref::<TransactionRejectionReason>(),
+            Some(TransactionRejectionReason::Validation(
+                ValidationFail::NotPermitted(_)
+            ))
+        ),
+        "expected permission rejection, got {error:?}"
+    );
+    assert_eq!(account_snapshot(&alice, &BOB_ID)?, bob_before);
+    assert_eq!(account_snapshot(&alice, &ALICE_ID)?, alice_before);
+    Ok(())
 }
 #[test]
-fn permissions_disallow_asset_transfer() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: permissions negative test gated (#2851). Set IROHA_RUN_IGNORED=1 to run."
-        );
-        return;
-    }
-    let Some((network, _rt)) = start_network(stringify!(permissions_disallow_asset_transfer))
-    else {
-        return;
-    };
-    let network_id = network.network_id();
-    let iroha = network.client();
-    // Given
-    let alice_id = ALICE_ID.clone();
-    let bob_id = BOB_ID.clone();
-    let (mouse_id, _mouse_keypair) = gen_account_in("wonderland");
-    let asset_definition_id: AssetDefinitionId = AssetDefinitionId::derive_from_components(
-        DomainId::try_new("wonderland", "universal").expect("Valid"),
-        "xor".parse().expect("Valid"),
-    );
-    let create_asset = Register::asset_definition(AssetDefinition::numeric(
-        asset_definition_id.clone(),
-        "xor".to_owned(),
-        iroha_data_model::asset::AssetBalancePolicy::Global,
-        None,
-    ));
-    let mouse_keypair = KeyPair::random();
-    let alice_start_assets = get_assets(&iroha, &alice_id);
-    iroha
-        .submit(
-            create_asset,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .expect("Failed to prepare state.");
-    let quantity = Quantity::from(200_u32);
-    let mint_asset = Mint::asset_quantity(
-        quantity.clone(),
-        AssetId::new(asset_definition_id.clone(), bob_id.clone()),
-    );
-    iroha
-        .submit(
-            mint_asset,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .expect("Failed to create asset.");
-    //When
-    let transfer_asset = Transfer::asset_quantity(
-        AssetId::new(asset_definition_id, bob_id),
-        quantity,
-        alice_id.clone(),
-    );
-    let transfer_tx = TransactionBuilder::new(
-        network_id,
-        mouse_id,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+fn permissions_disallow_asset_transfer() -> Result<()> {
+    assert_asset_debit_refused(
+        stringify!(permissions_disallow_asset_transfer),
+        |source, quantity| Transfer::asset_quantity(source, quantity, ALICE_ID.clone()).into(),
     )
-    .with_instructions([transfer_asset])
-    .sign(mouse_keypair.private_key());
-    let err = iroha
-        .submit_transaction_and_wait(&transfer_tx)
-        .expect_err("Transaction was not rejected.");
-    let rejection_reason = err
-        .downcast_ref::<TransactionRejectionReason>()
-        .expect("Error {err} is not TransactionRejectionReason");
-    //Then
-    assert!(matches!(
-        rejection_reason,
-        &TransactionRejectionReason::Validation(ValidationFail::NotPermitted(_))
-    ));
-    let alice_assets = get_assets(&iroha, &alice_id);
-    assert_eq!(alice_assets, alice_start_assets);
 }
 #[test]
 fn account_permission_revoke_then_grant_last_wins_canonical_output() -> Result<()> {
@@ -377,7 +391,7 @@ fn account_permission_revoke_then_grant_last_wins_canonical_output() -> Result<(
         return Ok(());
     };
     let client = network.client();
-    let mut status = client.status().get()?;
+    let mut status = crate::status_poll::read_client(&rt, &client)?;
     let mut last_non_empty_height = status.blocks_non_empty;
     let (mouse_id, mouse_keypair) = gen_account_in("wonderland");
     let fund_mouse = Transfer::asset_quantity(
@@ -452,112 +466,69 @@ fn account_permission_revoke_then_grant_last_wins_canonical_output() -> Result<(
     Ok(())
 }
 #[test]
-fn permissions_disallow_asset_burn() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: permissions negative test gated (#2851). Set IROHA_RUN_IGNORED=1 to run."
-        );
-        return;
-    }
-    let Some((network, _rt)) = start_network(stringify!(permissions_disallow_asset_burn)) else {
-        return;
-    };
-    let network_id = network.network_id();
-    let iroha = network.client();
-    let alice_id = ALICE_ID.clone();
-    let bob_id = BOB_ID.clone();
-    let (mouse_id, _mouse_keypair) = gen_account_in("wonderland");
-    let asset_definition_id = AssetDefinitionId::derive_from_components(
-        DomainId::try_new("wonderland", "universal").expect("Valid"),
-        "xor".parse().expect("Valid"),
-    );
-    let create_asset = Register::asset_definition(AssetDefinition::numeric(
-        asset_definition_id.clone(),
-        "xor".to_owned(),
-        iroha_data_model::asset::AssetBalancePolicy::Global,
-        None,
-    ));
-    let mouse_keypair = KeyPair::random();
-    let alice_start_assets = get_assets(&iroha, &alice_id);
-    iroha
-        .submit(
-            create_asset,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .expect("Failed to prepare state.");
-    let quantity = Quantity::from(200_u32);
-    let mint_asset = Mint::asset_quantity(
-        quantity.clone(),
-        AssetId::new(asset_definition_id.clone(), bob_id),
-    );
-    iroha
-        .submit(
-            mint_asset,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .expect("Failed to create asset.");
-    let burn_asset = Burn::asset_quantity(
-        quantity,
-        AssetId::new(asset_definition_id, mouse_id.clone()),
-    );
-    let burn_tx = TransactionBuilder::new(
-        network_id,
-        mouse_id,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+fn permissions_disallow_asset_burn() -> Result<()> {
+    assert_asset_debit_refused(
+        stringify!(permissions_disallow_asset_burn),
+        |source, quantity| Burn::asset_quantity(quantity, source).into(),
     )
-    .with_instructions([burn_asset])
-    .sign(mouse_keypair.private_key());
-    let err = iroha
-        .submit_transaction_and_wait(&burn_tx)
-        .expect_err("Transaction was not rejected.");
-    let rejection_reason = err
-        .downcast_ref::<TransactionRejectionReason>()
-        .expect("Error {err} is not TransactionRejectionReason");
-    assert!(matches!(
-        rejection_reason,
-        &TransactionRejectionReason::Validation(ValidationFail::NotPermitted(_))
-    ));
-    let alice_assets = get_assets(&iroha, &alice_id);
-    assert_eq!(alice_assets, alice_start_assets);
 }
 #[test]
-fn account_can_query_only_its_own_domain() -> Result<()> {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: permissions domain query test gated (#2851). Set IROHA_RUN_IGNORED=1 to run."
-        );
-        return Ok(());
-    }
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal")?;
-    let new_domain_id: DomainId = DomainId::try_new("wonderland2", "universal")?;
-    let Some((network, _rt)) = start_network_with_builder(
-        NetworkBuilder::new()
-            .with_genesis_instruction(Register::domain(Domain::new(new_domain_id.clone()))),
-        stringify!(account_can_query_only_its_own_domain),
-    ) else {
+fn domain_query_filters_by_explicit_owner() -> Result<()> {
+    use iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_ID;
+
+    // Accounts are domainless. Each ownership query must select only the named owner's domains.
+    let first = DomainId::try_new("aliceowned", "universal")?;
+    let second = DomainId::try_new("bobowned", "universal")?;
+    let builder = NetworkBuilder::new()
+        .with_peers(4)
+        .with_genesis_instruction(Register::domain(Domain::new(first.clone())))
+        .with_genesis_instruction(Register::domain(Domain::new(second.clone())))
+        .next_genesis_transaction()
+        .with_genesis_instruction(Transfer::domain(
+            SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+            first.clone(),
+            ALICE_ID.clone(),
+        ))
+        .with_genesis_instruction(Transfer::domain(
+            SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+            second.clone(),
+            BOB_ID.clone(),
+        ));
+    let Some((network, _rt)) =
+        start_network_with_builder(builder, stringify!(domain_query_filters_by_explicit_owner))
+    else {
         return Ok(());
     };
     let client = network.client();
-    // Alice can query the domain in which her account exists.
-    assert!(
-        client
-            .client()
-            .query(FindDomains::new())
-            .execute_all()
-            .unwrap()
-            .into_iter()
-            .any(|domain| domain.id() == &domain_id)
-    );
-    // Alice cannot query other domains.
-    assert!(
-        !client
-            .client()
-            .query(FindDomains::new())
-            .execute_all()
-            .unwrap()
-            .into_iter()
-            .any(|domain| domain.id() == &new_domain_id)
-    );
+    #[derive(norito::derive::JsonDeserialize)]
+    struct DomainRow {
+        id: DomainId,
+        owned_by: AccountId,
+    }
+    let ids = field("id").is_in([first.to_string(), second.to_string()]);
+    let all: Vec<DomainRow> = complete_permission_rows(client.list_page(
+        &Collection::Domains,
+        &ListQuery::new().filter(ids.clone()).limit(2),
+    )?)?;
+    assert_eq!(all.len(), 2);
+    for (owner, own, other) in [(&*ALICE_ID, &first, &second), (&*BOB_ID, &second, &first)] {
+        assert!(
+            all.iter()
+                .any(|row| &row.id == own && &row.owned_by == owner)
+        );
+        let domains: Vec<DomainRow> = complete_permission_rows(
+            client.list_page(
+                &Collection::Domains,
+                &ListQuery::new()
+                    .filter(ids.clone() & field("owned_by").eq(owner.to_string()))
+                    .limit(2),
+            )?,
+        )?;
+        assert_eq!(domains.len(), 1);
+        assert_eq!(&domains[0].owned_by, owner);
+        assert_eq!(&domains[0].id, own);
+        assert_ne!(&domains[0].id, other);
+    }
     Ok(())
 }
 #[test]
@@ -822,7 +793,8 @@ fn associated_permissions_removed_on_unregister() {
         return;
     };
     let iroha = network.client();
-    let mut status = iroha.status().get().expect("failed to read initial status");
+    let mut status =
+        crate::status_poll::read_client(&rt, &iroha).expect("failed to read initial status");
     let mut last_non_empty_height = status.blocks_non_empty;
     let bob_id = BOB_ID.clone();
     let bob_to_set_kv_in_domain = CanModifyDomainMetadata {
@@ -899,7 +871,8 @@ fn associated_permissions_removed_from_role_on_unregister() {
         return;
     };
     let iroha = network.client();
-    let mut status = iroha.status().get().expect("failed to read initial status");
+    let mut status =
+        crate::status_poll::read_client(&rt, &iroha).expect("failed to read initial status");
     let mut last_non_empty_height = status.blocks_non_empty;
     let role_id: RoleId = "role".parse().expect("Valid");
     let set_kv_in_domain = CanModifyDomainMetadata {

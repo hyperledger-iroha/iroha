@@ -13,6 +13,43 @@ use crate::{
     state::{StateTransaction, WorldReadOnly},
 };
 
+/// Only the sole, directly signed payer instruction can open or spend a return allowance.
+pub(super) fn direct_payment<'a>(
+    state: &StateTransaction<'_, '_>,
+    transaction: &'a SignedTransaction,
+) -> Option<&'a SettleAtomic> {
+    let Executable::Instructions(instructions) = transaction.instructions() else {
+        return None;
+    };
+    let [instruction] = instructions.as_ref() else {
+        return None;
+    };
+    let instruction = instruction.as_any();
+    let atomic = if let Some(atomic) = instruction.downcast_ref::<SettleAtomic>() {
+        atomic
+    } else if let Some(SettlementInstructionBox::Atomic(atomic)) =
+        instruction.downcast_ref::<SettlementInstructionBox>()
+    {
+        atomic
+    } else {
+        return None;
+    };
+    let [movement] = atomic.movements().as_slice() else {
+        return None;
+    };
+    // Escrow legs open retained conditional escrows, so such an intent is composite.
+    if !atomic.escrows().as_slice().is_empty() {
+        return None;
+    }
+    if atomic.network_id() != &state.network_id
+        || atomic.settlement_id().owner() != transaction.authority()
+        || movement.source.account() != transaction.authority()
+    {
+        return None;
+    }
+    Some(atomic)
+}
+
 /// A directly signed single payment may recover its consumed identity without paying again.
 /// Composite executions and delegated carriers retain their ordinary execution/fee policy.
 /// No new successful execution or successful receipt is fabricated for a duplicate carrier.
@@ -23,35 +60,9 @@ pub fn reject_committed_direct_payment(
     if cfg!(all(test, sumeragi_core_mutation = "HC265")) {
         return Ok(());
     }
-    let Executable::Instructions(instructions) = transaction.instructions() else {
+    let Some(atomic) = direct_payment(state, transaction) else {
         return Ok(());
     };
-    let [instruction] = instructions.as_ref() else {
-        return Ok(());
-    };
-    let instruction = instruction.as_any();
-    let atomic = if let Some(atomic) = instruction.downcast_ref::<SettleAtomic>() {
-        atomic
-    } else if let Some(SettlementInstructionBox::Atomic(atomic)) =
-        instruction.downcast_ref::<SettlementInstructionBox>()
-    {
-        atomic
-    } else {
-        return Ok(());
-    };
-    let [movement] = atomic.movements().as_slice() else {
-        return Ok(());
-    };
-    // Escrow legs open retained conditional escrows, so such an intent is composite.
-    if !atomic.escrows().as_slice().is_empty() {
-        return Ok(());
-    }
-    if atomic.network_id() != &state.network_id
-        || atomic.settlement_id().owner() != transaction.authority()
-        || movement.source.account() != transaction.authority()
-    {
-        return Ok(());
-    }
     let Some(receipt) = state
         .world
         .settlement_receipts()

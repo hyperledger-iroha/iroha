@@ -6,7 +6,11 @@
 //! manual forwarding. These hashes do not prove arbitrary manual codec semantics. Creating the
 //! first fixture captures this checkout; it does not retroactively qualify an earlier release.
 
-use std::{collections::BTreeMap, fmt::Write as _, io::Write as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    io::Write as _,
+};
 
 use iroha_data_model::runtime::definition::{DefinitionDescriptorV1, StorageShapeV1};
 use iroha_schema::IntoSchema as _;
@@ -18,7 +22,99 @@ const PINNED: &str = concat!(
     "/../../specs/runtime_baseline_storage_layouts.tsv"
 );
 
+mod installed;
 mod structure;
+
+const HEADER: &str = "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n";
+
+// Bind the comparison to the exact pre-PQ local capture (f6b3044dd2), with the private
+// settlement and change-set rows reviewed in 5046773326. A new genesis does not grant
+// permission to replace this file or to reuse a predecessor network's State.
+const PINNED_SHA256: &str = "fcb556195d097f633f34bf8fa97e368ac53e0adec86479359da1d7d6dab8c475";
+const FRESH_GENESIS_DELTA: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../specs/runtime_pq_genesis_storage_layouts.tsv"
+));
+const DELTA_HEADER: &str = "# Fresh genesis only. No authority to migrate or reuse retained State.\n# namespace\tposition\tbaseline_sha256\tfresh_genesis_sha256\tchanged_rust_types\n";
+const SCCP_NETWORK: &str = "iroha_data_model::bridge::sccp::SccpNetworkV1";
+
+/// A type whose structure changed after the current local capture of `PINNED`.
+struct ChangedSincePin {
+    /// The Rust path of the type, for messages.
+    name: &'static str,
+    /// Whether a recursive structure reaches the type. This is decided by the Rust type, not by
+    /// the schema type identity, which can be a bare name such as `Algorithm`.
+    reached_by: fn(&iroha_schema::MetaMap) -> bool,
+}
+
+/// Attribution only. Each changed position must independently match both exact hashes
+/// and all reachable changed Rust types in the fresh-genesis evidence.
+const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
+    ChangedSincePin {
+        // The genesis-selected PqV1 variant reaches every stored epoch authorization.
+        name: "iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1,
+        >,
+    },
+    ChangedSincePin {
+        // The transition additionally stores the target seats' PQ readiness proofs.
+        name: "iroha_data_model::nexus::ValidatorCommitteeTransitionV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::ValidatorCommitteeTransitionV1,
+        >,
+    },
+    ChangedSincePin {
+        // Historical liability starts survive unbonding.
+        name: "iroha_data_model::nexus::staking::PublicLaneStakeShare",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PublicLaneStakeShare,
+        >,
+    },
+    ChangedSincePin {
+        // Missing proof of custody suspends future selection.
+        name: "iroha_data_model::nexus::staking::PublicLaneValidatorStatus",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PublicLaneValidatorStatus,
+        >,
+    },
+    ChangedSincePin {
+        // A second Taira route on TON testnet carries KUSD. SCCP tables are keyed by the network.
+        name: SCCP_NETWORK,
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::bridge::sccp::SccpNetworkV1,
+        >,
+    },
+    ChangedSincePin {
+        // An observation names the process and configuration generations it reports.
+        name: "iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1,
+        >,
+    },
+    ChangedSincePin {
+        // The `Suspended` status is removed.
+        name: "iroha_data_model::soracloud::SoraServiceLeaseStatusV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::soracloud::SoraServiceLeaseStatusV1,
+        >,
+    },
+    ChangedSincePin {
+        // Prepare barriers and finalized receipts carry suite-tagged quorum signatures.
+        name: "iroha_data_model::nexus::PrivateSettlementPhaseCertificateV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PrivateSettlementPhaseCertificateV1,
+        >,
+    },
+];
+
+fn changed_types(structure: &iroha_schema::MetaMap) -> Vec<&'static str> {
+    CHANGED_SINCE_PIN
+        .iter()
+        .filter(|changed| (changed.reached_by)(structure))
+        .map(|changed| changed.name)
+        .collect()
+}
 
 fn semantic_structure(identity: &str) -> iroha_schema::MetaMap {
     use super::world::{
@@ -39,7 +135,7 @@ fn semantic_structure(identity: &str) -> iroha_schema::MetaMap {
     }
 }
 
-fn schema_evidence(field: &'static str, schema: Schema) -> (String, String) {
+fn schema_structure(field: &'static str, schema: Schema) -> (String, iroha_schema::MetaMap) {
     let codec =
         super::keyed_commitment::codec_identity(field, schema).expect("resolved storage codec");
     let structure = match schema {
@@ -49,6 +145,11 @@ fn schema_evidence(field: &'static str, schema: Schema) -> (String, String) {
         Schema::Semantic { identity, .. } => semantic_structure(identity),
         Schema::Required { .. } => panic!("{field} has no canonical storage codec"),
     };
+    (codec, structure)
+}
+
+fn schema_evidence(field: &'static str, schema: Schema) -> (String, String) {
+    let (codec, structure) = schema_structure(field, schema);
     (codec, structure::digest(structure))
 }
 
@@ -64,7 +165,9 @@ fn flatten(fields: &'static [Field], out: &mut BTreeMap<&'static str, &'static F
     }
 }
 
-fn baseline_storage_layouts() -> String {
+/// Every installed baseline storage position with its declared codec and recursive structure.
+fn baseline_storage_rows() -> BTreeMap<(&'static str, &'static str), (String, iroha_schema::MetaMap)>
+{
     let catalog = crate::runtime::release_catalog().expect("release catalog");
     let mut fields = BTreeMap::new();
     flatten(WORLD_FIELDS, &mut fields);
@@ -92,49 +195,160 @@ fn baseline_storage_layouts() -> String {
             .into_iter()
             .chain([("value", value)])
         {
-            let (codec, digest) = schema_evidence(field.id, schema);
-            assert!(rows.insert((field.id, position), (codec, digest)).is_none());
+            let evidence = schema_structure(field.id, schema);
+            assert!(rows.insert((field.id, position), evidence).is_none());
         }
     }
     assert!(!rows.is_empty());
-    let mut output = String::from(
-        "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n",
-    );
-    for ((namespace, position), (codec, digest)) in rows {
-        writeln!(output, "{namespace}\t{position}\t{codec}\t{digest}").unwrap();
+    rows
+}
+
+fn layout_row(namespace: &str, position: &str, codec: &str, digest: &str) -> String {
+    format!("{namespace}\t{position}\t{codec}\t{digest}")
+}
+
+fn baseline_storage_layouts() -> String {
+    let mut output = String::from(HEADER);
+    for ((namespace, position), (codec, structure)) in baseline_storage_rows() {
+        let digest = structure::digest(structure);
+        writeln!(
+            output,
+            "{}",
+            layout_row(namespace, position, &codec, &digest)
+        )
+        .unwrap();
     }
     output
 }
 
+/// The schema type identity of every type a recursive structure reaches. An identity can be a
+/// bare name (`Algorithm`), so attribution in tests goes by the Rust type (`ChangedSincePin`).
+fn reached_types(structure: &iroha_schema::MetaMap) -> BTreeSet<&str> {
+    structure
+        .iter()
+        .map(|(_, entry)| entry.type_id.as_str())
+        .collect()
+}
+
 #[test]
 fn baseline_storage_layouts_stay_frozen() {
-    let expected =
+    use sha2::{Digest, Sha256};
+
+    let pinned =
         std::fs::read_to_string(PINNED).expect("baseline storage structural evidence fixture");
-    let actual = baseline_storage_layouts();
-    let expected_rows: BTreeMap<_, _> = expected
+    assert_eq!(
+        hex::encode(Sha256::digest(pinned.as_bytes())),
+        PINNED_SHA256,
+        "preserve the original baseline capture"
+    );
+    let mut positions = pinned
+        .strip_prefix(HEADER)
+        .expect("original baseline header")
         .lines()
-        .filter(|line| !line.starts_with('#'))
-        .map(|line| {
-            let mut columns = line.splitn(3, '\t');
+        .map(|line| line.rsplit_once('\t').expect("pinned row and digest"));
+    let mut delta = String::from(DELTA_HEADER);
+    for ((namespace, position), (codec, structure)) in baseline_storage_rows() {
+        let (label, old) = positions.next().expect("unexpected new storage position");
+        assert_eq!(label, format!("{namespace}\t{position}\t{codec}"));
+        let changes = changed_types(&structure);
+        let new = structure::digest(structure);
+        if old != new {
+            // Only the SCCP network enum gained a key variant for fresh genesis.
+            // The exact positions and both digests must also match the reviewed delta.
+            if position == "key" {
+                assert!(
+                    namespace.starts_with("world.sccp_") && changes == [SCCP_NETWORK],
+                    "unexpected key change at {namespace}: {changes:?}"
+                );
+            }
+            assert!(!changes.is_empty(), "unattributed drift at {namespace}");
+            writeln!(
+                delta,
+                "{namespace}\t{position}\t{old}\t{new}\t{}",
+                changes.join(",")
+            )
+            .unwrap();
+        }
+    }
+    assert!(positions.next().is_none(), "missing baseline position");
+    assert_eq!(
+        delta, FRESH_GENESIS_DELTA,
+        "unreviewed storage layout drift. A retained network must preserve its codec or use a governed storage successor and migration"
+    );
+}
+
+#[test]
+fn governed_table_programs_cover_the_exact_source_and_target_positions() {
+    let pinned = std::fs::read_to_string(PINNED).unwrap();
+    let installed: BTreeMap<_, _> = pinned
+        .strip_prefix(HEADER)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            let mut columns = row.split('\t');
             (
                 (columns.next().unwrap(), columns.next().unwrap()),
-                columns.next().unwrap(),
+                columns.nth(1).unwrap(),
             )
         })
         .collect();
-    let changed: Vec<_> = actual
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| {
-            let mut columns = line.splitn(3, '\t');
-            let key = (columns.next().unwrap(), columns.next().unwrap());
-            (expected_rows.get(&key).copied() != columns.next()).then_some(key)
-        })
-        .collect();
-    assert!(
-        actual == expected,
-        "baseline storage layout drift at {changed:?}; preserve its existing codec or publish a governed storage successor and migration. This fixture is independent of frozen descriptor IDs and must not be regenerated to conceal drift"
+    let mut seen = BTreeSet::new();
+    let mut evidence = String::new();
+    for (source, destination, position, changed, before, after) in
+        crate::runtime::layout_upgrade::schema_pairs()
+    {
+        assert!(seen.insert((source, position)));
+        assert_ne!(source, destination);
+        assert!(!installed.contains_key(&(destination, position)));
+        let original = structure::digest(before);
+        let successor = structure::digest(after);
+        assert_eq!(
+            original,
+            installed[&(source, position)],
+            "{source} {position}"
+        );
+        assert_eq!(changed, original != successor, "{source} {position}");
+        if changed {
+            writeln!(evidence, "{destination}\t{position}\t{successor}").unwrap();
+        }
+    }
+    assert_eq!(seen.len(), 54);
+    assert_eq!(evidence.lines().count(), 29);
+    assert_eq!(
+        evidence,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../specs/runtime_successor_storage_layouts.tsv"
+        ))
     );
+}
+
+#[test]
+fn stock_checkpoint_is_reachable_only_through_its_distinct_dormant_table() {
+    use iroha_data_model::game::{SignedGameCheckpointV1, SignedStockCheckpointV1};
+
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let mut fields = BTreeMap::new();
+    flatten(WORLD_FIELDS, &mut fields);
+    for (name, replay) in [
+        ("world.game_sessions", false),
+        ("world.replay_game_sessions", true),
+    ] {
+        let field = fields[name];
+        let Role::Canonical(Canonical::Table { value, .. }) = field.role else {
+            panic!("missing game table");
+        };
+        let (_, graph) = schema_structure(field.id, value);
+        assert_eq!(graph.contains_key::<SignedGameCheckpointV1>(), !replay);
+        assert_eq!(graph.contains_key::<SignedStockCheckpointV1>(), replay);
+        assert_eq!(
+            catalog
+                .baseline
+                .installed_storage
+                .contains(&catalog.world_storage[name]),
+            !replay
+        );
+    }
 }
 
 #[test]
@@ -155,6 +369,75 @@ fn every_canonical_world_schema_has_closed_structural_evidence() {
             _ => {}
         }
     }
+}
+
+#[test]
+#[ignore = "prints current layouts for comparison with the original capture"]
+fn print_baseline_storage_layouts() {
+    print!("{}", baseline_storage_layouts());
+}
+
+#[test]
+#[ignore = "prints the types each baseline storage layout reaches, to attribute layout drift"]
+fn print_baseline_storage_layout_types() {
+    // `namespace<TAB>position<TAB>type<TAB>type...`: type identities can contain spaces.
+    let mut output = String::new();
+    for ((namespace, position), (_, structure)) in baseline_storage_rows() {
+        let types: Vec<_> = reached_types(&structure).into_iter().collect();
+        writeln!(output, "{namespace}\t{position}\t{}", types.join("\t")).unwrap();
+    }
+    print!("{output}");
+}
+
+#[test]
+fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin() {
+    let pinned =
+        std::fs::read_to_string(PINNED).expect("baseline storage structural evidence fixture");
+    assert!(
+        pinned.starts_with(HEADER),
+        "the printer writes the pinned header"
+    );
+    let pinned_rows: BTreeMap<_, _> = pinned
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let mut columns = line.splitn(3, '\t');
+            ((columns.next().unwrap(), columns.next().unwrap()), line)
+        })
+        .collect();
+    let rows = baseline_storage_rows();
+    assert!(
+        rows.keys().eq(pinned_rows.keys()),
+        "the printer lists exactly the pinned positions in the pinned order"
+    );
+    let mut unchanged = 0;
+    let mut reached_changes = BTreeSet::<&str>::new();
+    for ((namespace, position), (codec, structure)) in rows {
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::game::SignedGameCheckpointV1>(),
+            (namespace, position) == ("world.game_sessions", "value"),
+            "only the game session value stores the signed checkpoint"
+        );
+        let changes = changed_types(&structure);
+        if changes.is_empty() {
+            let digest = structure::digest(structure);
+            assert_eq!(
+                layout_row(namespace, position, &codec, &digest),
+                pinned_rows[&(namespace, position)],
+                "{namespace} {position} reaches no type changed since the pin, so it prints its pinned row"
+            );
+            unchanged += 1;
+        }
+        reached_changes.extend(changes);
+    }
+    assert!(
+        unchanged > 0,
+        "the pin keeps rows that the printer reproduces"
+    );
+    assert!(
+        reached_changes.len() == CHANGED_SINCE_PIN.len(),
+        "every type listed as changed since the pin is reached by a baseline row"
+    );
 }
 
 #[test]

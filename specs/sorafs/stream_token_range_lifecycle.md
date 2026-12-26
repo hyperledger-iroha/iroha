@@ -6,6 +6,49 @@ Owners: Torii `stream_token_enforcement`, `stream_token_cleanup` and
 record, callback and acknowledgement validation. The production provider and
 independent custody/state/observer integrations require separate qualification.
 
+One contiguous CAR range uses one authenticated lease and charges all its
+payload bytes before readback. The gateway client can combine up to 32 chunks
+and 8 MiB within one file and the signed byte budget. Each range still needs
+its own native admission, ordered callback, acknowledgement, current Serving
+proof and terminal cleanup. This protocol provides no offline grant or
+deferred quota settlement.
+
+On a fresh Accepted request with a counted reputation callback, no due expiry
+and no callback backlog, the native gateway makes seven serial signed
+submissions before serving. It submits `Admit`, checks `Admission`, checks the
+ordered `Pending` prefix, appends the reputation entry, checks its terminal
+disposition, submits `Acknowledge` and checks `Serving`. The post-append
+disposition check uses a fresh `Admission` subject.
+The independent `BeforeAdmission` custody observation still signs a fresh
+challenge against certified history. Lease cleanup separately submits
+`ReleaseLease` and checks `Released`. Actual latency depends on consensus and
+the available operation deadline.
+
+Pre-admission recovery prepares the complete pending read against current
+finality, policy and permissions. Empty work skips a scheduling transaction.
+Any nonempty prefix requires a signed Check, even when another local admission
+is in progress. A racing predecessor is authenticated and drained before the
+required record's callback. Startup and explicit reconciliation always sign.
+
+The recorder receives the original move-only `Admission` proof for this
+request. It checks its State owner, policy, operator, observer, complete
+request and deadline. After the prefix poll, Core reauthenticates the original
+signed Check against current finalized history, time and recorder permission
+before signing the exact original append. A failed handoff cannot issue a
+replacement Check. Background recovery authenticates its own source.
+
+For the caller's own pending Accepted record, the final `Serving` Check verifies
+the exact original acknowledgement execution and delivered reputation entry
+alongside the request, policy, permissions and live lease. A queue result alone
+cannot prove any of these. Recovery, rejections and already acknowledged
+replays retain a separate `Acknowledged` Check to classify the original write.
+
+Before submitting optional `Expire`, the native provider checks the earliest
+indexed expiry through the original operation deadline. An empty prefix skips
+a maintenance transaction. This local hint grants no permissions. Admission
+independently checks the due index, quota and current authority at execution.
+A racing expiry or an incomplete maintenance batch can still deny admission.
+
 All synchronous serving custody checks and terminal admission/callback work run
 through the configured query/heavy physical worker. Cancellation of the awaiting
 request retains those permits until the physical call ends. Before an Accepted

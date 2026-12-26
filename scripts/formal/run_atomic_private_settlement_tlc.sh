@@ -30,23 +30,33 @@ readonly INDEXED_POSITIVE_CONFIGS=(
   AtomicPrivateSettlementV1CommitteeFaults_3.cfg
   AtomicPrivateSettlementV1CommitteeFaults_4_clean.cfg
   AtomicPrivateSettlementV1CommitteeFaults_expiry.cfg
+  AtomicPrivateSettlementV1CommitteeFaults_terminal_recovery.cfg
 )
 readonly SAFETY_VIOLATION_CONFIGS=(
   AtomicPrivateSettlementV1_partial_apply_bug.cfg
   AtomicPrivateSettlementV1_commit_before_prepare_bug.cfg
   AtomicPrivateSettlementV1_drop_stage_on_crash_bug.cfg
+  AtomicPrivateSettlementV1_apply_after_abort_bug.cfg
+  AtomicPrivateSettlementV1_release_wallet_before_terminal_bug.cfg
 )
 readonly INDEXED_SAFETY_VIOLATION_CONFIGS=(
   AtomicPrivateSettlementV1CommitteeFaults_commit_without_registration_bug.cfg
+  AtomicPrivateSettlementV1CommitteeFaults_apply_after_abort_bug.cfg
+  AtomicPrivateSettlementV1CommitteeFaults_release_wallet_without_terminal_bug.cfg
+)
+readonly ACTION_PROPERTY_VIOLATION_CONFIGS=(
+  AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg
 )
 readonly INDEXED_ACTION_PROPERTY_VIOLATION_CONFIGS=(
   AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg
+  AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg
 )
 readonly ALL_CONFIGS=(
   "${POSITIVE_CONFIGS[@]}"
   "${INDEXED_POSITIVE_CONFIGS[@]}"
   "${SAFETY_VIOLATION_CONFIGS[@]}"
   "${INDEXED_SAFETY_VIOLATION_CONFIGS[@]}"
+  "${ACTION_PROPERTY_VIOLATION_CONFIGS[@]}"
   "${INDEXED_ACTION_PROPERTY_VIOLATION_CONFIGS[@]}"
 )
 
@@ -104,11 +114,30 @@ configuration_outcome() {
   if contains "$config" "${SAFETY_VIOLATION_CONFIGS[@]}" \
     || contains "$config" "${INDEXED_SAFETY_VIOLATION_CONFIGS[@]}"; then
     printf '%s\n' safety_violation
-  elif contains "$config" "${INDEXED_ACTION_PROPERTY_VIOLATION_CONFIGS[@]}"; then
+  elif contains "$config" "${ACTION_PROPERTY_VIOLATION_CONFIGS[@]}" \
+    || contains "$config" "${INDEXED_ACTION_PROPERTY_VIOLATION_CONFIGS[@]}"; then
     printf '%s\n' action_property_violation
   else
     printf '%s\n' pass
   fi
+}
+
+# The one temporal action property each action-property control must violate;
+# the report builder's ACTION_PROPERTY_BY_CONFIGURATION holds the same mapping.
+configuration_action_property() {
+  case "$1" in
+    AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg)
+      printf '%s\n' APSDurabilityTemporal
+      ;;
+    AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg \
+      | AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg)
+      printf '%s\n' APSStagedReleaseOnlyAfterTerminal
+      ;;
+    *)
+      echo "$1: no declared action property" >&2
+      return 1
+      ;;
+  esac
 }
 
 selected_configs=()
@@ -408,9 +437,10 @@ for config in "${selected_configs[@]}"; do
       tlc_assert_terminal "$config" "$stdout_log"
       ;;
     action_property_violation)
+      action_property="$(configuration_action_property "$config")"
       tlc_assert_action_property_violation \
         "$config" "$stdout_log" "$status" \
-        "Error: Action property APSDurabilityTemporal is violated."
+        "Error: Action property ${action_property} is violated."
       ;;
     *)
       echo "${config}: unsupported expected outcome ${expected}" >&2

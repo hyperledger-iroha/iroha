@@ -265,7 +265,7 @@ impl std::error::Error for ReservationError {}
 struct OwnerBinding {
     ledger: Arc<()>,
     context: ReservationContext,
-    id: u64,
+    row: usize,
     generation: u64,
 }
 
@@ -292,10 +292,153 @@ struct SlotState {
 
 struct OwnerState {
     generation: u64,
-    next_slot: u64,
-    slots: BTreeMap<u64, SlotState>,
-    maxima: BTreeMap<u64, u64>,
+    slots: OwnerSlots,
     usage: SourceUsage,
+}
+
+// Owners are appended in execution order and removed only by reversing an
+// undo suffix. Never use this local position for canonical ordering or as
+// proof of identity. A new generation is required even at a reused position.
+// Pages bound the slack and avoid moving all earlier rows at a growth boundary.
+const OWNERS_PER_PAGE: usize = 32;
+
+#[derive(Default)]
+struct OwnerRows {
+    pages: Vec<Vec<OwnerState>>,
+}
+
+impl OwnerRows {
+    fn push(&mut self, owner: OwnerState) -> usize {
+        if self
+            .pages
+            .last()
+            .is_none_or(|page| page.len() == OWNERS_PER_PAGE)
+        {
+            // The native and mandatory pools often have only one entry.
+            let capacity = if self.pages.is_empty() {
+                1
+            } else {
+                OWNERS_PER_PAGE
+            };
+            self.pages.push(Vec::with_capacity(capacity));
+        }
+        let base = (self.pages.len() - 1) * OWNERS_PER_PAGE;
+        let page = self.pages.last_mut().expect("current owner page");
+        let id = base + page.len();
+        page.push(owner);
+        id
+    }
+
+    fn get(&self, id: usize) -> Option<&OwnerState> {
+        self.pages
+            .get(id / OWNERS_PER_PAGE)?
+            .get(id % OWNERS_PER_PAGE)
+    }
+
+    fn get_mut(&mut self, id: usize) -> &mut OwnerState {
+        &mut self.pages[id / OWNERS_PER_PAGE][id % OWNERS_PER_PAGE]
+    }
+
+    fn pop(&mut self, generation: u64) -> OwnerState {
+        let page = self.pages.last_mut().expect("journal-owned page");
+        let row = page.pop().expect("journal-owned entry");
+        assert_eq!(
+            row.generation, generation,
+            "owner undo is not the live suffix"
+        );
+        if page.is_empty() {
+            self.pages.pop();
+        }
+        row
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &OwnerState> {
+        self.pages.iter().flatten()
+    }
+}
+
+// The complete-entry adapter replaces slot zero, even when its bundle has many
+// transcripts. Only a second independent slot needs the two ordered indexes.
+// Slots are appended and undone in reverse order, so IDs are always 0..len.
+// A reused ID still needs its own fresh ledger generation.
+enum OwnerSlots {
+    Empty,
+    One(SlotState),
+    Many {
+        slots: BTreeMap<u64, SlotState>,
+        maxima: BTreeMap<u64, u64>,
+    },
+}
+
+impl OwnerSlots {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many { slots, .. } => slots.len(),
+        }
+    }
+
+    fn get(&self, id: u64) -> Option<&SlotState> {
+        match self {
+            Self::Empty => None,
+            Self::One(slot) => (id == 0).then_some(slot),
+            Self::Many { slots, .. } => slots.get(&id),
+        }
+    }
+
+    fn prospective_maximum(&self, old: Option<u64>, new: u64) -> Result<u64, ReservationError> {
+        if let Self::Many { maxima, .. } = self {
+            check_maximum_change(maxima, old, Some(new))?;
+            return Ok(maximum_after(maxima, old, Some(new)));
+        }
+        let first = self.get(0).map(|slot| slot.usage.statement_bytes);
+        match old {
+            Some(_) if old != first => Err(ReservationError::Invariant(
+                ReservationInvariant::InvalidMaximumIndex,
+            )),
+            Some(_) => Ok(new),
+            None => Ok(first.unwrap_or(0).max(new)),
+        }
+    }
+
+    // Apply a checked append or replacement, or restore its exact journal
+    // preimage. Undoing promotion returns to the allocation-free first slot.
+    fn set(&mut self, id: u64, value: Option<SlotState>) {
+        match self {
+            Self::Empty => {
+                assert_eq!(id, 0);
+                *self = Self::One(value.expect("first slot"));
+            }
+            Self::One(_) if id == 0 => *self = value.map_or(Self::Empty, Self::One),
+            Self::One(first) => {
+                assert_eq!(id, 1);
+                let second = value.expect("second slot");
+                let mut maxima = BTreeMap::new();
+                change_maximum(&mut maxima, None, Some(first.usage.statement_bytes));
+                change_maximum(&mut maxima, None, Some(second.usage.statement_bytes));
+                *self = Self::Many {
+                    slots: BTreeMap::from([(0, *first), (1, second)]),
+                    maxima,
+                };
+            }
+            Self::Many { slots, maxima } => {
+                let previous = match value {
+                    Some(slot) => slots.insert(id, slot),
+                    None => Some(slots.remove(&id).expect("journal-owned slot")),
+                };
+                change_maximum(
+                    maxima,
+                    previous.map(|slot| slot.usage.statement_bytes),
+                    value.map(|slot| slot.usage.statement_bytes),
+                );
+                if slots.len() == 1 {
+                    *self = Self::One(slots[&0]);
+                }
+            }
+        }
+    }
 }
 
 fn maximum_after(index: &BTreeMap<u64, u64>, old: Option<u64>, new: Option<u64>) -> u64 {
@@ -401,7 +544,10 @@ pub struct ReservationLedger {
     next_generation: u64,
     /// Original transaction generation of the most recent nonempty publication.
     applied_generation: u64,
-    owners: BTreeMap<u64, OwnerState>,
+    owners: OwnerRows,
+    // Only backing storage crosses sibling boundaries. No undo record or
+    // checkpoint survives its original exclusive physical transaction.
+    spare: Vec<Undo>,
     maxima: BTreeMap<u64, u64>,
     usage: SourceUsage,
 }
@@ -426,7 +572,8 @@ impl ReservationLedger {
             policy,
             next_generation: 1,
             applied_generation: 0,
-            owners: BTreeMap::new(),
+            owners: OwnerRows::default(),
+            spare: Vec::new(),
             maxima: BTreeMap::new(),
             usage: SourceUsage::ZERO,
         })
@@ -456,9 +603,10 @@ impl ReservationLedger {
             ));
         }
         let generation = self.take_generation()?;
+        let journal = std::mem::take(&mut self.spare);
         Ok(ReservationTransaction {
             ledger: self,
-            journal: Vec::new(),
+            journal,
             generation,
             committed: false,
         })
@@ -492,16 +640,15 @@ impl ReservationLedger {
 
 enum Undo {
     Owner {
-        id: u64,
+        generation: u64,
         block_before: SourceUsage,
     },
     Slot {
         #[cfg(test)]
         generation: u64,
-        owner: u64,
+        owner: usize,
         id: u64,
         previous: Option<SlotState>,
-        next_slot_before: u64,
         owner_before: SourceUsage,
         block_before: SourceUsage,
     },
@@ -511,8 +658,7 @@ impl Undo {
     #[cfg(test)]
     fn generation(&self) -> u64 {
         match self {
-            Self::Owner { id, .. } => *id,
-            Self::Slot { generation, .. } => *generation,
+            Self::Owner { generation, .. } | Self::Slot { generation, .. } => *generation,
         }
     }
 }
@@ -577,7 +723,7 @@ impl ReservationTransaction<'_> {
         self.validate_binding(&owner.binding)?;
         self.ledger
             .owners
-            .get(&owner.binding.id)
+            .get(owner.binding.row)
             .filter(|state| state.generation == owner.binding.generation)
             .ok_or(ReservationError::Invariant(
                 ReservationInvariant::StaleOwner,
@@ -588,18 +734,20 @@ impl ReservationTransaction<'_> {
         &self,
         owner: &EntryOwner,
         slot: &OccurrenceSlot,
-    ) -> Result<&OwnerState, ReservationError> {
+    ) -> Result<&SlotState, ReservationError> {
         let state = self.validate_owner(owner)?;
         self.validate_binding(&slot.owner)?;
-        if slot.owner.id != owner.binding.id || slot.owner.generation != owner.binding.generation {
+        if slot.owner.row != owner.binding.row || slot.owner.generation != owner.binding.generation
+        {
             return Err(ReservationError::Invariant(
                 ReservationInvariant::ForeignSlotOwner,
             ));
         }
-        if state.slots.get(&slot.id).map(|live| live.generation) != Some(slot.generation) {
-            return Err(ReservationError::Invariant(ReservationInvariant::StaleSlot));
-        }
-        Ok(state)
+        state
+            .slots
+            .get(slot.id)
+            .filter(|live| live.generation == slot.generation)
+            .ok_or(ReservationError::Invariant(ReservationInvariant::StaleSlot))
     }
 
     fn proposed_block(
@@ -633,26 +781,21 @@ impl ReservationTransaction<'_> {
         let block = self.proposed_block(None, usage)?;
         let generation = self.ledger.take_generation()?;
         self.journal.push(Undo::Owner {
-            id: generation,
+            generation,
             block_before: self.ledger.usage,
         });
-        self.ledger.owners.insert(
+        let row = self.ledger.owners.push(OwnerState {
             generation,
-            OwnerState {
-                generation,
-                next_slot: 0,
-                slots: BTreeMap::new(),
-                maxima: BTreeMap::new(),
-                usage,
-            },
-        );
+            slots: OwnerSlots::Empty,
+            usage,
+        });
         change_maximum(&mut self.ledger.maxima, None, Some(0));
         self.ledger.usage = block;
         Ok(EntryOwner {
             binding: OwnerBinding {
                 ledger: Arc::clone(&self.ledger.identity),
                 context: self.ledger.context,
-                id: generation,
+                row,
                 generation,
             },
         })
@@ -666,7 +809,8 @@ impl ReservationTransaction<'_> {
         usage: OccurrenceUsage,
     ) -> Result<OccurrenceSlot, ReservationError> {
         let state = self.validate_owner(owner)?;
-        let id = state.next_slot;
+        let id = u64::try_from(state.slots.len())
+            .map_err(|_| ReservationError::Invariant(ReservationInvariant::GenerationOverflow))?;
         id.checked_add(1).ok_or(ReservationError::Invariant(
             ReservationInvariant::GenerationOverflow,
         ))?;
@@ -681,8 +825,7 @@ impl ReservationTransaction<'_> {
         slot: &OccurrenceSlot,
         usage: OccurrenceUsage,
     ) -> Result<OccurrenceSlot, ReservationError> {
-        let state = self.validate_slot(owner, slot)?;
-        let previous = *state.slots.get(&slot.id).expect("validated slot");
+        let previous = *self.validate_slot(owner, slot)?;
         self.update_slot(owner, slot.id, Some(previous), usage)
     }
 
@@ -695,36 +838,28 @@ impl ReservationTransaction<'_> {
     ) -> Result<OccurrenceSlot, ReservationError> {
         let state = self.validate_owner(owner)?;
         let old_max = previous.map(|slot| slot.usage.statement_bytes);
-        check_maximum_change(&state.maxima, old_max, Some(usage.statement_bytes))?;
+        let maximum = state
+            .slots
+            .prospective_maximum(old_max, usage.statement_bytes)?;
         let prospective = state.usage.replaced(
             previous.map_or(SourceUsage::ZERO, |slot| slot.usage.usage()),
             usage.usage(),
-            maximum_after(&state.maxima, old_max, Some(usage.statement_bytes)),
+            maximum,
         )?;
         let block = self.proposed_block(Some(state.usage), prospective)?;
         let owner_before = state.usage;
-        let next_slot_before = state.next_slot;
         let generation = self.ledger.take_generation()?;
         self.journal.push(Undo::Slot {
             #[cfg(test)]
             generation,
-            owner: owner.binding.id,
+            owner: owner.binding.row,
             id,
             previous,
-            next_slot_before,
             owner_before,
             block_before: self.ledger.usage,
         });
-        let state = self
-            .ledger
-            .owners
-            .get_mut(&owner.binding.id)
-            .expect("validated owner");
-        state.slots.insert(id, SlotState { generation, usage });
-        if previous.is_none() {
-            state.next_slot += 1; // reserve checked this before any mutation.
-        }
-        change_maximum(&mut state.maxima, old_max, Some(usage.statement_bytes));
+        let state = self.ledger.owners.get_mut(owner.binding.row);
+        state.slots.set(id, Some(SlotState { generation, usage }));
         state.usage = prospective;
         change_maximum(
             &mut self.ledger.maxima,
@@ -805,9 +940,12 @@ impl ReservationTransaction<'_> {
     fn rollback_to(&mut self, offset: usize) {
         while self.journal.len() > offset {
             match self.journal.pop().expect("journal suffix") {
-                Undo::Owner { id, block_before } => {
-                    let owner = self.ledger.owners.remove(&id).expect("journal-owned entry");
-                    debug_assert!(owner.slots.is_empty());
+                Undo::Owner {
+                    generation,
+                    block_before,
+                } => {
+                    let owner = self.ledger.owners.pop(generation);
+                    debug_assert!(matches!(owner.slots, OwnerSlots::Empty));
                     change_maximum(
                         &mut self.ledger.maxima,
                         Some(owner.usage.max_statement_bytes),
@@ -821,30 +959,16 @@ impl ReservationTransaction<'_> {
                     owner,
                     id,
                     previous,
-                    next_slot_before,
                     owner_before,
                     block_before,
                 } => {
-                    let state = self
-                        .ledger
-                        .owners
-                        .get_mut(&owner)
-                        .expect("journal-owned entry");
-                    let current = state.slots.remove(&id).expect("journal-owned slot");
-                    if let Some(previous) = previous {
-                        state.slots.insert(id, previous);
-                    }
-                    change_maximum(
-                        &mut state.maxima,
-                        Some(current.usage.statement_bytes),
-                        previous.map(|slot| slot.usage.statement_bytes),
-                    );
+                    let state = self.ledger.owners.get_mut(owner);
+                    state.slots.set(id, previous);
                     change_maximum(
                         &mut self.ledger.maxima,
                         Some(state.usage.max_statement_bytes),
                         Some(owner_before.max_statement_bytes),
                     );
-                    state.next_slot = next_slot_before;
                     state.usage = owner_before;
                     self.ledger.usage = block_before;
                 }
@@ -870,6 +994,11 @@ impl Drop for ReservationTransaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
             self.rollback_to(0);
+        }
+        // A large batch must release its temporary high-water allocation.
+        if self.journal.capacity() <= 4 {
+            self.journal.clear();
+            self.ledger.spare = std::mem::take(&mut self.journal);
         }
     }
 }

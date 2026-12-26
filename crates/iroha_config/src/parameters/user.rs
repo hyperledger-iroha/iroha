@@ -865,9 +865,9 @@ pub struct Root {
         default = "defaults::common::chain_discriminant()"
     )]
     chain_discriminant: WithOrigin<u16>,
-    /// BLS Proof-of-Possession entries for validator trusted peers.
-    /// These entries define the BLS trusted-peer subset that participates in
-    /// consensus; an empty list defines no validators. Trusted peers without
+    /// Proofs of possession for trusted validators using the configured
+    /// ML-DSA-65 or BLS-normal consensus suite. An empty list defines no
+    /// validators. Trusted peers without
     /// `PoPs` remain network-trusted observers. Invalid, duplicate, or extraneous
     /// `PoP` entries are rejected.
     #[config(env = "TRUSTED_PEERS_POP", default)]
@@ -1093,11 +1093,12 @@ impl Root {
         for entry in entries {
             let pk = &entry.public_key;
             match pk.try_algorithm() {
-                Ok(Algorithm::BlsNormal) => {}
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa) => {}
                 Ok(_) => {
                     emitter.emit(
-                        Report::new(ParseError::InvalidSumeragiConfig)
-                            .attach(format!("trusted_peers_pop entry uses non-BLS key: {pk}")),
+                        Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
+                            "trusted_peers_pop entry uses unsupported key: {pk}"
+                        )),
                     );
                     continue;
                 }
@@ -1120,7 +1121,7 @@ impl Root {
                         continue;
                     }
                 };
-            if let Err(err) = iroha_crypto::bls_normal_pop_verify(pk, &pop_bytes) {
+            if let Err(err) = iroha_crypto::consensus_pop_verify(pk, &pop_bytes) {
                 emitter.emit(
                     Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
                         "trusted_peers_pop entry has invalid PoP for {pk}: {err}"
@@ -1142,21 +1143,29 @@ impl Root {
         emitter: &mut Emitter<ParseError>,
     ) {
         let mut roster_keys: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut non_bls: Vec<String> = Vec::new();
+        let mut unsupported_keys: Vec<String> = Vec::new();
         for peer in std::iter::once(&trusted.myself).chain(trusted.others.iter()) {
             let pk = peer.id().public_key();
             match pk.try_algorithm() {
-                Ok(Algorithm::BlsNormal) => {
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa) => {
                     roster_keys.insert(pk.clone());
                 }
-                Ok(_) => non_bls.push(pk.to_string()),
-                Err(err) => non_bls.push(format!("{pk} (malformed: {err})")),
+                Ok(_) => unsupported_keys.push(pk.to_string()),
+                Err(err) => unsupported_keys.push(format!("{pk} (malformed: {err})")),
             }
         }
-        if !non_bls.is_empty() {
+        if roster_keys.iter().any(|key| {
+            key.try_algorithm().ok() != trusted.myself.id().public_key().try_algorithm().ok()
+        }) {
+            emitter.emit(
+                Report::new(ParseError::InvalidSumeragiConfig)
+                    .attach("trusted_peers must use one consensus signature suite"),
+            );
+        }
+        if !unsupported_keys.is_empty() {
             emitter.emit(
                 Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
-                    "trusted_peers contains non-BLS validator keys: {non_bls:?}"
+                    "trusted_peers contains unsupported validator keys: {unsupported_keys:?}"
                 )),
             );
         }
@@ -1252,13 +1261,13 @@ impl Root {
         if let Some(key_pair) = key_pair.as_ref()
             && !matches!(
                 key_pair.public_key().try_algorithm(),
-                Ok(Algorithm::BlsNormal)
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
             )
         {
-            emitter.emit(
-                Report::new(ParseError::InvalidSumeragiConfig)
-                    .attach("public_key/private_key must be BLS-normal for consensus"),
-            );
+            emitter
+                .emit(Report::new(ParseError::InvalidSumeragiConfig).attach(
+                    "public_key/private_key must be ML-DSA-65 or BLS-normal for consensus",
+                ));
         }
         let soranet_transport_private_key = resolve_private_key_source(
             self.soranet_transport_private_key,
@@ -1352,6 +1361,7 @@ impl Root {
         let (torii, live_query_store) =
             self.torii
                 .parse_with_file_source(files, &mut emitter, parsed_sorafs);
+        validate_connect_relay_frame_bound(&torii.connect, &network, &mut emitter);
         let soracloud_runtime = self.soracloud_runtime.parse(&mut emitter);
         let musubi_publication = self.musubi_publication.parse(&mut emitter);
         let telemetry = self.telemetry.map(actual::Telemetry::from);
@@ -1394,42 +1404,7 @@ impl Root {
         let ivm = self.ivm.parse();
         let mut zk = self.zk.parse();
         let concurrency = self.concurrency.parse();
-        let mut gov_provider_binding_valid = if let Err(reason) =
-            validate_consensus_signer_provider_binding_v1(
-                self.gov
-                    .parliament_tle_partial_release_signer_provider_handle
-                    .as_deref(),
-                self.gov
-                    .parliament_tle_partial_release_signer_provider_revision,
-                self.gov
-                    .parliament_tle_partial_release_signer_provider_policy_digest_hex
-                    .as_deref(),
-            ) {
-            emitter.emit(
-                Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
-                    "governance Parliament TLE partial-release signer binding is invalid: {reason}"
-                )),
-            );
-            false
-        } else {
-            true
-        };
-        gov_provider_binding_valid &= if self
-            .gov
-            .parliament_tle_partial_release_signer_provider_handle
-            .is_some()
-            && sumeragi
-                .as_ref()
-                .is_some_and(|sumeragi| sumeragi.role == actual::NodeRole::Observer)
-        {
-            emitter.emit(Report::new(ParseError::InvalidSumeragiConfig).attach(
-                "an observer must not configure a Parliament TLE partial-release signer provider",
-            ));
-            false
-        } else {
-            true
-        };
-        let gov = gov_provider_binding_valid.then(|| self.gov.parse());
+        let gov = self.gov.parse();
         let nts = self.nts.parse(&mut emitter);
         let mut nexus_input = self.nexus;
         let legacy_staking = nexus_input.staking.take_legacy_genesis();
@@ -1484,7 +1459,6 @@ impl Root {
         let streaming =
             streaming.expect("streaming configuration should be valid when emitter succeeds");
         let compute = compute.expect("compute configuration should be valid when emitter succeeds");
-        let gov = gov.expect("governance provider binding should be valid when emitter succeeds");
         let genesis = genesis.expect("genesis configuration should be valid when emitter succeeds");
         let runtime_provider_broker = runtime_provider_broker
             .expect("runtime-provider broker endpoint should be valid when emitter succeeds");
@@ -2456,12 +2430,6 @@ pub struct Governance {
     /// Consensus-critical lifecycle policy for adaptive Parliament TLE keys.
     #[config(nested)]
     pub parliament_tle_key_lifecycle: ParliamentTleKeyLifecycle,
-    /// Credential-free deployment handle for the Parliament TLE release-share signer.
-    pub parliament_tle_partial_release_signer_provider_handle: Option<String>,
-    /// Exact non-zero provider contract revision for the Parliament TLE release-share signer.
-    pub parliament_tle_partial_release_signer_provider_revision: Option<u64>,
-    /// Exact non-zero public-policy digest for the Parliament TLE signer.
-    pub parliament_tle_partial_release_signer_provider_policy_digest_hex: Option<String>,
     /// Rules Committee size.
     #[config(
         env = "GOV_RULES_COMMITTEE_SIZE",
@@ -2575,9 +2543,6 @@ impl Default for Governance {
                 defaults::governance::PARLIAMENT_PUBLIC_FINDING_PHASE_BLOCKS,
             parliament_timed_ovn: ParliamentTimedOvn::default(),
             parliament_tle_key_lifecycle: ParliamentTleKeyLifecycle::default(),
-            parliament_tle_partial_release_signer_provider_handle: None,
-            parliament_tle_partial_release_signer_provider_revision: None,
-            parliament_tle_partial_release_signer_provider_policy_digest_hex: None,
             rules_committee_size: defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
             agenda_council_size: defaults::governance::PARLIAMENT_AGENDA_COUNCIL_SIZE,
             interest_panel_size: defaults::governance::PARLIAMENT_INTEREST_PANEL_SIZE,
@@ -2594,15 +2559,6 @@ impl Default for Governance {
 impl Governance {
     /// Convert user-supplied governance settings into the runtime representation.
     pub fn parse(self) -> actual::Governance {
-        let parliament_tle_partial_release_signer_provider_policy_digest =
-            validate_consensus_signer_provider_binding_v1(
-                self.parliament_tle_partial_release_signer_provider_handle
-                    .as_deref(),
-                self.parliament_tle_partial_release_signer_provider_revision,
-                self.parliament_tle_partial_release_signer_provider_policy_digest_hex
-                    .as_deref(),
-            )
-            .expect("invalid Parliament TLE partial-release signer provider binding");
         assert!(
             self.min_enactment_delay > 0,
             "min_enactment_delay must be non-zero"
@@ -2817,11 +2773,6 @@ impl Governance {
             parliament_public_finding_phase_blocks: self.parliament_public_finding_phase_blocks,
             parliament_timed_ovn,
             parliament_tle_key_lifecycle,
-            parliament_tle_partial_release_signer_provider_handle: self
-                .parliament_tle_partial_release_signer_provider_handle,
-            parliament_tle_partial_release_signer_provider_revision: self
-                .parliament_tle_partial_release_signer_provider_revision,
-            parliament_tle_partial_release_signer_provider_policy_digest,
             rules_committee_size: self.rules_committee_size,
             agenda_council_size: self.agenda_council_size,
             interest_panel_size: self.interest_panel_size,
@@ -3711,7 +3662,8 @@ pub struct Pipeline {
         default = "defaults::pipeline::IVM_CACHE_MAX_BYTES"
     )]
     pub ivm_cache_max_bytes: usize,
-    /// Finite active IVM allocation budget, distinct from idle retention (zero denies allocation).
+    /// State execution pool in bytes, separate from idle cache retention.
+    /// Startup requires at least [`defaults::pipeline::IVM_EXECUTION_MIN_BYTES`].
     #[config(default = "defaults::pipeline::IVM_EXECUTION_MAX_BYTES")]
     pub ivm_execution_max_bytes: usize,
     /// Original State capture scheduling and source work, independent of memory.
@@ -4400,7 +4352,14 @@ impl Oracle {
     }
 }
 impl Pipeline {
-    fn parse(self, _emitter: &mut Emitter<ParseError>) -> actual::Pipeline {
+    fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::Pipeline {
+        if self.ivm_execution_max_bytes < defaults::pipeline::IVM_EXECUTION_MIN_BYTES {
+            emitter.emit(Report::new(ParseError::InvalidPipelineConfig).attach(format!(
+                "pipeline.ivm_execution_max_bytes must be at least {} bytes for one nested IVM execution chain, got {}",
+                defaults::pipeline::IVM_EXECUTION_MIN_BYTES,
+                self.ivm_execution_max_bytes,
+            )));
+        }
         // Execution limits are committed chain policy
         // (`pipeline_validity_policy_v1`); the settings value a node builds
         // holds their protocol defaults.
@@ -4526,10 +4485,56 @@ mod pipeline_tests {
             query_default_cursor_mode: QueryCursorMode::Ephemeral,
         }
     }
+
+    #[test]
+    fn execution_pool_rejects_zero_at_startup() {
+        let mut pipeline = pipeline_with_debug(false, false);
+        pipeline.ivm_execution_max_bytes = 0;
+        let mut emitter = Emitter::new();
+        pipeline.parse(&mut emitter);
+        let error = emitter.into_result().expect_err("zero cannot fund one VM");
+        assert!(format!("{error:?}").contains("pipeline.ivm_execution_max_bytes"));
+    }
+
+    #[test]
+    fn execution_pool_default_is_two_gibibytes() {
+        let mut emitter = Emitter::new();
+        let actual = pipeline_with_debug(false, false).parse(&mut emitter);
+        emitter.into_result().unwrap();
+        assert_eq!(actual.ivm_execution_max_bytes, 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn execution_pool_checks_the_exact_startup_floor() {
+        use iroha_config_base::{read::ConfigReader, toml::TomlSource};
+
+        let minimum = defaults::pipeline::IVM_EXECUTION_MIN_BYTES;
+        for bytes in [minimum - 1, minimum, minimum + 1] {
+            let table = toml::from_str(&format!("ivm_execution_max_bytes = {bytes}")).unwrap();
+            let user = ConfigReader::new()
+                .with_toml_source(TomlSource::inline(table))
+                .read_and_complete::<Pipeline>()
+                .unwrap();
+            let mut emitter = Emitter::new();
+            let actual = user.parse(&mut emitter);
+            if bytes < minimum {
+                let error = emitter.into_result().expect_err("one byte short");
+                let message = format!("{error:?}");
+                assert!(message.contains("pipeline.ivm_execution_max_bytes"));
+                assert!(message.contains(&minimum.to_string()));
+                assert!(message.contains(&bytes.to_string()));
+            } else {
+                emitter.into_result().unwrap();
+                assert_eq!(actual.ivm_execution_max_bytes, bytes);
+            }
+        }
+    }
+
     #[test]
     fn state_capture_defaults_are_complete_and_independent_of_memory() {
         use iroha_config_base::{read::ConfigReader, toml::TomlSource};
-        let table = toml::from_str("ivm_execution_max_bytes = 0").unwrap();
+        let minimum = defaults::pipeline::IVM_EXECUTION_MIN_BYTES;
+        let table = toml::from_str(&format!("ivm_execution_max_bytes = {minimum}")).unwrap();
         let user = ConfigReader::new()
             .with_toml_source(TomlSource::inline(table))
             .read_and_complete::<Pipeline>()
@@ -4537,7 +4542,7 @@ mod pipeline_tests {
         let mut emitter = Emitter::new();
         let actual = user.parse(&mut emitter);
         emitter.into_result().unwrap();
-        assert_eq!(actual.ivm_execution_max_bytes, 0);
+        assert_eq!(actual.ivm_execution_max_bytes, minimum);
         assert_eq!(actual.state_capture, actual::StateCapture::default());
         assert!(actual.state_capture.source_elements > 0);
         assert!(actual.state_capture.source_variable_bytes > 0);
@@ -4931,6 +4936,8 @@ pub struct FastpqProducer {
     /// Maximum nonempty complete-effect statements admitted before allocation.
     #[config(default = "defaults::zk::fastpq::PRODUCER_MAX_SOURCE_STATEMENTS")]
     pub max_source_statements: std::num::NonZeroU32,
+    /// Background-priority proof threads (unset = as many as the process-wide Rayon pool).
+    pub worker_threads: Option<NonZeroUsize>,
 }
 impl FastpqProducer {
     fn parse(self) -> actual::FastpqProducer {
@@ -4952,6 +4959,9 @@ impl FastpqProducer {
             max_native_steps: self.max_native_steps,
             max_source_entries: self.max_source_entries,
             max_source_statements: self.max_source_statements,
+            worker_threads: self
+                .worker_threads
+                .or(defaults::zk::fastpq::PRODUCER_WORKER_THREADS),
         }
     }
 }
@@ -4965,6 +4975,7 @@ mod fastpq_producer_policy_tests {
             max_native_steps: defaults::zk::fastpq::PRODUCER_MAX_NATIVE_STEPS,
             max_source_entries: defaults::zk::fastpq::PRODUCER_MAX_SOURCE_ENTRIES,
             max_source_statements: defaults::zk::fastpq::PRODUCER_MAX_SOURCE_STATEMENTS,
+            worker_threads: None,
         }
     }
     #[test]
@@ -4977,6 +4988,15 @@ mod fastpq_producer_policy_tests {
             actual.max_source_entries,
             actual::FastpqProducer::default().max_source_entries
         );
+    }
+    #[test]
+    fn producer_policy_keeps_the_configured_worker_count() {
+        assert_eq!(policy().parse().worker_threads, None);
+        let configured = FastpqProducer {
+            worker_threads: NonZeroUsize::new(3),
+            ..policy()
+        };
+        assert_eq!(configured.parse().worker_threads, NonZeroUsize::new(3));
     }
     #[test]
     fn producer_policy_rejects_unbounded_native_turns_and_zero_timers() {
@@ -6135,10 +6155,12 @@ impl Sumeragi {
             valid = false;
         }
         let key_algorithms: BTreeSet<Algorithm> = keys.allowed_algorithms.iter().copied().collect();
-        if !key_algorithms.contains(&Algorithm::BlsNormal) {
+        if !key_algorithms.contains(&Algorithm::BlsNormal)
+            && !key_algorithms.contains(&Algorithm::MlDsa)
+        {
             emitter.emit(
                 Report::new(ParseError::InvalidSumeragiConfig)
-                    .attach("sumeragi.keys.allowed_algorithms must include BlsNormal"),
+                    .attach("sumeragi.keys.allowed_algorithms must include MlDsa or BlsNormal"),
             );
             valid = false;
         }
@@ -6582,7 +6604,7 @@ impl SoranetHandshakePow {
         actual::SoranetPow::DEFAULT_PUZZLE_WORK_CAPACITY_PER_DIRECTION
     }
     const fn default_revocation_store_capacity() -> u64 {
-        8_192
+        iroha_crypto::soranet::pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1 as u64
     }
     const fn default_revocation_store_ttl() -> u64 {
         900
@@ -7042,30 +7064,12 @@ pub struct SoranetVpn {
     /// Enable the native `SoraNet` VPN tunnel.
     #[config(default = "defaults::soranet::vpn::ENABLED")]
     pub enabled: bool,
-    /// Fixed cell size (bytes).
-    #[config(default = "defaults::soranet::vpn::CELL_SIZE_BYTES")]
-    pub cell_size_bytes: u16,
     /// Flow label width (bits).
     #[config(default = "defaults::soranet::vpn::FLOW_LABEL_BITS")]
     pub flow_label_bits: u8,
-    /// Cover-to-data ratio (permille).
-    #[config(default = "defaults::soranet::vpn::COVER_TO_DATA_PER_MILLE")]
-    pub cover_to_data_per_mille: u16,
-    /// Maximum burst of cover cells.
-    #[config(default = "defaults::soranet::vpn::MAX_COVER_BURST")]
-    pub max_cover_burst: u16,
-    /// Heartbeat cadence for keepalive cells (milliseconds).
-    #[config(default = "defaults::soranet::vpn::HEARTBEAT_MS")]
-    pub heartbeat_ms: u16,
-    /// Maximum jitter applied to scheduled slots (milliseconds).
-    #[config(default = "defaults::soranet::vpn::JITTER_MS")]
-    pub jitter_ms: u16,
     /// Padding budget to advertise in cell headers (milliseconds).
     #[config(default = "defaults::soranet::vpn::PADDING_BUDGET_MS")]
     pub padding_budget_ms: u16,
-    /// Guard/exit refresh cadence (seconds).
-    #[config(default = "defaults::soranet::vpn::guard_refresh_secs_u64()")]
-    pub guard_refresh_secs: u64,
     /// Control-plane lease duration (seconds).
     #[config(default = "defaults::soranet::vpn::lease_secs_u64()")]
     pub lease_secs: u64,
@@ -7088,7 +7092,7 @@ pub struct SoranetVpn {
     /// Fixed prepaid XOR lease fee.
     #[config(default = "defaults::soranet::vpn::lease_fee()")]
     pub lease_fee: Quantity,
-    /// Grace window after disconnect before unearned escrow can be refunded.
+    /// Time after the lease expiry in which only the operator can settle it. Then anyone can refund it.
     #[config(default = "defaults::soranet::vpn::SETTLEMENT_GRACE_SECS")]
     pub settlement_grace_secs: u64,
     /// Routes pushed to VPN clients.
@@ -7111,14 +7115,8 @@ impl Default for SoranetVpn {
     fn default() -> Self {
         Self {
             enabled: defaults::soranet::vpn::ENABLED,
-            cell_size_bytes: defaults::soranet::vpn::CELL_SIZE_BYTES,
             flow_label_bits: defaults::soranet::vpn::FLOW_LABEL_BITS,
-            cover_to_data_per_mille: defaults::soranet::vpn::COVER_TO_DATA_PER_MILLE,
-            max_cover_burst: defaults::soranet::vpn::MAX_COVER_BURST,
-            heartbeat_ms: defaults::soranet::vpn::HEARTBEAT_MS,
-            jitter_ms: defaults::soranet::vpn::JITTER_MS,
             padding_budget_ms: defaults::soranet::vpn::PADDING_BUDGET_MS,
-            guard_refresh_secs: defaults::soranet::vpn::guard_refresh_secs_u64(),
             lease_secs: defaults::soranet::vpn::lease_secs_u64(),
             dns_push_interval_secs: defaults::soranet::vpn::dns_push_interval_secs_u64(),
             exit_class: defaults::soranet::vpn::EXIT_CLASS.to_string(),
@@ -7145,14 +7143,8 @@ impl SoranetVpn {
     fn parse_with_file_source(self, files: &ConfigFiles<'_>) -> actual::SoranetVpn {
         let Self {
             enabled,
-            cell_size_bytes,
             flow_label_bits,
-            cover_to_data_per_mille,
-            max_cover_burst,
-            heartbeat_ms,
-            jitter_ms,
             padding_budget_ms,
-            guard_refresh_secs,
             lease_secs,
             dns_push_interval_secs,
             exit_class,
@@ -7169,23 +7161,12 @@ impl SoranetVpn {
             guard_directory_path,
             guard_directory_digest_hex,
         } = self;
-        let default_cell_size = defaults::soranet::vpn::CELL_SIZE_BYTES;
-        let cell_size_bytes = match cell_size_bytes {
-            0 => default_cell_size,
-            value if value == default_cell_size => value,
-            _ => panic!("network.soranet_vpn.cell_size_bytes must equal {default_cell_size}"),
-        };
         assert!(
             flow_label_bits == VpnFlowLabelV1::MAX_BITS,
             "network.soranet_vpn.flow_label_bits must be {} for the v1 helper/relay flow-label derivation",
             VpnFlowLabelV1::MAX_BITS
         );
-        let cover_to_data_per_mille = cover_to_data_per_mille.min(1_000);
-        let max_cover_burst = max_cover_burst.max(1);
-        let heartbeat_ms = heartbeat_ms.max(1);
         let padding_budget_ms = padding_budget_ms.max(1);
-        let jitter_ms = jitter_ms.min(heartbeat_ms);
-        let guard_refresh = Duration::from_secs(guard_refresh_secs.max(1));
         let lease_secs =
             u32::try_from(lease_secs.max(1)).expect("network.soranet_vpn.lease_secs exceeds u32");
         let lease = Duration::from_secs(u64::from(lease_secs));
@@ -7224,14 +7205,20 @@ impl SoranetVpn {
             ) {
                 panic!("network.soranet_vpn.operator_private_key must use Ed25519");
             }
-            let account_signatory = operator_account_id.try_signatory().unwrap_or_else(|| {
-                panic!(
+            // The key signs VPN quotes for the operator account
+            // (`specs/account_id_commitment.md` section 6.2).
+            match operator_account_id.bind_signer_key(key_pair.public_key()) {
+                Ok(_) => {}
+                Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => panic!(
                     "network.soranet_vpn.operator_account_id must use a single-key controller"
-                )
-            });
-            assert!(account_signatory == key_pair.public_key(),
-                "network.soranet_vpn.operator_private_key must match network.soranet_vpn.operator_account_id"
-            );
+                ),
+                Err(
+                    iroha_data_model::account::SignerKeyError::MalformedKey
+                    | iroha_data_model::account::SignerKeyError::KeyMismatch,
+                ) => panic!(
+                    "network.soranet_vpn.operator_private_key must match network.soranet_vpn.operator_account_id"
+                ),
+            }
             key_pair
         });
         assert!(
@@ -7297,14 +7284,8 @@ impl SoranetVpn {
         );
         actual::SoranetVpn {
             enabled,
-            cell_size_bytes,
             flow_label_bits,
-            cover_to_data_per_mille,
-            max_cover_burst,
-            heartbeat_ms,
-            jitter_ms,
             padding_budget_ms,
-            guard_refresh,
             lease,
             dns_push_interval,
             exit_class,
@@ -7357,24 +7338,6 @@ mod soranet_vpn_tests {
         let _ = cfg.parse();
     }
     #[test]
-    #[should_panic(expected = "network.soranet_vpn.cell_size_bytes must equal")]
-    fn soranet_vpn_rejects_mismatched_cell_size_bytes() {
-        let cfg = SoranetVpn {
-            cell_size_bytes: defaults::soranet::vpn::CELL_SIZE_BYTES.saturating_add(1),
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
-    #[test]
-    fn soranet_vpn_allows_zero_cover_ratio() {
-        let cfg = SoranetVpn {
-            cover_to_data_per_mille: 0,
-            ..SoranetVpn::default()
-        };
-        let parsed = cfg.parse();
-        assert_eq!(0, parsed.cover_to_data_per_mille);
-    }
-    #[test]
     fn soranet_vpn_accepts_maximum_lease_secs() {
         let cfg = SoranetVpn {
             lease_secs: u64::from(u32::MAX),
@@ -7401,8 +7364,10 @@ mod soranet_vpn_tests {
             .operator_key_pair
             .expect("enabled VPN must retain its dedicated signer");
         assert_eq!(
-            parsed.operator_account_id.try_signatory(),
-            Some(signer.public_key())
+            parsed
+                .operator_account_id
+                .bind_signer_key(signer.public_key()),
+            Ok(signer.public_key())
         );
         assert_eq!(signer.algorithm(), Algorithm::Ed25519);
     }
@@ -7595,7 +7560,9 @@ pub struct Network {
     /// Maximum number of transactions sent or accepted per gossip batch (canonical ceiling: 512).
     #[config(default = "defaults::network::TRANSACTION_GOSSIP_SIZE")]
     pub transaction_gossip_size: NonZeroU32,
-    /// Interval between transaction gossip batches in milliseconds. Zero uses 100 ms.
+    /// Interval between periodic transaction gossip ticks in milliseconds. A tick sends due
+    /// resends; new admissions are forwarded between ticks without waiting for one. Zero uses
+    /// 100 ms.
     #[config(default = "defaults::network::TRANSACTION_GOSSIP_PERIOD.into()")]
     pub transaction_gossip_period_ms: DurationMs,
     /// Number of gossip periods to wait before re-sending the same transactions.
@@ -7654,7 +7621,7 @@ pub struct Network {
     /// Request QUIC transport (feature-gated).
     ///
     /// Runtime startup rejects `true` before binding pending transport requalification
-    /// with locked `quinn 0.11.12` / `quinn-proto 0.11.18`. TLS-over-TCP remains available.
+    /// with locked `quinn` and `quinn-proto`. TLS-over-TCP remains available.
     #[config(env = "P2P_QUIC", default)]
     pub quic_enabled: bool,
     /// Request QUIC DATAGRAM support for best-effort topics (feature-gated by QUIC).
@@ -9016,8 +8983,8 @@ pub struct NexusStorage {
     /// maximum prune-key and pending-penalty backing plan must fit.
     #[config(default = "defaults::nexus::storage::CONSENSUS_EVIDENCE_PREPARATION_BYTES")]
     pub consensus_evidence_preparation_bytes: usize,
-    /// Finite process-local pool for flat consensus stake-index share keys.
-    /// A capacity refusal remains a local retry, not an invalid block.
+    /// Process-local pool for stake-index share keys, validator groups,
+    /// charge descriptors and quantity magnitudes. Capacity refusals retry locally.
     #[config(default = "defaults::nexus::storage::CONSENSUS_STAKE_INDEX_BYTES")]
     pub consensus_stake_index_bytes: usize,
     /// Budget weights for dividing the disk cap across subsystems.
@@ -10343,11 +10310,56 @@ pub struct NexusAtomicPrivateSettlement {
     /// Maximum canonical bytes retained by one local sidecar store.
     #[config(default = "defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES")]
     pub sidecar_max_total_bytes: u64,
+    /// Maximum sidecar records one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
+    ///
+    /// Provisional records and certified records without either count,
+    /// terminal ones included until their signed retention passes. The store
+    /// refuses only new uploads above this quota. When omitted it is the
+    /// default, lowered to `sidecar_max_records`; an explicit value must lie
+    /// between 1 and `sidecar_max_records`.
+    pub sidecar_max_unbound_records_per_sponsor: Option<u32>,
+    /// Maximum canonical sidecar bytes one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
+    ///
+    /// When omitted it is the default, lowered to `sidecar_max_total_bytes`;
+    /// an explicit value must lie between 1 and `sidecar_max_total_bytes`.
+    pub sidecar_max_unbound_bytes_per_sponsor: Option<u64>,
+    /// Maximum private-settlement requests of one class doing blocking work at once.
+    ///
+    /// Sponsor-account, operator-key and unauthenticated status and receipt
+    /// requests each get this many permits. Requests above the bound are shed
+    /// with a retryable response.
+    #[config(default = "defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS")]
+    pub max_inflight_requests: u32,
+    /// Maximum private-settlement requests one account may have in flight at once.
+    ///
+    /// When omitted it is the default, lowered to `max_inflight_requests`; an
+    /// explicit value must lie between 1 and `max_inflight_requests`.
+    pub max_inflight_requests_per_account: Option<u32>,
 }
 impl_default!(NexusAtomicPrivateSettlement {
     sidecar_max_records: defaults::nexus::atomic_private_settlement::SIDECAR_MAX_RECORDS,
     sidecar_max_total_bytes: defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES,
+    sidecar_max_unbound_records_per_sponsor: None,
+    sidecar_max_unbound_bytes_per_sponsor: None,
+    max_inflight_requests: defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS,
+    max_inflight_requests_per_account: None,
 });
+
+/// Records one invalid `nexus.atomic_private_settlement` admission bound.
+fn reject_atomic_private_settlement_v1(
+    emitter: &mut Emitter<ParseError>,
+    invalid: &mut bool,
+    requirement: &str,
+) {
+    *invalid = true;
+    emitter.emit(
+        Report::new(ParseError::InvalidNexusConfig)
+            .attach(format!("nexus.atomic_private_settlement.{requirement}")),
+    );
+}
+
 impl NexusAtomicPrivateSettlement {
     fn parse(
         self,
@@ -10390,12 +10402,115 @@ impl NexusAtomicPrivateSettlement {
                 defaults::nexus::atomic_private_settlement::SIDECAR_MAX_TOTAL_BYTES_LIMIT
             )));
         }
+        // An omitted sponsor or per-account bound follows its parent: the
+        // default, lowered to the configured parent, so lowering a total alone
+        // never invalidates the configuration. An explicit value must lie
+        // within its parent.
+        let sponsor_records = self.sidecar_max_unbound_records_per_sponsor.map_or_else(
+            || {
+                defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR
+                    .min(self.sidecar_max_records.max(1))
+            },
+            |records| {
+                if records > self.sidecar_max_records {
+                    reject_atomic_private_settlement_v1(
+                        emitter,
+                        &mut invalid,
+                        "sidecar_max_unbound_records_per_sponsor must be at most sidecar_max_records",
+                    );
+                }
+                records
+            },
+        );
+        let sidecar_max_unbound_records_per_sponsor = NonZeroU32::new(sponsor_records)
+            .unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "sidecar_max_unbound_records_per_sponsor must be > 0",
+                );
+                NonZeroU32::MIN
+            });
+        let sponsor_bytes = self.sidecar_max_unbound_bytes_per_sponsor.map_or_else(
+            || {
+                defaults::nexus::atomic_private_settlement::SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR
+                    .min(self.sidecar_max_total_bytes.max(1))
+            },
+            |bytes| {
+                if bytes > self.sidecar_max_total_bytes {
+                    reject_atomic_private_settlement_v1(
+                        emitter,
+                        &mut invalid,
+                        "sidecar_max_unbound_bytes_per_sponsor must be at most sidecar_max_total_bytes",
+                    );
+                }
+                bytes
+            },
+        );
+        let sidecar_max_unbound_bytes_per_sponsor =
+            NonZeroU64::new(sponsor_bytes).unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "sidecar_max_unbound_bytes_per_sponsor must be > 0",
+                );
+                NonZeroU64::MIN
+            });
+        let max_inflight_requests =
+            NonZeroU32::new(self.max_inflight_requests).unwrap_or_else(|| {
+                reject_atomic_private_settlement_v1(
+                    emitter,
+                    &mut invalid,
+                    "max_inflight_requests must be > 0",
+                );
+                NonZeroU32::MIN
+            });
+        if self.max_inflight_requests
+            > defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_LIMIT
+        {
+            reject_atomic_private_settlement_v1(
+                emitter,
+                &mut invalid,
+                &format!(
+                    "max_inflight_requests must be at most {}",
+                    defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_LIMIT
+                ),
+            );
+        }
+        let per_account = self.max_inflight_requests_per_account.map_or_else(
+            || {
+                defaults::nexus::atomic_private_settlement::MAX_INFLIGHT_REQUESTS_PER_ACCOUNT
+                    .min(self.max_inflight_requests.max(1))
+            },
+            |requests| {
+                if requests > self.max_inflight_requests {
+                    reject_atomic_private_settlement_v1(
+                        emitter,
+                        &mut invalid,
+                        "max_inflight_requests_per_account must be at most max_inflight_requests",
+                    );
+                }
+                requests
+            },
+        );
+        let max_inflight_requests_per_account = NonZeroU32::new(per_account).unwrap_or_else(|| {
+            reject_atomic_private_settlement_v1(
+                emitter,
+                &mut invalid,
+                "max_inflight_requests_per_account must be > 0",
+            );
+            NonZeroU32::MIN
+        });
         if invalid {
             return None;
         }
         Some(actual::NexusAtomicPrivateSettlement {
             sidecar_max_records,
             sidecar_max_total_bytes,
+            sidecar_max_unbound_records_per_sponsor,
+            sidecar_max_unbound_bytes_per_sponsor,
+            max_inflight_requests,
+            max_inflight_requests_per_account,
         })
     }
 }
@@ -12364,14 +12479,10 @@ pub struct SoracloudRuntime {
     /// Runtime-originated transaction submission settings.
     #[config(default)]
     pub submission: SoracloudRuntimeSubmission,
-    /// Outbound egress policy for embedded runtimes.
-    #[config(default)]
-    pub egress: SoracloudRuntimeEgress,
 }
 impl SoracloudRuntime {
     fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudRuntime {
         let production_mode = self.production_mode;
-        let egress = self.egress.parse(emitter);
         let submission = self.submission.parse(production_mode, emitter);
         let reconcile_interval = self.reconcile_interval_ms.get();
         if reconcile_interval < MIN_TIMER_INTERVAL {
@@ -12409,7 +12520,6 @@ impl SoracloudRuntime {
             cache_budgets: self.cache_budgets.parse(),
             inrou: self.inrou.parse(emitter),
             submission,
-            egress,
         }
     }
 }
@@ -12423,7 +12533,6 @@ struct SoracloudRuntimeFields {
     cache_budgets: Option<SoracloudRuntimeCacheBudgets>,
     inrou: Option<SoracloudRuntimeInrou>,
     submission: Option<SoracloudRuntimeSubmission>,
-    egress: Option<SoracloudRuntimeEgress>,
 }
 impl SoracloudRuntimeFields {
     fn set_unique<T, F>(
@@ -12495,12 +12604,6 @@ impl SoracloudRuntimeFields {
                 parser,
                 SoracloudRuntimeSubmission::json_deserialize,
             ),
-            "egress" => Self::set_unique(
-                &mut self.egress,
-                "egress",
-                parser,
-                SoracloudRuntimeEgress::json_deserialize,
-            ),
             other => Err(json::Error::Message(format!("unknown field {other}"))),
         }
     }
@@ -12526,7 +12629,6 @@ impl SoracloudRuntimeFields {
             cache_budgets: self.cache_budgets.unwrap_or_default(),
             inrou: self.inrou.unwrap_or_default(),
             submission: self.submission.unwrap_or_default(),
-            egress: self.egress.unwrap_or_default(),
         }
     }
 }
@@ -12607,6 +12709,10 @@ pub struct SoracloudRuntimeInrou {
     #[config(default = "defaults::soracloud_runtime::INROU_ENABLED")]
     #[norito(default = "default_soracloud_runtime_inrou_enabled")]
     pub enabled: bool,
+    /// Enable local signed uploads to an already qualified Inrou store on Unix.
+    #[config(default = "defaults::soracloud_runtime::INROU_LIVE_PRESEED")]
+    #[norito(default = "default_soracloud_runtime_inrou_live_preseed")]
+    pub live_preseed: bool,
     /// Canonical slot uid of the locked local `iroha-inrou-{slot}` service account.
     #[norito(default)]
     pub portable_vm_uid: Option<NonZeroU32>,
@@ -12664,9 +12770,19 @@ pub struct SoracloudRuntimeInrou {
     )]
     #[norito(default = "default_soracloud_runtime_inrou_stop_grace_ms")]
     pub stop_grace_ms: DurationMs,
+    /// How long the host keeps the disks of an ended lease, in milliseconds. Zero removes them in
+    /// the next pass. Ended leases that together use more than `max_storage_bytes` go sooner.
+    #[config(
+        default = "DurationMs(std::time::Duration::from_millis(defaults::soracloud_runtime::INROU_ENDED_LEASE_RETENTION_MS))"
+    )]
+    #[norito(default = "default_soracloud_runtime_inrou_ended_lease_retention_ms")]
+    pub ended_lease_retention_ms: DurationMs,
 }
 fn default_soracloud_runtime_inrou_enabled() -> bool {
     defaults::soracloud_runtime::INROU_ENABLED
+}
+fn default_soracloud_runtime_inrou_live_preseed() -> bool {
+    defaults::soracloud_runtime::INROU_LIVE_PRESEED
 }
 fn default_soracloud_runtime_inrou_guest_image_max_bytes() -> NonZeroU64 {
     defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES
@@ -12696,8 +12812,14 @@ fn default_soracloud_runtime_inrou_stop_grace_ms() -> DurationMs {
         defaults::soracloud_runtime::INROU_STOP_GRACE_MS,
     ))
 }
+fn default_soracloud_runtime_inrou_ended_lease_retention_ms() -> DurationMs {
+    DurationMs(std::time::Duration::from_millis(
+        defaults::soracloud_runtime::INROU_ENDED_LEASE_RETENTION_MS,
+    ))
+}
 impl_default!(SoracloudRuntimeInrou {
     enabled: defaults::soracloud_runtime::INROU_ENABLED,
+    live_preseed: defaults::soracloud_runtime::INROU_LIVE_PRESEED,
     portable_vm_uid: defaults::soracloud_runtime::INROU_PORTABLE_VM_UID,
     portable_vm_gid: defaults::soracloud_runtime::INROU_PORTABLE_VM_GID,
     trusted_guest_manifest_digest_hex: None,
@@ -12720,9 +12842,15 @@ impl_default!(SoracloudRuntimeInrou {
     stop_grace_ms: DurationMs(std::time::Duration::from_millis(
         defaults::soracloud_runtime::INROU_STOP_GRACE_MS,
     )),
+    ended_lease_retention_ms: default_soracloud_runtime_inrou_ended_lease_retention_ms(),
 });
 impl SoracloudRuntimeInrou {
     fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudRuntimeInrou {
+        if self.live_preseed && (!self.enabled || !cfg!(unix)) {
+            emitter.emit(Report::new(ParseError::InvalidSoracloudConfig).attach(
+                "soracloud_runtime.inrou.live_preseed requires enabled Inrou hosting on Unix",
+            ));
+        }
         if self.guest_image_max_bytes.get()
             > defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES_LIMIT
         {
@@ -12967,6 +13095,7 @@ impl SoracloudRuntimeInrou {
         ));
         actual::SoracloudRuntimeInrou {
             enabled: self.enabled,
+            live_preseed: self.live_preseed,
             portable_vm_uid: self.portable_vm_uid,
             portable_vm_gid: self.portable_vm_gid,
             trusted_guest_artifact,
@@ -12987,6 +13116,7 @@ impl SoracloudRuntimeInrou {
             bundle_archive_max_total_file_bytes,
             start_grace: self.start_grace_ms.get(),
             stop_grace: self.stop_grace_ms.get(),
+            ended_lease_retention: self.ended_lease_retention_ms.get(),
         }
     }
 }
@@ -13284,77 +13414,6 @@ impl SoracloudRuntimeSubmission {
         actual::SoracloudRuntimeSubmission { fee_payer, signer }
     }
 }
-/// User-level outbound egress policy for embedded Soracloud runtimes.
-#[derive(Debug, Clone, ReadConfig, norito::JsonDeserialize)]
-pub struct SoracloudRuntimeEgress {
-    /// Whether egress is allowed by default when a destination is not explicitly listed.
-    #[config(default = "defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW")]
-    pub default_allow: bool,
-    /// Explicit destination allowlist for outbound requests.
-    #[config(default = "defaults::soracloud_runtime::egress_allowed_hosts()")]
-    pub allowed_hosts: Vec<String>,
-    /// Optional outbound request-rate cap per service/minute.
-    pub rate_per_minute: Option<u32>,
-    /// Optional outbound byte budget per service/minute.
-    pub max_bytes_per_minute: Option<u64>,
-}
-impl Default for SoracloudRuntimeEgress {
-    fn default() -> Self {
-        Self {
-            default_allow: defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW,
-            allowed_hosts: defaults::soracloud_runtime::egress_allowed_hosts(),
-            rate_per_minute: None,
-            max_bytes_per_minute: None,
-        }
-    }
-}
-impl SoracloudRuntimeEgress {
-    fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudRuntimeEgress {
-        let mut seen_hosts = BTreeSet::new();
-        let mut allowed_hosts = Vec::with_capacity(self.allowed_hosts.len());
-        for host in self.allowed_hosts {
-            if host.is_empty() || host.trim() != host {
-                emitter.emit(
-                    Report::new(ParseError::InvalidSoracloudConfig).attach(format!(
-                        "soracloud_runtime.egress.allowed_hosts entry `{host}` must be non-empty and use its exact spelling"
-                    )),
-                );
-            } else if !seen_hosts.insert(host.clone()) {
-                emitter.emit(
-                    Report::new(ParseError::InvalidSoracloudConfig).attach(format!(
-                        "soracloud_runtime.egress.allowed_hosts contains duplicate entry `{host}`"
-                    )),
-                );
-            }
-            allowed_hosts.push(host);
-        }
-        allowed_hosts.sort();
-        let rate_per_minute = match self.rate_per_minute {
-            Some(0) => {
-                emitter.emit(Report::new(ParseError::InvalidSoracloudConfig).attach(
-                    "soracloud_runtime.egress.rate_per_minute must be nonzero when present",
-                ));
-                None
-            }
-            value => value.and_then(NonZeroU32::new),
-        };
-        let max_bytes_per_minute = match self.max_bytes_per_minute {
-            Some(0) => {
-                emitter.emit(Report::new(ParseError::InvalidSoracloudConfig).attach(
-                    "soracloud_runtime.egress.max_bytes_per_minute must be nonzero when present",
-                ));
-                None
-            }
-            value => value.and_then(NonZeroU64::new),
-        };
-        actual::SoracloudRuntimeEgress {
-            default_allow: self.default_allow,
-            allowed_hosts,
-            rate_per_minute,
-            max_bytes_per_minute,
-        }
-    }
-}
 #[derive(Clone, Copy)]
 struct RedactedConfigSecret(usize);
 impl RedactedConfigSecret {
@@ -13420,6 +13479,9 @@ pub struct Torii {
     /// Maximum initial native-finality/anchor working set within the same shared fanout pool.
     #[config(default = "defaults::torii::FINALITY_MAX_WORKING_SET_BYTES")]
     pub finality_max_working_set_bytes: Bytes,
+    /// Bytes shared by Torii contract execution, governance manifest checks and stream block reads.
+    #[config(default = "defaults::torii::ENDPOINT_EXECUTION_MAX_BYTES")]
+    pub endpoint_execution_max_bytes: Bytes,
     /// Bytes retained by this node's authenticated SCCP history-node cache.
     #[config(default = "defaults::torii::SCCP_HISTORY_CACHE_MAX_BYTES")]
     pub sccp_history_cache_max_bytes: Bytes,
@@ -13476,12 +13538,15 @@ pub struct Torii {
     pub soracloud_public_rate_per_ip_per_sec: Option<u32>,
     /// Public Soracloud local-read burst per remote IP (tokens). None disables.
     pub soracloud_public_burst_per_ip: Option<u32>,
-    /// Maximum concurrent public Soracloud local-read executions.
+    /// Maximum concurrent public Soracloud requests over all services.
     #[config(default = "defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT")]
     pub soracloud_public_max_inflight: NonZeroUsize,
-    /// Maximum hosted Soracloud response body buffered for P2P proxy forwarding.
+    /// Largest hosted Soracloud response body, whichever node hosts the replica.
     #[config(default = "defaults::torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES")]
     pub soracloud_public_max_response_bytes: Bytes,
+    /// Bounds of the hosted Soracloud HTTP lane.
+    #[config(nested)]
+    pub soracloud_hosted_http: SoracloudHostedHttp,
     /// Signed Soracloud mutation rate per account+origin (tokens/sec). None disables.
     pub soracloud_mutation_rate_per_account_origin_per_sec: Option<u32>,
     /// Signed Soracloud mutation burst per account+origin (tokens). None disables.
@@ -13808,6 +13873,10 @@ impl core::fmt::Debug for Torii {
                 &self.finality_max_working_set_bytes,
             )
             .field(
+                "endpoint_execution_max_bytes",
+                &self.endpoint_execution_max_bytes,
+            )
+            .field(
                 "sccp_history_cache_max_bytes",
                 &self.sccp_history_cache_max_bytes,
             )
@@ -14070,13 +14139,19 @@ impl ToriiBootleLanternIssuer {
         })
     }
 }
+/// Lexical paths for configuration tests. Keep parent components for rejection cases.
+#[cfg(test)]
+fn absolute_fixture_path(relative: &str) -> PathBuf {
+    Path::new(if cfg!(windows) { "C:/" } else { "/" }).join(relative)
+}
+
 #[cfg(test)]
 mod torii_bootle_lantern_issuer_tests {
     use super::*;
     fn valid_config() -> ToriiBootleLanternIssuer {
         ToriiBootleLanternIssuer {
             enabled: true,
-            state_dir: PathBuf::from("/var/lib/iroha/privacy/bootle-lantern/issuer"),
+            state_dir: absolute_fixture_path("var/lib/iroha/privacy/bootle-lantern/issuer"),
             max_inflight: Some(2),
             issuer_id_hex: Some("41".repeat(32)),
             policy_id_hex: Some("42".repeat(32)),
@@ -14686,6 +14761,19 @@ impl Torii {
                 "torii.transport.http.max_connections_per_ip must not exceed max_connections",
             );
         }
+        let per_trusted_proxy = http_transport.effective_max_connections_per_trusted_proxy();
+        if per_trusted_proxy > http_transport.max_connections {
+            emit_torii_config_error(
+                emitter,
+                "torii.transport.http.max_connections_per_trusted_proxy must not exceed max_connections",
+            );
+        }
+        if http_transport.effective_max_streams() > per_trusted_proxy {
+            emit_torii_config_error(
+                emitter,
+                "torii.transport.http.max_streams must not exceed max_connections_per_trusted_proxy",
+            );
+        }
         if http_transport.header_read_timeout_ms.get().is_zero() {
             emit_torii_config_error(
                 emitter,
@@ -14835,6 +14923,15 @@ impl Torii {
                 "torii.finality_max_working_set_bytes must be nonzero, fit the platform address space and retain a positive share of the existing query pool",
             );
         }
+        let endpoint_execution_max_bytes = self.endpoint_execution_max_bytes.get();
+        if endpoint_execution_max_bytes == 0
+            || usize::try_from(endpoint_execution_max_bytes).is_err()
+        {
+            emit_torii_config_error(
+                emitter,
+                "torii.endpoint_execution_max_bytes must be positive and fit the platform address space",
+            );
+        }
         let sccp_history_cache_max_bytes = self.sccp_history_cache_max_bytes.get();
         if sccp_history_cache_max_bytes == 0 {
             emit_torii_config_error(
@@ -14946,6 +15043,7 @@ impl Torii {
             query_fanout_max_retained_bytes: self.query_fanout_max_retained_bytes,
             query_fanout_max_working_set_bytes: self.query_fanout_max_working_set_bytes,
             finality_max_working_set_bytes: self.finality_max_working_set_bytes,
+            endpoint_execution_max_bytes: self.endpoint_execution_max_bytes,
             sccp_history_cache_max_bytes: self.sccp_history_cache_max_bytes,
             app_api_routed_read_body_read_timeout,
             query_queue_timeout: self.query_queue_timeout_ms.get(),
@@ -14975,6 +15073,9 @@ impl Torii {
                 .and_then(std::num::NonZeroU32::new),
             soracloud_public_max_inflight: self.soracloud_public_max_inflight,
             soracloud_public_max_response_bytes: self.soracloud_public_max_response_bytes,
+            soracloud_hosted_http: self
+                .soracloud_hosted_http
+                .parse(self.soracloud_public_max_inflight, emitter),
             soracloud_mutation_rate_per_account_origin_per_sec: self
                 .soracloud_mutation_rate_per_account_origin_per_sec
                 .or(super::defaults::torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC)
@@ -15147,7 +15248,7 @@ impl Torii {
 mod torii_receipt_signer_tests {
     use super::*;
     #[test]
-    fn torii_receipt_signer_accepts_checked_non_bls_key_pair() {
+    fn torii_receipt_signer_accepts_checked_ed25519_key_pair() {
         let key_pair = KeyPair::try_from_seed(
             b"iroha:config:test:torii-receipt-signer".to_vec(),
             Algorithm::Ed25519,
@@ -16198,6 +16299,17 @@ pub struct ToriiHttpTransport {
     /// Maximum accepted TCP connections retained for one source IP.
     #[config(default = "defaults::torii::transport::http::MAX_CONNECTIONS_PER_IP")]
     pub max_connections_per_ip: NonZeroUsize,
+    /// Maximum accepted TCP connections retained for one address of
+    /// `torii.transport.trusted_proxy_cidrs`, which carries many clients.
+    /// Omission selects three quarters of `max_connections`.
+    pub max_connections_per_trusted_proxy: Option<NonZeroUsize>,
+    /// Maximum event streams and WebSocket sessions held for all clients.
+    /// Omission selects two thirds of `max_connections_per_trusted_proxy`.
+    pub max_streams: Option<NonZeroUsize>,
+    /// Maximum event streams and WebSocket sessions held for one client address,
+    /// as a trusted proxy forwards it.
+    #[config(default = "defaults::torii::transport::http::MAX_STREAMS_PER_CLIENT")]
+    pub max_streams_per_client: NonZeroUsize,
     /// Absolute deadline for reading one HTTP/1 request head.
     #[config(
         default = "DurationMs(std::time::Duration::from_millis(defaults::torii::transport::http::HEADER_READ_TIMEOUT_MS))"
@@ -16220,6 +16332,9 @@ impl Default for ToriiHttpTransport {
         Self {
             max_connections: defaults::torii::transport::http::MAX_CONNECTIONS,
             max_connections_per_ip: defaults::torii::transport::http::MAX_CONNECTIONS_PER_IP,
+            max_connections_per_trusted_proxy: None,
+            max_streams: None,
+            max_streams_per_client: defaults::torii::transport::http::MAX_STREAMS_PER_CLIENT,
             header_read_timeout_ms: DurationMs(std::time::Duration::from_millis(
                 defaults::torii::transport::http::HEADER_READ_TIMEOUT_MS,
             )),
@@ -16229,6 +16344,22 @@ impl Default for ToriiHttpTransport {
             max_headers: defaults::torii::transport::http::MAX_HEADERS,
             max_header_bytes: defaults::torii::transport::http::MAX_HEADER_BYTES,
         }
+    }
+}
+impl ToriiHttpTransport {
+    fn effective_max_connections_per_trusted_proxy(&self) -> NonZeroUsize {
+        self.max_connections_per_trusted_proxy.unwrap_or_else(|| {
+            defaults::torii::transport::http::max_connections_per_trusted_proxy(
+                self.max_connections,
+            )
+        })
+    }
+    fn effective_max_streams(&self) -> NonZeroUsize {
+        self.max_streams.unwrap_or_else(|| {
+            defaults::torii::transport::http::max_streams(
+                self.effective_max_connections_per_trusted_proxy(),
+            )
+        })
     }
 }
 include!("user/torii_https_transport.rs");
@@ -16306,6 +16437,11 @@ impl ToriiTransport {
             http: actual::ToriiHttpTransport {
                 max_connections: self.http.max_connections,
                 max_connections_per_ip: self.http.max_connections_per_ip,
+                max_connections_per_trusted_proxy: self
+                    .http
+                    .effective_max_connections_per_trusted_proxy(),
+                max_streams: self.http.effective_max_streams(),
+                max_streams_per_client: self.http.max_streams_per_client,
                 header_read_timeout: self.http.header_read_timeout_ms.get(),
                 write_timeout: self.http.write_timeout_ms.get(),
                 max_headers: self.http.max_headers,
@@ -16681,6 +16817,35 @@ fn is_http_token(value: &str) -> bool {
 }
 fn emit_torii_config_error(emitter: &mut Emitter<ParseError>, message: impl Into<String>) {
     emitter.emit(Report::new(ParseError::InvalidToriiConfig).attach(message.into()));
+}
+/// Refuse a relaying Connect configuration whose largest admitted frame could
+/// not reach peers: Torii relays a frame inside a sealed envelope and a P2P
+/// broadcast frame, which add at most
+/// [`defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES`] to its bare encoding,
+/// and the P2P layer refuses Connect frames above
+/// `network.max_frame_bytes_connect`. A node that does not relay is not bound.
+fn validate_connect_relay_frame_bound(
+    connect: &actual::Connect,
+    network: &actual::Network,
+    emitter: &mut Emitter<ParseError>,
+) {
+    let relays = connect.enabled
+        && connect.relay_enabled
+        && connect.relay_strategy == actual::ConnectRelayStrategy::Broadcast;
+    let relayed = connect
+        .frame_max_bytes
+        .checked_add(defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES);
+    if relays && relayed.is_none_or(|relayed| relayed > network.max_frame_bytes_connect) {
+        emit_torii_config_error(
+            emitter,
+            format!(
+                "torii.connect.frame_max_bytes ({}) plus the {} bytes a relayed Connect frame gains exceeds network.max_frame_bytes_connect ({}): a frame at the bound could not be relayed to peers; lower the frame bound, raise the P2P Connect cap, or set torii.connect.relay_strategy = \"local_only\"",
+                connect.frame_max_bytes,
+                defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES,
+                network.max_frame_bytes_connect,
+            ),
+        );
+    }
 }
 fn validate_torii_api_tokens(config: &Torii, emitter: &mut Emitter<ParseError>) {
     let tokens = config.api_tokens.as_deref().unwrap_or_default();
@@ -17175,7 +17340,7 @@ impl AccountOnboarding {
             );
             return None;
         }
-        if parsed.try_signatory().is_none() {
+        if parsed.class() != iroha_data_model::account::AccountClass::SingleKey {
             emit_torii_config_error(
                 emitter,
                 "torii.account_onboarding.authority must be a single-signature AccountId",
@@ -17256,19 +17421,30 @@ impl AccountOnboarding {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
-        let public_key = authority.try_signatory()?;
-        match KeyPair::new(public_key.clone(), private_key) {
-            Ok(signer) => Some(signer),
+        let signer = match KeyPair::from_private_key(private_key) {
+            Ok(signer) => signer,
             Err(err) => {
                 emit_torii_config_error(
                     emitter,
                     format!(
-                        "torii.account_onboarding.private_key_file signer does not match authority: {err}"
+                        "torii.account_onboarding.private_key_file is not a valid private key: {err}"
                     ),
                 );
-                None
+                return None;
             }
+        };
+        // The derived key signs for the authority (`specs/account_id_commitment.md`
+        // section 6.2): `AccountId::new(key) == authority`, never a key read out of
+        // the ID. The class is checked by `parse_authority`; a non-single-key
+        // authority that reaches here is a mismatch as well.
+        if authority.bind_signer_key(signer.public_key()).is_err() {
+            emit_torii_config_error(
+                emitter,
+                "torii.account_onboarding.private_key_file signer does not match authority",
+            );
+            return None;
         }
+        Some(signer)
     }
     fn parse_token_hash(
         raw: &str,
@@ -17836,7 +18012,7 @@ impl ToriiFaucet {
             );
             return None;
         }
-        if parsed.try_signatory().is_none() {
+        if parsed.class() != iroha_data_model::account::AccountClass::SingleKey {
             emit_torii_config_error(
                 emitter,
                 "torii.faucet.authority must be a single-signature AccountId",
@@ -17911,17 +18087,28 @@ impl ToriiFaucet {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
-        let public_key = authority.try_signatory()?;
-        match KeyPair::new(public_key.clone(), private_key) {
-            Ok(signer) => Some(signer),
+        let signer = match KeyPair::from_private_key(private_key) {
+            Ok(signer) => signer,
             Err(err) => {
                 emit_torii_config_error(
                     emitter,
-                    format!("torii.faucet.private_key_file signer does not match authority: {err}"),
+                    format!("torii.faucet.private_key_file is not a valid private key: {err}"),
                 );
-                None
+                return None;
             }
+        };
+        // The derived key signs for the authority (`specs/account_id_commitment.md`
+        // section 6.2): `AccountId::new(key) == authority`, never a key read out of
+        // the ID. The class is checked by `parse_authority`; a non-single-key
+        // authority that reaches here is a mismatch as well.
+        if authority.bind_signer_key(signer.public_key()).is_err() {
+            emit_torii_config_error(
+                emitter,
+                "torii.faucet.private_key_file signer does not match authority",
+            );
+            return None;
         }
+        Some(signer)
     }
     #[cfg(test)]
     fn parse(self, emitter: &mut Emitter<ParseError>) -> Option<actual::ToriiFaucet> {
@@ -18082,11 +18269,11 @@ impl ToriiRamLfe {
 pub struct ToriiRamLfeProgram {
     /// On-chain RAM-LFE program identifier.
     pub program_id: String,
-    /// Hidden derivation secret encoded as hex.
+    /// Hex-encoded hidden derivation secret drawn from at least 32 random bytes.
     pub secret_hex: RamLfeSecret,
     /// Norito-encoded hidden BFV RAM-FHE program as exact `0x`-prefixed lowercase hex.
     pub hidden_program_hex: iroha_crypto::HiddenRamFheProgram,
-    /// Private key used to sign receipts for this program.
+    /// ML-DSA-87 private key used to sign receipts and openings for this program.
     pub signer_private_key: PrivateKey,
     /// Optional receipt TTL expressed in milliseconds.
     pub receipt_ttl_ms: Option<DurationMs>,
@@ -18162,10 +18349,20 @@ impl ToriiRamLfeProgram {
             );
             return None;
         }
-        if let Err(err) = KeyPair::from_private_key(self.signer_private_key.clone()) {
+        let signer = match KeyPair::from_private_key(self.signer_private_key.clone()) {
+            Ok(signer) => signer,
+            Err(err) => {
+                emit_torii_config_error(
+                    emitter,
+                    format!("invalid torii.ram_lfe.programs[{index}].signer_private_key: {err}"),
+                );
+                return None;
+            }
+        };
+        if iroha_crypto::ram_lfe::require_attestation_key(signer.public_key()).is_err() {
             emit_torii_config_error(
                 emitter,
-                format!("invalid torii.ram_lfe.programs[{index}].signer_private_key: {err}"),
+                format!("torii.ram_lfe.programs[{index}].signer_private_key must use ML-DSA-87"),
             );
             return None;
         }
@@ -18839,6 +19036,129 @@ impl AnonymousBallotIngress {
             max_body_bytes: self.max_body_bytes,
             submissions_per_sec: self.submissions_per_sec,
             submission_burst: self.submission_burst,
+        }
+    }
+}
+/// User-level bounds of the hosted Soracloud HTTP lane.
+#[derive(Debug, ReadConfig, Clone, Copy)]
+pub struct SoracloudHostedHttp {
+    /// Largest public request body, whichever node hosts the replica.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES")]
+    pub max_request_bytes: Bytes,
+    /// Public requests one service may hold at once under the global limit.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE")]
+    pub max_inflight_per_service: NonZeroUsize,
+    /// Requests one client address may hold at once at the gateway and in each direction between
+    /// nodes. It must be smaller than `max_inflight_per_service`,
+    /// `proxy_max_inflight_per_service`, `proxy_max_inflight_per_peer` and `proxy_max_inflight`.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT")]
+    pub max_inflight_per_client: NonZeroUsize,
+    /// Absolute deadline for reading one public request body.
+    #[config(default = "DurationMs(defaults::torii::SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT)")]
+    pub body_read_timeout_ms: DurationMs,
+    /// Longest time one public response body, streams included, may hold its admission.
+    #[config(default = "DurationMs(defaults::torii::SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT)")]
+    pub body_hold_timeout_ms: DurationMs,
+    /// Hosted requests this node exchanges with peers at once, separately in each direction.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT")]
+    pub proxy_max_inflight: NonZeroUsize,
+    /// Hosted peer requests one service may hold at once in each direction.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE")]
+    pub proxy_max_inflight_per_service: NonZeroUsize,
+    /// Hosted requests this node exchanges with one peer at once in each direction.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER")]
+    pub proxy_max_inflight_per_peer: NonZeroUsize,
+    /// Time a tenant has to finish a body that this node returns to a peer in one message.
+    #[config(default = "DurationMs(defaults::torii::SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT)")]
+    pub proxy_body_timeout_ms: DurationMs,
+}
+impl Default for SoracloudHostedHttp {
+    fn default() -> Self {
+        use defaults::torii;
+        Self {
+            max_request_bytes: torii::SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES,
+            max_inflight_per_service: torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE,
+            max_inflight_per_client: torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT,
+            body_read_timeout_ms: DurationMs(torii::SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT),
+            body_hold_timeout_ms: DurationMs(torii::SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT),
+            proxy_max_inflight: torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT,
+            proxy_max_inflight_per_service:
+                torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE,
+            proxy_max_inflight_per_peer: torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER,
+            proxy_body_timeout_ms: DurationMs(torii::SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT),
+        }
+    }
+}
+impl SoracloudHostedHttp {
+    /// `public_max_inflight` bounds the whole gateway lane that this section divides.
+    fn parse(
+        self,
+        public_max_inflight: NonZeroUsize,
+        emitter: &mut Emitter<ParseError>,
+    ) -> actual::SoracloudHostedHttp {
+        for (field, zero) in [
+            ("max_request_bytes", self.max_request_bytes.get() == 0),
+            (
+                "body_read_timeout_ms",
+                self.body_read_timeout_ms.get().is_zero(),
+            ),
+            (
+                "body_hold_timeout_ms",
+                self.body_hold_timeout_ms.get().is_zero(),
+            ),
+            (
+                "proxy_body_timeout_ms",
+                self.proxy_body_timeout_ms.get().is_zero(),
+            ),
+        ] {
+            if zero {
+                emit_torii_config_error(
+                    emitter,
+                    format!("torii.soracloud_hosted_http.{field} must be greater than zero"),
+                );
+            }
+        }
+        // Otherwise one slow client could use up the share of a service, of a peer or of a whole
+        // lane, and every other client of it would be refused.
+        for (field, limit) in [
+            ("soracloud_public_max_inflight", public_max_inflight),
+            (
+                "soracloud_hosted_http.max_inflight_per_service",
+                self.max_inflight_per_service,
+            ),
+            (
+                "soracloud_hosted_http.proxy_max_inflight",
+                self.proxy_max_inflight,
+            ),
+            (
+                "soracloud_hosted_http.proxy_max_inflight_per_service",
+                self.proxy_max_inflight_per_service,
+            ),
+            (
+                "soracloud_hosted_http.proxy_max_inflight_per_peer",
+                self.proxy_max_inflight_per_peer,
+            ),
+        ] {
+            if self.max_inflight_per_client >= limit {
+                emit_torii_config_error(
+                    emitter,
+                    format!(
+                        "torii.soracloud_hosted_http.max_inflight_per_client ({}) must be smaller than torii.{field} ({limit}), so that one client leaves room for others",
+                        self.max_inflight_per_client
+                    ),
+                );
+            }
+        }
+        actual::SoracloudHostedHttp {
+            max_request_bytes: self.max_request_bytes,
+            max_inflight_per_service: self.max_inflight_per_service,
+            max_inflight_per_client: self.max_inflight_per_client,
+            body_read_timeout: self.body_read_timeout_ms.get(),
+            body_hold_timeout: self.body_hold_timeout_ms.get(),
+            proxy_max_inflight: self.proxy_max_inflight,
+            proxy_max_inflight_per_service: self.proxy_max_inflight_per_service,
+            proxy_max_inflight_per_peer: self.proxy_max_inflight_per_peer,
+            proxy_body_timeout: self.proxy_body_timeout_ms.get(),
         }
     }
 }
@@ -22877,13 +23197,16 @@ impl SorafsProviderIngestFinalizedArchiveConfig {
             );
             valid = false;
         }
-        let estimated_record_bytes = u64::try_from(self.max_total_orders_per_anchor)
+        // The archive meters the actual canonical bytes of every assigned row before
+        // duplicating it into provider projections. The per-request upper estimate
+        // protects page delivery without reserving a maximum-size row for every order.
+        let estimated_page_bytes = u64::try_from(self.max_page_rows)
             .ok()
             .and_then(|rows| rows.checked_mul(MAX_ESTIMATED_ARCHIVE_ROW_BYTES));
-        if estimated_record_bytes.is_none_or(|bytes| bytes > self.max_record_bytes.0) {
+        if estimated_page_bytes.is_none_or(|bytes| bytes > self.max_record_bytes.0) {
             emit(
                 emitter,
-                "sorafs.storage.provider_ingest_runtime.finalized_archive aggregate provider/order capacity must fit max_record_bytes",
+                "sorafs.storage.provider_ingest_runtime.finalized_archive maximum page capacity must fit max_record_bytes",
             );
             valid = false;
         }
@@ -23442,7 +23765,7 @@ pub struct SorafsProviderIngestRuntimeConfig {
     /// Maximum finalized pages reconciled in one tick.
     #[config(default = "defaults::sorafs::storage::provider_ingest_runtime::MAX_PAGES_PER_TICK")]
     pub max_pages_per_tick: usize,
-    /// Maximum source jobs performed in one tick.
+    /// Maximum source jobs started in one tick, and the most that transfer at one time.
     #[config(
         default = "defaults::sorafs::storage::provider_ingest_runtime::MAX_SOURCE_JOBS_PER_TICK"
     )]
@@ -25623,7 +25946,9 @@ mod sorafs_moderation_orchestrator_tests {
     fn valid_config() -> SorafsModerationOrchestrator {
         SorafsModerationOrchestrator {
             enabled: true,
-            checkpoint_path: PathBuf::from("/var/lib/iroha/sorafs/moderation/orchestrator.norito"),
+            checkpoint_path: absolute_fixture_path(
+                "var/lib/iroha/sorafs/moderation/orchestrator.norito",
+            ),
             checkpoint_store_handle: Some(
                 "sealed-cas.sorafs.moderation-checkpoint.primary".to_owned(),
             ),
@@ -29571,11 +29896,16 @@ impl SorafsEvidenceViewerAuditScheduleConfig {
         }
     }
 }
+mod sorafs_recovery;
+pub use sorafs_recovery::SorafsRecoveryIssuer;
+
 /// User-level native repair worker and transaction-forwarder configuration.
 #[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
 pub struct SorafsRepair {
     /// Account-authenticated remote repair reader.
     pub source: Option<SorafsRepairSource>,
+    /// Independent authorized issuer for designated lost original replicas.
+    pub recovery: Option<SorafsRecoveryIssuer>,
     /// Enable native repair processing.
     #[config(default = "defaults::sorafs::repair::ENABLED")]
     pub enabled: bool,
@@ -29596,6 +29926,7 @@ impl Default for SorafsRepair {
     fn default() -> Self {
         Self {
             source: None,
+            recovery: None,
             enabled: defaults::sorafs::repair::ENABLED,
             claim_ttl_secs: defaults::sorafs::repair::CLAIM_TTL_SECS,
             heartbeat_interval_secs: defaults::sorafs::repair::HEARTBEAT_INTERVAL_SECS,
@@ -29666,6 +29997,16 @@ impl SorafsRepair {
         });
         actual::SorafsRepair {
             source,
+            recovery: self.recovery.and_then(|issuer| match issuer.parse() {
+                Ok(issuer) => Some(issuer),
+                Err(reason) => {
+                    emitter.emit(
+                        Report::new(ParseError::InvalidSorafsConfig)
+                            .attach(format!("sorafs.repair.recovery.{reason}")),
+                    );
+                    None
+                }
+            }),
             enabled: self.enabled,
             claim_ttl_secs: self.claim_ttl_secs,
             heartbeat_interval_secs: self.heartbeat_interval_secs,
@@ -29756,7 +30097,7 @@ mod sorafs_repair_gc_tests {
                 origins: [(hex::encode([0x64; 32]), "https://provider.example".into())].into(),
                 authority: iroha_data_model::account::AccountId::new(key.public_key().clone())
                     .to_string(),
-                credential: PathBuf::from("/private/runtime/repair-credential"),
+                credential: absolute_fixture_path("private/runtime/repair-credential"),
                 timeout_ms: 60_000,
             }),
             ..SorafsRepair::default()
@@ -29789,6 +30130,7 @@ mod sorafs_repair_gc_tests {
     fn sorafs_repair_parse_rejects_unsafe_values_without_clamping() {
         let invalid = SorafsRepair {
             source: None,
+            recovery: None,
             enabled: true,
             claim_ttl_secs: 0,
             heartbeat_interval_secs: 0,
@@ -33338,11 +33680,11 @@ mod configuration_regression_tests {
             "audit_export_dir": null,
             "embedded_signature_policy": null,
             "signer": {
-                "account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 "private_key": "802620282ED9F3CF92811C3818DBC4AE594ED59DC1A2F78E4241E31924E101D6B1FB83"
             },
             "account_aliases": [
-                {"iban": "DE137017", "account_id": "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"}
+                {"iban": "DE137017", "account_id": "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"}
             ],
             "currency_assets": [
                 {
@@ -33385,7 +33727,7 @@ mod configuration_regression_tests {
         let signer = parsed.signer.expect("signer present");
         assert_eq!(
             signer.account_id,
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         );
         assert_eq!(parsed.account_aliases[0].iban, "DE137017");
         assert_eq!(parsed.currency_assets[0].currency, "USD");

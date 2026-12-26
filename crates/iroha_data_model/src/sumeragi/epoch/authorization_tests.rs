@@ -83,6 +83,11 @@ fn beacon_epoch_binding_has_one_tagged_json_and_binary_layout() {
             vec![0, 0, 0, 0],
         ),
         (installed, installed_json, installed_bytes),
+        (
+            BeaconEpochBindingV1::PqV1,
+            r#"{"kind":"pq_v1","value":null}"#.to_owned(),
+            vec![2, 0, 0, 0],
+        ),
     ] {
         assert_eq!(norito::json::to_json(&value).unwrap(), expected_json);
         assert_eq!(
@@ -109,6 +114,7 @@ fn beacon_epoch_binding_rejects_noncanonical_json_shapes() {
         r#"{"kind":"bootstrap","kind":"installed","value":null}"#,
         r#"{"kind":"bootstrap","value":null,"value":null}"#,
         r#"{"kind":"installed","value":null}"#,
+        r#"{"kind":"pq_v1","value":{}}"#,
     ] {
         assert!(
             norito::json::from_str::<BeaconEpochBindingV1>(json).is_err(),
@@ -154,7 +160,7 @@ fn beacon_epoch_binding_rejects_noncanonical_json_shapes() {
 }
 
 #[test]
-fn beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema() {
+fn beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema() {
     let installed = InstalledBeaconEpochBindingV1 {
         session_id: [7; 32],
         transcript_hash: [8; 32],
@@ -162,6 +168,7 @@ fn beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema() 
     for (binding, tag) in [
         (BeaconEpochBindingV1::Bootstrap, "bootstrap"),
         (BeaconEpochBindingV1::Installed(installed), "installed"),
+        (BeaconEpochBindingV1::PqV1, "pq_v1"),
     ] {
         let bytes = binding.encode();
         let decoded: BeaconEpochBindingV1 =
@@ -204,7 +211,9 @@ fn beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema() 
     let Some(iroha_schema::Metadata::Enum(metadata)) = schema.get::<BeaconEpochBindingV1>() else {
         panic!("beacon enum schema");
     };
-    assert_eq!(metadata.variants.len(), 2);
+    assert_eq!(metadata.variants.len(), 3);
+    assert_eq!(metadata.variants[2].discriminant, 2);
+    assert_eq!(metadata.variants[2].ty, None);
     assert_eq!(metadata.variants[0].discriminant, 0);
     assert_eq!(metadata.variants[0].ty, None);
     assert_eq!(metadata.variants[1].discriminant, 1);
@@ -248,6 +257,11 @@ fn beacon_epoch_binding_schema_preserves_owner_and_field_order() {
                 tag: "installed".into(),
                 discriminant: 1,
                 ty: Some(TypeId::of::<InstalledBeaconEpochBindingV1>())
+            },
+            EnumVariant {
+                tag: "pq_v1".into(),
+                discriminant: 2,
+                ty: None
             },
         ]
     );
@@ -374,6 +388,13 @@ fn epoch_authorization_binding_keeps_fixed_width_identity() {
             installed,
             "92e5c8c73b631a0ed5aa1b324c7dfa29d51964de48271d4c5181aa898668db9b",
         ),
+        (
+            ValidatorEpochAuthorizationV1 {
+                beacon: BeaconEpochBindingV1::PqV1,
+                ..genesis
+            },
+            "f4fc5ee369cebd01db218036bd4840bbd9e3ac95132a1a42e2302748ee83a77e",
+        ),
     ] {
         let digest = authorization.authorization_id().unwrap();
         let actual = hex::encode(digest);
@@ -384,6 +405,59 @@ fn epoch_authorization_binding_keeps_fixed_width_identity() {
         assert_eq!(decoded, authorization);
         assert_eq!(decoded.authorization_id().unwrap(), digest);
     }
+}
+
+#[test]
+fn pq_beacon_cannot_be_selected_or_removed_by_any_successor() {
+    let original = genesis_authorization();
+    let mut pq = original;
+    pq.beacon = BeaconEpochBindingV1::PqV1;
+    assert_ne!(
+        pq.authorization_id().unwrap(),
+        original.authorization_id().unwrap()
+    );
+    assert!(
+        pq.validate_against_generation(&signing_generation(0))
+            .is_err()
+    );
+    let installed = retained_authorization(&original).beacon;
+    for decision in [
+        ValidatorEpochDecisionV1::Retain,
+        ValidatorEpochDecisionV1::RetainAndCancel,
+        ValidatorEpochDecisionV1::Activate,
+    ] {
+        for previous in [original, pq] {
+            let mut next = retained_authorization(&previous);
+            next.decision = decision;
+            if decision != ValidatorEpochDecisionV1::Retain {
+                next.transition_id = [8; 32];
+            }
+            if decision == ValidatorEpochDecisionV1::Activate {
+                next.authority_generation = 1;
+                next.authority_id = [7; 32];
+            }
+            let selected_pq = previous.beacon == BeaconEpochBindingV1::PqV1;
+            next.beacon = if selected_pq {
+                BeaconEpochBindingV1::PqV1
+            } else {
+                installed
+            };
+            next.validate_successor(&previous).unwrap();
+            next.beacon = if selected_pq {
+                installed
+            } else {
+                BeaconEpochBindingV1::PqV1
+            };
+            assert!(next.validate_successor(&previous).is_err());
+        }
+    }
+    let mut upgrade = retained_authorization(&pq);
+    upgrade.beacon = BeaconEpochBindingV1::PqV1;
+    upgrade.version = super::super::VOTING_UPGRADE_VERSION;
+    upgrade.epoch = 3;
+    upgrade.decision = ValidatorEpochDecisionV1::Activate;
+    upgrade.transition_id = [8; 32];
+    assert!(upgrade.validate().is_err());
 }
 
 #[test]

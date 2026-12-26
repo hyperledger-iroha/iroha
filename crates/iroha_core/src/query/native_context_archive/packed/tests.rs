@@ -644,9 +644,17 @@ fn stored_content_streams_exact_bytes_and_refuses_changed_or_trailing_bytes() {
     let canonical = original.canonical_bytes();
     let stored = Stored::new(canonical, Layout::of(canonical, 2, carrier(2).as_ref()));
     let mut encoded = Vec::new();
+    let expected_len = StoredContent::len(&stored);
+    assert!(stored.canonical_hash.get().is_none());
     stored.write_to(&mut encoded).unwrap();
-    assert_eq!(StoredContent::len(&stored), encoded.len());
+    assert_eq!(expected_len, encoded.len());
+    let hash = Hash::new(canonical);
+    assert_eq!(stored.canonical_hash.get(), Some(&hash));
+    assert_eq!(&encoded[12..44], hash.as_ref());
     stored.verify(&mut encoded.as_slice()).unwrap();
+    let mut changed_digest = encoded.clone();
+    changed_digest[12] ^= 1;
+    assert!(stored.verify(&mut changed_digest.as_slice()).is_err());
     let mut changed = encoded.clone();
     changed[0] ^= 1;
     assert!(stored.verify(&mut changed.as_slice()).is_err());
@@ -712,8 +720,10 @@ fn packed_headers_and_publication_helpers_preserve_exact_records() {
     assert!(no_stages(dir.path()));
 
     let shared = b"private shared bytes";
-    let shared_target = piece_name(shared, false);
-    let shared_stage = piece_name(shared, true);
+    let (shared_target, shared_stage) = piece_names(shared);
+    let expected_name = format!("piece-{}.ncs", hex::encode(Hash::new(shared).as_ref()));
+    assert_eq!(shared_target.as_str(), expected_name);
+    assert_eq!(shared_stage.as_str(), format!(".{expected_name}"));
     publish_named_record(&writer.directory, &shared_target, &shared_stage, shared).unwrap();
     publish_shared_piece(&writer.directory, shared).unwrap();
     assert!(

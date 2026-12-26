@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Archive, then retire explicitly selected inactive Taira public executables.
 
-Python 3.11+, Git/GPG locally; Python and root on the approved AArch64 Linux
-guest. Only the four named executables of at most twelve pinned, rolled-back
+Python 3.11+, Git/GPG locally; Python and root on the approved OVH x86_64 Linux
+host. Only complete sets of public executables from pinned, rolled-back
 releases are eligible. Source trees, transport packs, receipts, ledger, runtime
 configuration and credentials are never archive/removal inputs. SSH uses the
-existing strict pinned MacStadium routes. No service or deployment operation is
+strict paired OVH validator and edge routes. No service or deployment operation is
 provided. HOME is preserved. See docs/source/taira_retained_release.md.
 """
 from __future__ import annotations
@@ -23,7 +23,6 @@ from pathlib import Path
 import platform
 import re
 import select
-import shlex
 import shutil
 import stat
 import struct
@@ -34,16 +33,28 @@ import types
 
 sys.dont_write_bytecode = True
 SCHEMA = "taira.retained-public-release.v1"
-NAMES = ("iroha3d_taira", "iroha", "sorafs-node", "kagami")
+# Match native inventory roles to the signed release's exact transfer order.
+ROLE_NAMES = {
+    "iroha3d": "iroha3d_taira",
+    "iroha_cli": "iroha",
+    "sorafs_node": "sorafs-node",
+    "kagami": "kagami",
+    "attachment_sanitizer": "attachment_sanitizer",
+    "iroha_taira_connect": "iroha-taira-connect",
+    "taira_bootle_lantern_broker": "taira_bootle_lantern_broker",
+    "sorafs_governance_dag": "sorafs_governance_dag",
+    "sorafs_external_software_signer": "sorafs_external_software_signer",
+}
+NAMES = tuple(ROLE_NAMES.values())
 MODULES = ("release_artifact_contract", "taira_disk_capacity", "taira_retry", "taira_retained_release")
 MAX_RECORD = 8 * 1024**2
 MAX_BINARY = 4 * 1024**3
 MAX_TOTAL = 32 * 1024**3
 MAX_FILES = 48
+MAX_RELEASES = MAX_FILES // len(NAMES)
 CHUNK = 1024**2
 RESERVE = 256 * 1024**2
 RETIRE_GUEST_RESERVE = 32 * 1024**2
-RETIRE_BACKING_RESERVE = 32 * 1024**2
 TIMEOUT = 3600
 DEPLOYMENT_STATE_ROOT = Path("/var/lib/taira-deployment")
 
@@ -257,17 +268,17 @@ def validate_controller(controller):
 
 def validate_plan(plan):
     need(isinstance(plan, dict) and set(plan) == {"schema", "provider", "controller", "guest_ssh",
-         "backing_ssh", "backing_path", "deployment", "current_inventory", "units", "releases"}
-         and plan["schema"] == SCHEMA and plan["provider"] == "macstadium-dublin", "closed approved plan required")
+         "edge_ssh", "deployment", "current_inventory", "units", "releases"}
+         and plan["schema"] == SCHEMA and plan["provider"] == "ovh", "closed approved plan required")
     validate_controller(plan["controller"])
     reference(plan["deployment"])
     reference(plan["current_inventory"])
-    direct(plan["backing_path"])
     need(isinstance(plan["units"], list) and len(plan["units"]) == 4, "four current unit pins required")
     for index, unit in enumerate(plan["units"], 1):
         reference(unit)
         need(unit["path"] == f"/etc/systemd/system/iroha3d-taira-validator-{index}.service", "canonical current unit path required")
-    need(isinstance(plan["releases"], list) and 1 <= len(plan["releases"]) <= 12, "one to twelve explicit retained releases required")
+    need(isinstance(plan["releases"], list) and 1 <= len(plan["releases"]) <= MAX_RELEASES,
+         f"1 to {MAX_RELEASES} explicit retained releases required")
     seen = set()
     for release in plan["releases"]:
         need(isinstance(release, dict) and set(release) == {"inventory", "terminal", "binary_manifest", "source_manifest"}, "exact retained release authority required")
@@ -288,11 +299,44 @@ def overlaps(path, roots):
     return any(path == Path(root) or path.is_relative_to(root) or Path(root).is_relative_to(path) for root in roots)
 
 
+def deployment_config_filename(deployment):
+    """Bind the unit command to the configuration selected by the deployment schema."""
+    schema = deployment.get("schema")
+    if schema == "taira.runtime-deployment.v1":
+        need("config_filename" not in deployment, "v1 deployment forbids a config filename override")
+        return "config.toml"
+    need(schema == "taira.runtime-deployment.v2", "unsupported deployment schema")
+    filename = deployment.get("config_filename")
+    need(filename in ("config.toml", "beacon.toml"), "invalid deployment config filename")
+    return filename
+
+
+def deployment_daemon(deployment):
+    """Require the one active daemon shared by all four bound validator units."""
+    current = deployment.get("current")
+    schema = deployment.get("schema")
+    need(isinstance(current, dict) and "daemons" not in current
+         and isinstance(current.get("daemon"), str)
+         and ((schema == "taira.runtime-deployment.v1" and "kind" not in current)
+              or (schema == "taira.runtime-deployment.v2" and current.get("kind") == "completed-update")),
+         "retained custody requires one current daemon and a completed update for v2")
+    daemon = direct(current["daemon"])
+    need(direct(deployment["runtime_root"]) in daemon.parents, "current daemon outside the runtime root")
+    return daemon
+
+
 def deployment_projection(plan):
     value = pin_json(plan["deployment"])
-    need(value["guest_ssh"] == plan["guest_ssh"] and value["backing_ssh"] == plan["backing_ssh"]
-         and value["backing_path"] == plan["backing_path"], "deployment route binding differs")
-    return {key: value[key] for key in ("runtime_root", "state_root", "config_root", "current", "roles")}
+    need(value.get("provider") == plan["provider"] == "ovh"
+         and not {"backing_ssh", "backing_path"}.intersection(value)
+         and value["guest_ssh"] == plan["guest_ssh"] and value["edge_ssh"] == plan["edge_ssh"],
+         "deployment route binding differs")
+    filename = deployment_config_filename(value)
+    deployment_daemon(value)
+    projected = {key: value[key] for key in ("schema", "runtime_root", "state_root", "config_root", "current", "roles")}
+    if "config_filename" in value:
+        projected["config_filename"] = filename
+    return projected
 
 
 def unit_command(raw):
@@ -324,9 +368,11 @@ def current_bindings(plan, deployment):
     need(current_path.parent.parent == direct(deployment["runtime_root"])
          and re.fullmatch(r"assembly[1-9][0-9]*", current_path.parent.name)
          and current_path.name == "inventory.json", "current public inventory namespace required")
+    filename = deployment_config_filename(deployment)
+    daemon = deployment_daemon(deployment)
     inventory = pin_json(plan["current_inventory"])
     protected = {deployment["state_root"], deployment["config_root"],
-                 str(Path(deployment["current"]["daemon"]).parent), inventory["revision"]["source_root"],
+                 str(daemon.parent), inventory["revision"]["source_root"],
                  str(Path(deployment["runtime_root"]) / "journal-v1"), str(DEPLOYMENT_STATE_ROOT)}
     for host in inventory["validators"] + [inventory["edge"]]:
         protected.update(host[key] for key in ("service_root", "state_root", "reset_guard"))
@@ -334,8 +380,8 @@ def current_bindings(plan, deployment):
     need(deployment["roles"] == [f"taira-validator-{i}" for i in range(1, 5)], "current role set differs")
     for index, ref in enumerate(plan["units"], 1):
         raw = read(ref["path"], ref["sha256"])
-        expected = [deployment["current"]["daemon"], "--config",
-                    str(Path(deployment["config_root"]) / f"taira-validator-{index}/current/config/config.toml"), "--sora"]
+        expected = [str(daemon), "--config",
+                    str(Path(deployment["config_root"]) / f"taira-validator-{index}/current/config" / filename), "--sora"]
         need(unit_command(raw) == expected, "current daemon binding differs")
         fields = systemd_fields(Path(ref["path"]).name, ("FragmentPath", "DropInPaths", "Job"))
         need(fields == {"FragmentPath": ref["path"], "DropInPaths": "", "Job": ""}, "current unit has alternate or pending authority")
@@ -380,21 +426,19 @@ def authority_rows(plan, deployment):
         bins = direct(binary["destination"])
         need(bins.is_relative_to(runtime) and bins.name == "bin"
              and Path(release["binary_manifest"]["path"]) == bins.parent / "verified-manifest.json", "binary namespace differs")
-        need(len(binary["artifacts"]) == 4 and [row["name"] for row in binary["artifacts"]] == list(NAMES), "exact four binary roles required")
-        roles = {"iroha3d": "iroha3d_taira", "iroha_cli": "iroha", "sorafs_node": "sorafs-node", "kagami": "kagami"}
+        need(isinstance(binary["artifacts"], list)
+             and [row["name"] for row in binary["artifacts"]] == list(NAMES),
+             "exact ordered release binary roles required")
         by_name = {row["name"]: row for row in binary["artifacts"]}
         admitted = set()
         for host in inventory["validators"] + [inventory["edge"]]:
             for row in host["artifacts"]:
-                if row["role"] in roles:
-                    name = roles[row["role"]]
+                if row["role"] in ROLE_NAMES:
+                    name = ROLE_NAMES[row["role"]]
                     need(row["local_path"] == str(bins / name) and row["sha256"] == by_name[name]["sha256"]
                          and row["size"] == by_name[name]["size"], "native artifact binding differs")
                     admitted.add(name)
-        # The native runtime inventory consumes daemon, CLI and SoraFS only.
-        # Kagami belongs to the pinned complete transfer receipt and signed
-        # source identity; do not manufacture an absent native role for it.
-        need(set(NAMES[:3]) <= admitted <= set(NAMES), "native inventory omits runtime binary role")
+        need(admitted == set(NAMES), "native inventory omits runtime binary role")
         identities.append({"commit": revision["commit"], "tree": revision["tree"]})
         for row in binary["artifacts"]:
             path = bins / row["name"]
@@ -851,28 +895,8 @@ sys.modules["taira_retained_release"].remote(e)
 
 def remote(envelope):
     operation = envelope["operation"]
-    if operation == "backing-observe":
-        need(sys.platform == "darwin", "approved Mac backing host required")
-        import taira_disk_capacity as capacity
-        send_frame(1, capacity.inspect_filesystem(direct(envelope["path"])))
-        return
-    if operation in ("backing-capacity", "binary-retirement-backing-capacity"):
-        need(sys.platform == "darwin", "approved Mac backing host required")
-        import taira_disk_capacity as capacity
-        need(type(envelope["bytes"]) is int and 0 <= envelope["bytes"] <= MAX_TOTAL,
-             "bounded guest physical demand required")
-        path = str(direct(envelope["path"]))
-        result = capacity.evaluate({"schema": capacity.PLAN_SCHEMA, "allocations": [
-            {"path": path, "label": "rounded guest retirement metadata and reserve",
-             "bytes": envelope["bytes"], "inodes": 1},
-            {"path": path, "label": "retained public physical backing reserve",
-             "bytes": RETIRE_BACKING_RESERVE if operation == "binary-retirement-backing-capacity" else RESERVE,
-             "inodes": 256}]})
-        need(result["passed"], "insufficient physical backing capacity for retirement")
-        send_frame(1, result)
-        return
-    need(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64") and os.geteuid() == 0,
-         "approved root AArch64 Linux guest required")
+    need(sys.platform == "linux" and platform.machine() == "x86_64" and os.geteuid() == 0,
+         "approved OVH root x86_64 Linux host required")
     plan, deployment = envelope["plan"], envelope["deployment"]
     validate_plan(plan)
     if operation == "inspect":
@@ -883,7 +907,7 @@ def remote(envelope):
     elif operation == "archive-resume":
         archive_stream(plan, deployment, envelope["admission"], 1, resume=envelope["resume"])
     elif operation == "retire-capacity":
-        send_frame(1, retirement_capacity(envelope["admission"], envelope["archive_sha256"])[0])
+        send_frame(1, retirement_capacity(envelope["admission"], envelope["archive_sha256"])[1])
     elif operation == "retire":
         result = retire(plan, deployment, envelope["admission"], envelope["archive_sha256"])
         result["storage_after"] = trim_and_observe(deployment["runtime_root"])
@@ -895,15 +919,15 @@ def remote(envelope):
 @contextlib.contextmanager
 def session(route, envelope, modules, evidence):
     import taira_retry as retry
-    argv = list(retry.validate_ssh(route))
-    argv[-1] = "/usr/bin/python3 -I -c " + shlex.quote(BOOTSTRAP)
+    argv = list(retry.validate_ovh_guest(route))
+    argv[-1] = retry.ovh_validator_command(BOOTSTRAP)
     envelope = {**envelope, "modules": {name: {"source": base64.b64encode(modules[name]).decode(), "sha256": sha(modules[name])} for name in MODULES}}
     raw = canonical(envelope)
     need(len(raw) <= MAX_RECORD, "bootstrap exceeds its bound")
     fd = os.open(evidence, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as diagnostics:
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
-            env={key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}, umask=0o077)
+            env={key: os.environ[key] for key in ("PATH", "HOME", "SSH_AUTH_SOCK") if key in os.environ}, umask=0o077)
         try:
             child.stdin.write(struct.pack(">I", len(raw)) + raw)
             child.stdin.close()
@@ -1153,8 +1177,7 @@ def main():
     loaded = load_modules(modules)
     owner = loaded["taira_retained_release"]
     retry = loaded["taira_retry"]
-    retry.validate_ssh(plan["guest_ssh"])
-    retry.validate_ssh(plan["backing_ssh"])
+    retry.validate_ovh_routes(plan["guest_ssh"], plan["edge_ssh"])
     deployment = deployment_projection(plan)
     output = direct(args.output_dir)
     if args.operation == "archive":
@@ -1187,13 +1210,12 @@ def main():
         # retirement dispatch; a separately valid replacement B is never adopted.
         with owner.held_archive(direct(args.archive_dir), expected_archive):
             capacity = owner.call(plan["guest_ssh"], {**envelope, "operation": "retire-capacity"}, modules, output / "capacity.stderr")
-            required = sum(row["bytes"] for row in capacity["allocations"])
-            backing_before = owner.call(plan["backing_ssh"], {"operation": "binary-retirement-backing-capacity",
-                "path": plan["backing_path"], "bytes": required}, modules, output / "backing.stderr")
+            need(capacity.get("schema") == "taira.disk-capacity.result.v1"
+                 and capacity.get("passed") is True and capacity.get("errors") == [],
+                 "retirement capacity observation differs")
             result = owner.call(plan["guest_ssh"], {**envelope, "operation": "retire"}, modules, output / "retire.stderr")
         result["controller_provenance_sha256"] = sha(canonical(provenance))
-        result["backing_before"] = backing_before
-        result["backing_after"] = owner.call(plan["backing_ssh"], {"operation": "backing-observe", "path": plan["backing_path"]}, modules, output / "backing-after.stderr")
+        result["host_capacity_before"] = capacity
         write_new(output / "completed.json", canonical(result))
     print(json.dumps(result, sort_keys=True))
 

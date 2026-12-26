@@ -1,6 +1,7 @@
 """Exact-byte and fail-closed tests for the Taira privacy rollout pin chain."""
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 
@@ -18,6 +19,13 @@ class TairaRolloutPinTests(unittest.TestCase):
     def test_checked_in_chain_matches_the_exact_lock(self):
         current = sources()
         self.assertEqual(PINS.update_pins((ROOT / PINS.LOCK).read_bytes(), *current), current)
+
+    def test_both_plans_bind_the_published_exact12_matrix(self):
+        rollout, bootstrap, _ = sources()
+        matrix = (ROOT / "fixtures/privacy/exact12_v1.tsv").read_bytes()
+        digest = hashlib.sha256(matrix).hexdigest()
+        self.assertEqual(json.loads(rollout)["protocol_matrix_sha256"], digest)
+        self.assertEqual(json.loads(bootstrap)["privacy_catalog"]["matrix_file_sha256"], digest)
 
     def test_lock_change_moves_every_pin_and_nothing_else(self):
         lock = (ROOT / PINS.LOCK).read_bytes() + b"\n"

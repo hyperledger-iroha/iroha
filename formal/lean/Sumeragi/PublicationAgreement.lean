@@ -5,8 +5,8 @@ pending archive path. Calls on each retained owner are serialized. The two
 owners may have different request histories, failures, views and signer sets. -/
 namespace Sumeragi.ExecutorPublication
 
-/-- The pending path checks only the original decision. Entry to that phase
-already checked the execution against the original block and result. -/
+/-- The pending path checks the original decision and the shared event frame.
+Entry to that phase already checked the execution against the original block and result. -/
 private def PendingBound (o : Owner) (p : Phase) : Prop :=
   p = .pending → liveMatches o o.original = true
 

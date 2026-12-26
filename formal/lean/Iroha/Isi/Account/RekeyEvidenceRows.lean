@@ -89,16 +89,13 @@ structure Codec where
 def month (n : UInt64) : Bool :=
   (Iroha.Isi.Asset.Maintenance.bounds n.toNat).toOption.any (fun p => p.1 == n.toNat)
 
-def bounded (s : Rewards.State) (a : AccountId) : Bool :=
-  (s.fee.codec.identityLength a).any (· ≤ 256)
-
-def exposureValid (s : Rewards.State) (p : Exposure) : Bool :=
+def exposureValid (p : Exposure) : Bool :=
   let recipients := (p.cohorts.flatMap (fun (_,stakes) => stakes.map Prod.fst)).eraseDups
-  bounded s p.validator && !p.cohorts.isEmpty && p.cohorts.length ≤ 1024 &&
+  !p.cohorts.isEmpty && p.cohorts.length ≤ 1024 &&
     (p.cohorts.map (fun x => x.2.length)).sum ≤ 4096 &&
     p.cohorts.all (fun (blocks,stakes) => blocks > 0 && !stakes.isEmpty && stakes.length ≤ 256 &&
       stakes.all (·.2 > 0)) && (p.cohorts.map Prod.fst).sum < 2^64 &&
-    recipients.length ≤ 256 && recipients.all (bounded s) &&
+    recipients.length ≤ 256 &&
     (p.cohorts.zip (p.cohorts.drop 1)).all (fun (a,b) => a.2 != b.2) &&
     p.framedBytes.any (· ≤ 128*1024)
 
@@ -130,7 +127,7 @@ def valid (c : Rewards.Codec) (s : Rewards.State) (r : Record) : Bool := Id.run 
       (a.gross.map Prod.snd).sum < 2^128 && (a.gross.map Prod.snd).sum == a.xor && a.xor ≥ a.minimum &&
       scope && k.endsWith ("/Allocation/" ++ toString a.sequence)
   | .exposure p =>
-    return month p.period && exposureValid s p && scope &&
+    return month p.period && exposureValid p && scope &&
       k.endsWith ("/Exposure/" ++ Rewards.pad p.period ++ "/" ++ c.accountHash p.validator ++ "/" ++ Rewards.pad p.page)
   | .entitlement e =>
     return e.height == h && e.stop > e.start && !e.shares.isEmpty && e.shares.length ≤ 256 &&
@@ -141,11 +138,10 @@ def valid (c : Rewards.Codec) (s : Rewards.State) (r : Record) : Bool := Id.run 
     return atH == h && refs.length ≤ 5 && refs.all (fun n => n.any (· ≤ 16384)) &&
       x > 0 && y > 0 && scope && k.contains "/Attempt/"
   | .claim atH _ _ _ q => return atH == h && q > 0 && scope && k.contains "/Claim/"
-  | .aliasRow a original =>
-    return scope && bounded s a && bounded s original && k.endsWith ("/BeneficiaryAlias/" ++ c.accountHash a)
+  | .aliasRow a _ =>
+    return scope && k.endsWith ("/BeneficiaryAlias/" ++ c.accountHash a)
   | .revision v =>
-    return v.height > 0 && bounded s v.account && bounded s v.original && v.previous.all (bounded s) &&
-      v.height ≤ h && ((v.index == 0 && v.account == v.original && v.previous.isNone) ||
+    return v.height > 0 && v.height ≤ h && ((v.index == 0 && v.account == v.original && v.previous.isNone) ||
         (v.index != 0 && v.previous.any (· != v.account))) && scope &&
       k.endsWith ("/BeneficiaryHistory/" ++ c.accountHash v.original ++ "/" ++ Rewards.pad v.index)
 

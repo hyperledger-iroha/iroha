@@ -2,6 +2,42 @@
 
 use super::*;
 
+// The opt-in flag is thread-local, but the newest verified cursors belong to
+// the process. Keep another fixture from reordering them between reads.
+static PREFIX_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+struct SharedPrefixTest {
+    _guard: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl SharedPrefixTest {
+    fn enter() -> Self {
+        let guard = PREFIX_TEST.lock();
+        SHARE_PREFIXES_IN_TEST.set(true);
+        Self { _guard: guard }
+    }
+}
+
+impl Drop for SharedPrefixTest {
+    fn drop(&mut self) {
+        SHARE_PREFIXES_IN_TEST.set(false);
+        SHARED_PREFIXES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+#[test]
+fn shared_prefix_test_owns_cache_order_for_the_entire_opt_in() {
+    assert!(!SHARE_PREFIXES_IN_TEST.get());
+    let scope = SharedPrefixTest::enter();
+    assert!(SHARE_PREFIXES_IN_TEST.get());
+    assert!(PREFIX_TEST.try_lock().is_none());
+    drop(scope);
+    assert!(!SHARE_PREFIXES_IN_TEST.get());
+}
+
 // Keep the real NPoS boundary construction and final native commit outside the
 // later streamed-reader assertion frame, retaining the original chain owner.
 #[inline(never)]
@@ -34,7 +70,7 @@ fn historical_rereads_keep_their_verified_predecessor_and_reject_a_different_cut
         other_view.block_hashes().get(2).copied().unwrap()
     );
 
-    SHARE_PREFIXES_IN_TEST.set(true);
+    let _sharing = SharedPrefixTest::enter();
     for height in 5..=8 {
         CertifiedChain::new(&view)
             .unwrap()
@@ -67,12 +103,11 @@ fn historical_rereads_keep_their_verified_predecessor_and_reject_a_different_cut
         other_view.block_hashes().get(3).copied().unwrap()
     );
     assert_eq!(distinct.qcs, [2, 3, 4]);
-    SHARE_PREFIXES_IN_TEST.set(false);
 }
 
 #[test]
 fn a_fresh_reader_resumes_from_the_shared_prefix_its_own_view_still_holds() {
-    SHARE_PREFIXES_IN_TEST.set(true);
+    let _sharing = SharedPrefixTest::enter();
     let (chain, _) = chain();
     let view = chain.state().view();
     let first = CertifiedChain::new(&view).unwrap();
@@ -105,7 +140,6 @@ fn a_fresh_reader_resumes_from_the_shared_prefix_its_own_view_still_holds() {
                 && matches!(cursor.prefix.authority, PrefixAuthority::Transient(_))
         }));
     }
-    SHARE_PREFIXES_IN_TEST.set(false);
 }
 
 #[test]
@@ -117,7 +151,7 @@ fn signer_source_capture_preserves_the_next_readers_decoder_budget() {
         chain.commit_at(24_000 + height * 1_000, Vec::new());
     }
     let view = chain.state().view();
-    SHARE_PREFIXES_IN_TEST.set(true);
+    let _sharing = SharedPrefixTest::enter();
     let warm_and_measure = |track_source| {
         let mut reader = CertifiedChain::new(&view).unwrap();
         SHARED_PREFIXES.lock().unwrap().retain(|cursor| {
@@ -143,7 +177,6 @@ fn signer_source_capture_preserves_the_next_readers_decoder_budget() {
     };
     let ordinary = warm_and_measure(false);
     let captured = warm_and_measure(true);
-    SHARE_PREFIXES_IN_TEST.set(false);
     assert!(ordinary.0);
     assert_eq!(ordinary, captured);
 }
@@ -522,6 +555,53 @@ fn standalone_and_scoped_frame_reads_agree_without_skipping_shape_checks() {
         fresh_error,
         ExecutionAttemptError::Rejected(ChainReadError::Malformed { height: 3, .. })
     ));
+}
+
+#[test]
+fn measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate() {
+    let (chain, _) = chain();
+    let original = frame(&chain, 3);
+    let budget = chain.state().ivm_execution_budget();
+    let read = |block: iroha_data_model::block::SharedSignedBlock| {
+        let wire = block.encode_wire().unwrap();
+        let measured = MeasuredBlockWire::measure(block, &wire);
+        assert!(measured.proposal_identity().is_some());
+        AdmittedCommittedBlock::read(
+            measured,
+            3,
+            chain.root_scope(),
+            &mut EpochValidationScope::new(),
+            &budget,
+        )
+        .map(AdmittedCommittedBlock::into_owned)
+    };
+    let expected = read_frame(original.clone(), 3, chain.root_scope()).unwrap();
+    let actual = read(original.clone()).unwrap();
+    assert_eq!(actual.id(), expected.id());
+    assert_eq!(actual.commitment(), expected.commitment());
+    for changed in [
+        with_parts(&original, |header, _, _| {
+            header.payload_hash = Hash32([7; 32])
+        }),
+        with_parts(&original, |header, _, _| header.payload_len += 1),
+        with_parts(&original, |_, _, preimage| {
+            let (x, mut body) = fixture_result_parts(preimage);
+            body.execution.executed_block_wire_hash = Hash::new(b"another execution");
+            *preimage = fixture_result_preimage(&x, &body);
+        }),
+        with_parts(&original, |_, _, preimage| {
+            let (x, mut body) = fixture_result_parts(preimage);
+            body.execution.executed_block_wire_len += 1;
+            *preimage = fixture_result_preimage(&x, &body);
+        }),
+    ] {
+        let expected = read_frame(changed.clone(), 3, chain.root_scope()).unwrap_err();
+        let actual = read(changed).unwrap_err();
+        assert_eq!(
+            crate::execution_attempt::expect_completed_rejection(actual),
+            crate::execution_attempt::expect_completed_rejection(expected),
+        );
+    }
 }
 
 /// Pure epoch-shape reuse must still admit and authenticate every actual source,

@@ -227,8 +227,7 @@ fn native_finality(
         || genesis
             .external_transactions()
             .next()
-            .and_then(|t| t.authority().try_signatory())
-            != Some(&public)
+            .is_none_or(|t| t.authority().bind_signer_key(&public).is_err())
         || *NetworkId::from_genesis_hash(genesis.hash()).as_bytes() != digest(network_id_hex)?
     {
         return Err(invalid(

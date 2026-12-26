@@ -6,16 +6,55 @@ fn invalid_initial_permission_payload(
     error: impl core::fmt::Debug,
 ) -> ValidationFail {
     ValidationFail::NotPermitted(format!(
-        "{permission:?}: Invalid permission payload ({error:?})"
+        "{permission:?}: Invalid permission payload ({error:?})",
+        permission = crate::stable_debug::Ascii(&permission),
+        error = crate::stable_debug::Ascii(&error),
     ))
+}
+/// Decide a failed permission payload decode. An allocator refusal, or a ceiling of a live
+/// enclosing scope, is this node's unfinished work: it defers. Every other error is the
+/// committed refusal each node writes.
+fn permission_payload_attempt_error(
+    permission: &Permission,
+    error: iroha_executor_data_model::TryFromDataModelObjectError,
+) -> crate::execution_attempt::ExecutionAttemptError<ValidationFail> {
+    use iroha_executor_data_model::TryFromDataModelObjectError::Deserialize;
+    match error {
+        Deserialize(error) if !cfg!(all(test, sumeragi_core_mutation = "HC30")) => {
+            crate::execution_attempt::json_decode_attempt_error(error, |error| {
+                invalid_initial_permission_payload(permission, Deserialize(error))
+            })
+        }
+        error => invalid_initial_permission_payload(permission, error).into(),
+    }
+}
+/// Decode `permission` as one exact token type. `None` is a completed answer: another
+/// permission, or a payload every node finds malformed. A local refusal defers.
+fn permission_token_attempt<T>(
+    permission: &Permission,
+) -> Result<Option<T>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>>
+where
+    T: for<'a> TryFrom<
+            &'a Permission,
+            Error = iroha_executor_data_model::TryFromDataModelObjectError,
+        >,
+{
+    use crate::execution_attempt::ExecutionAttemptError;
+    match T::try_from(permission) {
+        Ok(token) => Ok(Some(token)),
+        Err(error) => match permission_payload_attempt_error(permission, error) {
+            ExecutionAttemptError::Deferred(reason) => Err(ExecutionAttemptError::Deferred(reason)),
+            ExecutionAttemptError::Rejected(_) => Ok(None),
+        },
+    }
 }
 fn validate_initial_permission_payload_constraints(
     permission: &Permission,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     macro_rules! validate_governance_selector {
         ($permission_ty:path) => {{
             let token = <$permission_ty>::try_from(permission)
-                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+                .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if !iroha_data_model::governance::is_valid_governance_selector_v1(&token.referendum_id)
             {
                 return Err(invalid_initial_permission_payload(
@@ -24,25 +63,27 @@ fn validate_initial_permission_payload_constraints(
                         "referendum_id must match canonical governance selector V1 `{}`",
                         iroha_data_model::governance::GOVERNANCE_SELECTOR_V1_PATTERN
                     ),
-                ));
+                )
+                .into());
             }
         }};
     }
     macro_rules! validate_exact_unit_permission {
         ($permission_ty:path) => {{
             let _ = <$permission_ty>::try_from(permission)
-                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+                .map_err(|error| permission_payload_attempt_error(permission, error))?;
         }};
     }
     macro_rules! validate_exact_deployment_permission {
         ($permission_ty:path) => {{
             let token = <$permission_ty>::try_from(permission)
-                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+                .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if Permission::from(token) != *permission {
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the exact deployment scope",
-                ));
+                )
+                .into());
             }
         }};
     }
@@ -79,7 +120,8 @@ fn validate_initial_permission_payload_constraints(
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the unit payload",
-                ));
+                )
+                .into());
             }
         }
         "CanManageSorafsFinalPromotionCustody" => validate_exact_deployment_permission!(
@@ -101,75 +143,81 @@ fn validate_initial_permission_payload_constraints(
             let token = executor_permission::sorafs::CanOperateSorafsStreamTokenGateway::try_from(
                 permission,
             )
-            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if token.gateway_id == [0; 32] || Permission::from(token) != *permission {
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the exact nonzero gateway scope",
-                ));
+                )
+                .into());
             }
         }
         "CanCheckSorafsStreamTokenGateway" => {
             let token =
                 executor_permission::sorafs::CanCheckSorafsStreamTokenGateway::try_from(permission)
-                    .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+                    .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if token.gateway_id == [0; 32] || Permission::from(token) != *permission {
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the exact nonzero gateway scope",
-                ));
+                )
+                .into());
             }
         }
         "CanManageSorafsStreamTokenCustody" => {
             let token = executor_permission::sorafs::CanManageSorafsStreamTokenCustody::try_from(
                 permission,
             )
-            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if Permission::from(token) != *permission {
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the exact provider scope",
-                ));
+                )
+                .into());
             }
         }
         "CanCompleteSorafsReplicationOrder" => {
             let token = executor_permission::sorafs::CanCompleteSorafsReplicationOrder::try_from(
                 permission,
             )
-            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if token.provider_id.as_bytes() == &[0; 32] || Permission::from(token) != *permission {
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the exact nonzero provider scope",
-                ));
+                )
+                .into());
             }
         }
         "CanOperateSorafsRepair" => {
             let token = executor_permission::sorafs::CanOperateSorafsRepair::try_from(permission)
-                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+                .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if Permission::from(token) != *permission {
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the exact provider scope",
-                ));
+                )
+                .into());
             }
         }
         "CanRecordSorafsProofOutcome" => {
             let token =
                 executor_permission::sorafs::CanRecordSorafsProofOutcome::try_from(permission)
-                    .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+                    .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if Permission::from(token) != *permission {
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the exact provider scope",
-                ));
+                )
+                .into());
             }
         }
         "CanGovernSoracloudFhe" => {
-            let scope = permission
-                .payload()
-                .try_into_any_norito::<iroha_data_model::soracloud::SoracloudFheGovernancePermissionScopeV1>()
-                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            let scope: iroha_data_model::soracloud::SoracloudFheGovernancePermissionScopeV1 =
+                crate::execution_attempt::metadata_field(permission.payload(), |error| {
+                    invalid_initial_permission_payload(permission, error)
+                })?;
             scope
                 .validate()
                 .map_err(|error| invalid_initial_permission_payload(permission, error))?;
@@ -177,7 +225,8 @@ fn validate_initial_permission_payload_constraints(
                 return Err(invalid_initial_permission_payload(
                     permission,
                     "permission requires the exact service and policy scope",
-                ));
+                )
+                .into());
             }
         }
         "CanManageConsensusKeys" => {
@@ -202,7 +251,6 @@ fn validate_initial_permission_payload_constraints(
     }
     Ok(())
 }
-// Unlike generic payload shape checks, this read must preserve local codec refusals.
 fn decode_exact_amx_approval_permission(
     permission: &Permission,
 ) -> Result<
@@ -437,7 +485,7 @@ fn initial_permission_capability_root_authority(
     macro_rules! decode {
         ($permission_ty:path) => {
             <$permission_ty>::try_from(permission)
-                .map_err(|error| invalid_initial_permission_payload(permission, error))?
+                .map_err(|error| permission_payload_attempt_error(permission, error))?
         };
     }
     let result = match permission.name() {
@@ -858,9 +906,9 @@ fn contract_permission_delegation_allowed(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
     permission: &Permission,
-) -> Result<bool, ValidationFail> {
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let token = executor_permission::smart_contract::CanUseContractPermission::try_from(permission)
-        .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+        .map_err(|error| permission_payload_attempt_error(permission, error))?;
     let manifest =
         retained_contract_authorization_manifest(&state_transaction.world, &token.contract)?;
     if !manifest.permissions().iter().any(|declaration| {
@@ -870,7 +918,8 @@ fn contract_permission_delegation_allowed(
         return Err(ValidationFail::NotPermitted(
             "scoped contract grant must name an Instance permission declared by the current code"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
     let binding = code::fetch_contract_lifecycle_binding(&state_transaction.world, &token.contract)
         .map_err(ValidationFail::NotPermitted)?;
@@ -885,14 +934,15 @@ fn contract_entrypoint_authorization_delegation_allowed(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
     permission: &Permission,
-) -> Result<bool, ValidationFail> {
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let token =
         executor_permission::smart_contract::CanInvokeContractEntrypoint::try_from(permission)
-            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
     if token.entrypoint.is_empty() || token.entrypoint.trim() != token.entrypoint {
         return Err(ValidationFail::NotPermitted(
             "contract entrypoint permission must use a non-empty canonical selector".to_owned(),
-        ));
+        )
+        .into());
     }
     if !matches!(
         token.entrypoint.as_str(),
@@ -900,7 +950,8 @@ fn contract_entrypoint_authorization_delegation_allowed(
     ) {
         return Err(ValidationFail::NotPermitted(
             "CanInvokeContractEntrypoint authorizes only runtime lifecycle hooks".to_owned(),
-        ));
+        )
+        .into());
     }
     let manifest =
         retained_contract_authorization_manifest(&state_transaction.world, &token.contract)?;
@@ -911,7 +962,8 @@ fn contract_entrypoint_authorization_delegation_allowed(
         return Err(ValidationFail::NotPermitted(
             "lifecycle grant must name a RuntimeLifecycle hook declared by the current code"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
     if is_initial_genesis_context(state_transaction)
         || authority_has_permission(&state_transaction.world, authority, permission)?
@@ -938,7 +990,9 @@ fn initial_permission_delegation_allowed(
     if (permission.name() == "CanReadStateRow"
         && crate::runtime::keyed_state::selected(state_transaction.world.runtime_selection()))
         || (permission.name() == crate::runtime::state_scope_permission::NAME
-            && crate::runtime::state_scope_permission::selected(state_transaction.world.runtime_selection()))
+            && crate::runtime::state_scope_permission::selected(
+                state_transaction.world.runtime_selection(),
+            ))
     {
         return Ok(authority_has_permission(
             &state_transaction.world,
@@ -960,7 +1014,7 @@ fn initial_permission_delegation_allowed(
         let token = executor_permission::asset_definition::CanManageAssetDefinitionAlias::try_from(
             permission,
         )
-        .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+        .map_err(|error| permission_payload_attempt_error(permission, error))?;
         !matches!(
             token.scope,
             executor_permission::asset_definition::AssetDefinitionAliasPermissionScope::Alias(_)
@@ -1019,7 +1073,7 @@ fn authority_can_enroll_dpn_account(
         }
         validate_initial_permission_payload_constraints(permission)?;
         let token = executor_permission::dpn::CanGrantDpnUserForAccountDomain::try_from(permission)
-            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
         for alias in world.bound_account_aliases(destination) {
             if alias
                 .domain_id(world.dataspace_catalog())
@@ -1054,7 +1108,7 @@ fn initial_permission_revocation_allowed(
     if permission.name() == "CanGrantDpnUserForAccountDomain" {
         validate_initial_permission_payload_constraints(permission)?;
         let token = executor_permission::dpn::CanGrantDpnUserForAccountDomain::try_from(permission)
-            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
         let admin: Permission = executor_permission::dpn::DpnAdmin.into();
         if authority_has_direct_permission(&state_transaction.world, authority, &admin)? {
             return Ok(true);
@@ -1075,7 +1129,7 @@ fn initial_permission_revocation_allowed(
         let token = executor_permission::asset_definition::CanManageAssetDefinitionAlias::try_from(
             permission,
         )
-        .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+        .map_err(|error| permission_payload_attempt_error(permission, error))?;
         if let executor_permission::asset_definition::AssetDefinitionAliasPermissionScope::Alias(
             alias,
         ) = &token.scope
@@ -1099,7 +1153,7 @@ fn restricted_dataspace_read_owner(
     permission: &Permission,
 ) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let token = executor_permission::query::CanReadRestrictedDataspace::try_from(permission)
-        .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+        .map_err(|error| permission_payload_attempt_error(permission, error))?;
     if Permission::from(token) != *permission {
         return Err(invalid_initial_permission_payload(
             permission,
@@ -1134,6 +1188,21 @@ fn selected_permission_mutation_allowed(
         )
     {
         return restricted_dataspace_read_owner(state_transaction, authority, permission);
+    }
+    if permission.name() == crate::runtime::soracloud_service_permission::NAME
+        && crate::runtime::soracloud_service_permission::selected(
+            state_transaction.world.runtime_selection(),
+        )
+    {
+        return Ok(
+            crate::runtime::soracloud_service_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                permission,
+                is_revoke,
+            )
+            .is_ok(),
+        );
     }
     if permission.name() == crate::runtime::content_publish_permission::NAME
         && crate::runtime::content_publish_permission::selected(
@@ -1576,6 +1645,41 @@ fn can_modify_nft_metadata_initial(
         &(executor_permission::nft::CanModifyNftMetadata { nft: nft.clone() }.into()),
     )
 }
+/// Whether a direct or role grant of `authority` carries the payload of `CanModifyNftMetadata`
+/// for `nft_id`.
+fn has_modify_nft_metadata_permission(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    nft_id: &iroha_data_model::nft::NftId,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    // A payload of another shape is not this grant; an unfinished read says nothing.
+    let is_target_permission = |permission: &Permission| {
+        crate::execution_attempt::metadata_hint::<executor_permission::nft::CanModifyNftMetadata>(
+            Some(permission.payload()),
+        )
+        .map(|token| token.is_some_and(|token| token.nft == *nft_id))
+        .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)
+    };
+    let permissions = state_transaction
+        .world
+        .account_permissions_iter(authority)
+        .map_err(|err| ValidationFail::InstructionFailed(InstructionExecutionError::Find(err)))?;
+    for permission in permissions {
+        if is_target_permission(permission)? {
+            return Ok(true);
+        }
+    }
+    for role_id in state_transaction.world.account_roles_iter(authority) {
+        if let Some(role) = state_transaction.world.roles.get(role_id) {
+            for permission in &role.permissions {
+                if is_target_permission(permission)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
 fn can_modify_trigger_initial(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -1806,10 +1910,12 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
         iroha_data_model::isi::game::RegisterExecutionProofProfileV1,
         iroha_data_model::isi::game::VerifyExecutionProofV1,
         iroha_data_model::isi::game::SettleGameSessionV1,
+        iroha_data_model::isi::game::SettleStockSessionV1,
         iroha_data_model::isi::game::OpenGameSessionV1,
         iroha_data_model::isi::game::JoinGameSessionV1,
         iroha_data_model::isi::game::StartGameSessionV1,
         iroha_data_model::isi::game::CommitGameCheckpointV1,
+        iroha_data_model::isi::game::CommitStockCheckpointV1,
         iroha_data_model::isi::game::ChallengeGameSessionV1,
         iroha_data_model::isi::game::CommitGameInputsV1,
         iroha_data_model::isi::game::RevealGameInputsV1,
@@ -1901,6 +2007,12 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
         iroha_data_model::isi::kaigi::RegisterKaigiRelay,
         iroha_data_model::isi::kaigi::UnregisterKaigiRelay,
         iroha_data_model::isi::kaigi::ReportKaigiRelayHealth,
+        iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1,
+        iroha_data_model::isi::kaigi_session::PruneKaigiV1,
+        iroha_data_model::isi::kaigi_session::SetKaigiTariffV1,
+        iroha_data_model::isi::kaigi_session::FundKaigiUsageV1,
+        iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1,
+        iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1,
     ) {
         return true;
     }
@@ -1947,6 +2059,8 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
     if is_any!(
         iroha_data_model::isi::governance::RegisterCitizen,
         iroha_data_model::isi::governance::UnregisterCitizen,
+        // Creating a referendum takes a citizenship record at the configured bond.
+        iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1,
     ) {
         return true;
     }
@@ -2998,7 +3112,7 @@ where
                 )?;
                 ivm::IvmProfileId::C10_ABI_V1
             } else {
-                crate::smartcontracts::ivm::profile::resolve_raw_artifact(state.world(), code_bytes)
+                crate::smartcontracts::ivm::profile::resolve_artifact(state.world(), code_bytes)
                     .id()
             };
             let summary = ivm_cache
@@ -3029,11 +3143,7 @@ where
                 summary.prepared_contract(),
                 identity.contract_alias.as_ref(),
             )?;
-            validate_prepared_ivm_execution_policy_for_profile(
-                state,
-                summary.profile(),
-                &summary.metadata,
-            )?;
+            validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
             let manifest =
                 code::registered_manifest::RegisteredManifest::get(state.world(), &artifact_id)
                     .ok_or_else(|| {
@@ -3068,11 +3178,7 @@ where
                             summary.code_hash,
                         ),
                     )?;
-                    validate_prepared_ivm_execution_policy_for_profile(
-                        state,
-                        summary.profile(),
-                        &summary.metadata,
-                    )?;
+                    validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
                     return Ok(());
                 }
                 ExecutableProgramSummary::Contract(summary) => summary,
@@ -3101,17 +3207,13 @@ where
                 &selector,
                 &identity,
             )?;
-            validate_prepared_ivm_execution_policy_for_profile(
-                state,
-                summary.profile(),
-                &summary.metadata,
-            )?;
+            validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
             crate::pipeline::overlay::validate_contract_binding(
                 state,
                 transaction.payload(),
                 &summary,
             )
-            .map_err(overlay_build_error_to_validation_fail)?;
+            .map_err(overlay_permission_error)?;
             Ok(())
         }
         Executable::IvmProved(proved) => {
@@ -3136,17 +3238,13 @@ where
                 &selector,
                 &identity,
             )?;
-            validate_governed_ivm_proved_execution_policy(
-                state,
-                summary.profile(),
-                &summary.metadata,
-            )?;
+            validate_governed_ivm_proved_execution_policy(state, &summary.metadata)?;
             crate::pipeline::overlay::validate_contract_binding(
                 state,
                 transaction.payload(),
                 &summary,
             )
-            .map_err(overlay_build_error_to_validation_fail)?;
+            .map_err(overlay_permission_error)?;
             Ok(())
         }
     }
@@ -3316,7 +3414,18 @@ pub(crate) fn valid_contract_runtime_subject_for_admission(
 fn normalize_role_permission_for_initial_executor(
     state_transaction: &StateTransaction<'_, '_>,
     permission: &Permission,
-) -> Result<Permission, ValidationFail> {
+) -> Result<Permission, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    if crate::runtime::soracloud_service_permission::guard_role_grant(
+        &state_transaction.world,
+        permission,
+    )
+    .is_err()
+    {
+        return Err(ValidationFail::NotPermitted(
+            "CanManageSoracloudService is a direct account permission".to_owned(),
+        )
+        .into());
+    }
     // The governed content-publishing permission is a direct account permission wherever the
     // root selected it; elsewhere its name stays unknown, as on the frozen baseline.
     if permission.name() == crate::runtime::content_publish_permission::NAME
@@ -3326,7 +3435,8 @@ fn normalize_role_permission_for_initial_executor(
     {
         return Err(ValidationFail::NotPermitted(
             "CanPublishContentBundle is a direct account permission".to_owned(),
-        ));
+        )
+        .into());
     }
     let known_permission = state_transaction
         .world
@@ -3338,13 +3448,16 @@ fn normalize_role_permission_for_initial_executor(
         || is_builtin_initial_permission_name(permission.name());
     if !known_permission {
         return Err(ValidationFail::NotPermitted(format!(
-            "{permission:?}: Unknown permission"
-        )));
+            "{permission:?}: Unknown permission",
+            permission = crate::stable_debug::Ascii(&permission),
+        ))
+        .into());
     }
     if permission.name() == "CanPrepareAmx" {
         return Err(ValidationFail::NotPermitted(
             "AMX debit approval requires a direct owner-issued account permission".to_owned(),
-        ));
+        )
+        .into());
     }
     validate_initial_permission_payload_constraints(permission)?;
     if is_initial_genesis_context(state_transaction)
@@ -3355,15 +3468,12 @@ fn normalize_role_permission_for_initial_executor(
     {
         return Err(ValidationFail::NotPermitted(
             "gateway scoped permissions require a configured post-genesis scope".to_owned(),
-        ));
+        )
+        .into());
     }
     if permission.name() == "CanTransferAsset" {
         let normalized = executor_permission::asset::CanTransferAsset::try_from(permission)
-            .map_err(|err| {
-                ValidationFail::NotPermitted(format!(
-                    "{permission:?}: Invalid permission payload ({err:?})"
-                ))
-            })?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
         return Ok(normalized.into());
     }
     Ok(permission.clone())
@@ -3563,6 +3673,305 @@ mod kagemusha_permission_tests {
     }
 }
 
+/// A local refusal while a permission payload is read is unfinished work, never a committed
+/// refusal or a missing grant (mutation HC30).
+#[cfg(test)]
+mod permission_payload_deferral_tests {
+    use super::*;
+    use crate::execution_attempt::ExecutionAttemptError;
+    use iroha_data_model::{
+        Registrable,
+        asset::{AssetDefinitionId, AssetId},
+        smart_contract::ContractAddress,
+    };
+    use iroha_executor_data_model::TryFromDataModelObjectError;
+    use iroha_model_base::{domain::DomainId, topology::DataSpaceId};
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    /// Run `read` in a live scope that admits no allocation. Another node, or this one outside
+    /// the scope, completes the same read.
+    fn without_memory<R>(read: impl FnOnce() -> R) -> R {
+        norito::core::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64),
+            read,
+        )
+    }
+
+    fn deferred<T>(result: &Result<T, ExecutionAttemptError<ValidationFail>>) -> bool {
+        matches!(result, Err(ExecutionAttemptError::Deferred(_)))
+    }
+
+    fn rejected<T>(result: &Result<T, ExecutionAttemptError<ValidationFail>>) -> bool {
+        matches!(result, Err(ExecutionAttemptError::Rejected(_)))
+    }
+
+    fn contract() -> ContractAddress {
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"deferral")),
+        );
+        ContractAddress::derive(&network, &ALICE_ID, 1, DataSpaceId::UNIVERSAL).unwrap()
+    }
+
+    fn use_contract() -> Permission {
+        executor_permission::smart_contract::CanUseContractPermission {
+            contract: contract(),
+            permission: "write".parse().unwrap(),
+        }
+        .into()
+    }
+
+    fn invoke_contract() -> Permission {
+        executor_permission::smart_contract::CanInvokeContractEntrypoint {
+            contract: contract(),
+            entrypoint: "hajimari".to_owned(),
+        }
+        .into()
+    }
+
+    fn transfer_asset(owner: &AccountId) -> Permission {
+        let definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("deferral", "universal").unwrap(),
+            "cash".parse().unwrap(),
+        );
+        executor_permission::asset::CanTransferAsset {
+            asset: AssetId::new(definition, owner.clone()),
+        }
+        .into()
+    }
+
+    fn fhe_scope() -> Permission {
+        Permission::new(
+            "CanGovernSoracloudFhe".to_owned(),
+            Json::new(iroha_data_model::soracloud::SoracloudFheGovernancePermissionScopeV1 {
+                schema_version:
+                    iroha_data_model::soracloud::SORACLOUD_FHE_GOVERNANCE_PERMISSION_SCOPE_VERSION_V1,
+                service_name: "service_with_a_name_longer_than_any_inline_buffer".parse().unwrap(),
+                policy_name: "policy_with_a_name_longer_than_any_inline_buffer".parse().unwrap(),
+            }),
+        )
+    }
+
+    fn state() -> crate::state::State {
+        crate::state::State::new_for_testing(
+            crate::state::World::with(
+                [],
+                [
+                    Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                    Account::new(BOB_ID.clone()).build(&BOB_ID),
+                ],
+                [],
+            ),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        )
+    }
+
+    fn header() -> iroha_data_model::block::BlockHeader {
+        iroha_data_model::block::BlockHeader::new(2.try_into().unwrap(), None, None, 1000, 0)
+    }
+
+    #[test]
+    fn payload_refusal_keeps_the_committed_text_and_defers_an_allocator_failure() {
+        let malformed = Permission::new("CanTransferAsset".to_owned(), Json::new(5_u32));
+        let error =
+            || executor_permission::asset::CanTransferAsset::try_from(&malformed).unwrap_err();
+        let ExecutionAttemptError::Rejected(refusal) =
+            permission_payload_attempt_error(&malformed, error())
+        else {
+            panic!("a malformed payload is every node's refusal")
+        };
+        assert_eq!(
+            refusal,
+            invalid_initial_permission_payload(&malformed, error()),
+            "the committed text is unchanged"
+        );
+        assert!(matches!(
+            permission_payload_attempt_error(
+                &malformed,
+                TryFromDataModelObjectError::UnknownIdent("CanTransferAsset".to_owned()),
+            ),
+            ExecutionAttemptError::Rejected(ValidationFail::NotPermitted(_))
+        ));
+        assert!(matches!(
+            permission_payload_attempt_error(
+                &malformed,
+                TryFromDataModelObjectError::Deserialize(norito::json::Error::AllocationFailed),
+            ),
+            ExecutionAttemptError::Deferred(reason)
+                if reason.reason() == ivm::error::ExecutionDeferral::AllocationUnavailable
+        ));
+    }
+
+    #[test]
+    fn token_lookup_defers_instead_of_reporting_another_permission() {
+        use executor_permission::asset::CanTransferAsset;
+        let token = transfer_asset(&ALICE_ID);
+        assert!(matches!(
+            permission_token_attempt::<CanTransferAsset>(&token),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            permission_token_attempt::<CanTransferAsset>(&use_contract()),
+            Ok(None)
+        ));
+        let malformed = Permission::new("CanTransferAsset".to_owned(), Json::new(5_u32));
+        assert!(matches!(
+            permission_token_attempt::<CanTransferAsset>(&malformed),
+            Ok(None)
+        ));
+        assert!(deferred(&without_memory(|| {
+            permission_token_attempt::<CanTransferAsset>(&token)
+        })));
+    }
+
+    #[test]
+    fn payload_constraints_defer_a_local_refusal() {
+        for permission in [use_contract(), fhe_scope()] {
+            validate_initial_permission_payload_constraints(&permission).unwrap();
+            assert!(
+                deferred(&without_memory(|| {
+                    validate_initial_permission_payload_constraints(&permission)
+                })),
+                "{permission:?}"
+            );
+            let malformed = Permission::new(permission.name().to_owned(), Json::new(5_u32));
+            assert!(rejected(&validate_initial_permission_payload_constraints(
+                &malformed
+            )));
+        }
+    }
+
+    #[test]
+    fn role_permission_normalization_defers_a_local_refusal() {
+        let state = state();
+        let mut block = state.block(header());
+        let tx = block.transaction();
+        let token = transfer_asset(&ALICE_ID);
+        assert_eq!(
+            normalize_role_permission_for_initial_executor(&tx, &token).unwrap(),
+            token
+        );
+        assert!(deferred(&without_memory(|| {
+            normalize_role_permission_for_initial_executor(&tx, &token)
+        })));
+    }
+
+    #[test]
+    fn contract_delegation_defers_a_local_refusal() {
+        let state = state();
+        let mut block = state.block(header());
+        let tx = block.transaction();
+        // No contract is deployed, so a completed read is refused.
+        let (usage, invocation) = (use_contract(), invoke_contract());
+        let delegate_usage = || contract_permission_delegation_allowed(&tx, &ALICE_ID, &usage);
+        let delegate_invocation =
+            || contract_entrypoint_authorization_delegation_allowed(&tx, &ALICE_ID, &invocation);
+        assert!(rejected(&delegate_usage()));
+        assert!(rejected(&delegate_invocation()));
+        assert!(deferred(&without_memory(delegate_usage)));
+        assert!(deferred(&without_memory(delegate_invocation)));
+        for permission in [usage, invocation] {
+            let grant: InstructionBox =
+                Grant::account_permission(permission, BOB_ID.clone()).into();
+            assert!(rejected(
+                &ensure_contract_entrypoint_authorization_mutation_allowed(&tx, &ALICE_ID, &grant)
+            ));
+            assert!(deferred(&without_memory(|| {
+                ensure_contract_entrypoint_authorization_mutation_allowed(&tx, &ALICE_ID, &grant)
+            })));
+        }
+    }
+
+    /// The two code-management tokens carry a unit payload, whose decode owns no memory. Their
+    /// completed refusals stay rejections.
+    #[test]
+    fn code_management_refusals_stay_completed() {
+        let state = state();
+        let mut block = state.block(header());
+        let tx = block.transaction();
+        for name in [
+            "CanManageSmartContractCode",
+            "CanGrantSmartContractCodeManagement",
+        ] {
+            for payload in [Json::new(()), Json::new(5_u32)] {
+                let permission = Permission::new(name.to_owned(), payload);
+                assert!(rejected(
+                    &ensure_contract_code_management_permission_lifecycle(
+                        &tx,
+                        &ALICE_ID,
+                        &permission
+                    )
+                ));
+                let grant: InstructionBox =
+                    Grant::account_permission(permission, BOB_ID.clone()).into();
+                assert!(rejected(
+                    &ensure_contract_deployment_permission_mutation_allowed(&tx, &ALICE_ID, &grant)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn contract_runtime_grant_defers_a_local_refusal() {
+        let state = state();
+        let mut block = state.block(header());
+        let tx = block.transaction();
+        let address = contract();
+        let subject = address.subject_id();
+        let context = ContractRuntimeExecutionContext {
+            contract_subject: subject.clone(),
+            contract_address: address,
+            contract_alias: None,
+            entrypoint: "write".to_owned(),
+        };
+        let grant = |permission: Permission| -> InstructionBox {
+            Grant::account_permission(permission, BOB_ID.clone()).into()
+        };
+        let check = |instruction: &InstructionBox| {
+            ensure_contract_runtime_permission_mutation_allowed(
+                &tx.world,
+                &subject,
+                instruction,
+                Some(&context),
+            )
+        };
+        let own = grant(use_contract());
+        let foreign = grant(transfer_asset(&ALICE_ID));
+        let trigger = grant(
+            executor_permission::trigger::CanExecuteTrigger {
+                trigger: "trigger_with_a_name_longer_than_any_inline_buffer"
+                    .parse()
+                    .unwrap(),
+            }
+            .into(),
+        );
+        check(&own).unwrap();
+        assert!(rejected(&check(&foreign)));
+        assert!(rejected(&check(&trigger)));
+        for instruction in [&own, &foreign, &trigger] {
+            assert!(deferred(&without_memory(|| check(instruction))));
+        }
+    }
+
+    #[test]
+    fn nft_metadata_grant_lookup_defers_a_local_refusal() {
+        let state = state();
+        let mut block = state.block(header());
+        let mut tx = block.transaction();
+        let nft: iroha_data_model::nft::NftId = "ticket$users.universal".parse().unwrap();
+        let other: iroha_data_model::nft::NftId = "other$users.universal".parse().unwrap();
+        tx.world.add_account_permission(
+            &ALICE_ID,
+            executor_permission::nft::CanModifyNftMetadata { nft: nft.clone() }.into(),
+        );
+        assert!(has_modify_nft_metadata_permission(&tx, &ALICE_ID, &nft).unwrap());
+        assert!(!has_modify_nft_metadata_permission(&tx, &ALICE_ID, &other).unwrap());
+        assert!(!has_modify_nft_metadata_permission(&tx, &BOB_ID, &nft).unwrap());
+        assert!(deferred(&without_memory(|| {
+            has_modify_nft_metadata_permission(&tx, &ALICE_ID, &nft)
+        })));
+    }
+}
 #[cfg(test)]
 mod initial_amx_approval_permission_tests {
     use super::*;
@@ -3622,5 +4031,59 @@ mod initial_amx_approval_permission_tests {
             decode_exact_amx_approval_permission(&extra),
             Err(crate::execution_attempt::ExecutionAttemptError::Rejected(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod stable_rejection_text_tests {
+    use super::*;
+
+    fn refusal(payload: &str) -> String {
+        let state = crate::state::State::new_for_testing(
+            crate::state::World::default(),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+            1.try_into().unwrap(),
+            None,
+            None,
+            1000,
+            0,
+        ));
+        let tx = block.transaction();
+        let permission = Permission::new(
+            "CanTransferAsset".parse().unwrap(),
+            Json::from_raw_json(payload.to_owned()).expect("canonical payload"),
+        );
+        match normalize_role_permission_for_initial_executor(&tx, &permission) {
+            Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+                ValidationFail::NotPermitted(text),
+            )) => text,
+            other => panic!("expected a payload refusal: {other:?}"),
+        }
+    }
+
+    /// The committed refusal of a `CanTransferAsset` payload writes every
+    /// non-ASCII character as `\u{h}`, so the six characters whose `Debug` form
+    /// differs between Rust 1.95 and 1.99.1 commit one text under both. The
+    /// Makoto peer writes the same bytes (conformance/transfer_payload).
+    #[test]
+    fn payload_refusals_write_non_ascii_characters_as_unicode_escapes() {
+        assert_eq!(
+            refusal("{\"a\":\"\u{ff9e}\u{3164}\u{7f}\",\"asset\":5}"),
+            "Permission { name: \"CanTransferAsset\", payload: Json(\"{\\\"a\\\":\\\"\\u{ff9e}\\u{3164}\\u{7f}\\\",\\\"asset\\\":5}\") }: \
+             Invalid permission payload (Deserialize(UnexpectedCharacter { found: Char('5'), byte: 23, line: 1, col: 24 }))"
+        );
+        for character in [
+            '\u{115f}', '\u{1160}', '\u{3164}', '\u{ff9e}', '\u{ff9f}', '\u{ffa0}', 'é',
+        ] {
+            let text = refusal(&format!("{{\"a\":\"{character}\"}}"));
+            assert!(text.is_ascii(), "{text}");
+            assert!(
+                text.contains(&format!("\\u{{{:x}}}", u32::from(character))),
+                "{text}"
+            );
+        }
     }
 }

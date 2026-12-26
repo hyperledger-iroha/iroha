@@ -1361,6 +1361,18 @@ pub const PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1: usize = 4
     + PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_NONCE_BYTES_V1
     + PRIVACY_IVM_PRIVATE_NOTE_PLAINTEXT_BYTES_V1
     + PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_TAG_BYTES_V1;
+/// Magic prefix of the hybrid X25519 + ML-KEM-768 ciphertext of an atomic private
+/// settlement output.
+pub const PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1: [u8; 4] = *b"IPH1";
+/// ML-KEM-768 ciphertext width inside a hybrid settlement-output ciphertext.
+pub const PRIVACY_IVM_PRIVATE_HYBRID_ML_KEM_CIPHERTEXT_BYTES_V1: usize = 1_088;
+/// Exact hybrid settlement-output ciphertext width: magic, ML-KEM-768 ciphertext,
+/// XChaCha20 nonce, fixed-width note and Poly1305 tag (1,312 bytes).
+pub const PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1: usize = 4
+    + PRIVACY_IVM_PRIVATE_HYBRID_ML_KEM_CIPHERTEXT_BYTES_V1
+    + PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_NONCE_BYTES_V1
+    + PRIVACY_IVM_PRIVATE_NOTE_PLAINTEXT_BYTES_V1
+    + PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_TAG_BYTES_V1;
 /// Typed encrypted payload for one complete FCMP++ output tuple.
 ///
 /// The output identifier is a ledger index only. The statement and native curve tree always retain
@@ -3854,7 +3866,7 @@ impl PrivacyCapabilitySnapshotV1 {
     }
 }
 /// Exact native bridge ABI required by the first-release privacy SDK surface.
-pub const PRIVACY_BRIDGE_ABI_VERSION_V1: u32 = 33;
+pub const PRIVACY_BRIDGE_ABI_VERSION_V1: u32 = 34;
 /// Maximum accepted size of one canonical local compiled-profile catalog archive.
 pub const PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1: usize = 256 * 1024;
 /// Maximum elements accepted in one catalog sequence.

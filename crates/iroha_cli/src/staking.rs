@@ -19,6 +19,7 @@ use iroha::data_model::{
     prelude::AccountId,
 };
 use iroha_crypto::{Hash, SignatureOf};
+use iroha_data_model::nexus::DelegationTerms;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::topology::LaneId;
@@ -26,6 +27,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+mod committee;
 
 // A claim carries at most 64 record references and 64 exact custody sources.
 // Bound bytes and JSON geometry before allocating the typed signed payload.
@@ -37,15 +40,41 @@ const STAKING_PLAN_DECODE_LIMITS: norito::DecodeLimits = norito::DecodeLimits::n
     4 * MAX_STAKING_PLAN_BYTES,
     32,
 );
+/// Longest release horizon accepted without an explicit override.
+const MAX_RELEASE_HORIZON_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+
+/// Core applies no upper bound when a validator schedules its own withdrawal or exit, and a
+/// committed release time cannot be moved earlier. Refuse a value in the wrong unit, such as
+/// microseconds, before it can lock the stake for thousands of years.
+fn checked_release(release_at_ms: u64, allow_distant: bool, now_ms: u64) -> Result<u64> {
+    eyre::ensure!(
+        allow_distant || release_at_ms <= now_ms.saturating_add(MAX_RELEASE_HORIZON_MS),
+        "--release-at-ms {release_at_ms} is more than 366 days after the local clock ({now_ms} ms); \
+         the committed time cannot be moved earlier. Check that it is in milliseconds, or pass \
+         --allow-distant-release"
+    );
+    Ok(release_at_ms)
+}
+
+fn local_clock_ms() -> Result<u64> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .wrap_err("local clock precedes the Unix epoch")?;
+    u64::try_from(elapsed.as_millis()).wrap_err("local clock exceeds the protocol clock")
+}
+
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Collect original history pages and authenticate committee preparation evidence offline
+    #[command(subcommand)]
+    Committee(committee::Command),
     /// Observe an exact monetary plan, reported finalized tip and custody reserves before signing
     Prepare(PrepareArgs),
     /// Register a stake-elected validator on a public lane
     Register(RegisterArgs),
     /// Admit a consented validator on a stake-elected lane; fresh global admission requires an epoch key transition
     RegisterCandidate(RegisterCandidateArgs),
-    /// Rebind an existing validator to a replacement consensus peer
+    /// Rebind a pending validator or renew a missed readiness proof for a future draw
     Rebind(RebindArgs),
     /// Activate a pending validator once its scheduled activation height is reached
     Activate(ActivateArgs),
@@ -63,6 +92,7 @@ pub enum Command {
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            Command::Committee(args) => args.run(context),
             Command::Prepare(args) => args.run(context),
             Command::Register(args) => args.run(context),
             Command::RegisterCandidate(args) => args.run(context),
@@ -94,6 +124,30 @@ impl Run for PrepareArgs {
         context.print_data(&observation)
     }
 }
+/// Commission shared by candidate registration and nomination.
+#[derive(clap::Args, Debug, Default)]
+pub struct DelegationArgs {
+    /// Commission in basis points (0 to 10000). Omit at registration for self-stake only.
+    #[arg(long, value_name = "BPS", value_parser = clap::value_parser!(u16).range(0..=10000))]
+    pub operator_commission_bps: Option<u16>,
+}
+impl DelegationArgs {
+    fn signed_metadata(self, path: Option<&Path>) -> Result<(Metadata, Option<DelegationTerms>)> {
+        let mut metadata = match path {
+            Some(path) => load_staking_json::<Metadata>(path, "--metadata")?,
+            None => Metadata::default(),
+        };
+        if let Some(rate) = self.operator_commission_bps {
+            eyre::ensure!(
+                metadata.get(DelegationTerms::COMMISSION).is_none(),
+                "provide the commission once via --operator-commission-bps or --metadata"
+            );
+            metadata.insert(DelegationTerms::COMMISSION.parse()?, u32::from(rate));
+        }
+        let terms = DelegationTerms::read(&metadata).map_err(|reason| eyre!("{reason}"))?;
+        Ok((metadata, terms))
+    }
+}
 #[derive(clap::Args, Debug)]
 pub struct RegisterArgs {
     /// Lane id to register against
@@ -111,9 +165,11 @@ pub struct RegisterArgs {
     /// Exact initial self-bond quantity.
     #[arg(long, value_name = "QUANTITY")]
     pub initial_stake: iroha_primitives::numeric::Quantity,
-    /// Optional metadata JSON (Norito JSON object)
+    /// Additional metadata JSON. Omitting the commission admits self-stake only.
     #[arg(long, value_name = "PATH")]
     pub metadata: Option<PathBuf>,
+    #[command(flatten)]
+    pub delegation: DelegationArgs,
     /// Norito JSON `PublicLaneMonetaryPlanV1` with exact signed custody and transfer bindings
     #[arg(long, value_name = "PATH")]
     pub monetary_plan: PathBuf,
@@ -152,7 +208,7 @@ impl RegisterArgs {
                 ),
             "--monetary-plan must bind the registration source account, initial stake and registration precondition"
         );
-        let metadata = load_metadata(self.metadata.as_ref())?;
+        let (metadata, _) = self.delegation.signed_metadata(self.metadata.as_deref())?;
         Ok(RegisterPublicLaneValidator {
             lane_id,
             validator,
@@ -175,7 +231,8 @@ pub struct RegisterCandidateArgs {
     /// Exact future election boundary authorized by this candidate peer
     #[arg(long, value_name = "HEIGHT")]
     pub activation_height: u64,
-    /// Absolute path to an owner-only mode-0600 BLS-normal peer private-key file
+    /// Absolute path to an owner-only mode-0600 ML-DSA-65 or BLS-normal peer
+    /// private-key file. Global candidates need the incumbent or scheduled voting suite.
     #[arg(long, value_name = "PATH")]
     pub peer_private_key_file: PathBuf,
 }
@@ -200,8 +257,10 @@ impl Run for RegisterCandidateArgs {
             registration.peer_id.public_key() == key_pair.public_key(),
             "--peer-id does not match --peer-private-key-file"
         );
-        let proof_of_possession = iroha_crypto::bls_normal_pop_prove(key_pair.private_key())
-            .wrap_err("--peer-private-key-file must contain a BLS-normal consensus key")?;
+        let proof_of_possession = iroha_crypto::consensus_pop_prove(key_pair.private_key())
+            .wrap_err(
+                "--peer-private-key-file must contain an ML-DSA-65 or BLS-normal consensus key",
+            )?;
         let authorization = PublicLaneCandidateAuthorization::new(
             self.network_id,
             registration.clone(),
@@ -242,6 +301,9 @@ pub struct RebindArgs {
     /// Stored current peer binding being replaced
     #[arg(long, value_name = "PEER_ID")]
     pub previous_peer_id: PeerId,
+    /// Certified cancellation block hash to renew an AwaitingReadiness global peer
+    #[arg(long, value_name = "BLOCK_HASH")]
+    pub readiness_cutoff_hash: Option<iroha_crypto::HashOf<iroha::data_model::block::BlockHeader>>,
 }
 impl Run for RebindArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
@@ -261,14 +323,28 @@ impl Run for RebindArgs {
             peer_id.public_key() == key_pair.public_key(),
             "--peer-id does not match --peer-private-key-file"
         );
-        let authorization = PublicLanePeerBindingAuthorization::new(
-            self.network_id,
-            lane_id,
-            validator.clone(),
-            peer_id.clone(),
-            self.activation_height,
-            self.previous_peer_id,
-        );
+        let authorization = if let Some(cutoff) = self.readiness_cutoff_hash {
+            eyre::ensure!(
+                lane_id == LaneId::SINGLE && self.previous_peer_id == peer_id,
+                "--readiness-cutoff-hash requires the same global peer and previous peer"
+            );
+            PublicLanePeerBindingAuthorization::renew_readiness(
+                self.network_id,
+                validator.clone(),
+                peer_id.clone(),
+                self.activation_height,
+                cutoff,
+            )
+        } else {
+            PublicLanePeerBindingAuthorization::new(
+                self.network_id,
+                lane_id,
+                validator.clone(),
+                peer_id.clone(),
+                self.activation_height,
+                self.previous_peer_id,
+            )
+        };
         let signature = SignatureOf::try_new(key_pair.private_key(), &authorization)
             .wrap_err("failed to sign validator binding with the replacement peer key")?;
         let instruction =
@@ -304,15 +380,23 @@ pub struct ExitArgs {
     /// Release timestamp in milliseconds (must not precede current block timestamp)
     #[arg(long, value_name = "MILLIS")]
     pub release_at_ms: u64,
+    /// Accept a release more than 366 days away, which cannot be shortened later
+    #[arg(long)]
+    pub allow_distant_release: bool,
 }
 impl Run for ExitArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let lane_id = LaneId::new(self.lane_id);
         let validator = parse_account_id(context, &self.validator, "--validator")?;
+        let release_at_ms = checked_release(
+            self.release_at_ms,
+            self.allow_distant_release,
+            local_clock_ms()?,
+        )?;
         let instruction: InstructionBox = ExitPublicLaneValidator {
             lane_id,
             validator,
-            release_at_ms: self.release_at_ms,
+            release_at_ms,
         }
         .into();
         context.finish(vec![instruction])
@@ -332,9 +416,11 @@ pub struct BondArgs {
     /// Exact positive stake quantity to lock
     #[arg(long, value_name = "QUANTITY")]
     pub amount: iroha_primitives::numeric::Quantity,
-    /// Optional stake-share metadata JSON (Norito JSON object)
+    /// Additional metadata JSON. For a nomination, sign the exact registered terms.
     #[arg(long, value_name = "PATH")]
     pub metadata: Option<PathBuf>,
+    #[command(flatten)]
+    pub delegation: DelegationArgs,
     /// Norito JSON `PublicLaneMonetaryPlanV1` with exact signed custody and transfer bindings
     #[arg(long, value_name = "PATH")]
     pub monetary_plan: PathBuf,
@@ -356,7 +442,18 @@ impl Run for BondArgs {
                 ),
             "--monetary-plan must bind the staker source account, amount and bond precondition"
         );
-        let metadata = load_metadata(self.metadata.as_ref())?;
+        let (metadata, terms) = self.delegation.signed_metadata(self.metadata.as_deref())?;
+        if staker != validator {
+            eyre::ensure!(
+                terms.is_some(),
+                "nomination requires the registered commission via --operator-commission-bps or --metadata"
+            );
+        } else {
+            eyre::ensure!(
+                terms.is_none(),
+                "a self-bond cannot change the registered delegation terms"
+            );
+        }
         let instruction: InstructionBox = BondPublicLaneStake {
             lane_id: LaneId::new(self.lane_id),
             validator,
@@ -389,10 +486,18 @@ pub struct ScheduleUnbondArgs {
     /// Unix timestamp in milliseconds respecting the configured unbonding delay
     #[arg(long, value_name = "MILLIS")]
     pub release_at_ms: u64,
+    /// Accept a release more than 366 days away, which cannot be shortened later
+    #[arg(long)]
+    pub allow_distant_release: bool,
 }
 impl Run for ScheduleUnbondArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         eyre::ensure!(!self.amount.is_zero(), "--amount must be positive");
+        let release_at_ms = checked_release(
+            self.release_at_ms,
+            self.allow_distant_release,
+            local_clock_ms()?,
+        )?;
         let validator = parse_account_id(context, &self.validator, "--validator")?;
         let staker = parse_account_or_authority(context, self.staker.as_deref(), "--staker")?;
         let instruction: InstructionBox = SchedulePublicLaneUnbond {
@@ -401,7 +506,7 @@ impl Run for ScheduleUnbondArgs {
             staker,
             request_id: self.request_id,
             amount: self.amount,
-            release_at_ms: self.release_at_ms,
+            release_at_ms,
         }
         .into();
         context.finish(vec![instruction])
@@ -494,8 +599,11 @@ pub fn load_committee_json(
     path: &Path,
     flag: &str,
 ) -> Result<iroha::data_model::nexus::ValidatorCommitteeOperationV1> {
+    use iroha::data_model::{
+        nexus::ValidatorCommitteeOperationV1, sumeragi::epoch::MAX_VALIDATORS,
+    };
     // The adaptive beacon proof's compressed G2 commitment is a 96-byte JSON
-    // array. Reward-list limits stay at 64; committee rosters contain at most 31.
+    // array. PQ signatures are base64 strings and never raise the array limit.
     let limits = norito::DecodeLimits::new(
         iroha_crypto::threshold_bls::THRESHOLD_BLS_PUBLIC_KEY_BYTES,
         STAKING_PLAN_DECODE_LIMITS.max_field_bytes(),
@@ -503,7 +611,20 @@ pub fn load_committee_json(
         STAKING_PLAN_DECODE_LIMITS.max_total_allocated_bytes(),
         STAKING_PLAN_DECODE_LIMITS.max_nesting_depth(),
     );
-    load_bounded_staking_json(path, flag, limits)
+    let operation = load_bounded_staking_json(path, flag, limits)?;
+    if let ValidatorCommitteeOperationV1::AdmitPqSeat(admission) = &operation {
+        // Only the authenticated target committee can verify this signature.
+        let seat = &admission.readiness;
+        eyre::ensure!(
+            admission.transition_id != [0; 32]
+                && admission.target_epoch >= 2
+                && usize::try_from(seat.validator_index).is_ok_and(|index| index < MAX_VALIDATORS)
+                && seat.signature.len() == iroha_crypto::ML_DSA_65_SIGNATURE_BYTES
+                && iroha_crypto::Signature::validate_payload(&seat.signature).is_ok(),
+            "{flag} must identify an exact PQ target seat and an ML-DSA-65 signature"
+        );
+    }
+    Ok(operation)
 }
 
 fn load_bounded_staking_json<T: norito::json::JsonDeserialize>(
@@ -550,7 +671,7 @@ fn validate_monetary_plan<C: RunContext>(
     validate_plan_network(context, &plan.network_scope, "--monetary-plan")?;
     eyre::ensure!(
         plan.has_canonical_shape(),
-        "--monetary-plan must have a positive amount and deadline, matching asset definition and scope, and a valid precondition"
+        "--monetary-plan must have a positive XOR amount with at most nine decimal places, a positive deadline, global balances of the same asset definition, and a valid precondition"
     );
     Ok(())
 }
@@ -567,14 +688,6 @@ fn parse_account_or_authority<C: RunContext>(
 fn parse_account_id<C: RunContext>(context: &C, value: &str, flag: &str) -> Result<AccountId> {
     crate::resolve_account_id(context, value)
         .map_err(|err| eyre!("invalid account id passed to {flag}: {err}"))
-}
-fn load_metadata(path: Option<&PathBuf>) -> Result<Metadata> {
-    let Some(path) = path else {
-        return Ok(Metadata::default());
-    };
-    let raw = fs::read_to_string(path)
-        .wrap_err_with(|| format!("failed to read metadata from {}", path.display()))?;
-    norito::json::from_str(&raw).wrap_err("metadata file is not valid Norito JSON")
 }
 #[cfg(test)]
 mod tests {
@@ -658,6 +771,39 @@ mod tests {
     fn parse_command(args: &[&str]) -> clap::error::Result<Command> {
         Wrapper::try_parse_from(args).map(|wrapper| wrapper.command)
     }
+    #[test]
+    fn export_requires_independent_attempt_and_bounded_inputs() {
+        let id = "01".repeat(32);
+        let mut args = vec![
+            "committee",
+            "export-selection-evidence",
+            "--status",
+            "status.norito",
+            "--journal",
+            "history.norito",
+            "--target-epoch",
+            "7",
+            "--output",
+            "selection.norito",
+            "--transition-id",
+            &id,
+            "--verification-bytes",
+            "1",
+        ];
+        assert!(parse_command(&args).is_ok());
+        args[1] = "export-custody-evidence";
+        assert!(parse_command(&args).is_err());
+        args.extend(["--install", "install.json"]);
+        assert!(parse_command(&args).is_ok());
+        args[13] = "0";
+        assert!(parse_command(&args).is_err());
+        args[13] = "1";
+        let zero = "00".repeat(32);
+        for invalid in ["01", "foo", zero.as_str()] {
+            args[11] = invalid;
+            assert!(parse_command(&args).is_err());
+        }
+    }
     fn alice_literal() -> String {
         ALICE_ID.canonical_i105().expect("canonical I105")
     }
@@ -700,6 +846,7 @@ mod tests {
     fn unbond_plan(staker: AccountId, request_id: Hash) -> PublicLaneMonetaryPlanV1 {
         let request = iroha::data_model::nexus::PublicLaneUnbonding {
             request_id,
+            lots: [(1, 1_u64.into())].into(),
             amount: 1_u64.into(),
             release_at_ms: 1000,
             slashable_through_height: 1,
@@ -747,8 +894,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn register_candidate_signs_exact_registration_and_network() {
-        let key_pair = KeyPair::try_from_seed(vec![0x93; 32], Algorithm::BlsNormal)
-            .expect("candidate BLS key");
+        check_candidate_registration(Algorithm::BlsNormal);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn register_candidate_signs_ml_dsa_consent_and_possession_proof() {
+        check_candidate_registration(Algorithm::MlDsa);
+    }
+    #[cfg(unix)]
+    fn check_candidate_registration(algorithm: Algorithm) {
+        let key_pair =
+            KeyPair::try_from_seed(vec![0x93; 32], algorithm).expect("candidate consensus key");
         let key_file = tempfile::NamedTempFile::new().expect("private key file");
         fs::write(
             key_file.path(),
@@ -774,6 +930,8 @@ mod tests {
             &peer_id.to_string(),
             "--initial-stake",
             "25000.000000001",
+            "--operator-commission-bps",
+            "525",
             "--activation-height",
             "3601",
             "--network-id",
@@ -797,16 +955,17 @@ mod tests {
             peer_id,
             stake_account: ALICE_ID.clone(),
             initial_stake: "25000.000000001".parse().expect("exact amount"),
-            metadata: Metadata::default(),
+            metadata: norito::json::from_str(r#"{"operator_commission_bps":525}"#).unwrap(),
             monetary_plan: plan,
         };
         assert_eq!(instruction.registration, expected_registration);
         assert_eq!(instruction.activation_height, 3601);
-        iroha_crypto::bls_normal_pop_verify(
-            key_pair.public_key(),
-            &instruction.proof_of_possession,
-        )
-        .expect("valid peer proof of possession");
+        assert_eq!(
+            instruction.proof_of_possession.len(),
+            algorithm.signature_payload_len()
+        );
+        iroha_crypto::consensus_pop_verify(key_pair.public_key(), &instruction.proof_of_possession)
+            .expect("valid peer proof of possession");
         instruction
             .peer_signature
             .verify(
@@ -838,7 +997,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn register_candidate_rejects_wrong_peer_or_non_consensus_key() {
-        let key_pair = checked_staking_key_fixture();
+        // New default signing keys are valid ML-DSA consensus keys.
+        // Select a non-voting algorithm explicitly for the refusal case.
+        let key_pair = KeyPair::try_from_seed(vec![0x95; 32], Algorithm::Ed25519)
+            .expect("non-consensus signing key");
         let key_file = tempfile::NamedTempFile::new().expect("private key file");
         fs::write(
             key_file.path(),
@@ -858,7 +1020,7 @@ mod tests {
             ),
             (
                 PeerId::new(key_pair.public_key().clone()).to_string(),
-                "--peer-private-key-file must contain a BLS-normal consensus key",
+                "--peer-private-key-file must contain an ML-DSA-65 or BLS-normal consensus key",
             ),
         ] {
             let args = RegisterCandidateArgs {
@@ -869,6 +1031,7 @@ mod tests {
                     stake_account: None,
                     initial_stake: 1_000_u64.into(),
                     metadata: None,
+                    delegation: DelegationArgs::default(),
                     monetary_plan: file.path().to_path_buf(),
                 },
                 network_id: NetworkId::from_genesis_hash(
@@ -920,7 +1083,7 @@ mod tests {
             "--lane-id",
             "0",
             "--validator",
-            &alice_literal(),
+            &crate::fallback_config().account.canonical_i105().unwrap(),
             "--amount",
             "9007199254740993.000000001",
         ])
@@ -928,7 +1091,7 @@ mod tests {
         let mut context = TestContext::new();
         let expected: InstructionBox = BondPublicLaneStake {
             lane_id: LaneId::SINGLE,
-            validator: ALICE_ID.clone(),
+            validator: context.cfg.account.clone(),
             staker: context.cfg.account.clone(),
             monetary_plan: plan,
             amount: "9007199254740993.000000001".parse().expect("exact amount"),
@@ -939,10 +1102,89 @@ mod tests {
         assert_eq!(context.submitted, Some(vec![expected]));
     }
     #[test]
+    fn commission_flag_accepts_zero_and_refuses_metadata_overrides() {
+        let file = plan_file(&bond_plan(BOB_ID.clone(), "1"));
+        let validator = alice_literal();
+        let delegate = BOB_ID.canonical_i105().unwrap();
+        let parse = |flags: &[&str]| {
+            let mut args = vec![
+                "bond",
+                "--monetary-plan",
+                file.path().to_str().unwrap(),
+                "--lane-id",
+                "7",
+                "--validator",
+                &validator,
+                "--staker",
+                &delegate,
+                "--amount",
+                "1",
+            ];
+            args.extend_from_slice(flags);
+            parse_command(&args)
+        };
+        let rate = "--operator-commission-bps";
+        assert!(parse(&[rate, "10000"]).is_ok());
+        assert!(parse(&[rate, "10001"]).is_err());
+        assert!(parse(&["--delegation-limit-xor", "1", rate, "0"]).is_err());
+        let conflicting = tempfile::NamedTempFile::new().unwrap();
+        fs::write(conflicting.path(), r#"{"operator_commission_bps":75}"#).unwrap();
+        let mut context = TestContext::new();
+        let command = parse(&[
+            rate,
+            "0",
+            "--metadata",
+            conflicting.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(command.run(&mut context).is_err());
+        assert!(context.submitted.is_none());
+        let command = parse(&[rate, "0"]).unwrap();
+        command.run(&mut context).unwrap();
+        let submitted = context.submitted.unwrap();
+        let bond = submitted[0]
+            .as_any()
+            .downcast_ref::<BondPublicLaneStake>()
+            .unwrap();
+        assert_eq!(
+            DelegationTerms::read(&bond.metadata).unwrap(),
+            Some(DelegationTerms { commission_bps: 0 })
+        );
+    }
+
+    #[test]
+    fn nomination_without_operator_terms_never_reaches_submission() {
+        let plan = bond_plan(BOB_ID.clone(), "1");
+        let file = plan_file(&plan);
+        let command = parse_command(&[
+            "bond",
+            "--monetary-plan",
+            file.path().to_str().unwrap(),
+            "--lane-id",
+            "7",
+            "--validator",
+            &alice_literal(),
+            "--staker",
+            &BOB_ID.canonical_i105().unwrap(),
+            "--amount",
+            "1",
+        ])
+        .unwrap();
+        let mut context = TestContext::new();
+        let error = command.run(&mut context).unwrap_err();
+        assert!(error.to_string().contains("registered commission"));
+        assert!(context.submitted.is_none());
+    }
+
+    #[test]
     fn bond_preserves_explicit_staker_and_metadata() {
         let delegator = BOB_ID.canonical_i105().expect("canonical delegator I105");
         let metadata_file = tempfile::NamedTempFile::new().expect("metadata file");
-        fs::write(metadata_file.path(), r#"{"purpose":"delegation"}"#).expect("write metadata");
+        fs::write(
+            metadata_file.path(),
+            r#"{"purpose":"delegation","operator_commission_bps":500}"#,
+        )
+        .expect("write metadata");
         let plan = bond_plan(BOB_ID.clone(), "0.125");
         let file = plan_file(&plan);
         let command = parse_command(&[
@@ -968,8 +1210,10 @@ mod tests {
             staker: BOB_ID.clone(),
             monetary_plan: plan,
             amount: "0.125".parse().expect("exact amount"),
-            metadata: norito::json::from_str(r#"{"purpose":"delegation"}"#)
-                .expect("expected metadata"),
+            metadata: norito::json::from_str(
+                r#"{"purpose":"delegation","operator_commission_bps":500}"#,
+            )
+            .expect("expected metadata"),
         }
         .into();
         command
@@ -978,7 +1222,46 @@ mod tests {
         assert_eq!(context.submitted, Some(vec![expected]));
     }
     #[test]
+    fn release_times_in_the_wrong_unit_are_refused_before_signing() {
+        let now = 1_798_000_000_000;
+        for release in [0, now, now + MAX_RELEASE_HORIZON_MS] {
+            assert_eq!(checked_release(release, false, now).unwrap(), release);
+        }
+        for release in [now + MAX_RELEASE_HORIZON_MS + 1, now * 1_000, u64::MAX] {
+            let error = checked_release(release, false, now)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("milliseconds"), "{error}");
+            assert_eq!(checked_release(release, true, now).unwrap(), release);
+        }
+        let microseconds = (local_clock_ms().unwrap() * 1_000).to_string();
+        let request = Hash::new(b"wrong-unit").to_string();
+        let validator = alice_literal();
+        let release = ["--release-at-ms", microseconds.as_str()];
+        let target = ["--lane-id", "0", "--validator", validator.as_str()];
+        let unbond = ["--request-id", request.as_str(), "--amount", "1"];
+        for command in [
+            [&["exit"][..], &target, &release].concat(),
+            [&["schedule-unbond"][..], &target, &unbond, &release].concat(),
+        ] {
+            let mut context = TestContext::new();
+            let error = parse_command(&command)
+                .unwrap()
+                .run(&mut context)
+                .expect_err("a release thousands of years away needs an explicit override");
+            assert!(
+                error.to_string().contains("--allow-distant-release"),
+                "{error:#}"
+            );
+            assert!(context.submitted.is_none());
+            let explicit = [command.as_slice(), &["--allow-distant-release"]].concat();
+            parse_command(&explicit).unwrap().run(&mut context).unwrap();
+            assert_eq!(context.submitted.map(|sent| sent.len()), Some(1));
+        }
+    }
+    #[test]
     fn schedule_unbond_preserves_request_amount_and_release() {
+        let release_at_ms = local_clock_ms().unwrap() + 1_814_400_000;
         let request_id = Hash::new(b"staking-cli-unbond");
         let command = parse_command(&[
             "schedule-unbond",
@@ -993,7 +1276,7 @@ mod tests {
             "--amount",
             "0.000000001",
             "--release-at-ms",
-            "2000000000000",
+            &release_at_ms.to_string(),
         ])
         .expect("schedule-unbond command should parse");
         let mut context = TestContext::new();
@@ -1003,7 +1286,7 @@ mod tests {
             staker: ALICE_ID.clone(),
             request_id,
             amount: "0.000000001".parse().expect("exact amount"),
-            release_at_ms: 2_000_000_000_000,
+            release_at_ms,
         }
         .into();
         command.run(&mut context).expect("unbond should succeed");
@@ -1213,6 +1496,58 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn rebind_renews_the_same_peer_for_the_certified_cutoff() {
+        let key = KeyPair::try_from_seed(vec![0x95; 32], Algorithm::BlsNormal).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            file.path(),
+            iroha_crypto::ExposedPrivateKey(key.private_key().clone()).to_string(),
+        )
+        .unwrap();
+        let peer = PeerId::new(key.public_key().clone());
+        let mut context = TestContext::new();
+        let network = context.cfg.network_id;
+        let hash = Hash::new(b"cancelled target");
+        let command = parse_command(&[
+            "rebind",
+            "--lane-id",
+            "0",
+            "--validator",
+            &alice_literal(),
+            "--peer-id",
+            &peer.to_string(),
+            "--previous-peer-id",
+            &peer.to_string(),
+            "--activation-height",
+            "1",
+            "--network-id",
+            &network.to_string(),
+            "--readiness-cutoff-hash",
+            &hash.to_string(),
+            "--peer-private-key-file",
+            file.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        command.run(&mut context).unwrap();
+        let submitted = context.submitted.unwrap();
+        let instruction = submitted[0]
+            .as_any()
+            .downcast_ref::<RebindPublicLaneValidatorPeer>()
+            .unwrap();
+        let expected = PublicLanePeerBindingAuthorization::renew_readiness(
+            network,
+            ALICE_ID.clone(),
+            peer,
+            1,
+            iroha_crypto::HashOf::from_untyped_unchecked(hash),
+        );
+        instruction
+            .peer_signature
+            .verify(key.public_key(), &expected)
+            .unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
     fn rebind_signs_replacement_peer_consent() {
         let key_pair = KeyPair::try_from_seed(vec![0x94; 32], Algorithm::BlsNormal)
             .expect("replacement peer key");
@@ -1366,6 +1701,7 @@ mod tests {
             stake_account: None,
             initial_stake: 10_u64.into(),
             metadata: None,
+            delegation: DelegationArgs::default(),
             monetary_plan: PathBuf::from("/unused/plan.json"),
         };
         let mut context = TestContext::new();
@@ -1388,6 +1724,7 @@ mod tests {
             peer_private_key_file: PathBuf::from("/unused/peer.key"),
             activation_height: 1,
             previous_peer_id: valid_peer_id_literal().parse().expect("previous peer"),
+            readiness_cutoff_hash: None,
         };
         let mut context = TestContext::new();
         let err = args
@@ -1411,6 +1748,7 @@ mod tests {
             peer_private_key_file: PathBuf::from("/unused/peer.key"),
             activation_height: 1,
             previous_peer_id: valid_peer_id_literal().parse().expect("previous peer"),
+            readiness_cutoff_hash: None,
         };
         let mut context = TestContext::new();
         let error = args.run(&mut context).expect_err("wrong network must fail");
@@ -1619,6 +1957,35 @@ mod tests {
     }
 
     #[test]
+    fn bond_rejects_matching_data_space_balances_before_submission() {
+        use iroha::data_model::asset::{AssetBalanceScope, AssetId};
+        use iroha_model_base::topology::DataSpaceId;
+
+        let mut plan = bond_plan(ALICE_ID.clone(), "1");
+        for asset in [&mut plan.source_asset, &mut plan.destination_asset] {
+            *asset = AssetId::with_scope(
+                asset.definition().clone(),
+                asset.account().clone(),
+                AssetBalanceScope::Dataspace(DataSpaceId::new(42)),
+            );
+        }
+        let file = plan_file(&plan);
+        let mut context = TestContext::new();
+        let args = BondArgs {
+            lane_id: 0,
+            validator: alice_literal(),
+            staker: Some(alice_literal()),
+            amount: 1_u64.into(),
+            metadata: None,
+            delegation: DelegationArgs::default(),
+            monetary_plan: file.path().to_path_buf(),
+        };
+        let err = args.run(&mut context).unwrap_err();
+        assert!(err.to_string().contains("global balances"));
+        assert!(context.submitted.is_none());
+    }
+
+    #[test]
     fn monetary_commands_reject_argument_and_operation_mismatches_before_submission() {
         let mut wrong_registration_source = registration_plan("1", 1);
         wrong_registration_source.source_asset = plan_asset(BOB_ID.clone());
@@ -1636,6 +2003,7 @@ mod tests {
                 stake_account: None,
                 initial_stake: 1_u64.into(),
                 metadata: None,
+                delegation: DelegationArgs::default(),
                 monetary_plan: file.path().to_path_buf(),
             };
             assert!(
@@ -1659,6 +2027,7 @@ mod tests {
                 staker: Some(alice_literal()),
                 amount: 1_u64.into(),
                 metadata: None,
+                delegation: DelegationArgs::default(),
                 monetary_plan: file.path().to_path_buf(),
             };
             assert!(
@@ -1714,6 +2083,7 @@ mod tests {
                     stake_account: None,
                     initial_stake: 1_u64.into(),
                     metadata: None,
+                    delegation: DelegationArgs::default(),
                     monetary_plan: file.path().to_path_buf(),
                 },
                 network_id,

@@ -155,6 +155,31 @@ mod resource_budget {
         }
     }
 
+    #[test]
+    fn integer_conversions_keep_their_original_scratch_charges() {
+        use std::num::{NonZeroU16, NonZeroU32};
+
+        let input = Value::from(42_u64);
+        assert_exact(&input, &42_u8, 0, 0);
+        assert_exact(&input, &42_u32, 0, 0);
+        assert_exact(&input, &NonZeroU32::new(42).unwrap(), 0, 0);
+        assert_exact(&input, &42_usize, 0, 0);
+        assert_exact(&input, &42_u128, 0, 0);
+        assert_exact(&input, &42_u16, 0, 2);
+        assert_exact(&input, &NonZeroU16::new(42).unwrap(), 0, 2);
+        assert_exact(&input, &42_i32, 0, 2);
+
+        let float = Value::from(0.0);
+        assert!(matches!(
+            NonZeroU16::json_from_value(&float),
+            Err(Error::Message(message)) if message == "expected non-zero u16"
+        ));
+        assert!(matches!(
+            NonZeroU32::json_from_value(&float),
+            Err(Error::TrailingCharacters { .. })
+        ));
+    }
+
     fn assert_collection<T: JsonDeserialize + Debug + PartialEq>(
         input: &Value,
         expected: &T,

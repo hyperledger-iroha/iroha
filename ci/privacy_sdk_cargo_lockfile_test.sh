@@ -2114,7 +2114,7 @@ printf '%s\n' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "-c" ]]; then' \
   '  case "${3:-}" in *"version(\"maturin\")"*) python_invocation_kind=probe:maturin-version ;; *) python_invocation_kind=probe:python-version ;; esac' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "--version" ]]; then python_invocation_kind=probe:python-version-output' \
-  'elif [[ "${1:-}" == "-I" && "${2:-}" == "-S" && "${3:-}" == */check_native_sdk_artifact.py ]]; then python_invocation_kind=abi33-checker' \
+  'elif [[ "${1:-}" == "-I" && "${2:-}" == "-S" && "${3:-}" == */check_native_sdk_artifact.py ]]; then python_invocation_kind=abi-checker' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == */verify_privacy_python_wheel.py ]]; then python_invocation_kind=verifier' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == */python_native_source_delivery.py ]]; then python_invocation_kind=source-pin' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == "-m" ]]; then python_invocation_kind="module:${4:-}"' \
@@ -2176,11 +2176,11 @@ printf '%s\n' \
   '  manifest=""' \
   '  previous=""' \
   '  for argument in "$@"; do if [[ "${previous}" == "--manifest" ]]; then manifest="${argument}"; fi; previous="${argument}"; done' \
-  '  [[ -n "${manifest}" ]] || { echo "ABI33 checker did not receive a manifest" >&2; exit 121; }' \
+  '  [[ -n "${manifest}" ]] || { echo "native ABI checker did not receive a manifest" >&2; exit 121; }' \
   '  case "${action}" in' \
   '    record) printf "%s\n" "{\"fake\":true}" >"${manifest}" ;;' \
-  '    verify) [[ -f "${manifest}" ]] || { echo "ABI33 manifest is unavailable" >&2; exit 122; } ;;' \
-  '    *) echo "unexpected ABI33 checker action" >&2; exit 123 ;;' \
+  '    verify) [[ -f "${manifest}" ]] || { echo "native ABI manifest is unavailable" >&2; exit 122; } ;;' \
+  '    *) echo "unexpected native ABI checker action" >&2; exit 123 ;;' \
   '  esac' \
   '  exit 0' \
   'fi' \
@@ -2197,7 +2197,12 @@ printf '%s\n' \
   '      esac' \
   '    done < <(compgen -e || true)' \
   '    case " $* " in' \
-  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --require-hashes --only-binary=:all: --force-reinstall -r "*) ;;' \
+  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --require-hashes --only-binary=:all: --force-reinstall -r "*)' \
+  '        site_packages="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/lib/python3.12/site-packages"' \
+  '        mkdir -p "${site_packages}"' \
+  '        printf "import os; var = %bSETUPTOOLS_USE_DISTUTILS%b; enabled = os.environ.get(var, %blocal%b) == %blocal%b; enabled and __import__(%b_distutils_hack%b).add_shim(); \n" "\047" "\047" "\047" "\047" "\047" "\047" "\047" "\047" >"${site_packages}/distutils-precedence.pth"' \
+  '        if [[ "${FAKE_SETUPTOOLS_STARTUP_NEAR_MISS:-0}" == "1" ]]; then printf "%s\n" "import stale_plugin" >>"${site_packages}/distutils-precedence.pth"; fi' \
+  '        ;;' \
   '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir wheel --no-deps --no-index --no-build-isolation --wheel-dir "*)' \
   '        [[ "${isolated_bytecode_disabled}" == "1" ]] || { echo "pure SDK wheel build must disable bytecode" >&2; exit 119; }' \
   '        previous=""' \
@@ -2208,7 +2213,7 @@ printf '%s\n' \
   '        [[ -n "${sdk_output:-}" && -d "${sdk_output}" ]] || exit 105' \
   '        printf "%s\n" "fake fresh pure SDK wheel" >"${sdk_output}/iroha_python-0.0.0-py3-none-any.whl"' \
   '        ;;' \
-  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --no-compile --no-deps --no-index --no-build-isolation --force-reinstall "*)' \
+  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --no-compile --no-deps --no-index --force-reinstall "*)' \
   '        [[ "${isolated_bytecode_disabled}" == "1" ]] || { echo "private wheel pip install must disable bytecode" >&2; exit 119; }' \
   '        sdk_wheel="${!#}"' \
   '        native_index=$(($# - 1))' \
@@ -2262,12 +2267,16 @@ printf '%s\n' \
   '    rustc_manifest="${native_manifest}"' \
   '    rustc_profile="release"' \
   '    rustc_message_format="json-render-diagnostics"' \
+  '    rustc_crate_type="cdylib"' \
+  '    rustc_strip="strip=none"' \
   '    case "${FAKE_MATURIN_ARG_NEAR_MISS:-}" in' \
   '      "") ;;' \
   '      metadata-manifest) metadata_manifest="${metadata_manifest}x" ;;' \
   '      rustc-manifest) rustc_manifest="${rustc_manifest}x" ;;' \
   '      rustc-profile) rustc_profile="debug" ;;' \
   '      rustc-message) rustc_message_format="short" ;;' \
+  '      rustc-crate-type) rustc_crate_type="staticlib" ;;' \
+  '      rustc-strip) rustc_strip="strip=symbols" ;;' \
   '      *) exit 120 ;;' \
   '    esac' \
   '    metadata_environment_command=(env)' \
@@ -2275,8 +2284,9 @@ printf '%s\n' \
   '    if [[ "${FAKE_MATURIN_CARGO_ENV_NEAR_MISS:-}" == "metadata-wrong" ]]; then metadata_environment_command+=("CARGO=${CARGO}x"); fi' \
   '    if [[ "${FAKE_MATURIN_REORDER_CARGO:-0}" != "1" ]]; then' \
   '      "${metadata_environment_command[@]}" cargo metadata --format-version 1 --manifest-path "${metadata_manifest}" --locked --offline' \
+  '      # Maturin 1.15 also asks for the dependency tree and only warns when that is refused.' \
+  '      if cargo tree --manifest-path "${native_manifest}" --edges normal,build,dev --prefix none --format "{p}|{f}" --color never --locked --offline --target all >/dev/null 2>&1; then echo "cargo tree was not refused" >&2; exit 121; fi' \
   '    fi' \
-  '    "${metadata_environment_command[@]}" cargo tree --manifest-path "${metadata_manifest}" --edges normal,build,dev --prefix none --format "{p}|{f}" --color never --locked --offline --target all' \
   '    case "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR:-}" in' \
   '      1.99.1-aarch64-apple-darwin) host_triple="aarch64-apple-darwin"; maturin_host_kind="darwin" ;;' \
   '      1.99.1-x86_64-unknown-linux-gnu) host_triple="x86_64-unknown-linux-gnu"; maturin_host_kind="linux" ;;' \
@@ -2322,10 +2332,10 @@ printf '%s\n' \
   '      [[ "${omit_policy}" == "CARGO_ENCODED_RUSTFLAGS" ]] || rustc_environment+=("CARGO_ENCODED_RUSTFLAGS=${encoded_rustflags}")' \
   '      [[ "${omit_policy}" == "MACOSX_DEPLOYMENT_TARGET" ]] || rustc_environment+=("MACOSX_DEPLOYMENT_TARGET=${macosx_deployment_target}")' \
   '      "${rustc_environment_command[@]}" "${rustc_environment[@]}" \' \
-  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib --crate-type cdylib -- -C strip=none -C "${rustc_link_arg}"' \
+  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib --crate-type "${rustc_crate_type}" -- -C "${rustc_strip}" -C "${rustc_link_arg}"' \
   '    elif [[ "${FAKE_MATURIN_SKIP_RUSTC:-0}" != "1" ]]; then' \
   '      "${rustc_environment_command[@]}" "${rustc_environment[@]}" \' \
-  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib --crate-type cdylib -- -C strip=none' \
+  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib --crate-type "${rustc_crate_type}" -- -C "${rustc_strip}"' \
   '    fi' \
   '    if [[ "${FAKE_MATURIN_REORDER_CARGO:-0}" == "1" ]]; then' \
   '      "${metadata_environment_command[@]}" cargo metadata --format-version 1 --manifest-path "${metadata_manifest}" --locked --offline' \
@@ -2352,9 +2362,6 @@ printf '%s\n' \
   'esac' \
   >"${INTEGRATION_VENV}/bin/python"
 chmod 700 "${INTEGRATION_VENV}/bin/python"
-printf '%s\n' '#!/usr/bin/env bash' 'exec "$(dirname "$0")/python" -I -m maturin "$@"' \
-  >"${INTEGRATION_VENV}/bin/maturin"
-chmod 700 "${INTEGRATION_VENV}/bin/maturin"
 VENV_RUSTC_SHADOW_MARKER="${TEST_ROOT}/venv-rustc-shadow-executed"
 printf '%s\n' \
   '#!/usr/bin/env bash' \
@@ -3623,6 +3630,21 @@ expect_failure \
   PATH="${INTEGRATION_BIN}:${PATH}" \
   bash "${PROVISION_HELPER_ROOT}/check_privacy_python_sdk.sh"
 rm "${FAKE_SITE_PACKAGES}/sitecustomize.py"
+# The job removes the known setuptools startup file, never a changed one.
+expect_failure \
+  "forbidden Python startup injection" \
+  run_python_guard_for_root "${INTEGRATION_ROOT}" \
+  env \
+  FAKE_SETUPTOOLS_STARTUP_NEAR_MISS=1 \
+  IROHA_PRIVACY_CARGO_LOCKFILE_PATH="${INTEGRATION_SELECTED_LOCK}" \
+  IROHA_PRIVACY_REAL_CARGO="${INTEGRATION_BIN}/cargo" \
+  PRIVACY_PYTHON_SDK_ROOT="${INTEGRATION_ROOT}" \
+  PRIVACY_PYTHON_SDK_PYTHON_BIN="${TEST_PYTHON}" \
+  PRIVACY_PYTHON_SDK_TEST_MODE=1 \
+  PRIVACY_PYTHON_SDK_TEST_VENV="${INTEGRATION_VENV}" \
+  PATH="${INTEGRATION_BIN}:${PATH}" \
+  bash "${PROVISION_HELPER_ROOT}/check_privacy_python_sdk.sh"
+rm "${FAKE_SITE_PACKAGES}/distutils-precedence.pth"
 
 for ambient_variable in \
   CARGO \
@@ -3827,8 +3849,8 @@ for line in lines:
         raise SystemExit("fake Cargo transcript lacks an invocation delimiter")
     else:
         groups[-1].append(line)
-if len(groups) != 3:
-    raise SystemExit("fake Cargo did not record exactly three wrapped invocations")
+if len(groups) != 2:
+    raise SystemExit("fake Cargo did not record exactly two wrapped invocations")
 homes = []
 targets = []
 for group in groups:
@@ -3867,23 +3889,6 @@ expected_arguments = (
         manifest_path,
         "--locked",
         "--offline",
-    ],
-    [
-        "tree",
-        "--manifest-path",
-        manifest_path,
-        "--edges",
-        "normal,build,dev",
-        "--prefix",
-        "none",
-        "--format",
-        "{p}|{f}",
-        "--color",
-        "never",
-        "--locked",
-        "--offline",
-        "--target",
-        "all",
     ],
     [
         "rustc",
@@ -3996,10 +4001,10 @@ expected_kinds = [
     "verifier",
     "module:pip",
     "verifier",
-    "abi33-checker",
-    "abi33-checker",
+    "abi-checker",
+    "abi-checker",
     "module:pytest",
-    "abi33-checker",
+    "abi-checker",
 ]
 if [group["kind"] for group in groups] != expected_kinds:
     raise SystemExit(
@@ -4088,10 +4093,10 @@ def checked_maturin_layout(
         raise SystemExit(
             "Maturin output directory is not one private wheel directory"
         )
-    if observed_cargo_targets != [target_path] * 3:
+    if observed_cargo_targets != [target_path, target_path]:
         raise SystemExit(
-            "Maturin target does not match all wrapped Cargo invocations: "
-            f"{observed_cargo_targets!r} != {([target_path] * 3)!r}"
+            "Maturin target does not match both wrapped Cargo invocations: "
+            f"{observed_cargo_targets!r} != {[target_path, target_path]!r}"
         )
     return target_path, wheel_path
 
@@ -4102,7 +4107,7 @@ for label, near_miss_arguments, near_miss_targets in (
     (
         "Cargo target mismatch",
         maturin,
-        [target.parent / "other" / "target"] * 3,
+        [target.parent / "other" / "target"] * 2,
     ),
     (
         "wheel output parent mismatch",
@@ -4160,10 +4165,7 @@ if arguments(8) != [
     "--no-compile",
     "--no-deps",
     "--no-index",
-    "--no-build-isolation",
     "--force-reinstall",
-    str(root / "python/norito_py"),
-    str(root / "python/iroha_torii_client"),
     str(wheel),
     str(sdk_wheel),
 ]:
@@ -4188,9 +4190,9 @@ record = arguments(10)
 first_verify = arguments(11)
 final_verify = arguments(13)
 if record[:4] != ["-I", "-S", str(checker), "record"]:
-    raise SystemExit(f"ABI33 record transcript drifted: {record!r}")
+    raise SystemExit(f"native ABI record transcript drifted: {record!r}")
 if "--manifest" not in record or "--artifact" not in record:
-    raise SystemExit("ABI33 record omitted its manifest or artifact binding")
+    raise SystemExit("native ABI record omitted its manifest or artifact binding")
 manifest = record[record.index("--manifest") + 1]
 artifact = record[record.index("--artifact") + 1]
 expected_verify = [
@@ -4208,7 +4210,7 @@ expected_verify = [
     str(venv / "bin/python"),
 ]
 if first_verify != expected_verify or final_verify != expected_verify:
-    raise SystemExit("ABI33 verification transcript drifted")
+    raise SystemExit("native ABI verification transcript drifted")
 
 if arguments(12) != [
     "-I",
@@ -4378,7 +4380,7 @@ run_maturin_policy_negative_control() {
     *) echo "invalid Maturin policy negative kind" >&2; exit 1 ;;
   esac
   expect_integration_failure_delta \
-    "${expected_failure}" 2 "${require_first_diagnostic}" \
+    "${expected_failure}" 1 "${require_first_diagnostic}" \
     run_python_guard_for_root "${INTEGRATION_ROOT}" \
     env \
     "${variable_name}=${variable_value}" \
@@ -4410,10 +4412,11 @@ for maturin_policy_negative in \
   run_maturin_policy_negative_control "${maturin_policy_negative}"
 done
 for maturin_argument_near_miss in \
-  metadata-manifest rustc-manifest rustc-profile rustc-message; do
+  metadata-manifest rustc-manifest rustc-profile rustc-message \
+  rustc-crate-type rustc-strip; do
   case "${maturin_argument_near_miss}" in
     metadata-manifest) expected_maturin_argument_delta=0 ;;
-    *) expected_maturin_argument_delta=2 ;;
+    *) expected_maturin_argument_delta=1 ;;
   esac
   expect_integration_failure_delta \
     "Maturin Cargo arguments do not match pinned 1.15.0" \
@@ -4441,7 +4444,7 @@ for maturin_cargo_environment_near_miss in \
     rustc-present)
       expected_maturin_cargo_environment_failure=\
 "Maturin rustc must not inherit the Cargo selector environment"
-      expected_maturin_cargo_environment_delta=2
+      expected_maturin_cargo_environment_delta=1
       ;;
   esac
   expect_integration_failure_delta \
@@ -4517,7 +4520,7 @@ PATH="${PROVISION_BIN}:${PATH}" \
   export PATH
   cd "${PROVISIONED_GATE_ROOT}"
   expect_provision_failure_delta \
-    "Linux Maturin rustc environment is not exactly authenticated" 2 1 \
+    "Linux Maturin rustc environment is not exactly authenticated" 1 1 \
     env \
     FAKE_MATURIN_OMIT_POLICY=CARGO_ENCODED_RUSTFLAGS \
     INTEGRATION_CARGO_LOG="${INTEGRATION_CARGO_LOG}" \
@@ -4531,7 +4534,7 @@ grep -Fq "CARGO_HOME=${PROVISIONED_GATE_CORRIDOR}/cargo-home" \
   "${PROVISION_CARGO_LOG}"
 
 expect_failure \
-  "exactly for metadata, tree, then rustc" \
+  "exactly for metadata then rustc" \
   run_python_guard_for_root "${INTEGRATION_ROOT}" \
   env \
   FAKE_MATURIN_BYPASS_WRAPPER=1 \
@@ -4547,15 +4550,15 @@ for audit_negative in missing reordered extra; do
   case "${audit_negative}" in
     missing)
       audit_variable="FAKE_MATURIN_SKIP_RUSTC"
-      audit_expected="exactly for metadata, tree, then rustc"
+      audit_expected="exactly for metadata then rustc"
       ;;
     reordered)
       audit_variable="FAKE_MATURIN_REORDER_CARGO"
-      audit_expected="exactly for metadata, tree, then rustc"
+      audit_expected="exactly for metadata then rustc"
       ;;
     extra)
       audit_variable="FAKE_MATURIN_EXTRA_CARGO_COMMAND"
-      audit_expected="authenticated Python build permits only metadata, tree, and rustc"
+      audit_expected="authenticated Python build permits only metadata and rustc"
       ;;
   esac
   expect_failure \
@@ -4812,7 +4815,7 @@ grep -Fq 'PYO3_PYTHON="${VENV_DIR}/bin/python"' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_BUILD_JOBS=1' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_NET_OFFLINE=true' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_TARGET_DIR="${PRIVATE_CARGO_TARGET_DIR}"' "${PYTHON_GUARD_PATH}"
-grep -Fq -- '/bin/maturin" build'  "${PYTHON_GUARD_PATH}"
+grep -Fq -- '-I -m maturin build' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--offline' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--jobs 1' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--target-dir "${PRIVATE_CARGO_TARGET_DIR}"' "${PYTHON_GUARD_PATH}"
@@ -4854,7 +4857,7 @@ grep -Fq 'privacy SDK CI Cargo selector must be absent before wrapper selection'
   "${LOCK_HELPER_PATH}"
 grep -Fq 'privacy SDK CI deterministic Cargo environment changed' \
   "${LOCK_HELPER_PATH}"
-grep -Fq 'exactly for metadata, tree, then rustc' "${PYTHON_GUARD_PATH}"
+grep -Fq 'exactly for metadata then rustc' "${PYTHON_GUARD_PATH}"
 grep -Fq 'inherited authenticated Cargo home does not match CARGO_HOME' \
   "${PYTHON_GUARD_PATH}"
 grep -Fq 'validate_repository_cargo_configuration' "${PYTHON_GUARD_PATH}"

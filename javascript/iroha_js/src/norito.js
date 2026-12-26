@@ -1,5 +1,4 @@
 import { PRIVACY_X509_WIRE_ID_V1, validatePrivacyX509FixtureBindingsV1 } from "./privacyX509Wire.js";
-import { contractDeclarationCodecsV1 } from "./noritoContractMetadata.js";
 import {
   TEXT_MUST_BE_AN_OBJECT_2,
   TEXT_MUST_CONTAIN,
@@ -35,6 +34,7 @@ import {
   encodeMetadataValue,
   decodeMetadataValue,
   encodeAccountIdValue,
+  encodeSingleKeyAccountIdValue,
   decodeAccountIdValue,
   encodePublicKeyValue,
   decodePublicKeyValue,
@@ -86,6 +86,11 @@ import { blake2b256 } from "./blake2b.js";
 import { createBlockProofVerification } from "./blockProofVerification.js";
 
 import { curveIdFromAlgorithm, ensureCurveIdEnabled, normalizeBytes, validatePublicKeyForCurve } from "./address.js";
+import {
+  AuthorityWitnessError,
+  checkAuthorityWitnessStructure,
+  decodeAuthorityWitness,
+} from "./authorityWitness.js";
 import { canonicalizeDomainId } from "./domainId.js";
 import {
   getCurveEntryByPublicKeyMulticodec,
@@ -107,8 +112,9 @@ import {
   parseStrictGovernanceInstructionJson,
 } from "./noritoGovernanceBoundary.js";
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
-import { createNoritoStakingCodecs } from "./noritoStakingCodecs.js";
+import { createNoritoStakingCodecs, exactStakingInstructionJson, parseStakingInstructionJson } from "./noritoStakingCodecs.js";
 import { createNoritoNftMarketCodecs, NFT_MARKET_INSTRUCTION_NAMES_V1, NFT_MARKET_INSTRUCTION_WIRE_IDS_V1 } from "./noritoNftMarketCodecs.js";
+import { accountIdBytes } from "./accountId.js";
 import {createNoritoGameCodecs} from './noritoGameCodecs.js';
 import { GAME_INSTRUCTION_NAMES_V1, GAME_INSTRUCTION_WIRE_IDS_V1, gameValueMaximumBytesV1 } from './noritoGameRegistry.js';
 import {createNoritoGameInstructionCodecs} from './noritoGameInstructionCodecs.js';
@@ -566,16 +572,29 @@ function resolveNative(method, nativeRuntime) {
   return native;
 }
 
-const { isStrictGovernanceInstructionCandidate, validateGovernanceInstructionBoundary } = /* @__PURE__ */ createNoritoGovernanceInstructionBoundary({
-    assertExactNonEmptyString,
-    assertOnlyObjectKeys,
-    decodeExactStandardBase64,
-    decodeManifestProvenanceValue: (...args) =>
-      decodeManifestProvenanceValue(...args),
-    encodeManifestProvenanceValue: (...args) =>
-      encodeManifestProvenanceValue(...args),
-    isPlainObject,
-  });
+const {
+  encodeContractManifestSignaturePayloadValue,
+  encodeManifestProvenanceValue,
+  decodeManifestProvenanceValue,
+} = /* @__PURE__ */ createNoritoContractCodecs({
+  encodeHashValue,
+  encodeStringValue,
+  encodeU64Value,
+  parsePublicKeyLiteral,
+  publicKeyLiteralFromParts,
+});
+
+const {
+  isStrictGovernanceInstructionCandidate,
+  validateGovernanceInstructionBoundary,
+} = /* @__PURE__ */ createNoritoGovernanceInstructionBoundary({
+  assertExactNonEmptyString,
+  assertOnlyObjectKeys,
+  decodeExactStandardBase64,
+  decodeManifestProvenanceValue,
+  encodeManifestProvenanceValue,
+  isPlainObject,
+});
 
 function parsePublicPlainBallotInstructionJson(json, context) {
   const parsed = JSON.parse(json);
@@ -607,7 +626,8 @@ function encodeNormalizedInstruction(normalized, networkPrefix, nativeRuntime, l
   validateGovernanceInstructionBoundary(normalized);
   const exactJson = exactFinalizeElectionTallyJson(normalized)
     ?? exactPublicPlainBallotJson(normalized)
-    ?? exactRegisterDataspaceAssetDefinitionJson(normalized);
+    ?? exactRegisterDataspaceAssetDefinitionJson(normalized)
+    ?? exactStakingInstructionJson(normalized);
   if (exactJson !== null) {
     const native = resolveNative("noritoEncodeInstruction", nativeRuntime);
     return toBuffer(native.noritoEncodeInstruction(exactJson, networkPrefix, layout));
@@ -706,7 +726,7 @@ function encodeInstruction(instruction, networkPrefix, nativeRuntime, options = 
       // can also be lexically valid base64, so decoder probing is ambiguous.
       let frame;
       if (instruction.startsWith("0x")) {
-        if (!/^0x(?:[0-9a-f]{2})+$/u.test(instruction)) {
+        if (!/^0x(?:[0-9a-f]{2})+$/.test(instruction)) {
           rejectType("instruction frame must be exact lowercase 0x-prefixed hex");
         }
         frame = Buffer.from(instruction.slice(2), HEX_ENCODING);
@@ -940,7 +960,7 @@ function encodeFeePaymentIntentValue(intent, context) {
   );
   const gasLimit = encodeOptionValue(
     intent.value.gas_limit ?? null,
-    encodeU64NumberValue,
+    encodeU64Value,
     `${context}.value.gas_limit`,
   );
   if (intent.value.gas_limit !== undefined && intent.value.gas_limit !== null) {
@@ -1063,7 +1083,7 @@ function encodeRetailFeeQuoteRequestValue(request) {
       }
       return encodeStructValue([
         [encodeExactRetailFeeAccountIdValue(leg.destination_account_id, `${label}.destination_account_id`)],
-        [encodeU64NumberValue(leg.amount_minor_units, `${label}.amount_minor_units`)],
+        [encodeU64Value(leg.amount_minor_units, `${label}.amount_minor_units`)],
       ]);
     })],
   ]);
@@ -1085,10 +1105,10 @@ function encodeRetailFeeAssessmentValue(value) {
       "payments_used_before",
       "qualifying_payments",
       "fee_minor",
-    ].map((name) => [encodeU64NumberValue(assessment[name], `${context}.${name}`)]),
+    ].map((name) => [encodeU64Value(assessment[name], `${context}.${name}`)]),
     [hash("state_commitment")],
     [hash("intent_hash")],
-    [encodeU64NumberValue(assessment.expires_at_ms, `${context}.expires_at_ms`)],
+    [encodeU64Value(assessment.expires_at_ms, `${context}.expires_at_ms`)],
   ]);
 }
 
@@ -1226,14 +1246,15 @@ function decodeInstructionBoxArchive(bytes, networkPrefix, nativeRuntime, option
   const json = native.noritoDecodeInstructionBoxArchive(toBuffer(bytes), networkPrefix, layout);
   const retail = RETAIL_INSTRUCTION_JSON_PREFIXES_V1.some((prefix) => json.startsWith(prefix));
   const directDataspace = json.startsWith(REGISTER_DATASPACE_ASSET_DEFINITION_JSON_PREFIX);
+  const staking = parseStakingInstructionJson(json, "staking instruction archive");
   const decoded = directDataspace
     ? parseRegisterDataspaceAssetDefinitionJson(json, "direct-dataspace instruction archive")
     : retail
       ? parseStrictLosslessIntegerJson(json, "retail instruction archive")
-      : parsePublicPlainBallotInstructionJson(json, "standalone public ballot InstructionBox");
+      : staking ?? parsePublicPlainBallotInstructionJson(json, "standalone public ballot InstructionBox");
   if (directDataspace) {
     exactRegisterDataspaceAssetDefinitionJson(decoded);
-  } else if (!retail && !isPublicPlainBallotInstruction(decoded)) {
+  } else if (!retail && staking === null && !isPublicPlainBallotInstruction(decoded)) {
     validateInstructionObjectNumbers(decoded);
   }
   validateDecodedInstructionProofAttachments(decoded);
@@ -1259,18 +1280,19 @@ function decodeInstruction(bytes, networkPrefix, options, nativeRuntime) {
   const json = native.noritoDecodeInstruction(buffer, networkPrefix, options.layout);
   const retail = RETAIL_INSTRUCTION_JSON_PREFIXES_V1.some((prefix) => json.startsWith(prefix));
   const directDataspace = json.startsWith(REGISTER_DATASPACE_ASSET_DEFINITION_JSON_PREFIX);
+  const staking = parseStakingInstructionJson(json, "staking instruction frame");
   const decoded = directDataspace
     ? parseRegisterDataspaceAssetDefinitionJson(json, "direct-dataspace instruction frame")
     : retail
       ? parseStrictLosslessIntegerJson(json, "retail instruction frame")
-      : parsePublicPlainBallotInstructionJson(json, "standalone public ballot instruction");
+      : staking ?? parsePublicPlainBallotInstructionJson(json, "standalone public ballot instruction");
   validateDecodedInstructionProofAttachments(decoded);
   // Raw mode preserves the owner's exact numeric tokens. Parsed mode must
   // never return a rounded integer or non-finite value to signing callers.
   if (options.parseJson !== false) {
     if (directDataspace) {
       exactRegisterDataspaceAssetDefinitionJson(decoded);
-    } else if (!retail && !isPublicPlainBallotInstruction(decoded)) {
+    } else if (!retail && staking === null && !isPublicPlainBallotInstruction(decoded)) {
       validateInstructionObjectNumbers(decoded);
     }
   }
@@ -1308,7 +1330,8 @@ function validateDecodedInstructionProofAttachments(instruction) {
  * Decode and fail closed on one first-release subscription trigger action.
  *
  * The native binding verifies the complete encoded action, including its
- * syscall-only IVM program, repeat policy, filter, retry policy, and metadata.
+ * IVM program, repeat policy, filter, retry policy, and metadata. For usage,
+ * the subscription ID comes from the NFT binding in the program.
  * Callers must still bind the returned semantic summary to their reviewed
  * account, subscription, trigger id, and charge time.
  *
@@ -1331,7 +1354,7 @@ function inspectTriggerAction(encodedAction, networkPrefix, nativeRuntime) {
   );
   const payload = native.inspectSubscriptionTriggerAction(encodedAction, networkPrefix);
   try {
-    return JSON.parse(payload);
+    return parseStrictLosslessIntegerJson(payload, "subscription trigger action");
   } catch (error) {
     rejectError(`native subscription trigger inspection returned invalid JSON: ${
         error instanceof Error ? error.message : String(error)
@@ -2007,7 +2030,7 @@ function validatePrivacyExact12FixtureRowBindingsCompactV1(
 
   }
 
-  validatePrivacyExact12SignedTransactionV1(row, context);
+  validatePrivacyExact12SignedTransactionV1(row, unsignedFields.authority, context);
 
   const transactionHashPreimage = Buffer.concat([
     u32ToLittleEndianBuffer(0),
@@ -2095,7 +2118,14 @@ function assertPrivacyExact12CanonicalStructPayloadV1(
   }
 }
 
-function validatePrivacyExact12SignedTransactionV1(row, context) {
+const PRIVACY_EXACT12_SIGNED_TRANSACTION_FIELD_NAMES_V1 = Object.freeze([
+  "signature",
+  "payload",
+  "multisig_signatures",
+  "authority_witness",
+]);
+
+function validatePrivacyExact12SignedTransactionV1(row, authority, context) {
   const signed = row.signedTransactionVersionedNorito;
   if (signed[0] !== 1) {
     rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must use version 1`);
@@ -2105,13 +2135,13 @@ function validatePrivacyExact12SignedTransactionV1(row, context) {
     decodeStructFields(
       payload,
       `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}payload`,
-      ["signature", "payload", "multisig_signatures"],
+      PRIVACY_EXACT12_SIGNED_TRANSACTION_FIELD_NAMES_V1,
     ),
   );
   assertPrivacyExact12CanonicalStructPayloadV1(
     payload,
     fields,
-    ["signature", "payload", "multisig_signatures"],
+    PRIVACY_EXACT12_SIGNED_TRANSACTION_FIELD_NAMES_V1,
     `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}payload`,
   );
   if (fields.signature.length === 0) {
@@ -2127,6 +2157,36 @@ function validatePrivacyExact12SignedTransactionV1(row, context) {
   );
   if (multisig !== null) {
     rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must not carry multisig signatures`);
+  }
+  validatePrivacyExact12AuthorityWitnessV1(fields.authority_witness, authority, context);
+}
+
+// The fourth field (specs/account_id_commitment.md section 5.2): a single-key
+// witness that passes step W3 and binds the unsigned payload's authority (W4).
+function validatePrivacyExact12AuthorityWitnessV1(witnessBytes, authority, context) {
+  const witnessContext = `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}authority_witness`;
+  let witness;
+  try {
+    witness = decodeAuthorityWitness(witnessBytes, { context: witnessContext });
+    if (witness.kind !== "single") {
+      rejectType(`${witnessContext} must be a single-key witness`);
+    }
+    // Rust's exact12_signing_key_pair_v1 uses Ed25519 for every fixture row.
+    if (witness.algorithm !== "ed25519") {
+      rejectType(`${witnessContext} must use Ed25519`);
+    }
+    checkAuthorityWitnessStructure(witness);
+  } catch (error) {
+    if (error instanceof AuthorityWitnessError) {
+      rejectType(`${witnessContext} is malformed: ${error.message}`);
+    }
+    throw error;
+  }
+  const witnessAccount = withNoritoCompactLengths(() =>
+    encodeSingleKeyAccountIdValue(curveIdFromAlgorithm(witness.algorithm), witness.publicKey, witnessContext),
+  );
+  if (!witnessAccount.equals(authority)) {
+    rejectType(`${witnessContext} does not bind the transaction authority`);
   }
 }
 
@@ -2630,15 +2690,6 @@ function decodeByteVecValue(payload, context, maxLength = null) {
   const bytes = reader.readBytes(length, "payload");
   reader.assertEof();
   return Buffer.from(bytes);
-}
-
-function encodeU64NumberValue(value, context) {
-  return encodeU64Value(value, context);
-}
-
-function decodeU64NumberValue(payload, context) {
-  const value = BigInt(decodeU64Value(payload, context));
-  return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString(10);
 }
 
 function encodeDomainIdValue(value, context) {
@@ -3173,33 +3224,6 @@ const confidentialMemoValueCodecs =
     encodeU8Value, isPlainObject, normalizeFlexibleBytes,
   );
 
-const [encodeContractManifestSignaturePayloadValue, , , encodeManifestProvenanceValue, decodeManifestProvenanceValue] = /* @__PURE__ */ createNoritoContractCodecs(
-  contractDeclarationCodecsV1,
-  assertNonEmptyString,
-  assertOnlyObjectKeys,
-  decodeConstVecU8Value,
-  decodeHashValue,
-  decodeNoritoVec,
-  decodePublicKeyValue,
-  decodeStringValue,
-  decodeStructFields,
-  decodeU32Value,
-  decodeU64NumberValue,
-  encodeConstVecU8Value,
-  encodeHashValue,
-  encodeNoritoStringValue,
-  encodeNoritoVec,
-  encodeOptionValue,
-  encodePublicKeyValue,
-  encodeStringValue,
-  encodeStructValue,
-  encodeU32Value,
-  encodeU64NumberValue,
-  parsePublicKeyLiteral,
-  publicKeyLiteralFromParts,
-);
-
-
 const stakingCodecsV1 = /* @__PURE__ */ createNoritoStakingCodecs({
   encodeU32Value, decodeU32Value, encodeBoolValue, decodeBoolValue,
   encodeStructValue, decodeStructFields, encodeNoritoVec, decodeNoritoVec,
@@ -3208,7 +3232,7 @@ const stakingCodecsV1 = /* @__PURE__ */ createNoritoStakingCodecs({
   encodeFixedBytesValue, decodeFixedBytesValue, encodeEscrowIdValue, decodeEscrowIdValue,
   encodeAccountIdValue, decodeAccountIdValue, encodeAssetDefinitionIdValue, decodeAssetDefinitionIdValue,
   encodePublicKeyValue, decodePublicKeyValue, parsePublicKeyLiteral, publicKeyLiteralFromParts, curveIdFromAlgorithm,
-  decodeConstVecU8Value, encodeQuantityValue, decodeQuantityValue,
+  decodeConstVecU8Value, encodeQuantityValue, decodeQuantityValue, parseNumericLiteral,
 });
 const STAKING_VALUE_NAMES = new Set(["MonetaryPlan", "RewardClaimPlan", "ValidatorGeneration", "EpochAuthorization", "PreparationRequest", "Preparation"]);
 /** Encode a canonical staking plan, validator generation or epoch authorization. This does not authenticate state. */
@@ -3329,6 +3353,105 @@ const gamePrimitivesV1 = {
 };
 const instructionGameCodecsV1 = /* @__PURE__ */ createNoritoGameInstructionCodecs(gamePrimitivesV1);
 const gameCodecsV1 = /* @__PURE__ */ createNoritoGameCodecs(gamePrimitivesV1);
+
+/** @internal Encode the two closed Stock admission values with inspected binary IDs. */
+export function encodeInspectedStockAdmissionV1(sessionId, participants, byLiteral, byCanonical) {
+  const codec = createNoritoGameCodecs({
+    ...gamePrimitivesV1,
+    encodeAccountIdValue(value) {
+      return encodeByteVecValue(accountIdBytes(byLiteral.get(value)));
+    },
+    decodeAccountIdValue(payload, context) {
+      const key = Buffer.from(accountIdBytes(decodeByteVecValue(payload, context))).toString("hex");
+      const literal = byCanonical.get(key);
+      if (!literal) throw new TypeError("Stock account differs from inspection");
+      return literal;
+    },
+  });
+  const admission = { version: 1, participants, wagers: [], resources: [] };
+  return withNoritoLengthFlags(COMPACT_LEN_FLAG, () => ({
+    admissionBytes: codec.encode("GameAdmissionBodyV1", admission),
+    commitment: codec.encode("GameAdmissionCommitmentV1", { session_id: sessionId, admission }),
+  }));
+}
+
+
+// A signer checks the independently inspected destination literal and bytes.
+// Hashing a previously signed transaction checks only the canonical binary ID,
+// without rendering a new I105 literal or creating a signing capability.
+const SIGNED_GAME_ID_BYTES = Symbol("signed game account bytes");
+function gameArchiveCodecs(name, destination) {
+  if (name !== "ClaimGamePayoutV1" || destination === undefined) return instructionGameCodecsV1;
+  const binary = destination === SIGNED_GAME_ID_BYTES;
+  return createNoritoGameInstructionCodecs({
+    ...gamePrimitivesV1,
+    encodeAccountIdValue(value) {
+      if (!binary && value !== destination.literal) throw new TypeError("unexpected game payout destination");
+      return encodeByteVecValue(accountIdBytes(binary ? value : destination.canonical));
+    },
+    decodeAccountIdValue(payload, context) {
+      const id = Buffer.from(accountIdBytes(decodeByteVecValue(payload, context)));
+      if (binary) return id;
+      if (!id.equals(destination.canonical)) throw new TypeError("game payout destination differs from inspection");
+      return destination.literal;
+    },
+  });
+}
+
+/** @internal Structural validation for an already signed transaction. */
+export function validateSignedGameArchiveV1(bytes) {
+  decodeGameInstructionArchiveV1(bytes, SIGNED_GAME_ID_BYTES);
+}
+
+// This is the closed, typed game catalog. Generic instruction JSON and I105
+// parsing stay with the host. A current-layout InstructionBox carries one
+// fixed-u64 frame field inside its compact outer record.
+export function encodeGameInstructionArchiveV1(instruction, destination) {
+  if (!instruction || typeof instruction !== "object" ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(instruction))) {
+    throw new TypeError("game instruction must be a plain record");
+  }
+  const keys = Reflect.ownKeys(instruction);
+  const name = keys[0];
+  const index = GAME_INSTRUCTION_NAMES_V1.indexOf(name);
+  if (keys.length !== 1 || index < 0) throw new TypeError("expected one known native game instruction");
+  const descriptor = Object.getOwnPropertyDescriptor(instruction, name);
+  if (!descriptor?.enumerable || !Object.hasOwn(descriptor, "value")) {
+    throw new TypeError("game instruction requires a data field");
+  }
+  const wireId = GAME_INSTRUCTION_WIRE_IDS_V1[index];
+  return withNoritoCompactLengths(() => {
+    const payload = gameArchiveCodecs(name, destination).encode(name, descriptor.value);
+    const frame = frameNoritoPayload(payload, schemaHashForTypeName(INNER_TYPE_NAME_BY_WIRE_ID[wireId]), COMPACT_LEN_FLAG);
+    return encodeStructValue([
+      [encodeNoritoStringValue(wireId)],
+      [withNoritoLengthFlags(0, () => encodeNoritoField(frame))],
+    ]);
+  });
+}
+
+/** @internal Admit a single current-layout game instruction with its declared native schema. */
+export function decodeGameInstructionArchiveV1(value, destination) {
+  const bytes = toBuffer(value);
+  return withNoritoCompactLengths(() => {
+    const fields = decodeStructFields(bytes, "game instruction", ["wireId", "container"]);
+    const wireId = decodeStringValue(fields.wireId, "game instruction wire ID");
+    const name = GAME_INSTRUCTION_NAMES_V1[GAME_INSTRUCTION_WIRE_IDS_V1.indexOf(wireId)];
+    if (name === undefined) throw new TypeError("unknown game instruction wire ID");
+    const { frame } = withNoritoLengthFlags(0, () =>
+      decodeStructFields(fields.container, "game instruction frame", ["frame"]));
+    const decoded = validateNoritoFrame(frame, {
+      context: name, expectedLayout: "current", expectedTypeName: INNER_TYPE_NAME_BY_WIRE_ID[wireId],
+      expectedPaddingLength: 0, requireNonEmptyPayload: true,
+    });
+    if (decoded.flags !== COMPACT_LEN_FLAG) throw new TypeError("game instruction must use compact fields");
+    const instruction = { [name]: gameArchiveCodecs(name, destination).decode(name, decoded.payload) };
+    if (!encodeGameInstructionArchiveV1(instruction, destination).equals(bytes)) {
+      throw new TypeError("game instruction is not byte-canonical");
+    }
+    return instruction;
+  });
+}
 
 /** Encode one exact native game or compiled adapter value with the consensus bare compact layout. */
 export function noritoEncodeGameValueV1(name, value) {

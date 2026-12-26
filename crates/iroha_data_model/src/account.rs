@@ -14,7 +14,7 @@ pub use admission::{
     AccountAdmissionMode, AccountAdmissionPolicy, DEFAULT_MAX_IMPLICIT_ACCOUNT_CREATIONS_PER_TX,
 };
 use core::fmt;
-use iroha_crypto::{Hash, PublicKey};
+use iroha_crypto::{Algorithm, Hash, PublicKey};
 use iroha_data_model_derive::{IdEqOrdHash, model};
 use iroha_primitives::json::Json;
 use iroha_schema::IntoSchema;
@@ -23,29 +23,50 @@ use std::{format, str::FromStr, string::String, vec::Vec};
 pub mod address;
 pub mod admission;
 pub(crate) mod borrowed_decode;
+pub mod commitment;
 pub mod controller;
 pub mod curve;
-pub(crate) mod prepared_decode;
-pub use prepared_decode::{AccountLiteralAdmissionError, ChargedAccount};
+pub mod protocol_domains;
 
 mod i105_json;
 pub mod recovery;
 pub mod rekey;
+pub mod signer_binding;
 pub mod signing_key;
+pub mod witness;
 use crate::{
     HasMetadata, Identifiable, IntoKeyValue, Registered, Registrable,
     common::{Owned, Ref},
     nexus::UniversalAccountId,
 };
 pub use address::{AccountAddress, AccountAddressError, AccountAddressErrorCode};
-pub use controller::{AccountController, MultisigMember, MultisigPolicy, MultisigPolicyError};
+pub use commitment::{
+    AccountAlgorithmError, AccountClass, AccountIdBytes, AccountIdBytesError, CommitmentInputError,
+    CommitmentMember,
+};
+pub use controller::{
+    AccountController, MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigMember, MultisigPolicy,
+    MultisigPolicyError,
+};
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::{error::ParseError, name::Name};
+pub use protocol_domains::ProtocolDomain;
+pub use signer_binding::{SignerKeyError, SignerPolicyError};
+pub use witness::{
+    AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy, AuthorityWitnessPolicyRef,
+    AuthorityWitnessRef, WitnessKeyError, WitnessStructureError,
+};
 #[model]
 mod model {
     use super::*;
     use crate::account::rekey::AccountAlias;
-    /// Canonical domainless account identity keyed only by the authorization controller.
+    /// Canonical domainless account identity: the fixed 50-byte commitment of
+    /// `specs/account_id_commitment.md` section 2, `header · curve_id · digest`.
+    ///
+    /// An ID names its class and, for a single-key ID, the algorithm of its
+    /// key; it yields no key or policy. The controller travels separately, as
+    /// a transaction's witness or the account's controller record, and binds
+    /// when its commitment is this ID ([`AccountId::is_bound_to`]).
     ///
     /// # Examples
     ///
@@ -56,12 +77,15 @@ mod model {
     /// let keypair = KeyPair::try_from_seed(vec![0xAB; 32], Algorithm::Ed25519)
     ///     .expect("valid fixture seed");
     /// let id = AccountId::new(keypair.public_key().clone());
+    /// assert_eq!(id.id_bytes().as_bytes().len(), 50);
     /// ```
-    #[derive(Clone, IntoSchema, norito::NoritoSchema)]
+    // Preserve explicit cloning at API boundaries even though the ID is fixed-size.
+    #[allow(missing_copy_implementations)]
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, norito::NoritoSchema)]
     #[norito_schema(name = "iroha_data_model::account::model::AccountId")]
     pub struct AccountId {
-        /// Controller responsible for authorising account actions.
-        pub controller: AccountController,
+        /// The ID bytes. `Ord` is their lexicographic order (section 2.3).
+        pub(super) id: AccountIdBytes,
     }
     /// Account entity is an authority which is used to execute `Iroha Special Instructions`.
     #[derive(derive_more::Debug, Clone, IdEqOrdHash, Decode, Encode, IntoSchema)]
@@ -94,6 +118,13 @@ mod model {
     pub struct NewAccount {
         /// Canonical domainless account identity.
         pub id: AccountId,
+        /// The controller the registration reveals, written to the controller
+        /// record (`world.account_controllers`, `specs/account_id_commitment.md`
+        /// sections 7.1 and 7.3). It must bind to `id`; a multisig account must
+        /// carry it, a protocol account never does, and a single-key account
+        /// registered without it is recorded when it first signs.
+        #[norito(required)]
+        pub controller: Option<AccountController>,
         /// Metadata supplied during registration.
         pub metadata: Metadata,
         /// Stable alias under which the account is addressed (if provided).
@@ -108,25 +139,18 @@ mod model {
 }
 /// Failure of the sole canonical I105 account text parser.
 ///
-/// Resource errors retain their original fields and observer identity. Diagnostic codes are
-/// projected only at a display or telemetry boundary; they grant no new admission provenance.
+/// The parser charges no decode allocation: its only resource refusal is the
+/// fieldless input bound of `AccountIdBytes::from_i105`. Diagnostic codes are
+/// projected only at a display or telemetry boundary; they grant no new
+/// admission provenance.
 #[derive(Clone, Debug)]
 pub enum AccountIdParseError {
     /// Text is not one exact canonical I105 account literal.
     InvalidFormat,
-    /// Original failure of the canonical address/controller owner.
+    /// The ID parser's refusal of the literal.
     Address(AccountAddressError),
 }
 impl AccountIdParseError {
-    // One owning projection preserves an Address cause at every canonical parser
-    // phase, including the final admitted controller transfer.
-    fn from_address_error(error: AccountAddressError) -> Self {
-        if cfg!(all(test, sumeragi_model_mutation = "DM22")) && error.is_decode_resource_limit() {
-            return Self::Address(AccountAddressError::DecodeResourceLimit);
-        }
-        Self::Address(error)
-    }
-
     /// Stable diagnostic label, without discarding the owned error.
     #[must_use]
     pub const fn code_str(&self) -> &'static str {
@@ -155,34 +179,35 @@ impl std::error::Error for AccountIdParseError {
     }
 }
 
-impl PartialEq for AccountId {
-    fn eq(&self, other: &Self) -> bool {
-        self.controller == other.controller
+impl iroha_schema::TypeId for AccountId {
+    fn id() -> String {
+        "AccountId".to_owned()
     }
 }
-impl Eq for AccountId {}
-impl PartialOrd for AccountId {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
+/// The schema of an ID is that of its Norito payload, a `Vec<u8>` of the 50
+/// ID bytes (section 2.3).
+impl IntoSchema for AccountId {
+    fn type_name() -> iroha_schema::Ident {
+        "AccountId".to_owned()
     }
-}
-impl Ord for AccountId {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.controller.cmp(&other.controller)
-    }
-}
-impl core::hash::Hash for AccountId {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.controller.hash(state);
+    fn update_schema_map(map: &mut iroha_schema::MetaMap) {
+        if !map.insert::<Self>(iroha_schema::Metadata::Vec(iroha_schema::VecMeta {
+            ty: core::any::TypeId::of::<u8>(),
+        })) {
+            return;
+        }
+        <u8 as IntoSchema>::update_schema_map(map);
     }
 }
 
 impl norito::json::FastJsonWrite for AccountId {
     fn write_json(&self, out: &mut String) {
-        let literal = self
-            .canonical_i105()
-            .expect("AccountId JSON serialization requires canonical I105 encoding");
-        norito::json::JsonSerialize::json_serialize(&literal, out);
+        out.push('"');
+        let Ok(()) = self.id.visit_i105(address::chain_discriminant(), |piece| {
+            out.push_str(piece);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        out.push('"');
     }
     fn write_json_to(
         &self,
@@ -213,10 +238,7 @@ impl norito::json::JsonObjectKey for AccountId {
         &self,
         mut visitor: impl FnMut(&str) -> Result<(), E>,
     ) -> Result<(), E> {
-        let canonical = self
-            .canonical_i105()
-            .expect("AccountId JSON serialization requires canonical I105 encoding");
-        visitor(&canonical)
+        visitor(&self.id.to_i105(address::chain_discriminant()))
     }
 
     fn visit_json_key_text_checked(
@@ -234,11 +256,8 @@ impl norito::json::JsonObjectKeyOwned for AccountId {
 }
 
 fn account_id_from_json_str(value: &str) -> Result<AccountId, norito::json::Error> {
-    reserve_account_literal_json_decode(value.len())?;
+    reserve_account_literal_json_decode(value)?;
     AccountId::parse_encoded(value).map_err(|error| match error {
-        AccountIdParseError::Address(AccountAddressError::UnsupportedImplementation(original)) => {
-            norito::json::Error::UnsupportedFeature(original.algorithm.as_static_str())
-        }
         AccountIdParseError::Address(error) if error.is_decode_resource_limit() => {
             address::map_account_address_json_error(error)
         }
@@ -255,26 +274,36 @@ fn invalid_account_id_json() -> norito::json::Error {
     }
 }
 
-pub(super) fn reserve_account_literal_json_decode(
-    raw_bytes: usize,
-) -> Result<(), norito::json::Error> {
-    // Source-derived raw-length upper bound for the canonical I105 parser. At its
-    // phase maxima it can retain: one digit buffer (1S), radix work plus output
-    // (3S), base32 checksum work (2S), canonical re-encode bytes/digits/output
-    // (5S), original/keyed/dedup member topology (4S), and the three payload
-    // families owned by address, AccountId, and sort keys (3S). Percent/base105
-    // decoding only shrinks, and a valid member carries at least a 32-byte key,
-    // which bounds its Vec/tuple topology by the four-S term. Rust Vec geometric
-    // growth is covered by the doubled radix/re-encode terms.
-    let components = [1_usize, 3, 2, 5, 4, 3];
-    let bytes = components.into_iter().try_fold(0_usize, |total, units| {
-        raw_bytes
-            .checked_mul(units)
-            .and_then(|component| total.checked_add(component))
-    });
-    let bytes = bytes.ok_or(norito::json::Error::DecodeResourceLimit)?;
+/// Reserve, in the active Norito decode scope, the scratch an I105 parse of `literal` retains.
+///
+/// [`AccountId::parse_encoded`] charges no decode allocation of its own. A decoder that reads a
+/// committed account literal outside this crate's JSON codec, which reserves it the same way,
+/// calls this first, so the parse is charged as a JSON decode of that literal is.
+///
+/// # Errors
+///
+/// The active scope's original refusal, or [`norito::json::Error::DecodeResourceLimit`] when the
+/// bound overflows.
+pub fn reserve_account_literal_decode(literal: &str) -> Result<(), norito::Error> {
+    let bytes = commitment::i105_decode_scratch(literal).ok_or(norito::Error::Json(
+        norito::json::Error::DecodeResourceLimit,
+    ))?;
     norito::core::reserve_decode_allocation(bytes)
-        .map_err(norito::json::Error::from_decode_resource)
+}
+
+pub(super) fn reserve_account_literal_json_decode(
+    literal: &str,
+) -> Result<(), norito::json::Error> {
+    let bytes =
+        commitment::i105_decode_scratch(literal).ok_or(norito::json::Error::DecodeResourceLimit)?;
+    norito::core::reserve_decode_allocation(bytes).map_err(|error| {
+        // SPEC: §13.4 DM56 replaces the reservation's original scoped refusal
+        // with a fieldless bound.
+        if cfg!(all(test, sumeragi_model_mutation = "DM56")) {
+            return norito::json::Error::DecodeResourceLimit;
+        }
+        norito::json::Error::from_decode_resource(error)
+    })
 }
 
 impl norito::json::JsonDeserialize for NewAccount {
@@ -284,6 +313,7 @@ impl norito::json::JsonDeserialize for NewAccount {
         use norito::json::MapVisitor;
         let mut visitor = MapVisitor::new(parser)?;
         let mut id: Option<AccountId> = None;
+        let mut controller: Option<Option<AccountController>> = None;
         let mut metadata: Option<Metadata> = None;
         let mut label: Option<Option<AccountAlias>> = None;
         let mut uaid: Option<Option<UniversalAccountId>> = None;
@@ -295,6 +325,12 @@ impl norito::json::JsonDeserialize for NewAccount {
                         return Err(norito::json::Error::duplicate_field("id"));
                     }
                     id = Some(visitor.parse_value::<AccountId>()?);
+                }
+                "controller" => {
+                    if controller.is_some() {
+                        return Err(norito::json::Error::duplicate_field("controller"));
+                    }
+                    controller = Some(visitor.parse_value::<Option<AccountController>>()?);
                 }
                 "metadata" => {
                     if metadata.is_some() {
@@ -327,6 +363,8 @@ impl norito::json::JsonDeserialize for NewAccount {
         let id = id.ok_or_else(|| norito::json::Error::missing_field("id"))?;
         Ok(Self {
             id,
+            controller: controller
+                .ok_or_else(|| norito::json::Error::missing_field("controller"))?,
             metadata: metadata.ok_or_else(|| norito::json::Error::missing_field("metadata"))?,
             label: label.ok_or_else(|| norito::json::Error::missing_field("label"))?,
             uaid: uaid.ok_or_else(|| norito::json::Error::missing_field("uaid"))?,
@@ -410,33 +448,49 @@ impl FromStr for OpaqueAccountId {
     }
 }
 
+/// The payload of a `Vec<u8>` of the 50 ID bytes, with no wrapper (section
+/// 2.3): a count of 50 (eight little-endian bytes in the minor-0 layouts, a
+/// varint in the dense layout), then the bytes.
 impl norito::SerializePayload for AccountId {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
-        norito::core::SerializePayload::serialize(&self.controller, writer)
+        norito::core::SerializePayload::serialize(&self.id.as_ref(), writer)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
-        norito::core::SerializePayload::encoded_len_hint(&self.controller)
+        norito::core::SerializePayload::encoded_len_hint(&self.id.as_ref())
     }
     fn encoded_len_exact(&self) -> Option<usize> {
-        norito::core::SerializePayload::encoded_len_exact(&self.controller)
+        norito::core::SerializePayload::encoded_len_exact(&self.id.as_ref())
     }
 }
 
+/// The codec error of bytes the section 2.3 parser refuses. It carries the
+/// parser's stable code and allocates nothing.
+fn account_id_decode_error(error: AccountIdBytesError) -> norito::Error {
+    norito::Error::InvalidValue {
+        context: error.code(),
+    }
+}
+
+/// Reads the counted bytes under the active decode limits, then runs the
+/// section 2.3 parser. A count other than 50 gets the parser's error for those
+/// bytes; nothing else is decoded.
 impl<'de> norito::DeserializePayload<'de> for AccountId {
     fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
         Self::try_deserialize(archived)
             .expect("AccountId deserialization must succeed for valid archives")
     }
     fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> Result<Self, norito::Error> {
-        let archived_controller = archived.cast::<AccountController>();
-        norito::core::DeserializePayload::try_deserialize(archived_controller)
-            .map(|controller| Self { controller })
+        let bytes = <Vec<u8> as norito::DeserializePayload>::try_deserialize(archived.cast())?;
+        AccountIdBytes::parse(&bytes)
+            .map(Self::from_id_bytes)
+            .map_err(account_id_decode_error)
     }
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for AccountId {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let (controller, used) = norito::core::decode_field_canonical::<AccountController>(bytes)?;
-        Ok((Self { controller }, used))
+        let (id, used) = <&[u8] as norito::core::DecodeFromSlice>::decode_from_slice(bytes)?;
+        let id = AccountIdBytes::parse(id).map_err(account_id_decode_error)?;
+        Ok((Self::from_id_bytes(id), used))
     }
 }
 /// Read-only reference to [`Account`]. Used in query filters to avoid copying.
@@ -541,28 +595,48 @@ impl Default for AccountDetails {
 pub type AccountValue = Owned<AccountDetails>;
 const ERR_ACCOUNT_LITERAL_FORMAT: &str = "AccountId must use a canonical I105 literal";
 impl AccountId {
-    /// Exact live scratch of the checked canonical JSON key writer.
-    pub(crate) fn checked_json_key_scratch_bytes(
-        &self,
-    ) -> Result<usize, norito::json::BoundedJsonError> {
-        i105_json::scratch_bytes(self)
-    }
-
-    /// Construct a single-signature account identifier.
+    /// The ID of the single key `signatory` (section 3.2).
+    ///
+    /// # Panics
+    ///
+    /// For a key that cannot expose its algorithm and payload, which only a key
+    /// wiped by `PublicKey::zeroize_for_confidential_discard` is.
     #[inline]
     #[must_use]
     pub fn new(signatory: PublicKey) -> Self {
-        Self {
-            controller: AccountController::single(signatory),
-        }
+        let (algorithm, payload) = signatory
+            .borrowed_parts()
+            .expect("an account key exposes its algorithm and payload");
+        Self::from_id_bytes(
+            AccountIdBytes::single_key(algorithm, payload)
+                .expect("a public key payload fits the commitment's u16 length"),
+        )
     }
-    /// Construct a multisignature account identifier.
+    /// The ID of the multisig policy `policy` (section 3.2).
+    ///
+    /// # Panics
+    ///
+    /// For a policy holding a wiped key. Every policy `MultisigPolicy`'s
+    /// constructors return meets the commitment's shape rules.
     #[inline]
     #[must_use]
     pub fn new_multisig(policy: MultisigPolicy) -> Self {
-        Self {
-            controller: AccountController::multisig(policy),
-        }
+        AccountController::Multisig(policy)
+            .account_id()
+            .expect("a multisig policy with live keys has a commitment")
+    }
+    /// The account whose ID bytes are `id`. Every parsed ID is an account ID,
+    /// including a single-key ID whose curve byte no algorithm has.
+    #[inline]
+    #[must_use]
+    pub const fn from_id_bytes(id: AccountIdBytes) -> Self {
+        Self { id }
+    }
+    /// The 50 ID bytes.
+    #[inline]
+    #[must_use]
+    pub const fn id_bytes(&self) -> &AccountIdBytes {
+        &self.id
     }
     /// Convenience alias for [`Self::new`].
     #[inline]
@@ -570,34 +644,64 @@ impl AccountId {
     pub fn of(signatory: PublicKey) -> Self {
         Self::new(signatory)
     }
-    /// Borrow the controller governing this account.
-    #[inline]
+    /// The protocol account derived from the registered `domain` and `fields`
+    /// (`specs/account_id_commitment.md` sections 2.2 and 3.2).
+    ///
+    /// A protocol account has no controller and never signs. Only
+    /// [`protocol_domains`] can name a domain, so no account is derived from
+    /// an unregistered one.
     #[must_use]
-    pub fn controller(&self) -> &AccountController {
-        &self.controller
+    pub fn protocol(domain: ProtocolDomain, fields: &[&[u8]]) -> Self {
+        Self::from_id_bytes(AccountIdBytes::protocol(domain, fields))
     }
-    /// Visit each exact nested allocation made when this identifier is copied
-    /// into an admitted retained owner, without allocating during the visit.
+    /// The class of this account, read from the header byte (section 2.2).
+    #[must_use]
+    pub const fn class(&self) -> AccountClass {
+        self.id.class()
+    }
+    /// The clear curve byte of a single-key ID; `None` for other classes.
+    #[must_use]
+    pub const fn curve_id(&self) -> Option<u8> {
+        self.id.curve_id()
+    }
+    /// The algorithm named by a single-key ID's curve byte (section 2.3).
     ///
     /// # Errors
-    /// Rejects malformed stored controller material or layout overflow.
+    ///
+    /// [`AccountAlgorithmError::NotSingleKey`] for other classes, and
+    /// [`AccountAlgorithmError::UnassignedCurve`] for a curve byte no
+    /// algorithm has.
+    pub fn single_key_algorithm(&self) -> Result<Algorithm, AccountAlgorithmError> {
+        self.id.single_key_algorithm()
+    }
+    /// Whether `controller` controls this account: whether its commitment is
+    /// this ID (section 5.1). A controller holding a wiped key controls none.
+    #[must_use]
+    pub fn is_bound_to(&self, controller: &AccountController) -> bool {
+        controller
+            .commitment_id_bytes()
+            .is_ok_and(|committed| committed == self.id)
+    }
+    /// Visit the exact nested allocation made when this identifier is copied
+    /// into an admitted retained owner: none. The 50 ID bytes are inline.
+    ///
+    /// # Errors
+    /// None; the signature is kept for the admission owners that sum layouts.
+    #[allow(clippy::unnecessary_wraps)]
     pub fn for_each_admission_clone_layout(
         &self,
-        visit: impl FnMut(std::alloc::Layout),
+        _visit: impl FnMut(std::alloc::Layout),
     ) -> Result<(), norito::core::Error> {
-        self.controller.for_each_admission_clone_layout(visit)
+        Ok(())
     }
-    /// Fallibly clone this identifier for an independently prepaid owner.
-    ///
-    /// The caller must retain the exact nested layout charges reported by
-    /// [`Self::for_each_admission_clone_layout`] until this clone is dropped.
+    /// Clone this identifier for an independently prepaid owner. Nothing is
+    /// allocated (see [`Self::for_each_admission_clone_layout`]).
     ///
     /// # Errors
-    /// Rejects malformed stored controller material or a resource refusal.
+    /// None; the signature is kept for the admission owners.
+    #[allow(clippy::unnecessary_wraps)]
     pub fn try_clone_for_admission(&self) -> Result<Self, norito::core::Error> {
-        Ok(Self {
-            controller: self.controller.try_clone_for_admission()?,
-        })
+        Ok(self.clone())
     }
     /// Borrow this account identifier.
     #[inline]
@@ -611,121 +715,98 @@ impl AccountId {
     pub fn subject_id(&self) -> Self {
         self.clone()
     }
-    /// Borrow the single-signature public key when present.
-    #[inline]
-    #[must_use]
-    pub fn try_signatory(&self) -> Option<&PublicKey> {
-        self.controller.single_signatory()
-    }
-    /// Replace the account signatory, converting the controller to single-key.
-    #[inline]
-    pub fn set_signatory(&mut self, signatory: PublicKey) {
-        self.controller = AccountController::single(signatory);
-    }
-    /// Wipe controller key bytes before discarding a confidential account copy.
+    /// Wipe the ID bytes before discarding a confidential account copy.
     ///
-    /// The identifier intentionally becomes invalid and must not be used after
-    /// this call. It is reserved for decrypted restricted payload containers.
+    /// The identifier intentionally becomes invalid (all zero, which no parser
+    /// accepts) and must not be used after this call. It is reserved for
+    /// decrypted restricted payload containers.
     pub fn zeroize_for_confidential_discard(&mut self) {
-        self.controller.zeroize_for_confidential_discard();
+        self.id.zeroize_for_confidential_discard();
     }
-    /// Borrow the single-signature public key, panicking if the controller is not single-key.
-    #[inline]
-    #[must_use]
-    pub fn expect_single_signatory(&self) -> &PublicKey {
-        self.controller
-            .single_signatory()
-            .expect("account controller is not single-key")
-    }
-    /// Borrow the multisignature policy when configured.
-    #[inline]
-    #[must_use]
-    pub fn multisig_policy(&self) -> Option<&MultisigPolicy> {
-        self.controller.multisig_policy()
-    }
-    /// Return `true` if the account signatory matches the given `public_key`.
-    #[inline]
-    #[cfg(feature = "transparent_api")]
-    pub fn signatory_matches(&self, public_key: &PublicKey) -> bool {
-        self.try_signatory().is_some_and(|pk| pk == public_key)
-    }
-    /// Construct the address payload used for canonical I105 encoding.
+    /// The address payload of this account: its ID bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`AccountAddressError`] if the account identifier cannot be encoded
-    /// into an [`AccountAddress`] (for example, when the controller configuration lacks support).
+    /// None; the signature is kept for the address consumers.
     #[inline]
     pub fn to_account_address(&self) -> Result<AccountAddress, AccountAddressError> {
         AccountAddress::from_account_id(self)
     }
-    /// Encode the account as an i105 string for the provided network prefix.
+    /// Encode the account as an I105 literal for the provided chain
+    /// discriminant (section 2.4).
     ///
     /// # Errors
     ///
-    /// Returns [`AccountAddressError`] if the account cannot be encoded or if i105
-    /// conversion fails for the provided network prefix.
+    /// None; the signature is kept for the text consumers.
     #[inline]
     pub fn to_i105_for_discriminant(
         &self,
         network_prefix: u16,
     ) -> Result<String, AccountAddressError> {
-        AccountAddress::retained_account_i105(self, network_prefix)
+        Ok(self.id.to_i105(network_prefix))
     }
     /// Encode the account as canonical I105 using the configured chain discriminant.
     ///
     /// # Errors
     ///
-    /// Returns [`AccountAddressError`] when address encoding fails.
-    ///
-    /// The literal is derived for each call rather than retained in a process-wide cache. Account
-    /// controllers are externally supplied and can be large, so caching both their encoded keys and
-    /// rendered literals would turn a bounded request into persistent memory growth.
-    /// Output borrows retained keys and does not cross an inbound decoder admission boundary.
+    /// None; the signature is kept for the text consumers.
     #[inline]
     pub fn canonical_i105(&self) -> Result<String, AccountAddressError> {
-        let prefix = address::chain_discriminant();
-        self.to_i105_for_discriminant(prefix)
+        self.to_i105_for_discriminant(address::chain_discriminant())
     }
-    /// Encode the account as canonical lowercase hexadecimal.
+    /// Encode the account as canonical lowercase hexadecimal: `0x` and 100
+    /// digits.
     ///
     /// # Errors
     ///
-    /// Returns [`AccountAddressError`] when canonical payload construction fails.
+    /// None; the signature is kept for the text consumers.
     #[inline]
     pub fn to_canonical_hex(&self) -> Result<String, AccountAddressError> {
-        AccountAddress::retained_account_hex(self)
+        Ok(self.id.to_canonical_hex())
     }
-    /// Parse a canonical I105 account identifier from text.
+    /// Parse a canonical I105 account identifier of the configured chain.
     ///
     /// Canonical I105 literals are accepted.
     /// Domain-qualified identifiers, canonical hex, dotted or non-canonical I105 literals,
-    /// aliases, UAIDs, opaque account literals, and non-I105 envelopes are rejected.
+    /// aliases, UAIDs, opaque account literals, retired embedded-controller
+    /// literals and non-I105 envelopes are rejected.
     ///
     /// # Errors
     ///
-    /// Preserves original decoder resource refusals; invalid formats retain their diagnostic code.
+    /// [`AccountIdParseError::InvalidFormat`] for text that is not an I105
+    /// literal at all (missing or unreadable sentinel, foreign characters,
+    /// wrong length, including a numeric sentinel with a leading zero), and
+    /// [`AccountIdParseError::Address`] with the parser's error for a literal
+    /// that is refused on its checksum, chain or header byte (a retired
+    /// literal reports `ERR_INVALID_NORM_VERSION`).
     pub fn parse_encoded(input: &str) -> Result<Self, AccountIdParseError> {
-        let controller = address::parse_account_literal(input).map_err(|error| match error {
-            AccountAddressError::MissingI105Sentinel
-            | AccountAddressError::I105TooShort
-            | AccountAddressError::InvalidI105Char(_)
-            | AccountAddressError::InvalidI105Base
-            | AccountAddressError::InvalidI105Digit(_)
-            | AccountAddressError::UnsupportedAddressFormat
-            | AccountAddressError::InvalidLength => AccountIdParseError::InvalidFormat,
-            error => AccountIdParseError::from_address_error(error),
-        })?;
-        Ok(Self { controller })
+        if input.is_empty()
+            || input.trim() != input
+            || input.contains('@')
+            || input.starts_with("0x")
+            || input.starts_with("0X")
+        {
+            return Err(AccountIdParseError::InvalidFormat);
+        }
+        AccountIdBytes::from_i105_for_discriminant(input, address::chain_discriminant())
+            .map(Self::from_id_bytes)
+            .map_err(|error| match error {
+                AccountIdBytesError::MissingI105Sentinel
+                | AccountIdBytesError::I105TooShort
+                | AccountIdBytesError::InvalidI105Char(_)
+                | AccountIdBytesError::UnsupportedAddressFormat
+                | AccountIdBytesError::InvalidLength => AccountIdParseError::InvalidFormat,
+                error => AccountIdParseError::Address(error.into()),
+            })
     }
     /// Canonicalise a textual identifier into the i105 form.
     ///
     /// # Errors
-    /// Preserves the canonical parser's original error and any output refusal.
+    /// The parser's error.
     pub fn canonicalize(input: &str) -> Result<String, AccountIdParseError> {
         Self::parse_encoded(input)?
             .canonical_i105()
-            .map_err(AccountIdParseError::from_address_error)
+            .map_err(AccountIdParseError::Address)
     }
 }
 impl fmt::Display for AccountId {
@@ -753,27 +834,6 @@ impl Account {
     pub fn new(id: AccountId) -> <Self as Registered>::With {
         <Self as Registered>::With::new(id)
     }
-    /// Borrow the account signatory when present.
-    #[inline]
-    #[must_use]
-    pub fn try_signatory(&self) -> Option<&PublicKey> {
-        self.id.try_signatory()
-    }
-    /// Return the account signatory, panicking if the controller is not single-key.
-    ///
-    /// Prefer [`Self::try_signatory`] whenever the controller can originate from
-    /// decoded input or mutable state.
-    #[inline]
-    #[must_use]
-    pub fn expect_single_signatory(&self) -> &PublicKey {
-        self.id.expect_single_signatory()
-    }
-    /// Return the controller governing this account.
-    #[inline]
-    #[must_use]
-    pub fn controller(&self) -> &AccountController {
-        self.id.controller()
-    }
     /// Borrow the canonical account alias, if one is assigned.
     #[inline]
     #[must_use]
@@ -795,7 +855,8 @@ impl Account {
 }
 #[cfg(feature = "transparent_api")]
 impl NewAccount {
-    /// Convert into [`Account`].
+    /// Convert into [`Account`]. The account row stores no controller: the
+    /// registration writes [`Self::controller`] to the controller record.
     pub fn into_account(self) -> Account {
         Account {
             id: self.id,
@@ -812,11 +873,35 @@ impl NewAccount {
     pub fn new(id: AccountId) -> Self {
         Self {
             id,
+            controller: None,
             metadata: Metadata::default(),
             label: None,
             uaid: None,
             opaque_ids: Vec::new(),
         }
+    }
+    /// Create a registration builder that reveals `controller`, the account
+    /// `controller.account_id()` (`specs/account_id_commitment.md` section 7.3).
+    ///
+    /// # Errors
+    ///
+    /// [`CommitmentInputError::MalformedKey`] for a controller holding a wiped
+    /// key, which has no account.
+    pub fn with_revealed_controller(
+        controller: AccountController,
+    ) -> Result<Self, CommitmentInputError> {
+        Ok(Self::new(controller.account_id()?).with_controller(Some(controller)))
+    }
+    /// Assign or clear the controller this registration reveals.
+    #[must_use]
+    pub fn with_controller(mut self, controller: Option<AccountController>) -> Self {
+        self.controller = controller;
+        self
+    }
+    /// Borrow the controller this registration reveals, if any.
+    #[must_use]
+    pub fn controller(&self) -> Option<&AccountController> {
+        self.controller.as_ref()
     }
     /// Replace metadata on this builder.
     #[must_use]
@@ -879,6 +964,8 @@ impl Registered for Account {
 }
 impl Registrable for NewAccount {
     type Target = Account;
+    /// The account row; `Register<Account>` takes [`NewAccount::controller`]
+    /// for the controller record before building it.
     fn build(self, _authority: &AccountId) -> Self::Target {
         Self::Target {
             id: self.id,
@@ -891,18 +978,13 @@ impl Registrable for NewAccount {
 }
 impl fmt::Display for Account {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let controller_desc = match self.controller() {
-            AccountController::Single(signatory) => signatory.to_string(),
-            AccountController::Multisig(policy) => format!(
-                "multisig(threshold={}, members={})",
-                policy.threshold(),
-                policy.members().len()
-            ),
-        };
+        // An ID yields no controller; the account's controller record
+        // (`specs/account_id_commitment.md` section 7.1) is not part of it.
         write!(
             f,
-            "Account{{id: {}, controller: {controller_desc}}}",
-            self.id
+            "Account{{id: {}, class: {}}}",
+            self.id,
+            self.id.class().as_str()
         )
     }
 }
@@ -923,6 +1005,60 @@ mod account_id_parsing_tests {
     fn checked_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("derive checked account fixture keypair")
+    }
+    #[test]
+    fn every_constructor_yields_the_commitment_of_its_controller() {
+        let _guard_chain = guard_chain_discriminant();
+        let key = checked_keypair(0xA1).public_key().clone();
+        let single = AccountController::single(key.clone());
+        let account = AccountId::new(key.clone());
+        assert_eq!(account, single.account_id().expect("live key"));
+        assert_eq!(
+            *account.id_bytes(),
+            single.commitment_id_bytes().expect("single-key commitment")
+        );
+        assert_eq!(account.class(), AccountClass::SingleKey);
+        assert!(account.is_bound_to(&single));
+
+        let members = [0xA2, 0xA3].map(|seed| {
+            MultisigMember::new(checked_keypair(seed).public_key().clone(), 1)
+                .expect("member with weight 1")
+        });
+        let policy = MultisigPolicy::new(2, members.to_vec()).expect("2-of-2 policy");
+        let multisig = AccountId::new_multisig(policy.clone());
+        let controller = AccountController::multisig(policy);
+        assert_eq!(multisig, controller.account_id().expect("live keys"));
+        assert_eq!(multisig.class(), AccountClass::Multisig);
+        assert!(multisig.is_bound_to(&controller));
+        assert!(!multisig.is_bound_to(&single));
+        assert!(!account.is_bound_to(&controller));
+
+        // The decoders give back the same identifier: the Norito frame, the
+        // I105 literal, the canonical address and the admission clone.
+        for account in [account, multisig] {
+            let frame = to_bytes(&account).expect("encode account");
+            assert_eq!(
+                decode_from_bytes::<AccountId>(&frame).expect("decode account"),
+                account
+            );
+            let address = account.to_account_address().expect("canonical address");
+            assert_eq!(address.id_bytes(), account.id_bytes());
+            assert_eq!(address.to_account_id().expect("address decodes"), account);
+            let literal = account.canonical_i105().expect("i105 encode");
+            assert_eq!(
+                AccountId::parse_encoded(&literal).expect("literal parses"),
+                account
+            );
+            assert_eq!(
+                account.try_clone_for_admission().expect("admission clone"),
+                account
+            );
+            let mut layouts = 0;
+            account
+                .for_each_admission_clone_layout(|_| layouts += 1)
+                .expect("fixed layout");
+            assert_eq!(layouts, 0, "an ID owns no allocation");
+        }
     }
     #[test]
     fn from_str_rejects_public_key_addresses() {
@@ -1149,10 +1285,7 @@ mod account_id_parsing_tests {
             .to_i105_for_discriminant(7)
             .expect("encode i105 with configured prefix");
         let parsed = AccountId::parse_encoded(&literal).expect("matching prefix should parse");
-        assert_eq!(
-            parsed.expect_single_signatory(),
-            account.expect_single_signatory()
-        );
+        assert_eq!(parsed, account);
     }
     #[test]
     fn from_str_rejects_encoded_address_with_domain_suffix() {
@@ -1209,6 +1342,275 @@ mod account_id_parsing_tests {
             first, second,
             "canonical I105 must include the active chain discriminant"
         );
+    }
+}
+/// The flip's codec and text forms against the check values of
+/// `specs/account_id_commitment.md` sections 2.3 and 10.
+#[cfg(test)]
+mod commitment_codec_tests {
+    use super::*;
+    use norito::{
+        codec::{decode_bare_with_layout, encode_bare_with_layout},
+        core::WireLayout,
+    };
+    use std::collections::BTreeMap;
+
+    const V1_ID: &str = "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10";
+    const V1_I105: &str =
+        "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1";
+    const V5_ID: &str = "0c00b291ae61e5412a137f0f10381d4fb2e2c7c42357d7148425d204c390042ce0d4d67682b13a50d03649f1ff5a86b7cc92";
+    const V5_I105: &str = "soraｶqQｺmJﾊVｼｸﾒxPwﾎmceｴｼ43ｹ1gWﾚdﾄXｦjｾizﾚﾉ2jﾀMzNFPﾓﾂBﾆkｶTXUseAUヱ694ABA";
+    const V7_ID: &str = "1400c43571be6a78de4d2fc273cc6718008f0d8d55896059944e7ee646c33ac42f2b05d98e4091debef1a984af56fb1dfed3";
+    const V7_I105: &str =
+        "sora2FAkNjｱｱﾏaﾒ1mA5ﾉﾁヰ4eGﾊwpﾚﾊEuﾉｼｷcﾉCkﾃｿﾈﾌvvRﾇtﾈﾐfﾐヱ3ﾛTS3ﾆｵV1ヰﾎHWDX8Q";
+    /// The RFC 8032 section 7.1 public keys of TEST 1, 2 and 3.
+    const RFC8032: [&str; 3] = [
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    ];
+
+    fn ed25519(hex_key: &str) -> PublicKey {
+        PublicKey::from_bytes(Algorithm::Ed25519, &hex::decode(hex_key).unwrap()).unwrap()
+    }
+    fn v1() -> AccountId {
+        AccountId::new(ed25519(RFC8032[0]))
+    }
+    fn v5() -> AccountId {
+        let members = RFC8032
+            .iter()
+            .map(|key| MultisigMember::new(ed25519(key), 1).unwrap())
+            .collect();
+        AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap())
+    }
+    fn v7() -> AccountId {
+        AccountId::protocol(
+            protocol_domains::test_only::PROTOCOL_ACCOUNT,
+            &[b"alpha", b"beta"],
+        )
+    }
+    fn sora() -> address::ChainDiscriminantGuard {
+        address::ChainDiscriminantGuard::enter(address::CHAIN_DISCRIMINANT_SORA)
+    }
+
+    #[test]
+    fn constructors_give_the_section_10_ids_and_literals_of_every_class() {
+        let _sora = sora();
+        for (account, id, literal, class) in [
+            (v1(), V1_ID, V1_I105, AccountClass::SingleKey),
+            (v5(), V5_ID, V5_I105, AccountClass::Multisig),
+            (v7(), V7_ID, V7_I105, AccountClass::Protocol),
+        ] {
+            assert_eq!(hex::encode(account.id_bytes().as_bytes()), id);
+            assert_eq!(account.class(), class);
+            assert_eq!(account.to_string(), literal);
+            assert_eq!(account.canonical_i105().unwrap(), literal);
+            assert_eq!(AccountId::parse_encoded(literal).unwrap(), account);
+            assert_eq!(AccountId::canonicalize(literal).unwrap(), literal);
+            assert_eq!(account.to_canonical_hex().unwrap(), format!("0x{id}"));
+            let bytes = AccountIdBytes::parse(&hex::decode(id).unwrap()).unwrap();
+            assert_eq!(AccountId::from_id_bytes(bytes), account);
+            // Other chains keep the body and change the sentinel.
+            let test = account
+                .to_i105_for_discriminant(address::CHAIN_DISCRIMINANT_TEST)
+                .unwrap();
+            assert!(test.starts_with("test"));
+            assert_eq!(&test[4..], &literal[4..]);
+        }
+    }
+
+    #[test]
+    fn the_payload_is_that_of_a_byte_vector_in_every_layout() {
+        let account = v1();
+        let id = hex::decode(V1_ID).unwrap();
+        let mut compact = hex::decode("3200000000000000").unwrap();
+        compact.extend(&id);
+        assert_eq!(compact.len(), 58);
+        assert_eq!(norito::codec::Encode::encode(&account), compact);
+        assert_eq!(
+            encode_bare_with_layout(&account, WireLayout::Compact).unwrap(),
+            compact
+        );
+        assert_eq!(
+            encode_bare_with_layout(&account, WireLayout::Fixed).unwrap(),
+            compact
+        );
+        // The same as the payload of the bytes as a `Vec<u8>`.
+        assert_eq!(
+            encode_bare_with_layout(&id, WireLayout::Compact).unwrap(),
+            compact
+        );
+        let mut dense = vec![0x32];
+        dense.extend(&id);
+        assert_eq!(
+            encode_bare_with_layout(&account, WireLayout::Dense).unwrap(),
+            dense
+        );
+        for (bytes, layout) in [
+            (&compact, WireLayout::Compact),
+            (&compact, WireLayout::Fixed),
+            (&dense, WireLayout::Dense),
+        ] {
+            assert_eq!(
+                decode_bare_with_layout::<AccountId>(bytes, layout).unwrap(),
+                account
+            );
+        }
+        // The complete frame: the 40-byte header, then the bare payload. The
+        // header's flags byte (last) is 0x00: the bare payload writes no
+        // per-value length prefix, so the encoder does not set `COMPACT_LEN`.
+        let frame = norito::encode_canonical(&account).unwrap();
+        let header = hex::decode(
+            "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000c1a9f40ecf42a49900",
+        )
+        .unwrap();
+        assert_eq!(header.len(), 40);
+        assert_eq!(&frame[..40], header.as_slice());
+        assert_eq!(&frame[40..], compact.as_slice());
+        assert_eq!(
+            norito::decode_canonical::<AccountId>(&frame).unwrap(),
+            account
+        );
+        // The schema is that of a byte vector.
+        assert_eq!(
+            <AccountId as iroha_schema::TypeId>::id(),
+            "AccountId".to_owned()
+        );
+    }
+
+    #[test]
+    fn record_fields_and_options_frame_the_id_as_any_child() {
+        #[derive(Debug, PartialEq, Encode, Decode)]
+        struct Holder {
+            account: AccountId,
+            some: Option<AccountId>,
+            none: Option<AccountId>,
+        }
+        let account = v1();
+        let id = hex::decode(V1_ID).unwrap();
+        let holder = Holder {
+            account: account.clone(),
+            some: Some(account.clone()),
+            none: None,
+        };
+        let bare = |prefix: &str| {
+            let mut bytes = hex::decode(prefix).unwrap();
+            bytes.extend(&id);
+            bytes
+        };
+        let mut compact = bare("3a3200000000000000");
+        compact.extend(bare("3c013a3200000000000000"));
+        compact.extend(hex::decode("0100").unwrap());
+        assert_eq!(
+            encode_bare_with_layout(&holder, WireLayout::Compact).unwrap(),
+            compact
+        );
+        let mut fixed = bare("3a000000000000003200000000000000");
+        fixed.extend(bare("4300000000000000013a000000000000003200000000000000"));
+        fixed.extend(hex::decode("010000000000000000").unwrap());
+        assert_eq!(
+            encode_bare_with_layout(&holder, WireLayout::Fixed).unwrap(),
+            fixed
+        );
+        let mut dense = bare("3332");
+        dense.extend(bare("35013332"));
+        dense.extend(hex::decode("0100").unwrap());
+        assert_eq!(
+            encode_bare_with_layout(&holder, WireLayout::Dense).unwrap(),
+            dense
+        );
+        for (bytes, layout) in [
+            (compact, WireLayout::Compact),
+            (fixed, WireLayout::Fixed),
+            (dense, WireLayout::Dense),
+        ] {
+            assert_eq!(
+                decode_bare_with_layout::<Holder>(&bytes, layout).unwrap(),
+                holder
+            );
+        }
+    }
+
+    #[test]
+    fn retired_layouts_and_other_counts_are_refused() {
+        let id = hex::decode(V1_ID).unwrap();
+        let refused = |bytes: &[u8]| {
+            let payload = encode_bare_with_layout(&bytes.to_vec(), WireLayout::Compact).unwrap();
+            decode_bare_with_layout::<AccountId>(&payload, WireLayout::Compact)
+        };
+        // A retired single-key controller payload (header 0x02, version 1).
+        let mut retired = vec![0x02, 0x00, 0x01, 0x20];
+        retired.extend(hex::decode(RFC8032[0]).unwrap());
+        assert!(matches!(
+            refused(&retired),
+            Err(norito::Error::InvalidValue {
+                context: "ERR_INVALID_NORM_VERSION"
+            })
+        ));
+        // A retired multisig header 0x0A.
+        let mut multisig = id.clone();
+        multisig[0] = 0x0A;
+        assert!(matches!(
+            refused(&multisig),
+            Err(norito::Error::InvalidValue {
+                context: "ERR_INVALID_NORM_VERSION"
+            })
+        ));
+        for count in [0, 1, 49, 51] {
+            let mut bytes = id.clone();
+            bytes.resize(count, 0);
+            assert!(refused(&bytes).is_err(), "{count} bytes");
+        }
+        assert!(refused(&id).is_ok());
+        // The retired controller enum (tag 0, then a key) is not a byte vector
+        // of an ID either.
+        let retired_controller =
+            norito::codec::Encode::encode(&AccountController::single(ed25519(RFC8032[0])));
+        assert!(norito::codec::decode_exact_from_slice::<AccountId>(&retired_controller).is_err());
+    }
+
+    #[test]
+    fn json_is_the_literal_as_value_and_key_and_maps_order_by_id_bytes() {
+        let _sora = sora();
+        let (single, multisig, protocol) = (v1(), v5(), v7());
+        assert_eq!(
+            norito::json::to_json(&single).unwrap(),
+            format!("\"{V1_I105}\"")
+        );
+        assert_eq!(
+            norito::json::from_str::<AccountId>(&format!("\"{V5_I105}\"")).unwrap(),
+            multisig
+        );
+        // Hex and object forms are refused.
+        assert!(norito::json::from_str::<AccountId>(&format!("\"0x{V1_ID}\"")).is_err());
+        assert!(norito::json::from_str::<AccountId>("{\"id\":1}").is_err());
+        let map: BTreeMap<AccountId, u32> = [
+            (protocol.clone(), 7),
+            (multisig.clone(), 5),
+            (single.clone(), 1),
+        ]
+        .into();
+        // Ord is lexicographic on the ID bytes: single (0x04) before multisig
+        // (0x0C) before protocol (0x14).
+        assert_eq!(
+            map.keys().cloned().collect::<Vec<_>>(),
+            vec![single.clone(), multisig.clone(), protocol.clone()]
+        );
+        assert!(single < multisig && multisig < protocol);
+        let json = norito::json::to_json(&map).unwrap();
+        assert_eq!(
+            json,
+            format!("{{\"{V1_I105}\":1,\"{V5_I105}\":5,\"{V7_I105}\":7}}")
+        );
+        assert_eq!(
+            norito::json::from_str::<BTreeMap<AccountId, u32>>(&json).unwrap(),
+            map
+        );
+        // Norito orders the map's entries by the same bytes.
+        let encoded = norito::codec::Encode::encode(&map);
+        let decoded: BTreeMap<AccountId, u32> =
+            norito::codec::decode_exact_from_slice(&encoded).unwrap();
+        assert_eq!(decoded, map);
     }
 }
 impl IntoKeyValue for Account {
@@ -1270,19 +1672,10 @@ mod tests {
             .expect("generate checked account fixture keypair")
     }
     #[test]
-    fn admission_clone_layouts_match_single_and_multisig_retained_owners() {
-        use std::alloc::Layout;
-
+    fn admission_clones_of_every_class_report_no_layout() {
         let first = checked_random_keypair_with_algorithm(Algorithm::Ed25519);
         let second = checked_random_keypair_with_algorithm(Algorithm::Ed25519);
         let single = AccountId::new(first.public_key().clone());
-        let mut layouts = Vec::new();
-        single
-            .for_each_admission_clone_layout(|layout| layouts.push(layout))
-            .unwrap();
-        assert_eq!(layouts, [Layout::array::<u8>(33).unwrap()]);
-        assert_eq!(single.try_clone_for_admission().unwrap(), single);
-
         let multisig = AccountId::new_multisig(
             MultisigPolicy::new(
                 2,
@@ -1293,15 +1686,17 @@ mod tests {
             )
             .unwrap(),
         );
-        layouts.clear();
-        multisig
-            .for_each_admission_clone_layout(|layout| layouts.push(layout))
-            .unwrap();
-        assert_eq!(layouts.len(), 3);
-        assert_eq!(layouts[0], Layout::array::<MultisigMember>(2).unwrap());
-        assert_eq!(layouts[1], Layout::array::<u8>(33).unwrap());
-        assert_eq!(layouts[2], Layout::array::<u8>(33).unwrap());
-        assert_eq!(multisig.try_clone_for_admission().unwrap(), multisig);
+        let protocol =
+            AccountId::protocol(protocol_domains::test_only::PROTOCOL_ACCOUNT, &[b"layout"]);
+        for account in [single, multisig, protocol] {
+            let mut layouts = Vec::new();
+            account
+                .for_each_admission_clone_layout(|layout| layouts.push(layout))
+                .unwrap();
+            assert!(layouts.is_empty(), "the 50 ID bytes are inline");
+            assert_eq!(account.try_clone_for_admission().unwrap(), account);
+        }
+        assert_eq!(core::mem::size_of::<AccountId>(), 50);
     }
     #[test]
     fn parse_account_id() {
@@ -1309,8 +1704,8 @@ mod tests {
         let account_id = AccountId::new(key_pair.public_key().clone());
         let literal = account_id.to_string();
         let parsed = AccountId::parse_encoded(&literal).expect("should be valid");
-        assert_eq!(parsed.controller(), account_id.controller());
-        assert_eq!(parsed.expect_single_signatory(), key_pair.public_key());
+        assert_eq!(parsed, account_id);
+        assert_eq!(parsed, AccountId::new(key_pair.public_key().clone()));
         let _err_empty_address =
             AccountId::parse_encoded("@domain").expect_err("@domain should not be valid");
         let _err_empty_domain = AccountId::parse_encoded(&format!("{literal}@"))
@@ -1319,12 +1714,14 @@ mod tests {
             .expect_err("address#domain should not be valid");
     }
     #[test]
-    fn account_single_signatory_exposed_explicitly() {
-        let key_pair = checked_random_keypair();
-        let public_key = key_pair.public_key().clone();
-        let account_id = AccountId::new(public_key.clone());
-        let account = Account::new(account_id.clone()).build(&account_id);
-        assert_eq!(account.expect_single_signatory(), &public_key);
+    fn account_single_key_algorithm_is_read_from_the_id() {
+        for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {
+            let key_pair = checked_random_keypair_with_algorithm(algorithm);
+            let account_id = AccountId::new(key_pair.public_key().clone());
+            let account = Account::new(account_id.clone()).build(&account_id);
+            assert_eq!(account.id().single_key_algorithm(), Ok(algorithm));
+            assert_eq!(account.id().class(), AccountClass::SingleKey);
+        }
     }
     #[test]
     fn display_renders_i105_for_secp256k1() {
@@ -1332,16 +1729,12 @@ mod tests {
         let account_id = AccountId::new(kp.public_key().clone());
         let rendered = account_id.to_string();
         let parsed = AccountId::parse_encoded(&rendered).expect("rendered i105 must parse");
-        assert_eq!(
-            parsed.expect_single_signatory(),
-            account_id.expect_single_signatory()
-        );
+        assert_eq!(parsed, account_id);
     }
     #[test]
     fn rekey_record_uses_account_alias() {
         let key_pair = checked_random_keypair();
-        let signatory = key_pair.public_key().clone();
-        let account_id = AccountId::new(signatory.clone());
+        let account_id = AccountId::new(key_pair.public_key().clone());
         let label = rekey::AccountAlias::new(
             "alice".parse::<Name>().expect("valid label"),
             Some(rekey::AccountAliasDomain::new(
@@ -1360,9 +1753,7 @@ mod tests {
             rekey::AccountRekeyRecord::from_account(&account).expect("label must be present");
         assert_eq!(record.label, label);
         assert_eq!(record.active_account_id, account_id);
-        assert_eq!(record.active_signatory, Some(signatory));
         assert!(record.previous_account_ids.is_empty());
-        assert!(record.previous_signatories.is_empty());
     }
     #[test]
     fn rekey_record_absent_without_label() {
@@ -1378,14 +1769,15 @@ mod tests {
         assert!(rekey::AccountRekeyRecord::from_account(&account).is_none());
     }
     #[test]
-    fn multisig_account_exposes_no_primary_signatory() {
+    fn multisig_account_record_keeps_only_its_id() {
         let members = vec![
             MultisigMember::new(checked_random_keypair().public_key().clone(), 1).expect("member"),
             MultisigMember::new(checked_random_keypair().public_key().clone(), 1).expect("member"),
         ];
         let policy = MultisigPolicy::new(2, members).expect("policy");
         let account_id = AccountId::new_multisig(policy);
-        assert!(account_id.try_signatory().is_none());
+        assert_eq!(account_id.class(), AccountClass::Multisig);
+        assert!(account_id.single_key_algorithm().is_err());
         let account = Account {
             id: account_id.clone(),
             metadata: Metadata::default(),
@@ -1399,12 +1791,9 @@ mod tests {
             uaid: None,
             opaque_ids: Vec::new(),
         };
-        assert!(account.try_signatory().is_none());
         let record = rekey::AccountRekeyRecord::from_account(&account).expect("record");
         assert_eq!(record.active_account_id, account_id);
-        assert!(record.active_signatory.is_none());
         assert!(record.previous_account_ids.is_empty());
-        assert!(record.previous_signatories.is_empty());
     }
     #[test]
     fn multisig_account_id_roundtrip() {
@@ -1418,11 +1807,8 @@ mod tests {
             .canonical_i105()
             .expect("i105 encoding should succeed");
         let parsed = AccountId::parse_encoded(&literal).expect("should parse multisig");
-        let parsed_policy = parsed
-            .multisig_policy()
-            .expect("multisig policy should be present");
-        assert_eq!(parsed_policy, &policy);
-        assert!(parsed.try_signatory().is_none());
+        assert_eq!(parsed, AccountId::new_multisig(policy));
+        assert_eq!(parsed.class(), AccountClass::Multisig);
     }
     #[test]
     fn account_subject_id_is_domainless() {
@@ -1438,9 +1824,13 @@ mod tests {
     }
     #[test]
     fn i105_checksum_failure_reports_error_code() {
-        // Negative vector from fixtures/account/address_vectors.json (`i105-checksum-mismatch`).
-        let literal = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSｱ";
-        let err = AccountId::parse_encoded(literal).expect_err("invalid i105 payload must fail");
+        // V1 of `specs/account_id_commitment.md` section 10 with its last
+        // checksum digit changed.
+        let _guard = address::ChainDiscriminantGuard::enter(address::CHAIN_DISCRIMINANT_SORA);
+        let valid = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1";
+        assert!(AccountId::parse_encoded(valid).is_ok());
+        let literal = valid.replacen("BX1", "BX2", 1);
+        let err = AccountId::parse_encoded(&literal).expect_err("invalid i105 payload must fail");
         assert_eq!(
             err.code_str(),
             AccountAddressErrorCode::ChecksumMismatch.as_str()
@@ -1591,7 +1981,7 @@ mod json_tests {
         let expected = format!("\"{i105}\"");
         assert_eq!(json, expected);
         let decoded: AccountId = norito::json::from_json(&json).expect("deserialize account id");
-        assert_eq!(decoded.controller(), id.controller());
+        assert_eq!(decoded, id);
 
         let map = std::collections::BTreeMap::from([(id.clone(), 7_u8)]);
         let expected_map = format!("{{\"{i105}\":7}}");
@@ -1825,6 +2215,7 @@ mod json_tests {
         let uaid = UniversalAccountId::from_hash(Hash::prehashed([0xAB; 32]));
         let new_account = NewAccount {
             id: id.clone(),
+            controller: Some(AccountController::single(keypair.public_key().clone())),
             metadata: metadata.clone(),
             label: Some(label.clone()),
             uaid: Some(uaid),
@@ -1833,6 +2224,7 @@ mod json_tests {
         let json = norito::json::to_json(&new_account).expect("serialize new account");
         let decoded: NewAccount = norito::json::from_json(&json).expect("deserialize new account");
         assert_eq!(decoded, new_account);
+        assert_eq!(decoded.controller, new_account.controller);
         assert_eq!(decoded.label, Some(label));
         assert_eq!(decoded.uaid, Some(uaid));
         assert_eq!(decoded.metadata, metadata);
@@ -1845,6 +2237,7 @@ mod json_tests {
         let account = NewAccount::new(id);
         let value = norito::json::to_value(&account).expect("serialize current new account");
         let object = value.as_object().expect("new account JSON object");
+        assert_eq!(object.get("controller"), Some(&norito::json::Value::Null));
         assert_eq!(object.get("label"), Some(&norito::json::Value::Null));
         assert_eq!(object.get("uaid"), Some(&norito::json::Value::Null));
         assert_eq!(
@@ -1854,7 +2247,7 @@ mod json_tests {
                 .map(Vec::len),
             Some(0)
         );
-        for field in ["metadata", "label", "uaid", "opaque_ids"] {
+        for field in ["controller", "metadata", "label", "uaid", "opaque_ids"] {
             let mut missing = value.clone();
             missing
                 .as_object_mut()
@@ -1890,6 +2283,47 @@ mod json_tests {
         let bytes = encode_adaptive(&new_account);
         let decoded: NewAccount = decode_adaptive(&bytes).expect("decode new account");
         assert_eq!(decoded, new_account);
+        assert_eq!(decoded.controller, None);
+    }
+    #[test]
+    fn new_account_with_revealed_multisig_controller_roundtrips() {
+        let _guard = guard_chain_discriminant();
+        let first = checked_random_keypair();
+        let second = checked_random_keypair();
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(first.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(second.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let controller = AccountController::multisig(policy);
+        let new_account =
+            NewAccount::with_revealed_controller(controller.clone()).expect("live keys");
+        assert_eq!(new_account.id, controller.account_id().expect("live keys"));
+        assert_eq!(new_account.controller(), Some(&controller));
+        assert!(new_account.id.is_bound_to(&controller));
+        let bytes = encode_adaptive(&new_account);
+        let decoded: NewAccount = decode_adaptive(&bytes).expect("decode new account");
+        assert_eq!(decoded.controller(), Some(&controller));
+        let json = norito::json::to_json(&new_account).expect("serialize new account");
+        let decoded: NewAccount = norito::json::from_json(&json).expect("deserialize new account");
+        assert_eq!(decoded.controller(), Some(&controller));
+        let cleared = decoded.with_controller(None);
+        assert_eq!(cleared.controller(), None);
+    }
+    #[test]
+    fn new_account_json_rejects_duplicate_controller() {
+        let _guard = guard_chain_discriminant();
+        let keypair = checked_random_keypair();
+        let id = AccountId::new(keypair.public_key().clone());
+        let i105 = id.canonical_i105().expect("i105 encoding");
+        let payload = format!(
+            "{{\"id\":\"{i105}\",\"controller\":null,\"controller\":null,\"metadata\":{{}},\"label\":null,\"uaid\":null,\"opaque_ids\":[]}}"
+        );
+        let err = norito::json::from_json::<NewAccount>(&payload).expect_err("duplicate field");
+        assert!(format!("{err}").contains("controller"), "{err}");
     }
     #[test]
     fn register_account_norito_roundtrip_matches_kagami_genesis_shape() {
@@ -2041,12 +2475,37 @@ mod json_tests {
     }
 
     #[test]
-    fn canonical_account_public_parser_preserves_original_address_cause_and_diagnostics() {
-        use norito::core::{
-            DecodeAttemptErrorKind, DecodeBudgetContext, DecodeResourceError,
-            classify_decode_attempt,
+    fn committed_literal_reservation_charges_the_parser_scratch() {
+        let _chain = guard_chain_discriminant();
+        let literal = AccountId::new(
+            checked_keypair_from_seed(vec![0x5c; 32])
+                .public_key()
+                .clone(),
+        )
+        .canonical_i105()
+        .unwrap();
+        let limits = |bytes| {
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
         };
+        let (reserved, usage) =
+            norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+                reserve_account_literal_decode(&literal)
+            });
+        reserved.unwrap();
+        assert_eq!(
+            Some(usage.total_allocated_bytes()),
+            commitment::i105_decode_scratch(&literal)
+        );
+        norito::with_decode_limits_scope(limits(0), || {
+            let refusal = reserve_account_literal_decode(&literal).unwrap_err();
+            assert!(norito::core::decode_error_matches_active_limits(&refusal));
+        });
+        // Outside a decode scope nothing is charged.
+        reserve_account_literal_decode(&literal).unwrap();
+    }
 
+    #[test]
+    fn canonical_account_public_parser_preserves_original_address_cause_and_diagnostics() {
         let _chain = guard_chain_discriminant();
         let expected = AccountId::new(
             checked_keypair_from_seed(vec![0x6d; 32])
@@ -2057,56 +2516,21 @@ mod json_tests {
         let limits = |bytes| {
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
         };
+        // An I105 literal decodes to 50 inline bytes: the parser charges no
+        // decode allocation, so no allocation limit can refuse it.
         let (_, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
             AccountId::parse_encoded(&literal)
         });
-        let demand = usage.total_allocated_bytes();
-        assert!(demand > 0);
-        let pool = iroha_allocation::AllocationBudget::new(
-            DecodeBudgetContext::allocation_layout().size(),
+        assert_eq!(usage.total_allocated_bytes(), 0);
+        assert_eq!(
+            norito::with_decode_limits_scope(limits(0), || AccountId::parse_encoded(&literal))
+                .unwrap(),
+            expected
         );
-        let original =
-            DecodeBudgetContext::try_new_owned(limits(demand.checked_mul(4).unwrap()), &pool)
-                .unwrap();
-        let baseline = pool.reserved_bytes();
-        for canonicalize in [false, true] {
-            let mut observed = None;
-            let refusal = original.with(|| norito::with_decode_limits_scope(limits(demand - 1), || classify_decode_attempt(|| {
-                let error = if canonicalize {
-                    AccountId::canonicalize(&literal).unwrap_err()
-                } else {
-                    AccountId::parse_encoded(&literal).unwrap_err()
-                };
-                assert_eq!(error.code_str(), AccountAddressErrorCode::DecodeResourceLimit.as_str());
-                assert!(error.is_decode_resource_limit());
-                assert!(std::error::Error::source(&error).unwrap().is::<AccountAddressError>());
-                assert!(std::error::Error::source(&error).unwrap().source().unwrap().is::<norito::core::ScopedDecodeResourceError>());
-                let AccountIdParseError::Address(AccountAddressError::ScopedDecodeResource(origin)) = error else {
-                    panic!("public account parser must preserve the original address refusal");
-                };
-                observed = Some(origin.clone());
-                Err::<(), _>(norito::Error::ScopedDecodeResource(origin))
-            }))).unwrap_err();
-            assert_eq!(refusal.kind(), DecodeAttemptErrorKind::EnclosingLimit);
-            let norito::Error::ScopedDecodeResource(origin) = refusal.into_error() else {
-                panic!("original scoped public error")
-            };
-            assert_eq!(origin, observed.unwrap());
-            drop(origin);
-            assert_eq!(pool.reserved_bytes(), baseline);
-            assert_eq!(
-                original
-                    .with(|| AccountId::parse_encoded(&literal))
-                    .unwrap(),
-                expected
-            );
-        }
-        let error = norito::with_decode_limits_scope(limits(demand - 1), || {
-            AccountId::parse_encoded(&literal)
-        })
-        .unwrap_err();
-        assert!(
-            matches!(error, AccountIdParseError::Address(AccountAddressError::DecodeResource(DecodeResourceError::TotalAllocationExceeded {attempted,limit})) if attempted==u64::try_from(demand).unwrap() && limit==u64::try_from(demand-1).unwrap())
+        assert_eq!(
+            norito::with_decode_limits_scope(limits(0), || AccountId::canonicalize(&literal))
+                .unwrap(),
+            literal
         );
         assert!(matches!(
             AccountId::parse_encoded(" alice@root "),
@@ -2118,8 +2542,11 @@ mod json_tests {
                 .to_string(),
             ERR_ACCOUNT_LITERAL_FORMAT
         );
-        let checksum = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSｱ";
-        let error = AccountId::parse_encoded(checksum).unwrap_err();
+        // The literal with its last checksum digit changed.
+        let mut checksum = literal.clone();
+        let last = checksum.pop().unwrap();
+        checksum.push(if last == '1' { '2' } else { '1' });
+        let error = AccountId::parse_encoded(&checksum).unwrap_err();
         assert!(matches!(
             error,
             AccountIdParseError::Address(AccountAddressError::ChecksumMismatch)
@@ -2129,7 +2556,5 @@ mod json_tests {
             AccountAddressErrorCode::ChecksumMismatch.as_str()
         );
         assert!(!error.is_decode_resource_limit());
-        drop(original);
-        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

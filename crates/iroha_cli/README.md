@@ -14,6 +14,175 @@ always includes its runtime dependencies; its optional flags control bridge
 commands, visual offline codecs and test hooks. The executable owns the `cli`
 and `dev-tools` target-selection flags.
 
+## Offline Stock operator
+
+Build `cargo build --locked -p iroha_cli --features stock-operator-bin --bin iroha-stock`. The separate
+binary has no wallet unlock, transaction submission or network access.
+Use `iroha-stock <command> --help` for the input contract. See the
+[PQ validator launcher](../../docs/source/sumeragi_pq_archive.md) and
+[verified publication protocol](../../docs/source/stock_replay.md#operator-publication).
+
+For a new Global ML-DSA network, prepare the keyed State transitions before
+signing genesis. Choose two increasing heights with enough time for the
+network's notice and support requirements. Supply independently reviewed,
+distinct, nonzero qualification digests as 64 lowercase hex digits each.
+
+```sh
+iroha-stock genesis-plan --kernel-height "$KERNEL_HEIGHT" --cutover-height "$CUTOVER_HEIGHT" \
+  --kernel-qualification "$KERNEL_QUALIFICATION" --cutover-qualification "$CUTOVER_QUALIFICATION" \
+  --output "$STOCK_PLAN"
+SCHEMA_HEX=$(cat "$STOCK_PLAN/schema.hex")
+```
+
+Review the heights, qualifications, release selections and schema in
+`genesis-custom.json`. Merge its `runtime_upgrade_to_keyed_v1` entry
+into `transactions[0].parameters.custom` after `runtime_upgrade_policy_v1`.
+Keep all existing entries, sorted by ID, and preserve the compact JSON
+payload. Rust genesis builders can instead decode `parameter.norito` as a
+canonical `CustomParameter` and use `append_parameter(Parameter::Custom(...))`.
+The printed `parameter_sha256` covers that file. The printed `custom_sha256`
+covers the complete `genesis-custom.json`, including its final newline.
+The output directory is owner-only. Repeating the same plan is safe and
+conflicting files are refused.
+
+For [PQ NPoS qualification](../../docs/source/sumeragi_pq_beacon.md), add
+`--pq-beacon` to both `iroha-stock genesis-plan` and `iroha-stock policy`.
+Include the extra `sumeragi_pq_beacon` entry from the JSON exactly once
+alongside the original NPoS parameters. Rust builders can add
+`iroha_data_model::sumeragi_finality::pq_beacon_parameter_v1()` separately.
+Sign an ML-DSA Global NPoS genesis with an initial epoch of at least four
+heights. The policy command checks this independent choice against the
+signed bytes. Omitting the flag selects a fixed committee. The Taira
+subcommand rejects the flag. These offline steps do not activate a live
+validator ceremony.
+
+The command produces no signatures. Sign the reviewed genesis separately.
+Both transitions still require committee support and notice. Use the verified
+`schema.hex` value for `policy --schema` and choose a Stock interval covered
+by the active keyed State profile.
+
+Run `witness-init` once per validator in a separate owner-controlled home.
+The only enrollment to transfer is `stock-witness/export/enrollment.norito`.
+The validator launcher independently exports `pq-finality/export/enrollment.norito`.
+Supply both complete sets of authenticated public assignments to `policy`.
+For a four-member committee the command takes this form.
+
+```sh
+iroha-stock witness-init --home "$WITNESS_HOME" --network-id "$NETWORK_ID" --validator "$VALIDATOR"
+iroha-stock policy --genesis "$GENESIS" --genesis-sha256 "$SIGNED_GENESIS_SHA256" \
+  --genesis-authority "$AUTHORITY" --network-id "$NETWORK_ID" --chain "$CHAIN" \
+  --schema "$SCHEMA_HEX" --first "$FIRST" --last "$LAST" --output "$PINS" \
+  --execution "$E0" --execution "$E1" --execution "$E2" --execution "$E3" \
+  --witness "$W0" --witness "$W1" --witness "$W2" --witness "$W3"
+```
+
+Install the resulting `pins.norito` on each validator under `pq-finality/`.
+Distribute the exact `policy.norito` and an independently authenticated
+`policy_sha256` to operators and wallet installers. For a local execution use
+the matching validator's `pq-finality/export` as `EXPORT`. A public publisher
+uses replicated public originals and a separate private output root.
+
+For a later PQ committee, add `--pq-beacon --handoff-export "$EXPORT"` to
+the `policy` command. Use a fresh output directory and set `--first` to the
+height immediately following the elected committee's activation boundary.
+Keep the genesis execution enrollments under `--execution`. Supply the
+new committee's independently authenticated enrollments under `--witness`,
+one per seat. The counts may differ. The command verifies every decision
+from genesis up to and including the boundary against the proposed policy
+before writing files. The export needs `genesis-proof.norito` and
+`archive/decision-H.norito` with 20-digit zero-padded heights. Preserve
+the old policy for receipts from its interval.
+
+```sh
+iroha-stock witness --policy "$POLICY" --export "$EXPORT" --height "$H" \
+  --session "$SESSION_HEX" --home "$WITNESS_HOME"
+iroha-stock publish --policy "$POLICY" --export "$EXPORT" --height "$H" \
+  --session "$SESSION_HEX" --mirror "$PUBLIC_ROOT" \
+  --responses "$R0" --responses "$R1" --responses "$R2" --responses "$R3"
+iroha-stock receipt --policy "$POLICY" --mirror "$PUBLIC_ROOT" --session "$SESSION_HEX" \
+  --height "$EXECUTED" --transaction "$TX_HEX" --prior "$REVIEWED"
+```
+
+Each response directory contains one validator's public witness frames.
+Omit `--prior` only for Open. A prior observation must previously have
+passed `publish` at the reviewed height. Add `--publish-review` only if
+the reviewed observation has separate public release approval. The command
+writes `review-<session>-<transaction>.stock` after successful receipt
+verification. It preserves the original review height and exact bytes.
+Repeat the same command to complete an interrupted publication.
+
+For an existing wallet, [compare the pinned PQ policies](../../docs/source/stock_replay.md#operator-publication)
+with `iroha-stock verify-renewal --previous "$OLD" --policy "$NEW"
+--network-id "$NETWORK_ID"`. Verify both reported SHA-256 digests and
+replay the handoff against the last trusted checkpoint before installing.
+
+### Taira testnet after a certified NPoS voting upgrade
+
+Keep the existing Taira chain online while qualifying a private restore.
+The [archive checks](../../docs/source/stock_replay.md#taira-testnet-policy)
+verify historical decisions. Separately restore the signed snapshot and
+reconcile application state on a candidate before switching any validator.
+
+Use `taira-policy` only for the original Taira testnet. Keep its signed genesis,
+ordered BLS-normal validators and threshold BLS beacon. Independently verify
+the original pins and the certified result of the last BLS voting block H.
+Supply that result as 64 lowercase hex digits. A scheduled upgrade alone
+cannot establish H. The enrollment files must belong to the elected ML-DSA-65
+voters at H+1, with separate execution and witness keys. The selected keyed
+State interval must start after H.
+
+```sh
+iroha-stock taira-policy --genesis "$GENESIS" --genesis-proof "$TAIRA_HISTORY/1.norito" --genesis-sha256 "$SIGNED_GENESIS_SHA256" \
+  --genesis-authority "$AUTHORITY" --network-id "$NETWORK_ID" --chain "$CHAIN" \
+  --encoding-boundary "$ENCODING_BOUNDARY" \
+  --initial-validator "$B0" --initial-validator "$B1" --initial-validator "$B2" --initial-validator "$B3" \
+  --activation-height "$H" --activation-result "$ACTIVATION_RESULT" \
+  --schema "$SCHEMA_HEX" --first "$FIRST" --last "$LAST" --output "$TAIRA_PINS" \
+  --execution "$E0" --execution "$E1" --execution "$E2" --execution "$E3" \
+  --witness "$W0" --witness "$W1" --witness "$W2" --witness "$W3"
+```
+
+Supply the original signed proposal in `$GENESIS` and the complete original
+height-one proof in `$TAIRA_HISTORY/1.norito`. The reconstructed proposal
+must match the signed file byte for byte. Set `$ENCODING_BOUNDARY` to the
+independently authenticated `taira-encoding.norito`, the same file each
+validator holds under `pq-finality/`. It pins the foundation checkpoint, the
+last block with the predecessor encoding and the first current one. See the
+[recovery prerequisites](../../docs/source/sumeragi_pq_archive.md#recovery-prerequisites).
+
+Install `taira-pins.norito` under `pq-finality/` and the checked proofs in
+`pq-finality/taira-history/` on each validator. Follow the [archive procedure](../../docs/source/sumeragi_pq_archive.md#taira-npos-migration-only).
+Distribute the separately tagged `policy.norito` with its authenticated digest.
+The existing history, witness, publication, stream and receipt commands use
+this same policy. Heights 2 through H use original native proofs under
+`archive/native-{height:020}.norito`. Starting at H+1, the commands require
+the original execution decisions with ML-DSA quorums. No pre-upgrade height
+is eligible for a race observation or payment receipt.
+
+### Scoped session proofs
+
+For a public session that did not change at the latest block, collect the
+[scoped Torii proof](../../docs/source/game_session_proof_retention.md#capacity-and-gaps)
+and pass its original Norito file as `--row FILE` to both `witness` and
+`publish`. A long-running stream can instead use `--rows` to read staged
+proofs while keeping its verified decision prefix. Give each process
+read-only access to a dedicated directory outside the validator store and
+web root. Publish complete regular files atomically, at most 32 MiB each.
+For height 17 the expected filename is
+`session-${SESSION_HEX}-00000000000000000017.norito`.
+
+```sh
+iroha-stock stream --policy "$POLICY" --export "$EXPORT" --rows "$ROWS" witness --home "$WITNESS_HOME"
+iroha-stock stream --policy "$POLICY" --export "$EXPORT" --rows "$ROWS" publish \
+  --mirror "$PUBLIC_ROOT" --responses "$R0" --responses "$R1" --responses "$R2"
+```
+
+Run the roles separately. On standard input send one canonical decimal
+height, a space, the lowercase session hash and a newline. Wait for
+`published` or `refused` with that height and hash before sending the next
+selection. With `--rows` a missing or invalid file cannot fall back to
+validator retention. A refused selection can be retried at the same height.
+
 `iroha ops runtime child-admin` provides `prepare`, `sign`, and `assemble` without
 a client configuration or network access. They consume explicit JSON review files
 for the child administrator State and exact plan, and bind the complete child root,
@@ -80,6 +249,64 @@ through the ordinary output formatter. The certificate remains node-supplied
 evidence: independent checkpoint-rooted certificate and inclusion verification is
 required before claiming finality or crediting value.
 
+## Native payments
+
+`iroha app nexus payment` uses the Rust SDK's durable payment journal, finality
+verifier and receiver inbox. Each command takes an independently retained
+`--intent` (complete `SettleAtomic` Norito JSON). All commands except
+`workflow-id` also take `--signed-genesis` (canonical `SignedBlockWire`) and
+`--trust-pins` (strict Norito JSON). The pins contain
+`chain_id`, `network_id`, `genesis_hash`, `signed_genesis_sha256` (64 lowercase hex digits),
+`genesis_public_key`, the complete canonical `roster` of `PeerId` values and
+`mode` encoded as `ConsensusMode`. Obtain these pins independently of the payment
+response.
+
+| Command | Effect |
+| --- | --- |
+| `workflow-id` | Derives the ID offline from the original account, intent and fees without opening journals or signing. |
+| `submit` | Checks for a previous success, then may sign and dispatch one paid transaction. A replacement after a verified rejection requires `--retry-rejected-step`. |
+| `resume` | Reconciles the original transaction. Only `--retransmit` permits sending the same signed bytes again after the SDK checks for absence. |
+| `recover` | Checks the original workflow and receipt without dispatching a transaction. |
+| `credit` | Verifies supplied evidence offline and records one durable customer credit. |
+
+For payer commands, retain the entire private `--journals` directory and the
+separate owner-only `--finality-key-file` (32 raw random bytes, independent of
+the signing key). The SDK encrypts progress under `pending-finality` for each
+request. Preserve the original account, intent, trust and fee choices. On a
+fee-charging network, supply both `--fee-asset` and a positive `--max-fee` for
+the signed Nexus charge. Omitting both authorizes no charge. Use `--wait-ms`
+to set the observation timeout and `--max-proof-reads` to bound the proof count
+(default 64). Save the returned `workflow_id` even on an unresolved submission.
+Both `resume` and `recover` require that value as `--workflow-id`. Derive it
+before submitting, or repeat `workflow-id` after a crash that lost the output.
+This calculation never authorizes dispatch or establishes payment success.
+Use the same account and fee terms for every command. Each explicit retry
+allows at most one new transaction identity, up to eight total for the payment.
+
+```bash
+iroha --config /private/runtime/client.toml --fee-payer authority app nexus payment workflow-id \
+  --intent payment.json --fee-asset '<ASSET_DEFINITION_ID>' --max-fee 1
+
+iroha --config /private/runtime/client.toml --fee-payer authority app nexus payment submit \
+  --intent payment.json --journals /private/runtime/journals \
+  --finality-key-file /private/runtime/payment.key --signed-genesis genesis.nrt \
+  --trust-pins pins.json --fee-asset '<ASSET_DEFINITION_ID>' --max-fee 1
+
+iroha --machine app nexus payment credit --intent payment.json \
+  --signed-genesis genesis.nrt --trust-pins pins.json \
+  --proof finality-1.nrt --proof finality-2.nrt --evidence payment-evidence.nrt \
+  --inbox /private/runtime/inbox --customer customer_7 --destination '<RECIPIENT_ASSET_ID>'
+```
+
+Receiver credit runs before loading any client configuration and rejects payer,
+operator and fee options. It accepts consecutive canonical Norito `SumeragiFinalityProof`
+files from height one through the payment block and a canonical Norito
+`CommittedTransaction` with input and output proofs. Supply `--transaction-hash`
+to pin a known signed transaction. Select the customer and destination asset
+bucket from your own records. A duplicate is verified again and reports
+`new_credit: false`. Acknowledgement of pending notifications belongs to the
+bank application's `PaymentInbox`.
+
 ## Usage
 The CLI will attempt to detect your system language for messages. Use `--language <CODE>` to override this selection.
 `-o/--output-format` selects `text`, `json` (one pretty document) or `jsonl`
@@ -141,6 +368,22 @@ operation and one prepare, retained-envelope submit, or read-only recovery
 action; it is not a one-shot operator command. Keep onboarding tokens and all
 signing inputs in owner-only runtime files outside the repository.
 
+To check a public RAM-LFE affine evaluation, use a registered account and
+a client configuration pinned to the deployed Taira genesis. For example,
+
+```sh
+iroha --config /private/runtime/taira/client.toml taira ram-lfe-affine \
+  --challenge 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f --json
+```
+
+The node receives the 32 challenge bytes in clear. Use synthetic data only.
+The command signs one request, checks the returned RNS-BGV profile and
+compares every opened output with the public calculation. It submits no
+transaction. A passing check provides no proof of execution or production
+security qualification. If a slow debug node needs more than the default
+70 seconds, set `torii_request_timeout_ms = 120000` at the top level of
+the test client configuration.
+
 `iroha taira public-reset torii-rate-config-amend --config-fd 3
 --config-source-path /private/runtime/validator/config.toml --rate-per-second 1000000
 --burst 10000000 --output /private/runtime/validator/config.next.toml` creates a fresh
@@ -189,24 +432,71 @@ read-only, owner-private regular files. Onboarding prepare/submit similarly
 accepts `--onboarding-token-fd <FD>` instead of `--onboarding-token-file`.
 Do not pass descriptor pseudo-paths through the ordinary file options.
 
-Public node onboarding is deliberately a single future surface:
-`iroha taira join --data-dir <owner-only-directory>`. It will consume the
-published signed bootstrap bundle, generate local keys, and join as a
-permissionless observer with no operator-issued admission token. Validator
-activation is a separate on-chain transition through the existing staking and
-peer lifecycle after the node has synchronized; it does not use a parallel
-off-chain token format. The command and bundle are not shipped yet. The
-disposable four-validator devnet is qualification tooling, not a way to join
-the public testnet.
+### Join public Taira
+
+On Unix, obtain the signed bundle for the existing network and independently
+verify the publisher's Ed25519 public key and genesis-derived network ID.
+Use a new absolute directory outside Git under an owned, non-writable-by-others
+parent. Supply your own reachable P2P endpoint. No wallet, admission token or
+operator signature for the joining node is required.
+
+```sh
+iroha taira join --bundle "$BUNDLE" --trusted-key "$PUBLISHER_PUBLIC_KEY" \
+  --network-id "$NETWORK_ID" --data-dir "$NODE" --public-address "$P2P_HOST:1337"
+iroha3d --sora --config "$NODE/observer.toml"
+```
+
+The default P2P listener is `0.0.0.0:1337` and Torii listens on
+`127.0.0.1:8080`. Use `--listen` and `--torii-port` to customize them.
+Join checks the signature, expiry, genesis, founder proofs and policy,
+replays genesis locally and publishes both configurations together. It prints
+the local peer ID, public `peer_endpoint` and the **genesis** election ceiling. It does not start a
+process, submit a transaction or guarantee a seat. Existing directories are
+never replaced. Keep the three local keys in `$NODE/secrets` private.
+
+1. Verify the observer has synchronized to a recent certified block. Compare
+   its height and block hash with the network. Check the current committed
+   NPoS ceiling, available registration capacity and self-bond requirement.
+2. To participate, stop the observer. Start
+   `iroha3d --sora --config "$NODE/candidate.toml"` on the same data directory.
+   Preserve the installation log and safety records. Do not assert a fresh
+   signing key on a running network.
+3. Use a separate funded account for the [staking commands](#public-lane-staking-commands)
+   below. Use the returned peer ID, `$NODE/secrets/validator.key` and lane 0
+   for `register-candidate`. Registration and self-bond enter the future election
+   pool. The local validator role alone grants no vote.
+4. If selected for a threshold-beacon committee, complete
+   [beacon rotation and custody](../irohad/BEACON_BOOTSTRAP.md#export-rotation-evidence)
+   with the other seats. Exchange `peer_endpoint` values and check each ID
+   against the certified selection. Independently verify the addresses.
+   To dial one another directly, the newcomers can append those contacts
+   to `trusted_peers` in their own `candidate.toml`. Keep the four founder
+   entries and leave `trusted_peers_pop` unchanged. An address grants no vote.
+   **Never point the ceremony's `--key-fd` at the persistent validator key.**
+   The ceremony consumes and truncates that file. For each invocation the
+   supervisor must supply a separate one-use, single-link, mode-`0600` copy
+   of the newline-terminated record.
+5. Stop the candidate. Before activation, install the local
+   `beacon-prepare-custody` output `iroha-global-beacon-partial-signer-v1.norito`
+   as the owner-only `$NODE/secrets/beacon.cred`. Keep `pending-share.bin`
+   separate. Restart with `candidate.toml` on the same data directory.
+   Check the node is synchronized and submit the public `admit-seat.json`
+   using the seat owner's `committee-submit` command before the deadline below.
+   Confirm the certified committee decision and first successor block.
+   The four founders can expand to seven only if the committed ceiling
+   allows seven and all seven seats are ready.
+
+[Bundle production](../../configs/soranexus/taira/README.md#sign-a-public-bootstrap-bundle)
+is a separate, network-wide operation. Publication and public endpoint
+reachability must be verified for the target deployment.
 
 ### Public-lane staking commands
 
 `iroha app staking prepare --request intent.json` accepts a strict Norito JSON
-`PublicLanePreparationRequestV1` and prints the complete response: the exact plan,
-network and observed tip, pinned XOR definition, and each exact asset's balance,
-stake reserve and reward reserve. Inspect and retain that observation before
-passing its `plan.value` as the corresponding signing command's plan file.
-Preparation is read-only; the reported tip is not independently authenticated.
+`PublicLanePreparationRequestV1`. It prints the plan, network and observed tip,
+pinned XOR definition, and each asset's balance, stake reserve and reward reserve.
+Inspect and retain that observation before saving `plan.value` as the signing
+command's plan file. This read-only command leaves tip authentication to you.
 
 `iroha app nexus public-lane committee-status --target-epoch 2` prints the
 original finality attachments and the selected attempt's preparation, candidate
@@ -214,75 +504,104 @@ keys and pending beacon transcript. Authenticate those attachments against signe
 genesis and the native chain before provisioning or signing.
 `iroha app nexus public-lane committee-submit --file operation.json` accepts one
 strict `ValidatorCommitteeOperationV1` and uses the normal transaction signing and
-explicit fee-selection flow. Its only operations publish candidate keys, prepare
-credentials and admit a target seat. Activation and cancellation remain certified
-boundary decisions; the command cannot force them or modify a frozen roster.
+explicit fee-selection flow. For an attempt with target first height `H`, submit
+`PrepareCredentials` in time for inclusion by `H−3` and `AdmitSeat` by `H−2`.
+The certified boundary at `H−1` decides activation or cancellation. Submitting a
+command cannot force that decision or modify the frozen roster.
 
 `iroha app staking register-candidate` atomically registers a fresh consensus peer
 and bonds the validator's initial stake on a stake-elected lane, including global
-lane 0. Admission schedules future election eligibility; changing the committee
-requires complete preparation and incumbent-certified boundary finality. The command signs the complete registration
-against the genesis-derived `--network-id` with the key from
-`--peer-private-key-file`. That runtime file must use an absolute path, contain
-one canonical BLS-normal private key, and be owned by the caller with exact
-mode `0600`; the CLI checks that it matches `--peer-id`. Keep it outside the
-repository. The transaction is submitted by the validator account. Admission
-schedules future eligibility; it does not change the current committee.
+lane 0. The validator account submits the transaction. The peer signs the complete
+registration against the genesis-derived `--network-id` with the key from
+`--peer-private-key-file`. Supply an absolute path to a file outside the
+repository, owned by the caller with exact mode `0600`. It must contain one
+canonical private key matching `--peer-id`, in the suite that the next election
+selects: BLS-normal, or ML-DSA-65 on a network whose committee uses it.
+The signed `--activation-height` must match the registration plan's future
+election eligibility boundary. If it passes before inclusion, prepare a new
+plan and authorization. A committee change still requires a certified boundary.
+
+In this lane 0 example the validator accepts nominations and charges 500 basis
+points (5%) on service rewards. The staker checks the registered commission
+and signs the same rate. Prepare each plan against
+current state before submitting the corresponding command.
 
 ```sh
 iroha --config validator.toml --fee-payer authority app staking register-candidate \
-  --lane-id "$STAKE_ELECTED_LANE_ID" --validator "$VALIDATOR" --peer-id "$PEER_ID" \
+  --lane-id 0 --validator "$VALIDATOR" --peer-id "$PEER_ID" \
   --initial-stake 25000 --network-id "$NETWORK_ID" --activation-height "$ACTIVATION_HEIGHT" \
+  --operator-commission-bps 500 \
   --peer-private-key-file /run/iroha/peer.key --monetary-plan candidate-plan.json
+iroha --config staker.toml app nexus public-lane validators --lane 0
 iroha --config staker.toml --fee-payer authority app staking bond \
+  --operator-commission-bps 500 \
   --lane-id 0 --validator "$VALIDATOR" --amount 10.000000001 --monetary-plan bond-plan.json
 iroha --config staker.toml --fee-payer authority app staking schedule-unbond \
   --lane-id 0 --validator "$VALIDATOR" --amount 5 \
   --request-id "$WITHDRAWAL_HASH" --release-at-ms "$RELEASE_AT_MS"
+iroha --config staker.toml app nexus public-lane stake --lane 0 --validator "$VALIDATOR"
 iroha --config staker.toml --fee-payer authority app staking finalize-unbond \
   --lane-id 0 --validator "$VALIDATOR" --request-id "$WITHDRAWAL_HASH" --monetary-plan withdrawal-plan.json
-iroha --config recipient.toml --fee-payer authority app staking claim-rewards --lane-id 0 --claim-plan claim-plan.json
+iroha --config staker.toml --fee-payer authority app staking claim-rewards \
+  --lane-id 0 --claim-plan claim-plan.json
 ```
 
-`bond` supports self stake and delegation. `--staker` defaults to the configured
-transaction authority for bond and both unbond commands; `claim-rewards`
-similarly defaults `--account` to that authority. The chain requires the stake
-owner or reward recipient to authorize their respective operations. Amounts
-are exact decimal quantities. Bond metadata accepts a Norito JSON object via
-`--metadata` and replaces the stake share's metadata.
+**Delegation.** Set `--operator-commission-bps` to an integer from 0 to 10000
+on `register` or `register-candidate` to accept nominations of any amount.
+Use `0` to charge no commission or `10000` to keep all service rewards.
+Omitting the commission permits self-stake only. The rate is fixed for that
+registration. Omit it on self-bonds and
+match it exactly on every nomination. The minimum active nomination and
+the number of stake positions per validator still apply.
 
-Candidate `--activation-height` binds the signed registration to its scheduled
-eligibility boundary. If that boundary passes before inclusion, prepare a new
-authorization.
+The commission belongs to the signed instruction metadata, separate from
+the monetary plan. To supply it through `--metadata`, omit the flag and use
+an unsigned JSON integer, for example `{"operator_commission_bps":500}`.
+Bonding replaces the share's metadata.
 
-Choose and retain a unique canonical hash for `--request-id`; use that exact
-value when finalizing. `--release-at-ms` must respect the network's configured
-unbonding delay. Finalization additionally waits for the consensus liability
-window. Registration, bonding, and finalization require a
-Norito JSON `PublicLaneMonetaryPlanV1`; claims require a
-`PublicLaneRewardClaimPlanV1`. These files bind the target network, expiry,
-exact assets and amounts, and current tenure or reward beneficiary/claim sequence.
-The CLI rejects mismatched runtime networks, recipients, amounts, or noncanonical
-plans. Core rechecks
-all state preconditions at execution. Plans must use the network's configured
-genesis-pinned global XOR definition at scale 9 and exact custody accounts.
+**Withdrawals.** `--staker` defaults to the transaction authority for `bond`
+and both unbond commands. Leave at least the minimum nomination bond or
+withdraw the whole nomination. Retain a unique canonical `--request-id` hash
+and reuse it when finalizing. Set `--release-at-ms` to a Unix timestamp in
+milliseconds at least the configured delay after the scheduling block.
+Nominations allow at most one nominal epoch beyond that minimum. A validator's
+own withdrawal or exit has no upper bound in the protocol, and its release time
+cannot be moved earlier, so `schedule-unbond` and `exit` refuse a value more than
+366 days after the local clock unless `--allow-distant-release` is present.
 
-Claim plans contain one mandatory exact automatic XOR entitlement, including its
-funding lifecycle, beneficiary revision, custody assets and replay sequence.
-Amounts below the governed minimum remain accrued until enough rewards accumulate.
-Construct canonical plan files from authenticated current state and refresh them
-when they expire or become stale. Execution checks permissions, maturity,
-lifecycle and all monetary preconditions.
+Check the pending request and its original deposit lots in the stake response.
+Finalization waits for the release time and all applicable liability windows.
+Current and frozen committee duties can hold the validator's self-stake even
+after a nomination matures. Once an exited or slashed validator's tenure has
+ended, its operator may schedule the full remaining nomination or finalize a
+matured request with `--staker` set to the owner. Only the owner receives it.
 
-Validator rewards accrue automatically from authenticated service and the historical
-eligible self-stake and nominations. Nominators prepare and sign their own
-`claim-rewards` plan; no validator or treasury payout list is accepted. The
-`register`, `rebind`, `activate`, and `exit` commands manage validator transitions.
-`rebind` requires `--network-id` matching the configured genesis network, `--peer-private-key-file`,
-`--activation-height`, and `--previous-peer-id` to sign replacement-peer
-consent for the exact stored pending tenure and binding. Consent is required
-even when the replacement peer matches the existing binding. A distinct
-replacement peer must already have a valid registered consensus key.
+**Plans and rewards.** Registration, bonding, and finalization require a
+Norito JSON `PublicLaneMonetaryPlanV1`. Each plan binds the target network,
+expiry, exact assets and amounts, and the operation's state preconditions.
+Use the genesis-pinned global XOR definition at scale 9 and exact custody
+accounts. Core rechecks the plan at execution. Refresh expired or stale plans
+from authenticated current state.
+
+The operator earns the historical commission on service rewards, rounded down
+to whole minor units. Eligible self-stake and nominations share the remainder
+according to their historical exposure. Amounts below the governed minimum
+remain accrued. Each reward recipient signs a `PublicLaneRewardClaimPlanV1`
+binding one exact entitlement, funding lifecycle, beneficiary revision,
+custody assets and replay sequence. `claim-rewards` defaults `--account` to
+the transaction authority.
+
+**Peer changes and readiness.** Use `rebind` with `--lane-id`, `--validator`,
+the configured `--network-id` and the stored `--activation-height` and
+`--previous-peer-id`. To replace a pending peer before its binding freezes,
+provide the new `--peer-id` and `--peer-private-key-file`. The replacement needs
+a valid registered consensus key. Even a same-peer renewal requires signed consent.
+
+For a global validator in `AwaitingReadiness`, use `rebind --lane-id 0`
+with the original `--activation-height`, the same peer for `--previous-peer-id`
+and `--peer-id`, and `--readiness-cutoff-hash` set to the certified cancellation
+block hash for the missed target epoch. This restores eligibility for a future
+election. The cancelled attempt and original custody remain unchanged.
 
 ### Scaling load terminal handoff
 
@@ -354,7 +673,13 @@ queue_root = "/var/lib/iroha/connect"
 http_witness_file = "/run/iroha/canonical-request-witness.json"
 ```
 
-`connect.queue_root` defaults to `~/.iroha/connect`. Soracloud mutation commands
+`connect.queue_root` defaults to `~/.iroha/connect`. For `iroha connect queue
+inspect --sid <sid>`, pass the unpadded base64url session ID. The CLI looks for
+`state.json` under the lowercase hexadecimal SHA-256 digest of the decoded ID.
+If you supply both `--snapshot` and `--sid`, the snapshot's session must match.
+Use `--metrics` to summarize the adjacent `metrics.ndjson` file.
+
+Soracloud mutation commands
 load the witness through a bounded, change-detecting reader and validate its
 schema, account, exact network request hash, and signer set before sending it.
 Configured relative paths resolve from the directory containing the client TOML file.
@@ -362,6 +687,53 @@ Configured relative paths resolve from the directory containing the client TOML 
 Agent deployment and renewal use `--lease-blocks`. Lease status reports
 `lease_started_height`, `lease_expires_height`, and `lease_remaining_blocks`;
 control-plane action sequences are separate counters and do not advance leases.
+
+For an already qualified Unix Inrou host, enable
+`soracloud_runtime.inrou.live_preseed` at daemon startup and run
+`iroha soracloud service preseed-host --online` as the daemon user. This
+replaces both offline helper options and keeps the store locked. See the
+[signed plan and host receipt contract](../../specs/soracloud/cli_local_control_plane.md)
+for bootstrap, custody and retry requirements.
+
+### Prepare an account signing policy addition offline
+
+Obtain the current `crypto_admission_policy_v1` payload from independently
+authenticated state for the target network. Save only the payload in
+`current-policy.json`. An example payload is
+`{"allowed_algorithms":["ed25519","bls_normal"]}`. Use the actual committed
+list in canonical tag order. The command never queries the network.
+
+```sh
+iroha tools crypto prepare-add-algorithms \
+  --current-policy current-policy.json --add ml-dsa --add secp256k1 \
+  > proposed-instructions.json
+```
+
+The command emits a JSON array with one unsigned `SetParameter` for review.
+Each requested algorithm must be new and appear once. The CLI checks local
+verification support for the complete result. Confirm all validators support
+the result and recheck the current payload before authorized submission.
+The instruction replaces the whole list, so regenerate it if the source has
+changed. An update committed in block H affects ordinary account signing
+from H+1 and leaves the validator voting suite unchanged.
+
+### Prepare an NPoS voting upgrade
+
+Install both voting implementations on all validators and readers first. Verify the original
+network ID and current scheduling epoch independently. Choose a future selection epoch with
+time to register and bond at least four ML-DSA-65 seats. Prepare one unsigned order offline.
+
+```sh
+iroha tools crypto prepare-voting-upgrade \
+  --network-id "$NETWORK_ID" --selection-epoch "$E" > voting-order.json
+```
+
+Review the instruction and use the network's existing parameter governance. This command
+does not sign or publish. The BLS-normal incumbents keep voting during preparation. The
+new seats vote starting at E+2 only after the certified handoff. A missed election or
+cancellation leaves the incumbent suite active and requires a new governance order to retry.
+The original genesis, account policy and threshold BLS beacon remain unchanged. See
+[the NPoS rules](../../specs/sumeragi.md#10-validator-set-changes-chain-parameters-and-epochs).
 
 ### Fixed-schedule transaction collection
 
@@ -556,7 +928,8 @@ Generate a TOML snippet with default gateway settings (rate limits and ACME host
 iroha app sorafs gateway template-config --host gateway-a.example.com --host gateway-b.example.com
 ```
 
-Pipe the output into your node configuration to bootstrap `torii.sorafs_gateway`.
+Review the sample ACME settings and merge the generated `[sorafs.gateway]`
+tables into the node configuration.
 
 Derive canonical and vanity hostnames for a provider (useful for direct-mode tooling):
 
@@ -566,29 +939,108 @@ iroha app sorafs gateway generate-hosts --provider-id 0xaaaaaaaaaaaaaaaaaaaaaaaa
 
 The command prints JSON with the canonical and vanity hostnames derived from the provider id.
 
-Plan a direct-mode rollout by inspecting manifest metadata and (optionally) admission envelopes:
+Set `MANIFEST` to the path of the Norito-encoded SoraFS manifest and
+`PROVIDER_ID` to the provider's 32-byte hexadecimal ID. To use the ID and
+capabilities from a provider admission envelope, replace `--provider-id`
+and its value with `--admission-envelope "$ENVELOPE"`.
 
 ```bash
-iroha app sorafs gateway direct-mode plan \
-  --manifest fixtures/sorafs_manifest/example_manifest.to \
-  --provider-id 1111111111111111111111111111111111111111111111111111111111111111
+iroha --output-format json app sorafs gateway direct-mode plan \
+  --manifest "$MANIFEST" --provider-id "$PROVIDER_ID" > direct-mode-plan.json
 ```
 
-The command returns a JSON plan capturing host mapping, direct-CAR endpoints, and capability flags
-detected from the manifest/admission bundle.
-
-Apply the plan to generate a configuration snippet (the snippet targets `torii.sorafs_gateway` and
-the new `torii.sorafs_gateway.direct_mode` table):
+Review the plan's hosts, direct-CAR endpoints and capability flags.
+`enable` requires the derived HTTPS endpoints, manifest-envelope enforcement
+and direct-CAR support (`capability.direct_car=true` in the manifest).
+It prints a TOML snippet for `[sorafs.gateway]` and `[sorafs.gateway.direct_mode]`.
 
 ```bash
 iroha app sorafs gateway direct-mode enable --plan direct-mode-plan.json
 ```
 
-To restore default gateway settings, emit the rollback snippet:
+To disable the overrides, remove `[sorafs.gateway.direct_mode]` and merge
+the enforcement settings printed by the rollback command.
 
 ```bash
 iroha app sorafs gateway direct-mode rollback
 ```
+
+### Taikai publication
+
+Any account can open a stream by paying the network fee. The CLI signs one
+`Log` transaction with the event, stream, DA lane and quoted fee limit. After
+confirmation, use the returned transaction hash with the same publisher, event,
+stream and lane. Each fragment gets its own signed envelope commitment and
+producer-approved pin scope.
+
+```bash
+iroha --fee-payer authority app taikai open-stream \
+  --event-id concert --stream-id stage --da-lane 0
+
+iroha app taikai ingest watch --source-dir ./cmaf/main \
+  --event-id concert --stream-id stage --da-lane 0 \
+  --rendition-id main --ladder-preset fhd-1080p-av1 \
+  --stream-transaction-hash "$STREAM_TRANSACTION" \
+  --publish-da --operator-public-key "$TORII_RECEIPT_KEY" \
+  --checkpoint-segments 10 --da-journal-dir ./state/concert \
+  --output-root ./artifacts/concert --summary-out ./artifacts/concert/segments.ndjson
+```
+
+Publish closed, immutable files under increasing names such as `000001.m4s`.
+Start one watcher per rendition. Give them the same durable journal, transaction
+and ordered Torii targets. The journal assigns one DA sequence across all renditions
+and tracks media sequence and timestamps separately for each. On interruption,
+restart with the same arguments to retry the saved signed request and continue
+after the last completed filename. Other rendition watchers wait for the
+pending fragment and rescan after its owner finishes.
+The private `cursor.norito` holds the original fragment and any pin signature
+until all outputs are durable. If Torii's final response was lost, the watcher
+resends the exact witnessed bytes. Once it records that response, it can
+rebuild missing output files locally even if the encoder removed the source.
+Files removed before their first capture consume no sequence number.
+
+To keep another copy, add `--mirror "${BACKUP_RECEIPT_KEY}=https://backup.example.org"`
+to every watcher from the first fragment. Repeat for up to eight mirrors.
+Each target needs a distinct operator key and HTTP(S) origin on the same
+network with matching storage terms. The watcher sends the configured Basic
+credentials and API token only to the configured origin. Keep credentials
+out of endpoint URLs. Every target receives the same signed media
+under the same paid opening. Each operator returns a separate receipt.
+Publication waits for every requested pin, in order. If a target is down,
+restart with the same targets to resume there. Earlier successful pins
+remain in place. The journal binds the endpoints and keys for the stream.
+
+Keep one summary file per stream. The watcher reserves its append position
+before publication. It can finish a partially written entry on restart.
+Replacing or truncating this file while a fragment is pending stops recovery.
+Keep the original file, output root and journal together until recovery ends.
+The summary retains the original input path and uses absolute artifact paths
+so a retry can finish the same entry after the encoder rotates its directory.
+
+For a multi-rendition checkpoint, add the same list such as
+`--checkpoint-renditions main,low` to all watchers. Each waits at its boundary
+until the last rendition signs the complete routing manifest. Checkpoints begin
+at media sequence zero and cover 1 to 120 segments per rendition. Omit
+`--checkpoint-segments` to publish individual segments without routing windows.
+
+The summary links to each CAR, envelope, DA manifest, signed segment manifest
+(`ssm`), optional routing manifest (`trm`), request and receipt. The signed
+request binds the exact binary `da_manifest` bytes. The watcher also derives
+`da_manifest_json` from that manifest for inspection and capacity planning.
+It regenerates this JSON on retry and never uses it to authorize publication.
+With mirrors, each `da_mirrors` entry records the operator public key and
+paths to a Norito receipt and pin authorization. The primary request contains
+the common media and the primary witness. For a mirror, use its own witness
+from `pin_authorization` in place of the primary witness.
+The summary and each mirror entry report `source_expires_at_unix` in seconds.
+This is the earliest finalized timestamp at which Torii may reclaim that copy.
+Receipts establish past acknowledgements. After a prolonged interruption,
+the first copy may already have expired when the last target acknowledges.
+
+A `published` response confirms local Torii custody. Use `--da-rent-policy` and
+the DA retention flags when the endpoint uses custom settings. Omit
+`--publish-da` for local packaging. Without a stream transaction this creates
+an offline draft with no segment signature.
 
 ### Kaigi calls
 
@@ -624,6 +1076,11 @@ configured account's own standing, including its ledger-owned sequence. To use a
 prover instead, pass `--commitment-hex`, `--nullifier-hex`, `--roster-root-hex` and
 `--proof-hex`.
 
+On a network with [typed calls](../../specs/kaigi_sessions.md) a host can charge for them.
+`set-tariff` fixes the price once. A member pays its deposit and signs vouchers in the
+application that receives the media. `claim --voucher <file>` pays the host for a voucher,
+read as the canonical Norito frame that every SDK hands over. `refund` returns the rest of a deposit, and `prune` removes a closed call.
+
 A call's host must own its domain or hold `CanModifyDomainMetadata` for it. A generated
 developer localnet enables private calls out of the box, and its client may host them in
 `universal.universal`. Any other network must
@@ -648,33 +1105,34 @@ This posts to `/v1/zk/vote/tally` and prints the snapshot-bound JSON response, e
 
 ### Governance helpers (app API convenience)
 
-Build governance transaction skeletons and query governance state via Torii app endpoints. The server does not sign or submit transactions; clients assemble and POST to `/v1/pipeline/transactions`.
+Submit governance transactions and query governance state. The CLI signs every transaction locally; Torii's app endpoints never sign or submit one.
 
-- Propose deployment of IVM bytecode via governance:
+- Propose deployment of IVM bytecode via governance. This signs and submits a
+  `ProposeDeployContract` transaction, waits for the result and prints one JSON
+  receipt with `hash`, `transaction`, `fee_quote`, `proposal_id` and
+  `contract_address`. The configured account needs `CanProposeContractDeployment`
+  for that address. Set `CODE_HASH` and `ABI_HASH` to the artifact's
+  64-character lowercase hexadecimal hashes.
 
 ```bash
-iroha app gov deploy propose \
+iroha --fee-payer authority app gov deploy propose \
   --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw \
-  --code-hash <64-lowercase-hex> --abi-hash <64-lowercase-hex> \
+  --code-hash "$CODE_HASH" --abi-hash "$ABI_HASH" \
   --abi-version 1
 ```
 
-Responds with `{ proposal_id, tx_instructions: [{ wire_id, payload_hex }] }`.
 The certificate lifecycle and enactment height are Core-derived; this command
-accepts no referendum window or voting mode.
+accepts no referendum window or voting mode. With `--contract-alias` the
+configured node resolves the address, so check the printed address.
 
-- Submit a ballot (auto-detects referendum mode unless overridden):
-
-```bash
-iroha app gov vote --referendum-id r1 --backend halo2/ipa \
-  --envelope-b64 BASE64_ENVELOPE \
-  [--public public.json]
-```
-
-For plain (non-ZK) referenda provide the required fields explicitly:
+- Cast a plain ballot on an existing standalone referendum. This signs and
+  submits a `CastPlainBallot` transaction, waits for the result and prints the
+  transaction hash. Set `OWNER` to the configured account's I105 address. The command fails
+  when the chain refuses the ballot, for example because the referendum does not
+  exist. Standalone ZK ballots are not supported:
 
 ```bash
-iroha app gov vote --referendum-id r1 --mode plain --owner <canonical-i105-owner> \
+iroha --fee-payer authority app gov vote --referendum-id r1 --owner "$OWNER" \
   --amount 1000 --duration-blocks 6000 --direction Aye
 ```
 
@@ -682,47 +1140,85 @@ Proposal-backed Parliament decisions are certificate driven. The node advances
 certified attempts at their consensus-scheduled due height; the CLI does not
 expose client finalization or proposal-enactment drafts.
 
-- Apply protected namespaces on the server (admin/testing):
+- Replace or empty the list of protected contract namespaces. Each command signs
+  and submits a `SetParameter` transaction with the complete new list, waits for
+  the result and prints the transaction hash. The configured account needs
+  `CanSetParameters`. Choose one operation.
 
-  iroha app gov protected apply --namespaces apps,system
+  ```bash
+  iroha --fee-payer authority app gov protected set --namespaces universal
+  ```
+
+  To clear every protected namespace, use
+
+  ```bash
+  iroha --fee-payer authority app gov protected clear
+  ```
+
+  An entry protects a contract address if it is `*`, the exact address,
+  `dataspace:<id>`, or a data space alias such as `universal`; any other entry
+  protects nothing.
+
+  **Check which contracts already run at an address before you protect it.**
+  Contract-call transactions to a protected address are refused, unless an enacted
+  deployment proposal names the contract's current code. So a contract deployed
+  before the list changed can no longer be called directly. Neither can a contract
+  that Parliament deployed, once its owner activates a new revision. No proposal can
+  restore the calls, because a deployment proposal needs an address that was never
+  used. Changing the list restores them.
+
+  Only Parliament can deploy to a protected address. In this release no supported
+  Parliament ballot can approve a contract deployment, so expect that nobody can
+  deploy there until the list changes.
+
+  Read the committed list back with `iroha app gov protected get`. Add
+  `--emit-instructions` before `app` to print the instruction without submitting it.
 
 - Build governance metadata for protected-namespace admission:
 
+  ```bash
   iroha app gov deploy meta --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw
+  ```
 
 - Audit a governed contract binding by canonical address or alias:
 
+  ```bash
   iroha app gov deploy audit --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw
+  ```
 
-- Combined manifest command (prints or saves when --out is provided):
+- Fetch the contract manifest by its data space ID and canonical 32-byte
+  hexadecimal code hash. Set `DATA_SPACE_ID` to `0` for the universal data space.
+  Use `--out` to save the JSON.
 
-  iroha contract manifest get --code-hash 0xAA..AA
-  iroha contract manifest get --code-hash 0xAA..AA --out manifest.json
+  ```bash
+  iroha contract manifest get --dataspace-id "$DATA_SPACE_ID" --code-hash "$CODE_HASH"
+  iroha contract manifest get --dataspace-id "$DATA_SPACE_ID" --code-hash "$CODE_HASH" --out manifest.json
+  ```
 
-```
-
-- Read governance state:
+- Read governance state using a 64-character lowercase hexadecimal `PROPOSAL_ID`
+  and a referendum ID such as `r1`.
 
 ```bash
-iroha app gov proposal get --id 0123...ABCD
+iroha app gov proposal get --id "$PROPOSAL_ID"
 iroha app gov locks get --referendum-id r1
 iroha app gov referendum get --referendum-id r1
 iroha app gov tally get --referendum-id r1
-
-Governance events (subscribe via `iroha ledger events`)
-- ProposalSubmitted, ProposalRejected, ProposalEnacted
-- ParliamentAttemptCreated, ParliamentLifecycleTransitionApplied
-- ReferendumOpened, ReferendumClosed, ReferendumDecided
-- BallotAccepted { mode, weight }, BallotRejected { reason }
-- LockCreated { owner, amount, expiry }, LockExtended { ... }, LockUnlocked { ... },
-  LockSlashed { ... }, LockRestituted { ... }
-- CitizenRegistered, CitizenRevoked, ThresholdKeyLifecycleApplied
 ```
 
-- Stream governance events:
+The governance stream carries the following [event types](../iroha_data_model/src/events/data/governance.rs).
+
+- `ProposalSubmitted`, `ProposalRejected`, `ProposalEnacted`
+- `ParliamentAttemptCreated`, `ParliamentLifecycleTransitionApplied`
+- `ReferendumOpened`, `ReferendumClosed`, `ReferendumDecided`
+- `BallotAccepted`, `BallotRejected`
+- `LockCreated`, `LockExtended`, `LockUnlocked`, `LockSlashed`, `LockRestituted`
+- `CitizenRegistered`, `CitizenRevoked`, `ThresholdKeyLifecycleApplied`
+
+To stream events for one proposal or one referendum, use one of these filters.
 
 ```bash
-iroha ledger events governance [--proposal-id 0123...ABCD | --referendum-id r1]
+iroha ledger events governance --proposal-id "$PROPOSAL_ID"
+iroha ledger events governance --referendum-id r1
 ```
 
 
@@ -867,7 +1363,7 @@ Every submitted transaction names its fee source explicitly with
 
 ```bash
 iroha --fee-payer authority account register \
-  --id "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+  --id "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"
 ```
 
 ### Register and mint an asset
@@ -960,6 +1456,16 @@ The low-level `iroha contract` commands inspect artifacts, derive addresses,
 manage aliases, perform calls and views, and run local bytecode diagnostics.
 They do not own another project manifest or package build workflow.
 
+### Generate a minimal contract manifest
+
+`iroha tools ivm manifest-gen --file contract.to` verifies the compiled
+contract, including its embedded interface and executable instructions, and
+prints its `code_hash` and `abi_hash`. Generic IVM programs have no contract
+manifest. The command checks the artifact's declared host profile offline.
+Execution still requires that profile to be admitted by the target root.
+Manifest generation, local debugging and simulation accept at most the
+48-byte header plus a 1 MiB program image, including for Base64 input.
+
 ### Execute IVM transaction
 
 Use `--path` to submit an IVM bytecode file (typically a `.to` file produced by
@@ -1042,7 +1548,17 @@ history (`GET /v1/triggers/completed`) with the same list flags. `--id`,
 `trigger_id`, `outcome` and `block_height` filters. A page may be short or empty
 and still print a `next_cursor`; `--all` follows every continuation.
 
-### Dataspace verification routes
+### Data space parent trust and verification routes
+
+The optional `parent_tls` object in the public `--trust` profile selects one
+private HTTPS trust root for the parent used by `dataspace plan`, `apply` and
+`status`. Set `origin` to the exact canonical HTTPS origin of the data space
+definition, including the trailing slash, and `root_der_hex` to the independently
+obtained root certificate in lowercase hexadecimal DER (1 to 16,384 bytes).
+The certificate applies only to that origin. The four validator clients keep
+their own routes and normal TLS policy. Omit `parent_tls` to use ordinary SDK
+trust for the parent. Once planning begins, the retained trust digest binds
+the selection and rejects a changed origin or certificate.
 
 `iroha dataspace status dpn.toml --trust trust.json` verifies the original
 retained operation without submitting transactions. If the retained public peer

@@ -15,7 +15,10 @@ use iroha_torii_shared::{
     amx_approval_read::{
         AMX_APPROVAL_READ_FAILURE_MAX_BYTES, AmxApprovalReadFailureV1, AmxApprovalReadReasonV1,
     },
-    route_catalog::{RouteCatalog, contracts_and_verification_keys::AMX_DEBIT_APPROVAL_PROOF_POST},
+    route_catalog::{
+        EnabledFeatures, RouteCatalog,
+        contracts_and_verification_keys::AMX_DEBIT_APPROVAL_PROOF_POST,
+    },
 };
 use std::{future::Future as _, sync::mpsc, task::Poll, time::Duration};
 use tower::ServiceExt as _;
@@ -24,17 +27,10 @@ fn routed_approval(app: SharedAppState) -> axum::Router {
     let mut builder = RouterBuilder::new(
         app.clone(),
         RouteCatalog::new(&[AMX_DEBIT_APPROVAL_PROOF_POST]),
-        compiled_route_features(),
+        EnabledFeatures::none(),
     )
     .unwrap();
-    builder.route(
-        &AMX_DEBIT_APPROVAL_PROOF_POST,
-        catalog_post(handler)
-            .layer(axum::extract::DefaultBodyLimit::max(
-                MAX_AMX_DEBIT_APPROVAL_PERMISSION_BYTES_V1,
-            ))
-            .authenticated_in_handler(HandlerAuthentication::CanonicalAccountSignature),
-    );
+    Torii::add_amx_routes(&mut builder);
     let (router, manifest) = builder.finish().unwrap();
     router
         .layer(axum::middleware::from_fn(capture_response_format))

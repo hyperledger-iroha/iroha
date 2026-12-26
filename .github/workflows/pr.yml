@@ -235,10 +235,17 @@ jobs:
         with:
           image: ${{ needs.ci_image.outputs.image }}
       - name: Complete canonical envelopes and exact/one-over contract bounds
-        run: cargo test --locked -p iroha_data_model --features privacy-exact12-conformance --test resource_contract_v1
+        run: |
+          cargo test --locked -p iroha_data_model --features privacy-exact12-conformance --test resource_contract_v1
+          cargo test --locked -p iroha_core_privacy --lib maximum_carrier_ownership_
       - name: Committed policy coherence, chain frame and sync bounds, complete maximum frames
         run: |
-          cargo test --locked -p iroha_data_model --lib -- parameter::system::resource_coherence parameter::system::tests::sumeragi_parameter_defaults_match_the_consensus_core
+          cargo test --locked -p iroha_data_model --lib -- \
+            parameter::system::resource_coherence \
+            parameter::system::tests::sumeragi_parameter_defaults_match_the_consensus_core \
+            nexus::private_settlement::tests::cleanup_envelope:: \
+            private_pool_padding_snapshot_preserves_the_row_and_undo_at_the_exact_byte_limit \
+            private_pool_public_keys_roundtrip_once_with_exact_canonical_json_spelling
           cargo test --locked -p iroha_genesis --lib -- effective_resource_parameters effective_chain_parameters_fit_the_protocol_transport_limit
           cargo test --locked -p iroha_config --test iroha_config_integration -- fixtures::network_defaults_carry_maximal_sumeragi_frames
           cargo test --locked -p iroha_sumeragi --lib -- pacemaker:: machine::sync::tests:: message::tests::generic_maximum_frames_fit_every_admissible_transport message::tests::source_complete_maximum_certificate_and_header_fit_declared_frame_allowance
@@ -249,6 +256,8 @@ jobs:
           cargo test --locked -p iroha_core --lib -- \
             resource_coherence:: \
             state::deserialize::state_snapshot_decode_error_tests::resource_restore_ \
+            keyed_snapshot_checks_x509_transport_at_the_current_and_undo_limits \
+            signed_prepare_registration_binds_barrier_fee_and_complete_transaction \
             gossiper::tests::shipped_gossip_frames_carry_the_maximum_admitted_signed_transaction \
             gossiper::tests::ordinary_gossip_exact_frame_boundary_preserves_original_body_on_requeue \
             queue::tests::default_limits_admit_and_select_the_largest_includable_transaction \
@@ -259,6 +268,8 @@ jobs:
             sumeragi::driver::serve::tests::admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame \
             sumeragi::driver::serve::tests::generic_maximum_control_frames_fit_the_control_topic \
             privacy::tests::privacy_block_counts_and_actual_aggregate_bytes_are_independent
+      - name: Private settlement Register admission at the signed continuation limit
+        run: cargo test --locked -p iroha_torii --lib -- bundle_submit_enforces_the_register_continuation_reservation
 
   norito_rpc_verify:
     needs: ci_image
@@ -308,16 +319,21 @@ jobs:
 
   android_fixture_compat:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
         with:
           distribution: "temurin"
           java-version: "21"
-      - uses: ./.github/actions/build-sdk-test-bridge
+      - name: Build the native bridge that validates account addresses
+        run: >-
+          cargo build --locked -p connect_norito_bridge --lib
+          --no-default-features --features privacy-production-enabled
+          --target-dir "$RUNNER_TEMP/norito"
       - name: Android fixture compatibility
         working-directory: java/iroha_android
+        env:
+          IROHA_NATIVE_LIBRARY_PATH: ${{ runner.temp }}/norito/debug
         run: |
           chmod +x ./gradlew
           ./gradlew :core:test \
@@ -633,6 +649,16 @@ jobs:
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+      - name: Test the ballot proofs on the CPU's AES and carry-less multiplication
+        if: matrix.lane == 'execution-ballot'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for instruction in aes pclmulqdq; do grep -qwm1 "$instruction" /proc/cpuinfo; done
+          docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS iroha-core-tests \
+            cargo test --locked --no-fail-fast -p iroha_zkp_vole -p iroha_parliament_ballot_proof \
+            -p iroha_parliament_ballot --features \
+            iroha_zkp_vole/accel,iroha_parliament_ballot_proof/accel,iroha_parliament_ballot/accel
 
   rust_privacy:
     if: needs.rust_changes.outputs.has_privacy_rust == 'true'
@@ -706,6 +732,14 @@ jobs:
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+      - name: Verify the signed proof policy boundary and restart all four validators
+        if: matrix.lane == 'integration'
+        run: |
+          case_name=resource_policy_network::four_validators_agree_on_resource_policy_bounds_and_coherence
+          # An exact filter also succeeds with zero tests if the case moves.
+          cargo test --locked -p integration_tests --test core_api -- --ignored --exact "$case_name" --list |
+            grep -Fx "$case_name: test"
+          cargo test --locked -p integration_tests --test core_api -- --ignored --exact "$case_name"
       - name: Upload failed test-network artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -930,6 +964,10 @@ jobs:
           set -euo pipefail
           PYTHONDONTWRITEBYTECODE=1 \
             python3 -m unittest scripts.tests.private_settlement_tlc_report_test
+          # Bounded PR subset. The indexed configurations _2, _3 (hours),
+          # _terminal_recovery and _commit_without_registration_bug run only in
+          # the complete release matrix (the runner without --config), which the
+          # release evidence verifier requires.
           scripts/formal/run_atomic_private_settlement_tlc.sh \
             --workers 2 \
             --config AtomicPrivateSettlementV1_3.cfg \
@@ -939,9 +977,15 @@ jobs:
             --config AtomicPrivateSettlementV1CommitteeFaults_4_clean.cfg \
             --config AtomicPrivateSettlementV1CommitteeFaults_expiry.cfg \
             --config AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg \
+            --config AtomicPrivateSettlementV1CommitteeFaults_apply_after_abort_bug.cfg \
+            --config AtomicPrivateSettlementV1CommitteeFaults_release_wallet_without_terminal_bug.cfg \
+            --config AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg \
             --config AtomicPrivateSettlementV1_partial_apply_bug.cfg \
             --config AtomicPrivateSettlementV1_commit_before_prepare_bug.cfg \
             --config AtomicPrivateSettlementV1_drop_stage_on_crash_bug.cfg \
+            --config AtomicPrivateSettlementV1_apply_after_abort_bug.cfg \
+            --config AtomicPrivateSettlementV1_release_wallet_before_terminal_bug.cfg \
+            --config AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg \
             --output-dir "$ATOMIC_PRIVATE_SETTLEMENT_FORMAL_EVIDENCE_DIR"
       - name: SORA Parliament source contract and bounded TLC model
         run: |
@@ -1178,31 +1222,7 @@ jobs:
             crates/iroha_crypto/benches/parliament_crypto_allocation_budgets.json \
             "$SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR/inputs/allocation-budgets.json"
       - name: Install checksum-pinned Prometheus LTS promtool
-        shell: bash
-        run: |
-          set -euo pipefail
-          readonly version="3.13.2"
-          readonly runner_temp="${RUNNER_TEMP:?RUNNER_TEMP is required}"
-          readonly install_root="$runner_temp/promtool-$version"
-          readonly promtool_bin="$install_root/promtool"
-          if [[ ! -x "$promtool_bin" ]]; then
-            readonly download_dir="$(mktemp -d "$runner_temp/promtool-download.XXXXXX")"
-            trap 'rm -rf -- "$download_dir"' EXIT
-            readonly archive="$download_dir/prometheus-$version.linux-amd64.tar.gz"
-            curl --fail --location --proto '=https' --tlsv1.2 \
-              --output "$archive" \
-              "https://github.com/prometheus/prometheus/releases/download/v$version/prometheus-$version.linux-amd64.tar.gz"
-            printf '%s  %s\n' \
-              "0e8c4d46101bd025ea8265e377d2caabc57f488fc1be1c367f37db69ea41be6f" \
-              "$archive" | sha256sum --check --strict -
-            tar --extract --gzip --file "$archive" --directory "$download_dir"
-            install -d -m 755 -- "$install_root"
-            install -m 755 -- \
-              "$download_dir/prometheus-$version.linux-amd64/promtool" \
-              "$promtool_bin"
-          fi
-          "$promtool_bin" --version
-          printf '%s\n' "$install_root" >> "$GITHUB_PATH"
+        run: bash scripts/ci/install_promtool.sh
       - name: Validate Parliament alert rules and deterministic fixtures
         shell: bash
         run: |

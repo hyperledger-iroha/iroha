@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record and verify fail-closed ABI-33 native SDK artifact evidence.
+"""Record and verify fail-closed ABI-34 native SDK artifact evidence.
 
 This checker is intentionally host-only.  It authenticates the exact native
 artifact exercised by a Node, Python, C/JNI, or C# test lane, calls that
@@ -55,8 +55,8 @@ else:
     )
 
 
-SCHEMA = "iroha.native-sdk-abi33-artifact.v1"
-REQUIRED_BRIDGE_ABI_VERSION = 33
+SCHEMA = "iroha.native-sdk-abi-artifact.v1"
+REQUIRED_BRIDGE_ABI_VERSION = 34
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_SYMBOL_TOOL_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_ABI_PROBE_OUTPUT_BYTES = 4096
@@ -83,8 +83,8 @@ APPROVED_PRIVACY_C_EXPORTS = (
 KAGEMUSHA_WALLET_C_EXPORTS = (
     "connect_norito_kagemusha_wallet_revision_v1",
     "connect_norito_kagemusha_spartan_install_v1",
-    "connect_norito_kagemusha_spartan_begin_account_v1",
-    "connect_norito_kagemusha_spartan_authorize_account_v1",
+    "connect_norito_kagemusha_spartan_begin_account_with_account_key_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1",
     "connect_norito_kagemusha_spartan_prepare_v1",
     "connect_norito_kagemusha_spartan_credit_status_v1",
     "connect_norito_kagemusha_spartan_epoch_v1",
@@ -99,8 +99,8 @@ KAGEMUSHA_WALLET_C_EXPORTS = (
     "connect_norito_kagemusha_spartan_output_v1",
     "connect_norito_kagemusha_spartan_verify_payment_v1",
     "connect_norito_kagemusha_spartan_discard_v1",
-    "connect_norito_kagemusha_wallet_open_begin_v1",
-    "connect_norito_kagemusha_wallet_open_finish_v1",
+    "connect_norito_kagemusha_wallet_open_begin_with_account_key_v1",
+    "connect_norito_kagemusha_wallet_open_finish_with_account_key_v1",
     "connect_norito_kagemusha_wallet_open_cancel_v1",
     "connect_norito_kagemusha_wallet_close_v1",
     "connect_norito_kagemusha_wallet_activity_v1",
@@ -133,15 +133,17 @@ KAGEMUSHA_WALLET_C_EXPORTS = (
     "connect_norito_kagemusha_wallet_observe_v1",
     "connect_norito_kagemusha_wallet_account_original_v1",
     "connect_norito_kagemusha_wallet_account_display_v1",
-    "connect_norito_kagemusha_wallet_enrollment_v1",
+    "connect_norito_kagemusha_wallet_enrollment_with_account_key_v1",
     "connect_norito_kagemusha_wallet_enrollment_refusal_v1",
 )
 KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_revision",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_finalityBounds",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_install",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_prepare",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_preparePq",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_creditStatus",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_epoch",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_activationSettlement",
@@ -153,9 +155,10 @@ KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_execute",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_output",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_verifyPayment",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_verifyPqPayment",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_discard",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBegin",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinish",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openCancel",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_close",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_activity",
@@ -163,7 +166,7 @@ KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_endExchange",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_call",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_setup",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollment",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollmentRefusal",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_execute",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_snapshot",
@@ -269,6 +272,26 @@ INSTRUCTION_LAYOUT_JNI_EXPORTS = (
 # Superseded by the explicit-layout `connect_norito_decode_signed_transaction_json_v1`.
 RETIRED_TRANSACTION_LAYOUT_C_EXPORTS = ("connect_norito_decode_signed_transaction_json",)
 
+# Private Kaigi proofs, media key IDs and usage vouchers (Swift, Kotlin and C#).
+KAIGI_PROOF_C_EXPORTS = (
+    "connect_norito_kaigi_proof_revision_v1",
+    "connect_norito_kaigi_blinding_generate_v1",
+    "connect_norito_kaigi_verifying_key_hashes_v1",
+    "connect_norito_kaigi_derive_v1",
+    "connect_norito_kaigi_prove_v1",
+    "connect_norito_kaigi_verify_v1",
+    "connect_norito_kaigi_media_key_id_v1",
+    "connect_norito_kaigi_voucher_key_v1",
+    "connect_norito_kaigi_voucher_digest_v1",
+    "connect_norito_kaigi_voucher_sign_v1",
+    "connect_norito_kaigi_voucher_verify_v1",
+)
+KAIGI_PROOF_JNI_EXPORTS = tuple(
+    "Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_" + method
+    for method in ("revision", "generateBlinding", "verifyingKeyHashes", "derive", "prove", "verify",
+                   "mediaKeyId", "voucherPublicKey", "voucherDigest", "signVoucher", "verifyVoucher")
+)
+
 ZK_X509_TRANSACTION_C_EXPORTS = (
     "connect_norito_zk_x509_transaction_prepare_v1",
     "connect_norito_zk_x509_transaction_projection_v1",
@@ -278,6 +301,22 @@ ZK_X509_TRANSACTION_C_EXPORTS = (
 
 REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
     "c-jni": (
+        "connect_norito_parliament_wallet_revision_v1",
+        "connect_norito_parliament_wallet_register_v1",
+        "connect_norito_parliament_wallet_registration_frame_v1",
+        "connect_norito_parliament_wallet_disclosure_v1",
+        "connect_norito_parliament_wallet_vote_v1",
+        "connect_norito_parliament_wallet_finish_v1",
+        "connect_norito_parliament_wallet_cancel_v1",
+        "connect_norito_parliament_wallet_close_v1",
+        "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_revision",
+        "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_register",
+        "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_registrationFrame",
+        "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_disclosure",
+        "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_vote",
+        "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_finish",
+        "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_cancel",
+        "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_close",
         "connect_norito_zk_x509_prepare_ownership_signing_v1",
         "Java_org_hyperledger_iroha_sdk_privacy_ZkX509SigningPreparationNative_prepare",
         *CONFIDENTIAL_PROVER_C_EXPORTS,
@@ -288,6 +327,8 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         *PRIVACY_BRIDGE_JNI_EXPORTS,
         *INSTRUCTION_LAYOUT_C_EXPORTS,
         *INSTRUCTION_LAYOUT_JNI_EXPORTS,
+        *KAIGI_PROOF_C_EXPORTS,
+        *KAIGI_PROOF_JNI_EXPORTS,
         "connect_norito_bridge_abi_version",
         "connect_norito_domain_id_validate_v1",
         "connect_norito_name_validate_v1",
@@ -302,12 +343,18 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "connect_norito_validation_fee_current_policy_proof_request_v1",
         "connect_norito_validation_fee_current_policy_proof_verify_v1",
         "connect_norito_private_settlement_committee_proof_response_verify_v1",
+        "connect_norito_private_settlement_retained_proof_response_verify_v1",
+        "connect_norito_private_settlement_retained_capsule_response_verify_v1",
         "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
         "connect_norito_private_settlement_audit_approval_response_verify_v1",
+        "connect_norito_private_settlement_audit_approval_signature_domain_v1",
         "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeBridgeAbiVersion",
         "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyCommitteeProofResponseV1",
+        "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyRetainedProofResponseV1",
+        "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyRetainedCapsuleResponseV1",
         "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyAuditorCapsuleResponseWithRequestV1",
         "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyAuditApprovalResponseV1",
+        "Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeAuditApprovalSignatureDomainMatchesV1",
         "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
     ),
     "csharp": (
@@ -321,6 +368,7 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "connect_norito_confidential_note_commitment_derive_v3",
         "connect_norito_confidential_merkle_path_derive_v3",
         *INSTRUCTION_LAYOUT_C_EXPORTS,
+        *KAIGI_PROOF_C_EXPORTS,
         "connect_norito_bridge_abi_version",
         "connect_norito_domain_id_validate_v1",
         "connect_norito_name_validate_v1",
@@ -333,26 +381,50 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "connect_norito_private_settlement_committee_proof_response_verify_v1",
         "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
         "connect_norito_private_settlement_audit_approval_response_verify_v1",
+        "connect_norito_private_settlement_audit_approval_signature_domain_v1",
         "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
         *APPROVED_PRIVACY_C_EXPORTS,
     ),
     "node": (
+        "parliamentWalletCancelV1",
+        "parliamentWalletDisclosureV1",
+        "parliamentWalletFinishV1",
+        "parliamentWalletStartBallotV1",
+        "parliamentWalletStartRegistrationV1",
         "connectNoritoBridgeAbiVersion",
         "inspectSorafsOrderbookSubmissionForDiscriminantV1",
         "privateSettlementVerifyAuditApprovalResponseV1",
         "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1",
         "privateSettlementVerifyCommitteeProofResponseV1",
+        "privateSettlementVerifyRetainedCapsuleResponseV1",
+        "privateSettlementVerifyRetainedProofResponseV1",
         "sorafsValidateAppealFinanceCancelAssetLockJson",
         "validationFeeCurrentPolicyProofRequestV1",
         "validationFeeVerifyCurrentPolicyProofV1",
         "verifySorafsOrderbookSubmissionReceiptV1",
     ),
     "python": (
+        "AnonymousBallotJobV1",
+        "parliament_ballot_disclosure_v1",
+        "start_parliament_ballot_v1",
+        "start_parliament_registration_v1",
+        "generate_kaigi_blinding_v1",
+        "kaigi_verifying_key_hashes_v1",
+        "derive_kaigi_outputs_v1",
+        "prove_kaigi_artifacts_v1",
+        "verify_kaigi_artifacts_v1",
+        "kaigi_media_key_id_v1",
+        "kaigi_voucher_public_key_v1",
+        "kaigi_voucher_digest_v1",
+        "sign_kaigi_voucher_v1",
+        "verify_kaigi_voucher_v1",
         "connect_norito_bridge_abi_version",
         "inspect_sorafs_orderbook_submission_for_discriminant_v1",
         "private_settlement_verify_audit_approval_response_v1",
         "private_settlement_verify_auditor_capsule_response_with_request_v1",
         "private_settlement_verify_committee_proof_response_v1",
+        "private_settlement_verify_retained_capsule_response_v1",
+        "private_settlement_verify_retained_proof_response_v1",
         "sorafs_validate_appeal_finance_cancel_asset_lock_json",
         "verify_sorafs_orderbook_submission_receipt_v1",
     ),
@@ -372,6 +444,24 @@ RETIRED_TIMED_OVN_JNI_EXPORTS = (
     'Java_org_hyperledger_iroha_sdk_governance_ParliamentTimedOvnNativeEndpointV1_nativeBallotFromProofV1',
 )
 
+# Replaced at series step 3 by the `_with_account_key` exports and the JNI long names of
+# the `...WithAccountKey` methods (`specs/account_id_commitment.md` section 6.7): each changed
+# signature or argument layout took a new name, and the old names are never exported again.
+RETIRED_KAGEMUSHA_ACCOUNT_KEY_C_EXPORTS = (
+    "connect_norito_kagemusha_wallet_open_begin_v1",
+    "connect_norito_kagemusha_wallet_open_finish_v1",
+    "connect_norito_kagemusha_wallet_enrollment_v1",
+    "connect_norito_kagemusha_spartan_begin_account_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_v1",
+)
+RETIRED_KAGEMUSHA_ACCOUNT_KEY_JNI_EXPORTS = (
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBegin",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinish",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollment",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount",
+)
+
 RETIRED_PROTOCOL_SYMBOLS: Mapping[str, tuple[str, ...]] = {
     "c-jni": (
         "connect_norito_validation_fee_hijiri_quote_request_v1",
@@ -385,10 +475,13 @@ RETIRED_PROTOCOL_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         *RETIRED_TIMED_OVN_C_EXPORTS,
         *RETIRED_TIMED_OVN_JNI_EXPORTS,
         *RETIRED_TRANSACTION_LAYOUT_C_EXPORTS,
+        *RETIRED_KAGEMUSHA_ACCOUNT_KEY_C_EXPORTS,
+        *RETIRED_KAGEMUSHA_ACCOUNT_KEY_JNI_EXPORTS,
     ),
     "csharp": (
         *RETIRED_TIMED_OVN_C_EXPORTS,
         *RETIRED_TRANSACTION_LAYOUT_C_EXPORTS,
+        *RETIRED_KAGEMUSHA_ACCOUNT_KEY_C_EXPORTS,
         "connect_norito_validation_fee_hijiri_quote_request_v1",
         "connect_norito_validation_fee_hijiri_quote_response_verify_v1",
         "connect_norito_kagemusha_device_response_authenticator_v1_verify",
@@ -997,7 +1090,7 @@ def probe_node_abi(
     forbidden_symbols: Sequence[str] = (),
     node: str = "node",
 ) -> int:
-    """Load one Node addon and call its exact ABI-33 probe."""
+    """Load one Node addon and call its exact ABI-34 probe."""
 
     source = r"""
 const artifact = process.argv[1];
@@ -1051,7 +1144,7 @@ def probe_python_abi(
     forbidden_symbols: Sequence[str] = (),
     python: str = sys.executable,
 ) -> int:
-    """Load one Python extension directly and call its exact ABI-33 probe."""
+    """Load one Python extension directly and call its exact ABI-34 probe."""
 
     source = r"""
 import importlib.machinery
@@ -1064,7 +1157,7 @@ path = pathlib.Path(sys.argv[1])
 required = json.loads(sys.argv[2])
 forbidden = json.loads(sys.argv[3])
 if path.suffix == ".py":
-    name = "_iroha_native_abi33_fixture"
+    name = "_iroha_native_abi_fixture"
     loader = importlib.machinery.SourceFileLoader(name, str(path))
 else:
     name = "iroha_native._crypto"
@@ -1217,7 +1310,7 @@ def canonical_manifest_bytes(manifest: Mapping[str, object]) -> bytes:
 
 
 def validate_manifest(value: object) -> dict[str, object]:
-    """Validate the exact ABI-33 artifact evidence schema."""
+    """Validate the exact ABI-34 artifact evidence schema."""
 
     manifest = _plain_object(value, "native artifact manifest")
     expected_keys = {
@@ -1794,7 +1887,7 @@ def retain_verified_manifest(
             or (created.st_dev, created.st_ino) != (current.st_dev, current.st_ino)
         ):
             fail("native artifact evidence directory changed while it was created")
-        output_name = f"{validated['sdk']}-native-abi33.json"
+        output_name = f"{validated['sdk']}-native-abi.json"
         _exclusive_write_at(
             directory_descriptor,
             output_name,
@@ -1812,7 +1905,7 @@ def retain_verified_manifest(
             os.close(directory_descriptor)
         os.close(parent_descriptor)
 
-    retained_path = canonical_output / f"{validated['sdk']}-native-abi33.json"
+    retained_path = canonical_output / f"{validated['sdk']}-native-abi.json"
     if load_manifest(retained_path) != validated:
         fail("retained native artifact manifest does not match verified evidence")
     return retained_path
@@ -1922,5 +2015,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except ArtifactContractError as error:
-        print(f"native SDK ABI-33 artifact check failed: {error}", file=sys.stderr)
+        print(f"native SDK ABI-34 artifact check failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error

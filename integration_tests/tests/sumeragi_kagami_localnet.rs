@@ -26,21 +26,63 @@ const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const READY_POLL: Duration = Duration::from_millis(200);
 const LOCALNET_BLOCK_CADENCE_MS: u64 = 2_000;
 const LOG_TAIL_LINES: usize = 80;
+
+// A cold Kagami build can take longer than the network permit deadline.
+// Only reserve a network slot once both programs have resolved.
+fn reserve_localnet<P, G>(
+    daemon: impl FnOnce() -> Result<P>,
+    generator: impl FnOnce() -> Result<P>,
+    reserve: impl FnOnce() -> G,
+) -> Result<(P, P, G)> {
+    let daemon = daemon().wrap_err("resolve iroha3d binary")?;
+    let generator = generator().wrap_err("resolve kagami binary")?;
+    Ok((daemon, generator, reserve()))
+}
+
+#[test]
+fn localnet_reserves_a_slot_only_after_both_programs_resolve() {
+    use std::cell::RefCell;
+
+    for missing in [Some("iroha3d"), Some("kagami"), None] {
+        let calls = RefCell::new(Vec::new());
+        let resolve = |name: &'static str| -> Result<&'static str> {
+            calls.borrow_mut().push(name);
+            ensure!(missing != Some(name), "missing {name}");
+            Ok(name)
+        };
+        let result = reserve_localnet(
+            || resolve("iroha3d"),
+            || resolve("kagami"),
+            || calls.borrow_mut().push("permit"),
+        );
+        assert_eq!(result.is_err(), missing.is_some());
+        let expected: &[&str] = match missing {
+            Some("iroha3d") => &["iroha3d"],
+            Some(_) => &["iroha3d", "kagami"],
+            None => &["iroha3d", "kagami", "permit"],
+        };
+        assert_eq!(calls.into_inner().as_slice(), expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kagami_localnet_bootstrap_produces_blocks() -> Result<()> {
     init_instruction_registry();
-    let _guard = sandbox::serial_guard();
     let temp_dir = localnet_tempdir()?;
     let out_dir = temp_dir.path().join("localnet");
     let result: Result<()> = async {
-        let api_ports = alloc_port_block(LOCALNET_PEERS)?;
-        let p2p_ports = alloc_port_block(LOCALNET_PEERS)?;
+        let (irohad_bin, kagami_bin, _guard) = reserve_localnet(
+            || Program::Irohad.resolve(),
+            resolve_kagami_bin,
+            sandbox::serial_guard,
+        )?;
+        let Some((api_ports, p2p_ports)) = localnet_ports(|| alloc_port_block(LOCALNET_PEERS))?
+        else {
+            return Ok(());
+        };
         let base_api_port = api_ports.base();
         let base_p2p_port = p2p_ports.base();
-        generate_localnet(&out_dir, base_api_port, base_p2p_port)?;
-        let irohad_bin = Program::Irohad
-            .resolve()
-            .wrap_err("resolve iroha3d binary")?;
+        generate_localnet(&kagami_bin, &out_dir, base_api_port, base_p2p_port)?;
         let mut localnet = KagamiLocalnet::start(
             &out_dir,
             &irohad_bin,
@@ -48,8 +90,16 @@ async fn kagami_localnet_bootstrap_produces_blocks() -> Result<()> {
             (api_ports, p2p_ports),
         )?;
         let client = load_localnet_client(&out_dir)?;
-        wait_for_status_ready(&client, &mut localnet, READY_TIMEOUT).await?;
-        let baseline = client.client().status().get().await?.blocks_non_empty;
+        // Keep the first applied status as the baseline. A second read can
+        // lose the State publication race before the submission even starts.
+        let baseline = wait_for_blocks_non_empty(
+            1,
+            READY_TIMEOUT,
+            || async { client.client().status().get().await },
+            || localnet.unexpected_exit_report(),
+        )
+        .await?
+        .blocks_non_empty;
         let submit_client = client.clone();
         read_on_dedicated_thread(move || {
             submit_client.submit(
@@ -58,8 +108,13 @@ async fn kagami_localnet_bootstrap_produces_blocks() -> Result<()> {
             )
         })
         .await?;
-        let status =
-            wait_for_blocks_non_empty(&client, baseline.saturating_add(1), READY_TIMEOUT).await?;
+        let status = wait_for_blocks_non_empty(
+            baseline.saturating_add(1),
+            READY_TIMEOUT,
+            || async { client.client().status().get().await },
+            || localnet.unexpected_exit_report(),
+        )
+        .await?;
         ensure!(
             status.blocks_non_empty >= baseline.saturating_add(1),
             "expected non-empty block in kagami localnet (baseline={baseline}, current={})",
@@ -71,12 +126,6 @@ async fn kagami_localnet_bootstrap_produces_blocks() -> Result<()> {
     }
     .await;
     if let Err(err) = result {
-        if let Some(reason) = sandbox::sandbox_reason(&err) {
-            eprintln!(
-                "sandboxed network restriction detected while running kagami localnet test; skipping ({reason})"
-            );
-            return Ok(());
-        }
         if std::env::var_os("IROHA_KAGAMI_LOCALNET_KEEP").is_some() {
             eprintln!(
                 "keeping kagami localnet artifacts at {}",
@@ -88,6 +137,50 @@ async fn kagami_localnet_bootstrap_produces_blocks() -> Result<()> {
     }
     Ok(())
 }
+// Only a denial while reserving the ports can be a developer sandbox skip.
+// Permission errors during config generation, startup or submission must fail.
+fn localnet_ports<T>(mut allocate: impl FnMut() -> Result<T>) -> Result<Option<(T, T)>> {
+    let ports = allocate().and_then(|api| allocate().map(|p2p| (api, p2p)));
+    match ports {
+        Ok(pair) => Ok(Some(pair)),
+        Err(err) => {
+            let Some(reason) = sandbox::sandbox_reason(&err) else {
+                return Err(err);
+            };
+            let context = "kagami_localnet_bootstrap_produces_blocks";
+            sandbox::enforce_network_start_requirement::<(T, T)>(None, context)
+                .wrap_err_with(|| format!("{context}: {reason}"))
+                .inspect(|_| eprintln!("sandbox denied localnet port reservation ({reason})"))
+        }
+    }
+}
+
+#[test]
+fn localnet_ports_require_both_reservations_and_respect_network_policy() {
+    let mut count = 0;
+    let reserved = localnet_ports(|| {
+        count += 1;
+        Ok(count)
+    });
+    assert_eq!(reserved.unwrap(), Some((1, 2)));
+    let error = localnet_ports::<()>(|| Err(eyre!("no free ports"))).unwrap_err();
+    assert_eq!(error.to_string(), "no free ports");
+    let mut calls = 0;
+    let denied = localnet_ports(|| {
+        calls += 1;
+        ensure!(calls == 1, "permission denied on second reservation");
+        Ok(calls)
+    });
+    assert_eq!(calls, 2);
+    if sandbox::enforce_network_start_requirement::<()>(None, "test").is_ok() {
+        assert_eq!(denied.unwrap(), None);
+    } else {
+        let message = format!("{:#}", denied.unwrap_err());
+        assert!(message.contains("permission denied on second reservation"));
+        assert!(message.contains(sandbox::REQUIRE_NETWORK_ENV));
+    }
+}
+
 fn alloc_port_block(count: u16) -> Result<AllocatedPortBlock> {
     std::panic::catch_unwind(|| AllocatedPortBlock::new(count))
         .map_err(|panic| eyre!(panic_message(&panic)))
@@ -191,8 +284,12 @@ fn localnet_tempdir() -> Result<TempDir> {
         .wrap_err_with(|| format!("create localnet temp root {}", root.display()))?;
     tempfile::tempdir_in(&root).wrap_err("create localnet temp dir")
 }
-fn generate_localnet(out_dir: &Path, base_api_port: u16, base_p2p_port: u16) -> Result<()> {
-    let kagami_bin = resolve_kagami_bin()?;
+fn generate_localnet(
+    kagami_bin: &ResolvedProgram,
+    out_dir: &Path,
+    base_api_port: u16,
+    base_p2p_port: u16,
+) -> Result<()> {
     let peers = LOCALNET_PEERS.to_string();
     let api_port = base_api_port.to_string();
     let p2p_port = base_p2p_port.to_string();
@@ -220,8 +317,14 @@ fn generate_localnet(out_dir: &Path, base_api_port: u16, base_p2p_port: u16) -> 
         .arg(block_cadence)
         .arg("--out-dir")
         .arg(out_dir);
-    let output = test_process::output_with_timeout(command, test_process::process_timeout())
-        .wrap_err("run kagami localnet")?;
+    // Generation executes genesis and validates every peer config. Give that
+    // work the same budget as startup while honoring a process timeout override.
+    let timeout = integration_tests::timeouts::read_env_duration(
+        test_process::PROCESS_TIMEOUT_ENV,
+        READY_TIMEOUT,
+    );
+    let output =
+        test_process::output_with_timeout(command, timeout).wrap_err("run kagami localnet")?;
     ensure!(
         output.status.success(),
         "kagami localnet failed: {}",
@@ -304,25 +407,6 @@ fn localnet_operator_key_uses_canonical_private_sidecar() -> Result<()> {
     }
     Ok(())
 }
-async fn wait_for_status_ready(
-    client: &Client,
-    localnet: &mut KagamiLocalnet,
-    timeout: Duration,
-) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(eyre!("timed out waiting for localnet status"));
-        }
-        if client.client().status().get().await.is_ok() {
-            return Ok(());
-        }
-        if let Some(report) = localnet.unexpected_exit_report()? {
-            return Err(eyre!(report));
-        }
-        sleep(READY_POLL).await;
-    }
-}
 fn log_tail(path: &Path, lines: usize) -> String {
     match fs::read_to_string(path) {
         Ok(contents) => {
@@ -333,25 +417,127 @@ fn log_tail(path: &Path, lines: usize) -> String {
         Err(err) => format!("failed to read log {}: {err}", path.display()),
     }
 }
-async fn wait_for_blocks_non_empty(
-    client: &Client,
+// The first non-empty block is genesis. Only that phase may see a listener
+// that has yet to bind. Both phases can race a State publication. Retry only
+// classified status reads, always within the original deadline.
+async fn wait_for_blocks_non_empty<Fut>(
     target: u64,
     timeout: Duration,
-) -> Result<iroha_torii_shared::status::Status> {
+    mut read: impl FnMut() -> Fut,
+    mut unexpected_exit: impl FnMut() -> Result<Option<String>>,
+) -> Result<iroha_torii_shared::status::Status>
+where
+    Fut: std::future::Future<Output = iroha::Result<iroha_torii_shared::status::Status>>,
+{
+    use tokio::time::{Instant, timeout_at};
     let deadline = Instant::now() + timeout;
-    loop {
-        let status = client.client().status().get().await?;
-        if status.blocks_non_empty >= target {
-            return Ok(status);
+    let expired = || eyre!("timed out waiting for non-empty localnet block target {target}");
+    while Instant::now() < deadline {
+        if let Some(report) = unexpected_exit()? {
+            return Err(eyre!(report));
         }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "timed out waiting for non-empty block target {target}"
-            ));
+        let result = timeout_at(deadline, read()).await.map_err(|_| expired())?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let delay = match result {
+            Ok(status) if !remaining.is_zero() && status.blocks_non_empty >= target => {
+                return Ok(status);
+            }
+            Ok(_) => READY_POLL,
+            Err(iroha::Error::Transport {
+                kind: iroha::TransportErrorKind::Io(std::io::ErrorKind::ConnectionRefused),
+                ..
+            }) if target == 1 => READY_POLL,
+            Err(
+                error @ iroha::Error::StatusUnavailable {
+                    reason:
+                        Some(
+                            iroha::StatusFailureReason::StateBusy
+                            | iroha::StatusFailureReason::DeadlineElapsed,
+                        ),
+                    retry_after,
+                },
+            ) => {
+                let delay = retry_after.unwrap_or(READY_POLL).max(READY_POLL);
+                if delay >= remaining {
+                    return Err(error.into());
+                }
+                delay
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if delay >= remaining {
+            break;
         }
-        sleep(READY_POLL).await;
+        sleep(delay).await;
+    }
+    Err(expired())
+}
+
+#[tokio::test(start_paused = true)]
+async fn localnet_status_requires_genesis_and_retries_only_classified_reads() {
+    use iroha::StatusFailureReason::{DeadlineElapsed, StateBusy};
+    use iroha_torii_shared::status::Status;
+    use std::future::ready;
+    for (target, reason) in [(1, StateBusy), (2, DeadlineElapsed)] {
+        let mut observations = [
+            Ok(Status {
+                blocks: target - 1,
+                blocks_non_empty: target - 1,
+                ..Status::default()
+            }),
+            Err(iroha::Error::StatusUnavailable {
+                reason: Some(reason),
+                retry_after: Some(Duration::from_secs(1)),
+            }),
+            Ok(Status {
+                blocks: target,
+                blocks_non_empty: target,
+                ..Status::default()
+            }),
+        ]
+        .into_iter();
+        let start = tokio::time::Instant::now();
+        let status = wait_for_blocks_non_empty(
+            target,
+            Duration::from_secs(2),
+            || ready(observations.next().expect("no extra status read")),
+            || Ok(None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.blocks_non_empty, target);
+        assert_eq!(start.elapsed(), READY_POLL + Duration::from_secs(1));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn localnet_status_preserves_terminal_errors_and_the_original_deadline() {
+    use iroha::StatusFailureReason::{ProfileRestricted, StateBusy};
+    for reason in [None, Some(ProfileRestricted), Some(StateBusy)] {
+        let mut observations = Some(Err(iroha::Error::StatusUnavailable {
+            reason,
+            retry_after: (reason == Some(StateBusy)).then_some(Duration::from_secs(1)),
+        }));
+        let error = wait_for_blocks_non_empty(
+            2,
+            Duration::from_secs(1),
+            || std::future::ready(observations.take().expect("terminal error cannot retry")),
+            || Ok(None),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error.downcast_ref::<iroha::Error>(),
+            Some(iroha::Error::StatusUnavailable { reason: actual, .. }) if *actual == reason));
+    }
+    let start = tokio::time::Instant::now();
+    let error =
+        wait_for_blocks_non_empty(1, Duration::from_secs(1), std::future::pending, || Ok(None))
+            .await
+            .unwrap_err();
+    assert!(error.to_string().contains("target 1"));
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+}
+
 async fn wait_for_validator_count_and_reducer(
     client: &Client,
     expected_peers: u64,

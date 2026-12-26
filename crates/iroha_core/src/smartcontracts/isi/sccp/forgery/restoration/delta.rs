@@ -43,6 +43,8 @@ const NAMES: &[(&[u8], bool)] = &[
     (b"sccp_light_client_checkpoints", true),
     (b"sccp_light_client_stride_index", true),
     (b"sccp_light_client_profiles", true),
+    (b"sccp_risk", true),
+    (b"sccp_release_at", true),
 ];
 #[derive(Clone, Copy)]
 pub(super) struct Entry<'a> {

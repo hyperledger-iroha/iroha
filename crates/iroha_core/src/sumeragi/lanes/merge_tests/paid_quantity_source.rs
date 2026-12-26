@@ -88,32 +88,8 @@ fn paid_fixture(dataspace: DataSpaceId) -> Fixture {
                     },
                 });
         }
-        // Ordinary execution reads its original signed fee policy. Local Nexus
-        // configuration cannot make this paid source acquire a Burn receipt.
-        config.genesis_parameters.push(Parameter::Custom(
-            paid_fee_policy(AccountId::new(config.genesis_key.public_key().clone()))
-                .into_custom_parameter()
-                .expect("complete original paid fee schedule"),
-        ));
         config.nexus = Some(nexus);
-        config.genesis_instructions.push(
-            Register::asset_definition(AssetDefinition::numeric(
-                fee_asset(),
-                "Paid source XOR",
-                AssetBalancePolicy::Global,
-                None,
-            ))
-            .into(),
-        );
-        for key in [lane_user(), other_user()] {
-            config.genesis_instructions.push(
-                Mint::asset_quantity(
-                    INITIAL_BALANCE,
-                    AssetId::of(fee_asset(), AccountId::new(key.public_key().clone())),
-                )
-                .into(),
-            );
-        }
+        configure_paid_accounts(config, [lane_user(), other_user()]);
     });
     assert_eq!(
         fixture
@@ -129,9 +105,59 @@ fn paid_fixture(dataspace: DataSpaceId) -> Fixture {
     fixture
 }
 
-fn paid_log(fixture: &Fixture, key: &KeyPair, text: &str, created_ms: u64) -> SignedTransaction {
+pub(super) fn configure_paid_accounts(
+    config: &mut TestChainConfig,
+    keys: impl IntoIterator<Item = KeyPair>,
+) {
+    // Ordinary execution reads its original signed fee policy. Local Nexus
+    // configuration cannot make this paid source acquire a Burn receipt.
+    config.genesis_parameters.push(Parameter::Custom(
+        paid_fee_policy(AccountId::new(config.genesis_key.public_key().clone()))
+            .into_custom_parameter()
+            .expect("complete original paid fee schedule"),
+    ));
+    config.genesis_instructions.push(
+        Register::asset_definition(AssetDefinition::numeric(
+            fee_asset(),
+            "Paid source XOR",
+            AssetBalancePolicy::Global,
+            None,
+        ))
+        .into(),
+    );
+    for key in keys {
+        config.genesis_instructions.push(
+            Mint::asset_quantity(
+                INITIAL_BALANCE,
+                AssetId::of(fee_asset(), AccountId::new(key.public_key().clone())),
+            )
+            .into(),
+        );
+    }
+}
+
+pub(super) fn paid_log(
+    fixture: &Fixture,
+    key: &KeyPair,
+    text: &str,
+    created_ms: u64,
+) -> SignedTransaction {
+    paid_instruction(
+        &fixture.chain,
+        key,
+        Log::new(Level::INFO, text.to_owned()).into(),
+        created_ms,
+    )
+}
+
+pub(in crate::sumeragi) fn paid_instruction(
+    chain: &CertifiedTestChain,
+    key: &KeyPair,
+    instruction: InstructionBox,
+    created_ms: u64,
+) -> SignedTransaction {
     let mut builder = TransactionBuilder::new(
-        fixture.chain.network_id(),
+        chain.network_id(),
         AccountId::new(key.public_key().clone()),
         FeePaymentIntent::authority(
             vec![FeeChargeLimit::new(
@@ -144,8 +170,48 @@ fn paid_log(fixture: &Fixture, key: &KeyPair, text: &str, created_ms: u64) -> Si
     );
     builder.set_creation_time(Duration::from_millis(created_ms));
     builder
-        .with_instructions([InstructionBox::from(Log::new(Level::INFO, text.to_owned()))])
+        .with_instructions([instruction])
         .sign(key.private_key())
+}
+
+pub(in crate::sumeragi) fn assert_original_burn(state: &crate::state::State) {
+    let payer = AssetId::of(
+        fee_asset(),
+        AccountId::new(lane_user().public_key().clone()),
+    );
+    assert_eq!(
+        state.view().world().assets().get(&payer).unwrap().as_ref(),
+        &Quantity::from(INITIAL_BALANCE - FEE),
+        "the original lane input paid exactly once"
+    );
+}
+
+pub(super) fn assert_paid_merge(chain: &CertifiedTestChain, transaction: &SignedTransaction) {
+    let committed = chain.committed(4);
+    let block = committed.block();
+    assert_eq!(block.merged_entrypoint_count(), 1);
+    let index = block
+        .external_entrypoints_slice()
+        .iter()
+        .position(|input| input.hash() == transaction.hash_as_entrypoint())
+        .expect("original merged transaction");
+    let (_, output) = block
+        .network_output_at(u32::try_from(index).unwrap())
+        .unwrap();
+    assert!(output.result.is_ok(), "{:?}", output.result);
+    let receipt = output
+        .result
+        .nexus_fee_receipt()
+        .expect("original paid Burn");
+    receipt
+        .validate_for_network_input(block.network_entrypoint_at(index).unwrap(), 4)
+        .unwrap();
+    assert_eq!(receipt.lane_id, LANE);
+    assert_eq!(receipt.dataspace_id, DataSpaceId::UNIVERSAL);
+    assert_eq!(receipt.fee_asset_id, fee_asset());
+    assert_eq!(receipt.fee_amount, Quantity::from(FEE));
+    assert_eq!(receipt.settlement, NexusFeeSettlementV1::Burn);
+    assert_original_burn(chain.state());
 }
 
 fn assert_paid_lane_source(dataspace: DataSpaceId) {

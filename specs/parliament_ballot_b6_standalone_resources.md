@@ -1,106 +1,89 @@
 # Standalone ballot resource model
 
-The [checker](../scripts/check_parliament_ballot_resource_accounting.py) binds
-these formulas to 75 Rust source files and six manifests/toolchain/lock files.
-It fails if that reviewed source set changes. This is a conditional requested
-allocation ceiling and a separated arithmetic/hash/loop inventory for the
-standalone implementation. It is **not complete verifier work, a production
-allocation certificate, a cycle/deadline bound, or profile qualification**.
-The production `complete_certificate` and `profile_qualified` flags stay false.
+The [checker](../scripts/check_parliament_ballot_resource_accounting.py)
+reports conditional allocation ceilings and separate arithmetic, hash and
+loop counts. Its standalone inventory binds 87 Rust sources, five build
+inputs and the 211 resolved locked packages reachable from
+`iroha_parliament_ballot_proof` and `iroha_zkp_vole`. It checks both rows
+for diagnostics. Production exposes only the candidate.
 
 ```sh
-python3.11 scripts/check_parliament_ballot_resource_accounting.py
-python3.11 -m pytest scripts/tests/check_parliament_ballot_resource_accounting_test.py -q
+python3.12 -B scripts/check_parliament_ballot_resource_accounting.py
+python3.12 -B -m pytest -q scripts/tests/check_parliament_ballot_resource_accounting_test.py
 ```
 
-`--require-complete` intentionally exits 1. The generated JSON contains each
-phase's buffers, primitive counters, table weights, source hashes and
-assumptions. Routine Rust benchmarks are not repeated for this model.
+A successful source check alone leaves `complete_certificate` and
+`profile_qualified` false. Add `--workers "$WORKERS" --require-complete` to
+require evidence for both compiled terms. The strict check fails if either
+term remains open. See the [resource contract](parliament_ballot_resource_contract.md#source-accounting-and-measurement)
+for the separate canonical worker and its evidence requirements.
 
 ## Boundary and allocation assumptions
 
-The cold path is a bounded `TEST_RECORD` slice, profile compilation, statement
-decoding, and ordinary registration/vote verification. The record decoder
-borrows its two fields. Decoding bounds copied fields before allocation.
-Ordinary verification is also reported separately: it compiles one profile;
-the cold path compiles two. Cold registration additionally recomputes the body
-digest; cold vote additionally validates/hashes its list once. No prover or
-credential-secret operations are included.
+Cold standalone verification borrows the two fields of a bounded
+`TEST_RECORD`, compiles the profile, decodes the statement and runs ordinary
+verification. Including ordinary verification, it compiles the profile twice.
+Cold registration also recomputes the body digest. Cold voting also validates
+and hashes the list once. The checker reports the ordinary prelude separately.
+Registration uses bounded fields at their caps. Vote costs use the actual list
+length `S` from 3 through 1,000. Use the 1,000-seat bound for untrusted input
+before validation. Neither proving nor credential generation is included.
 
-The allocation model counts requested `GlobalAlloc` layouts, with 64-bit
-`usize`, `Key<Gf256>` of 40 bytes, and `Tree` metadata at most 24 bytes. Those
-are explicit target/layout assumptions, not language-level representation
-promises. Slices, vector headers, fixed objects and stack frames are excluded.
-An existing caller's `Vec` can have arbitrarily large spare capacity even when
-its length is valid. Therefore caller-owned inputs are excluded; the optional
-record column below adds **exactly** a canonical record's length, assuming that
-is its complete backing allocation. It does not bound arbitrary callers.
+The table bounds **simultaneously live requested bytes** over the modeled
+phases. The record column adds one backing allocation exactly the length of
+the canonical standalone record. Caller spare capacity, allocator internals,
+rounding, stack, compiler spills, globals, code and concurrency are excluded.
+The 467-byte fixed-field estimate in the standalone report does not describe
+the V1 envelope. That frame has 443 bytes besides its 233,012-byte proof.
 
-The checked allocation policy is Rust 1.93.1 commit
-`01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf`. Its
-[RawVec growth](https://github.com/rust-lang/rust/blob/01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf/library/alloc/src/raw_vec/mod.rs)
-uses the larger of twice the old capacity, the required length and its small
-minimum; its stored capacity follows the request. Six relevant alloc sources
-were checked byte-for-byte against this toolchain's installed rustdoc HTML;
-their SHA-256 hashes are in the JSON. The model bounds grow-only buffers by
-twice final length, with another half-capacity during reallocation. Known
-frame appends are modeled individually. This does not bound internal malloc
-metadata, size classes or temporary allocator storage.
+Assume 64-bit `usize`, a 40-byte `Key<Gf256>` and at most 24 bytes per
+`Tree`. The report identifies six Rust 1.99.1 allocation sources by hash.
+[RawVec growth](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/raw_vec/mod.rs)
+takes the maximum of twice the old capacity, the required length and the
+small minimum. The model includes growth overlap and traces known frame
+appends individually. Profile CRT serialization uses up to 421,520 candidate
+or 418,520 comparator bytes. Descriptor construction follows after those
+buffers drop and uses at most 796 bytes.
 
-Profile compilation's CRT word and byte buffers have a conservative envelope
-of 421,520 candidate / 418,520 comparator bytes, including growth overlap.
-After those buffers drop, descriptor construction holds 12 parameter bytes,
-16 dimension bytes and its growing frame; its 796-byte envelope is separately
-listed and is dominated by the CRT phase. The profile returned is fixed-size.
+| Row and role | Seats | Verifier bytes | With record | Scalar word products | Vector word products |
+|---|---:|---:|---:|---:|---:|
+| Candidate registration | — | 2,315,850 | 2,482,022 | 8,250,072 | 9,339,849 |
+| Candidate vote | 3 | 3,423,818 | 3,657,798 | 12,244,036 | 13,888,502 |
+| Candidate vote | 500 | 3,551,050 | 3,848,646 | 12,251,988 | 13,898,939 |
+| Candidate vote | 1,000 | 3,679,050 | 4,040,646 | 12,259,988 | 13,909,439 |
+| Comparator registration | — | 6,027,583 | 6,143,105 | 10,892,520 | 11,982,297 |
+| Comparator vote | 3 | 6,022,719 | 6,181,761 | 14,886,484 | 16,530,950 |
+| Comparator vote | 500 | 6,149,951 | 6,372,609 | 14,894,436 | 16,541,387 |
+| Comparator vote | 1,000 | 6,277,951 | 6,564,609 | 14,902,436 | 16,551,887 |
 
-The [provider layout receipt](../docs/validation/parliament_ballot_b6/provider-layout.md)
-compiles the pinned AES provider for four 64-bit targets in both feature modes.
-Each provider requests 960 bytes; alignment differs. The checker validates
-the source hashes and retained LLVM IR before specializing its symbolic
-provider term. Only one provider Box can be live: node expansion, leaf
-commitment and small-VOLE expansion construct/drop theirs sequentially. This
-receipt executes no target code and establishes no provider stack bound.
-
-| Row / role | Seats | Verifier-owned requested bytes, upper bound | With exact-capacity canonical record |
-|---|---:|---:|---:|
-| Candidate registration | — | 2,327,194 | 2,493,366 |
-| Candidate vote | 3 | 3,452,826 | 3,686,806 |
-| Candidate vote | 500 | 3,580,058 | 3,877,654 |
-| Candidate vote | 1,000 | 3,708,058 | 4,069,654 |
-| Comparator registration | — | 6,028,543 | 6,144,065 |
-| Comparator vote | 3 | 6,023,679 | 6,182,721 |
-| Comparator vote | 500 | 6,150,911 | 6,373,569 |
-| Comparator vote | 1,000 | 6,278,911 | 6,565,569 |
-
-These are conditional source-model bounds, not measured RSS. Candidate peaks
-at transposition; comparator peaks during BAVC reconstruction. The JSON
-explicitly includes BAVC's return offset/hidden-index copies; seed storage and
-conversion scratch; retained gate/delta/mask buffers; QuickSilver scratch and
-vote selector products. Original columns drop before row allocation. Gate-head
-buffers and mask-product temporaries drop before the lift. Some small disjoint
-temporaries are summed conservatively. Large phases are never summed together.
+The candidate peaks at the CRT lift. At 1,000 seats the original 1,661,104
+column bytes remain live while the verifier writes 1,712,128 row bytes
+directly. The other owners are 8,192 bytes of tables, 16,384 of partial
+sums, 24,922 of persistent VOLE data, 320 of mask tags and 256,000 of
+statement and public list. There is no separate lifted column buffer. The
+comparator peaks during BAVC reconstruction. Disjoint phase maxima do not
+add. During the later vote relation, the selector uses `40*S` product bytes,
+256 subset keys and 1,024 outputs, the last two together occupying 51,200
+bytes.
 
 ## Arithmetic, hashing and bounded loops
 
-Let `l` denote witness bits, `C` total constraints, `R` revealed leaves, and
-`S` list entries. Full GF(2^256) multiplication, `mul_u64`, `mul_bit`, and
-GF(2^256)-by-GF(2^768) leaf multiplication are separate units. Each leaf also
-performs one affine GF(2^256) multiplication. Full products invoke 16
-`clmul64` calls, scalar products four, and extended leaf products 48; these
-are call counts, not equal-cost CPU operations.
+The [field model](../scripts/parliament_ballot_field_products.py) replays
+degrees, alignment and batching. The verifier groups up to eight waiting
+keys, flushing when full or when the lift changes. Including Booleanity,
+registration has 72,576 constraints and voting has 108,931. The multiplexer
+forms subset sums over groups of eight products. Its upper bound allows all
+1,024 output bits in each group, with degree alignment on first use of a bit.
 
-The relation's addition-degree alignment is included. Registration emits
-75,136 products, 192,044 alignment products and 36,736 constraints. Vote emits
-`113024+S` products and at most 289,864 alignment products, plus 55,427
-constraints. Every constraint has a full multiplication to lift its degree,
-even when the corresponding power is one. Booleanity, both universal hashes,
-Delta powers, masking and coefficient evaluation are additionally counted.
-Coordinate masking and **public-bit construction** both use `mul_bit`.
+The two word-product columns are alternative upper bounds. For a sum of `N`
+GF(2^256) products with one reduction, the scalar schedule uses `16*N`
+carry-less 64-bit products and reduces with shifts. The vector schedule
+uses `16*N+5` with PMULL or PCLMULQDQ. Multiplication by a word costs four
+or five products respectively. Multiplication by a tripled key costs 48
+on either path. The affine leaf check adds the remaining term. Instruction
+counts, CPU dispatch, cycles and scheduling delays are outside these units.
 
-For vote multiplexer work, `P` is the number of set bits in the list and `Z`
-the number of bit columns containing a one. The model uses `P<=1024*S` and
-`Z<=1024`. This is a safe ceiling; no claim is made that a sorted distinct list
-attains both maxima. The fixed CRT matrices instead use actual table weights:
+The fixed CRT matrices have the following set-bit counts.
 
 | Matrix | Candidate set bits | Comparator set bits |
 |---|---:|---:|
@@ -109,72 +92,46 @@ attains both maxima. The fixed CRT matrices instead use actual table weights:
 | W_TREE | 30,807 | 32,163 |
 | W_GATE | 88,020 | 89,170 |
 
-Column application XORs `width*weight` bytes while testing every matrix entry.
-The independent all-bits ceiling is also reported. Matrix/vector multiplication
-visits every packed word regardless of weight; it uses distinct word-and-XOR,
-parity and output-bit operations. Shape and padding checks reject malformed
-table parses.
+Applying G to the gate heads XORs 32 bytes per set bit. The W_CRT lift
+uses tables for groups of four neighbouring columns and transposes sums
+of 64-byte strips directly into rows. Packed matrix-vector products visit
+every packed word irrespective of weight. The report separates these loops
+and checks table shape and padding.
 
-PRG bounds include separate provider constructions/Box allocations, logical
-AES input blocks, calls to the provider's slice-encryption interface and output
-bytes. The bounds permit all `L-1` internal GGM nodes, although hidden paths
-are skipped. Every revealed leaf has a leaf expansion and a small-VOLE
-expansion. Provider batching may compute unused lanes, and accelerated provider
-construction can prepare decryption state too: neither is priced as one AES
-block. Verification hashes the supplied counter once and never grinds.
+The [AES-256 generator](../crates/iroha_zkp_vole/src/prg.rs) keeps the
+schedule local to each expansion and requests no provider heap storage.
+With `accel` on a supported CPU, the [instruction path](../crates/iroha_zkp_vole/src/prg/accel.rs)
+expands only 15 encryption round keys in place and processes eight lanes
+then single blocks. Those arrays occupy 368 bytes. This excludes other stack
+locals and spills. The portable fixsliced cipher expands in a temporary and
+can return blocks by value. The `aes` crate's `aes_backend="soft"` setting
+alone cannot disable the custom AES-256 path. Neither schedule establishes
+a compiled stack ceiling or complete erasure of compiler temporaries.
 
-Sponge counts include every domain byte, the 77-byte prefix, absorb padding,
-and additional squeezes. H5 takes **two** Keccak-f permutations per gate;
-challenge 1 needs an additional output permutation. Profile, body/list,
-authorization and message hashes are separated from backend hashes. Registration
-uses maximal bounded body/context fields; vote reports S=3, 500 and 1,000.
+For `I` expanded internal nodes, `R` revealed leaves and byte width `w`,
+charge `I + 2*R` keys and `4*I + R*(9 + ceil(w/16))` AES input blocks.
+The standalone bound permits all `L-1` internal nodes. With `L=6,400` and
+`R=6,367` the candidate allows 19,133 keys and 1,872,026 registration or
+2,750,672 vote blocks. The [site model](../scripts/parliament_ballot_site_counts.py)
+excludes the hidden root, giving at most 19,132 keys and 1,872,022 or
+2,750,668 blocks respectively. Individual openings skip further ancestors.
+Logical blocks, key expansions and portable batch calls are distinct counts.
 
-The JSON separately bounds tree traversals, padding checks, mask folding,
-corrections, matrix application, transposition and list comparisons. Finite
-byte-copy, initialization, drop-zeroization, encoding/decoding and ordinary
-scalar control/check work are **not a complete charged schedule** here. In
-particular, a list of cryptographic counts must not be presented as total
-`B_work` or used to set an admission stamp difficulty without those terms and
-an explicit charge model.
-
-The separate [front-end charge worksheet](../scripts/parliament_ballot_frontend_accounting.py)
-and [receipt](../docs/validation/parliament_ballot_b6/frontend_accounting.json)
-add named logical bytes and checks for test-record parsing, bounded field/list
-copies, frame writes, profile CRT serialization and explicit public-buffer
-initialization. They use the same 81-file source pin. The 12 focused tests use
-independent frame bytes, fixture CRT digests and decoder traces, including
-oversized fields and a declared-size mismatch after list allocation. A per-`S`
-bound applies to actual list length, never the untrusted declared size; arbitrary
-vote inputs use the 1,000-entry bound. These categories are not equal-cost
-machine instructions, and hash input bytes must not be counted again as sponge
-permutations. Backend/provider byte and scalar work, relocation and compiler
-effects remain outside this additional subset.
+Sponge counts include domain bytes, the 77-byte prefix, padding and extra
+squeezes. H5 takes two Keccak-f permutations per gate and challenge 1 needs
+an extra output permutation. Verification hashes the supplied counter once.
+The [front-end worksheet](../scripts/parliament_ballot_frontend_accounting.py)
+also counts bounded parsing, copies, framing and initialization. These
+categories do not establish a complete physical cost or a value for `B_work`.
 
 ## Remaining certificate terms
 
-Complete production framing, authenticated shared-context mapping, admission
-work stamps and their checks remain required qualification work. Design section
-12.2 permits their engineering alongside B6; binding production activation
-remains disabled. A process/64 MiB workspace bound
-also needs target-specific stack/provider scratch, compiler spill/copy effects,
-allocator overhead, failure behavior and concurrency scope. Constant-time and
-secret erasure need independent implementation review; verifier inputs are
-public, and resource ceilings do not establish prover leakage properties.
-This model changes no Rust protocol implementation or activation gate.
-
-A later unrelated root-lock edit now trips the source pin in the live checkout.
-The [provenance and frozen lock](../docs/validation/parliament_ballot_b6/post-qualification-lock-change.json)
-preserve the reviewed source. The [isolated reconstruction](../docs/validation/parliament_ballot_b6/frozen-accounting-recheck.json)
-reproduces all three accounting reports byte for byte and passes 38 tests plus
-six subtests; it does not qualify the changed current tree. The live lock and
-reviewed pin were not rewritten to make that check pass.
-
-The later [resource proposal](parliament_ballot_resource_contract.md) now fixes
-a standalone whole-call/actual-byte reservation, cold-input entry point and
-caller/concurrency/failure scope, and implements an arena plus supplied native
-stack. Its [separate campaign](../docs/validation/parliament_ballot_resource_contract/README.md)
-passes 120 calls; it does not rewrite this model's source pin or historical
-bounds. Full runtime/System/TLS coverage and all-valid-input sufficiency remain
-open. Qualified physical cost is still needed to derive `B_work`, stamp costs
-and admission capacity; unequal operation categories are not simply summed.
-The 64 MiB requirement is unchanged.
+The [provider layout receipt](../docs/validation/parliament_ballot_b6/provider-layout.md)
+describes a historical 960-byte boxed schedule. The [front-end receipt](../docs/validation/parliament_ballot_b6/frontend_accounting.json),
+[frozen lock reconstruction](../docs/validation/parliament_ballot_b6/frozen-accounting-recheck.json)
+and [heap comparison](../docs/validation/parliament_ballot_resource_bindings_20261221/charged-peaks.json)
+also describe their own snapshots. None supplies current compiled evidence.
+The [worker ledger](../scripts/parliament_ballot_worker_obligations.py)
+checks schedule correspondence and workspace separately. A source ceiling
+alone cannot establish 64 MiB completion, the cold deadline, hardware
+qualification, or authority to activate binding ballots.

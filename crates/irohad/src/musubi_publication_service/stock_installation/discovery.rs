@@ -17,8 +17,8 @@ use iroha_data_model::{
         capacity::ProviderId,
         provider_admission::discovery::{
             MAX_PROVIDER_DISCOVERY_ADVERT_BYTES_V1, MAX_PROVIDER_DISCOVERY_BYTES_V1,
-            ProviderDiscoveryProofRefV1, ProviderDiscoveryProofV1,
-            account_read::VerifiedAccountReadProviderV1,
+            PROVIDER_DISCOVERY_DECODE_LIMITS_V1, ProviderDiscoveryProofRefV1,
+            ProviderDiscoveryProofV1, account_read::VerifiedAccountReadProviderV1,
         },
     },
 };
@@ -191,7 +191,10 @@ impl Discovery {
         check(deadline)?;
         let proof_charge = self
             .budget
-            .try_reserve_bytes(MAX_PROVIDER_DISCOVERY_BYTES_V1 + 2 * 128 * 1024 * 1024)
+            .try_reserve_bytes(
+                MAX_PROVIDER_DISCOVERY_BYTES_V1
+                    + 2 * PROVIDER_DISCOVERY_DECODE_LIMITS_V1.max_total_allocated_bytes(),
+            )
             .map_err(|_| Error::Unavailable)?;
         let result = self.state.with_native_provider_admission_snapshot_v1(
             tip,
@@ -201,58 +204,50 @@ impl Discovery {
                 check(deadline).map_err(|_| "native discovery deadline".to_owned())?;
                 // One cumulative decoder allowance covers proof and nested native material
                 // verification. An equal prepaid envelope covers their bounded model clones.
-                norito::with_decode_limits_scope(
-                    norito::DecodeLimits::new(
-                        131_072,
-                        MAX_PROVIDER_DISCOVERY_BYTES_V1,
-                        131_072,
-                        128 * 1024 * 1024,
-                        64,
-                    ),
-                    || {
-                        let borrowed = ProviderDiscoveryProofRefV1::new(
-                            originals.world,
-                            (originals.council_head, originals.council_predecessor),
-                            (originals.provider_head, originals.provider_predecessor),
-                            originals.owner,
-                            &advert,
-                            originals.stream_token,
+                norito::with_decode_limits_scope(PROVIDER_DISCOVERY_DECODE_LIMITS_V1, || {
+                    let borrowed = ProviderDiscoveryProofRefV1::new(
+                        originals.world,
+                        (originals.council_head, originals.council_predecessor),
+                        originals.council_history,
+                        (originals.provider_head, originals.provider_predecessor),
+                        originals.owner,
+                        &advert,
+                        originals.stream_token,
+                    );
+                    let length = norito::canonical_frame_len(&borrowed)
+                        .map_err(|_| "native discovery extent".to_owned())?;
+                    if length > MAX_PROVIDER_DISCOVERY_BYTES_V1 {
+                        return Err("native discovery extent".to_owned());
+                    }
+                    check(deadline).map_err(|_| "native discovery deadline".to_owned())?;
+                    let bytes = {
+                        let _flags = norito::core::DecodeFlagsGuard::enter(
+                            norito::core::default_encode_flags(),
                         );
-                        let length = norito::canonical_frame_len(&borrowed)
-                            .map_err(|_| "native discovery extent".to_owned())?;
-                        if length > MAX_PROVIDER_DISCOVERY_BYTES_V1 {
-                            return Err("native discovery extent".to_owned());
-                        }
-                        check(deadline).map_err(|_| "native discovery deadline".to_owned())?;
-                        let bytes = {
-                            let _flags = norito::core::DecodeFlagsGuard::enter(
-                                norito::core::default_encode_flags(),
-                            );
-                            norito::core::to_bytes_bounded(&borrowed, length)
-                                .map_err(|_| "native discovery encoding".to_owned())?
-                        };
-                        let proof = ProviderDiscoveryProofV1::decode_frame(&bytes)
-                            .map_err(|_| "native discovery decoding".to_owned())?;
-                        check(deadline).map_err(|_| "native discovery deadline".to_owned())?;
-                        let result = proof
-                            .verify_account_read(
-                                &self.chain,
-                                self.network,
-                                provider,
-                                State::select_native_world_schema_v1(proof.world.schema_hash)
-                                    .map_err(|_| "native schema unavailable".to_owned())?,
-                                current.block(),
-                                observed,
-                            )
-                            .map_err(|_| "native account discovery refused".to_owned())?;
-                        // Keep the full temporary envelope until the decoded result is proved to
-                        // match the small exact retained original transport graph.
-                        original
-                            .authenticate_current(&result)
-                            .map_err(|_| "native original transport differs".to_owned())?;
-                        Ok(result)
-                    },
-                )
+                        norito::core::to_bytes_bounded(&borrowed, length)
+                            .map_err(|_| "native discovery encoding".to_owned())?
+                    };
+                    let proof = ProviderDiscoveryProofV1::decode_frame(&bytes)
+                        .map_err(|_| "native discovery decoding".to_owned())?;
+                    check(deadline).map_err(|_| "native discovery deadline".to_owned())?;
+                    let result = proof
+                        .verify_account_read(
+                            &self.chain,
+                            self.network,
+                            provider,
+                            State::select_native_world_schema_v1(proof.world.schema_hash)
+                                .map_err(|_| "native schema unavailable".to_owned())?,
+                            current.block(),
+                            observed,
+                        )
+                        .map_err(|_| "native account discovery refused".to_owned())?;
+                    // Keep the full temporary envelope until the decoded result is proved to
+                    // match the small exact retained original transport graph.
+                    original
+                        .authenticate_current(&result)
+                        .map_err(|_| "native original transport differs".to_owned())?;
+                    Ok(result)
+                })
             },
         );
         let result = match result {

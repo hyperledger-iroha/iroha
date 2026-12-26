@@ -313,6 +313,115 @@ for (const redirectStatus of [307, 308]) {
   });
 }
 
+for (const phase of ["headers", "success body", "error body", "Norito error body"]) {
+  test(`the RPC deadline covers stalled ${phase} without replaying the request`, { timeout: 2000 }, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    t.mock.method(performance, "now", () => Date.now());
+    const stalled = Promise.withResolvers();
+    let calls = 0;
+    let reads = 0;
+    let requestSignal;
+    const read = () => {
+      reads += 1;
+      return stalled.promise;
+    };
+    const client = new NoritoRpcClient(BASE_URL, {
+      timeoutMs: 15,
+      fetchImpl: async (_url, { signal }) => {
+        calls += 1;
+        requestSignal = signal;
+        if (phase === "headers") return stalled.promise;
+        return {
+          status: phase === "success body" ? 200 : 500,
+          headers: new Headers({
+            "content-type": phase === "Norito error body" ? "application/x-norito" : "text/plain",
+          }),
+          text: read, arrayBuffer: read,
+        };
+      },
+    });
+    try {
+      const rejected = assert.rejects(client.call("/submit", Uint8Array.of(1)), { name: "AbortError" });
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(14);
+      assert.equal(requestSignal.aborted, false);
+      t.mock.timers.tick(1);
+      await rejected;
+      assert.equal(requestSignal.aborted, true);
+      assert.equal(calls, 1);
+      assert.equal(reads, phase === "headers" ? 0 : 1);
+    } finally {
+      if (phase === "headers" || reads) stalled.reject(new Error("late transport failure"));
+    }
+  });
+}
+
+test("late RPC headers and bodies cannot beat an overdue timer", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const phase of ["headers", "response", "failure"]) {
+    let reads = 0;
+    let requestSignal;
+    const client = new NoritoRpcClient(BASE_URL, {
+      timeoutMs: 25,
+      fetchImpl: async (_url, { signal }) => {
+        requestSignal = signal;
+        if (phase === "headers") now += 25;
+        return {
+          status: 200,
+          async arrayBuffer() {
+            reads += 1;
+            now += 25;
+            if (phase === "failure") throw new Error("late response error");
+            return new ArrayBuffer(1);
+          },
+        };
+      },
+    });
+    await assert.rejects(client.call("/submit", Uint8Array.of(1)), { name: "AbortError" });
+    assert.equal(requestSignal.aborted, true);
+    assert.equal(reads, phase === "headers" ? 0 : 1);
+  }
+});
+
+test("caller cancellation prevents dispatch and interrupts a pending RPC body", async () => {
+  const reason = new Error("stop reading");
+  const controller = new AbortController();
+  const started = Promise.withResolvers();
+  const body = Promise.withResolvers();
+  let calls = 0;
+  const client = new NoritoRpcClient(BASE_URL, {
+    fetchImpl: async () => {
+      calls += 1;
+      return { status: 200, arrayBuffer() { started.resolve(); return body.promise; } };
+    },
+  });
+  const send = () => client.call("/submit", Uint8Array.of(1), { signal: controller.signal });
+  const sent = send();
+  await started.promise;
+  controller.abort(reason);
+  body.resolve(new ArrayBuffer(1));
+  await assert.rejects(sent, (error) => error === reason);
+  await assert.rejects(send(), (error) => error === reason);
+  assert.equal(calls, 1);
+});
+
+test("an asynchronous RPC telemetry failure cannot escape or change the result", async () => {
+  const events = [];
+  const client = new NoritoRpcClient("http://node.example", {
+    allowInsecure: true,
+    authToken: "test-only",
+    fetchImpl: async () => new Response(Uint8Array.of(7)),
+    async insecureTransportTelemetryHook(event) {
+      events.push(event.client);
+      throw new Error("telemetry unavailable");
+    },
+  });
+  assert.deepEqual(await client.call("/read", Uint8Array.of(1)), Uint8Array.of(7));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ["norito-rpc"]);
+});
+
 test("call enforces timeout via AbortController", async () => {
   const client = new NoritoRpcClient(BASE_URL, {
     fetchImpl: (url, init) =>

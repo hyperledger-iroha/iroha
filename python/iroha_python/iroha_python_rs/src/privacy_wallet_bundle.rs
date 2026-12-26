@@ -299,7 +299,9 @@ fn derive_manifest(
     let private_key = PrivateKey::from_bytes(Algorithm::Ed25519, seed.as_slice())
         .map_err(|_| PrivacyWalletBundleErrorV1::at("signer-seed"))?;
     let public_key = PublicKey::from(private_key.clone());
-    if authority.try_signatory() != Some(&public_key) {
+    // The key must be the authority's single key (`AccountId::new(key) ==
+    // authority`, `specs/account_id_commitment.md` section 6.2).
+    if authority.bind_signer_key(&public_key).is_err() {
         return Err(PrivacyWalletBundleErrorV1::at("authority-key-mismatch"));
     }
     Ok((

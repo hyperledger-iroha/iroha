@@ -17,7 +17,7 @@ public sealed class TransactionBuilderTests
 {
     private const string FixtureSeedHex = "616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032";
     private const string FixtureNetworkIdLiteral = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
-    private const string FixtureAccountId = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+    private const string FixtureAccountId = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private static NetworkId FixtureNetworkId => NetworkId.Parse(FixtureNetworkIdLiteral);
     private static FeePaymentIntent EmptyAuthorityFeePayment =>
         FeePaymentIntent.Authority(Array.Empty<FeeChargeLimit>());
@@ -320,7 +320,7 @@ public sealed class TransactionBuilderTests
             .Range(0, Ed25519Signer.SignatureLength)
             .Select(index => (byte)(0x0a + index))
             .ToArray();
-        var constructorPayloadBytes = new byte[] { 0x07, 0x08, 0x09 };
+        var constructorPayloadBytes = BoundPayload(0x07, 0x08, 0x09);
         var constructorSignedTransactionBytes = BuildSignedTransactionBytes(
             constructorSignatureBytes,
             constructorPayloadBytes);
@@ -395,7 +395,7 @@ public sealed class TransactionBuilderTests
     [Fact]
     public void TransactionIdentityExcludesAuthorizationProofBytes()
     {
-        var payloadBytes = new byte[] { 0x07, 0x08, 0x09 };
+        var payloadBytes = BoundPayload(0x07, 0x08, 0x09);
         var firstSignature = Enumerable.Repeat((byte)0x11, Ed25519Signer.SignatureLength).ToArray();
         var secondSignature = Enumerable.Repeat((byte)0x22, Ed25519Signer.SignatureLength).ToArray();
         var firstSigned = BuildSignedTransactionBytes(firstSignature, payloadBytes);
@@ -421,7 +421,7 @@ public sealed class TransactionBuilderTests
     public void SignedTransactionEnvelopeRejectsMalformedConstructorBytes()
     {
         var signatureBytes = Enumerable.Repeat((byte)0x08, Ed25519Signer.SignatureLength).ToArray();
-        var payloadBytes = new byte[] { 0x07 };
+        var payloadBytes = BoundPayload(0x07);
         var signedTransactionBytes = BuildSignedTransactionBytes(signatureBytes, payloadBytes);
         var versionedNoritoBytes = VersionSignedTransactionBytes(signedTransactionBytes);
         var transactionHash = ComputeTransactionHash(payloadBytes);
@@ -478,6 +478,24 @@ public sealed class TransactionBuilderTests
             "signedTransactionBytes",
             () =>
             {
+                // A witness that does not build the payload's authority (section 5.2).
+                var foreign = new WireSingleKeyWitness(
+                    CurveId.Ed25519,
+                    Ed25519Signer.GetPublicKey(Enumerable.Repeat((byte)0x36, 32).ToArray()));
+                var unbound = BuildSignedTransactionBytes(
+                    signatureBytes,
+                    payloadBytes,
+                    witness: AuthorityWitnessCodec.Encode(NoritoWireLayout.Compact, foreign));
+                _ = new SignedTransactionEnvelope(
+                    VersionSignedTransactionBytes(unbound),
+                    unbound,
+                    payloadBytes,
+                    ComputeTransactionHash(payloadBytes));
+            });
+        AssertArgumentException(
+            "signedTransactionBytes",
+            () =>
+            {
                 var withTrailingField = signedTransactionBytes.Concat(new byte[8]).ToArray();
                 _ = new SignedTransactionEnvelope(
                     VersionSignedTransactionBytes(withTrailingField),
@@ -502,10 +520,10 @@ public sealed class TransactionBuilderTests
     [Theory]
     [InlineData("")]
     [InlineData(" ")]
-    [InlineData(" sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
-    [InlineData("sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53 ")]
-    [InlineData("sorauﾛ1N ｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
-    [InlineData("sorauﾛ1N\u0000ｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
+    [InlineData(" soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
+    [InlineData("soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E ")]
+    [InlineData("soraQｹPﾁ EﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
+    [InlineData("soraQｹPﾁ\u0000EﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
     [InlineData("merchant@sora")]
     [InlineData("0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")]
     [InlineData("n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ")]
@@ -793,14 +811,17 @@ public sealed class TransactionBuilderTests
     }
 
     [Fact]
-    public void TransactionEncodingContextEncodesCanonicalSingleKeyController()
+    public void TransactionEncodingContextEncodesTheFixtureAccountIdBytes()
     {
         var context = new TransactionEncodingContext(FixtureAccountId);
 
+        // The u64 count 50, then the commitment of the fixture key (section 2.3).
+        var id = AccountIdCommitment.SingleKeyId(
+            CurveId.Ed25519,
+            Ed25519Signer.GetPublicKey(Convert.FromHexString(FixtureSeedHex)));
         Assert.Equal(
-            Convert.FromHexString(
-                "000000004A21000000000000000100011F0185017F01E901800152014A012E01E401FE016501E501D3014601F701AA01AD01CB0163016A0164010F011D0119011D011C016E01150186010701BA011E"),
-            context.EncodeAccountController(FixtureAccountId));
+            Convert.FromHexString("3200000000000000" + Convert.ToHexString(id)),
+            context.EncodeAccountId(FixtureAccountId));
     }
 
     [Fact]
@@ -818,8 +839,8 @@ public sealed class TransactionBuilderTests
             authority,
             AccountAddress.Parse(authority, embeddedDiscriminant).ToI105(embeddedDiscriminant));
         Assert.Equal(
-            new TransactionEncodingContext(FixtureAccountId).EncodeAccountController(FixtureAccountId),
-            context.EncodeAccountController(authority));
+            new TransactionEncodingContext(FixtureAccountId).EncodeAccountId(FixtureAccountId),
+            context.EncodeAccountId(authority));
         context.EnsureAuthorityMatchesPrivateKey(privateKeySeed);
 
         var envelope = new TransactionBuilder(FixtureNetworkId, authority, EmptyAuthorityFeePayment)
@@ -992,10 +1013,10 @@ public sealed class TransactionBuilderTests
     }
 
     [Theory]
-    [InlineData(" sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
-    [InlineData("sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53 ")]
-    [InlineData("sorauﾛ1N ｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
-    [InlineData("sorauﾛ1N\u0000ｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
+    [InlineData(" soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
+    [InlineData("soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E ")]
+    [InlineData("soraQｹPﾁ EﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
+    [InlineData("soraQｹPﾁ\u0000EﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
     [InlineData("merchant@sora")]
     [InlineData("0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")]
     [InlineData("n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ")]
@@ -1042,7 +1063,59 @@ public sealed class TransactionBuilderTests
         Assert.Throws<ArgumentException>(() => instruction.EncodeInstructionBox(" " + FixtureAccountId));
         Assert.Throws<ArgumentException>(() => instruction.EncodeInstructionBox(FixtureAccountId + " "));
         Assert.Throws<ArgumentException>(() => instruction.EncodeInstructionBox(FixtureAccountId.Insert(8, " ")));
-        Assert.Throws<ArgumentException>(() => instruction.EncodeInstructionBox("sorauﾛ1N\u0000ｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"));
+        Assert.Throws<ArgumentException>(() => instruction.EncodeInstructionBox("soraQｹPﾁ\u0000EﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"));
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(30, 0)]
+    [InlineData(0.0001, 1)]
+    [InlineData(30, 0.0001)]
+    [InlineData(5000000, 1)]
+    [InlineData(30, 5000000)]
+    public async Task LedgerClientRejectsUnusableWaitOptionsBeforeQuoteOrSubmission(double timeout, double interval)
+    {
+        var seed = Convert.FromHexString(FixtureSeedHex);
+        var builder = new TransactionBuilder(FixtureNetworkId, FixtureAccountId, EmptyAuthorityFeePayment)
+            .TransferAsset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "15.75", FixtureAccountId)
+            .SetCreationTimeMilliseconds(1736000000000)
+            .SetTimeToLiveMilliseconds(3500)
+            .SetNonce(17);
+        var signed = builder.BuildSigned(seed);
+        var calls = new List<string>();
+        using var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            calls.Add(path);
+            return path == "/v1/node/capabilities"
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        ToriiClientTests.TransactionSubmissionCapabilitiesJson(), Encoding.UTF8, "application/json"),
+                }
+                : new HttpResponseMessage(HttpStatusCode.Accepted);
+        });
+        using var client = new IrohaClient(
+            new Uri("https://torii.example"),
+            new HttpClient(handler),
+            new ToriiClientOptions
+            {
+                NetworkId = FixtureNetworkId,
+                CanonicalRequestCredentials = new CanonicalRequestCredentials(FixtureAccountId, seed),
+            },
+            TransactionSubmissionTransportAssurance.OneShotWithoutRedirectsOrRetries);
+        var options = new PipelineSubmitOptions
+        {
+            Timeout = TimeSpan.FromSeconds(timeout),
+            PollInterval = TimeSpan.FromSeconds(interval),
+        };
+        var token = TestContext.Current.CancellationToken;
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            client.Ledger.SubmitAndWaitAsync(signed, options, token));
+        Assert.Empty(calls);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            client.Ledger.QuoteSignAndSubmitAsync(builder, seed, options, token));
+        Assert.Empty(calls);
     }
 
     [Fact]
@@ -1050,9 +1123,9 @@ public sealed class TransactionBuilderTests
     {
         var transaction = new TransactionBuilder(
             FixtureNetworkId,
-            "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+            "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
             EmptyAuthorityFeePayment)
-            .TransferAsset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "15.75", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")
+            .TransferAsset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "15.75", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")
             .SetCreationTimeMilliseconds(1736000000000)
             .SetTimeToLiveMilliseconds(3500)
             .SetNonce(17)
@@ -1075,10 +1148,10 @@ public sealed class TransactionBuilderTests
 
             if (request.RequestUri!.AbsolutePath == "/v1/pipeline/transactions")
             {
-                return new HttpResponseMessage(HttpStatusCode.Accepted)
-                {
-                    Content = new ByteArrayContent(Array.Empty<byte>()),
-                };
+                var admission = new HttpResponseMessage(HttpStatusCode.Accepted);
+                admission.Headers.Add("x-iroha-entrypoint-hash", transactionHashHex);
+                admission.Headers.Add("x-iroha-signed-transaction-hash", transactionHashHex);
+                return admission;
             }
 
             statusPollCount++;
@@ -1153,12 +1226,16 @@ public sealed class TransactionBuilderTests
                     Convert.FromHexString(FixtureSeedHex)),
             },
             TransactionSubmissionTransportAssurance.OneShotWithoutRedirectsOrRetries);
+        // The wait runs on a virtual clock: its deadline and poll delays do not depend on
+        // wall-clock load, and exactly five poll intervals pass between the six polls.
+        var clock = new SteppedTimeProvider(autoAdvanceLimit: TimeSpan.FromMilliseconds(1));
         var status = await client.Ledger.SubmitAndWaitAsync(
             transaction,
             new PipelineSubmitOptions
             {
                 PollInterval = TimeSpan.FromMilliseconds(1),
                 Timeout = TimeSpan.FromSeconds(1),
+                TimeProvider = clock,
             }, cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(PipelineTransactionState.Applied, status.State);
@@ -1166,6 +1243,111 @@ public sealed class TransactionBuilderTests
         Assert.True(status.IsTerminal);
         Assert.True(status.IsSuccess);
         Assert.Equal(6, statusPollCount);
+        Assert.Equal(TimeSpan.FromMilliseconds(5), clock.Elapsed);
+    }
+
+    /// <summary>
+    /// A virtual clock for one-shot timers. A timer due within <c>autoAdvanceLimit</c> fires at
+    /// once and moves the clock to its due time; a longer timer fires only when the clock reaches
+    /// it. Wall-clock time never moves it.
+    /// </summary>
+    private sealed class SteppedTimeProvider(TimeSpan autoAdvanceLimit) : TimeProvider
+    {
+        private readonly object gate = new();
+        private readonly List<SteppedTimer> pending = [];
+        private long nowTicks;
+
+        public TimeSpan Elapsed
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return TimeSpan.FromTicks(nowTicks);
+                }
+            }
+        }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Elapsed.Ticks;
+
+        // Simulate a busy runtime with the expiry callback still waiting for a thread.
+        public void AdvanceBeforeTimerDispatch(TimeSpan elapsed)
+        {
+            lock (gate)
+            {
+                nowTicks += elapsed.Ticks;
+            }
+        }
+
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch + Elapsed;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Assert.Equal(Timeout.InfiniteTimeSpan, period);
+            var timer = new SteppedTimer(this, callback, state);
+            Schedule(timer, dueTime);
+            return timer;
+        }
+
+        private void Schedule(SteppedTimer timer, TimeSpan dueTime)
+        {
+            List<SteppedTimer> due;
+            lock (gate)
+            {
+                pending.Remove(timer);
+                if (dueTime == Timeout.InfiniteTimeSpan)
+                {
+                    return;
+                }
+
+                timer.DueTicks = nowTicks + dueTime.Ticks;
+                pending.Add(timer);
+                if (dueTime <= autoAdvanceLimit)
+                {
+                    nowTicks = Math.Max(nowTicks, timer.DueTicks);
+                }
+
+                due = pending.Where(candidate => candidate.DueTicks <= nowTicks).ToList();
+                pending.RemoveAll(due.Contains);
+            }
+
+            foreach (var fired in due)
+            {
+                ThreadPool.QueueUserWorkItem(_ => fired.Fire());
+            }
+        }
+
+        private void Cancel(SteppedTimer timer)
+        {
+            lock (gate)
+            {
+                pending.Remove(timer);
+            }
+        }
+
+        private sealed class SteppedTimer(SteppedTimeProvider owner, TimerCallback callback, object? state) : ITimer
+        {
+            public long DueTicks { get; set; }
+
+            public void Fire() => callback(state);
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Assert.Equal(Timeout.InfiniteTimeSpan, period);
+                owner.Schedule(this, dueTime);
+                return true;
+            }
+
+            public void Dispose() => owner.Cancel(this);
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     [Fact]
@@ -1222,6 +1404,42 @@ public sealed class TransactionBuilderTests
         }
     }
 
+    [Theory]
+    [InlineData("Applied")]
+    [InlineData("Rejected")]
+    [InlineData("error")]
+    public async Task LedgerClientWaitChecksElapsedTimeBeforeAcceptingLateReads(string kind)
+    {
+        var hash = new string('1', 64);
+        var clock = new SteppedTimeProvider(TimeSpan.Zero);
+        var options = new PipelineSubmitOptions { TimeProvider = clock, Timeout = TimeSpan.FromSeconds(1) };
+        using var handler = new RecordingHandler(_ =>
+        {
+            clock.AdvanceBeforeTimerDispatch(options.Timeout);
+            if (kind == "error")
+            {
+                throw new HttpRequestException("Late transport error");
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""
+                    {
+                      "hash": "{{hash}}", "status": {"kind": "{{kind}}", "block_height": 9},
+                      "scope": "global", "resolved_from": "state"
+                    }
+                    """, Encoding.UTF8, "application/json"),
+            };
+        });
+        using var client = new IrohaClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var error = await Assert.ThrowsAsync<TimeoutException>(() =>
+            client.Ledger.WaitForAsync(hash, options, TestContext.Current.CancellationToken));
+        Assert.Contains(hash, error.Message, StringComparison.Ordinal);
+        if (kind == "error")
+        {
+            Assert.IsType<HttpRequestException>(error.InnerException);
+        }
+    }
+
     [Fact]
     public async Task LedgerClientWaitReportsTimeoutSeparatelyFromCallerCancellation()
     {
@@ -1261,16 +1479,16 @@ public sealed class TransactionBuilderTests
     {
         var envelope = new TransactionBuilder(
                 FixtureNetworkId,
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 EmptyAuthorityFeePayment)
             .SetAssetKeyValue(
                 "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 "display_name",
                 JsonValue.Create("Treasury buffer"))
             .RemoveAssetKeyValue(
                 "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 "legacy_flag")
             .SetCreationTimeMilliseconds(1736000000000)
             .SetTimeToLiveMilliseconds(3500)
@@ -1302,7 +1520,7 @@ public sealed class TransactionBuilderTests
     {
         var builder = new TransactionBuilder(
             FixtureNetworkId,
-            "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+            "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
             EmptyAuthorityFeePayment)
             .AddInstruction(TransactionInstruction.SetDomainKeyValue(
                 "wonderland.universal",
@@ -1312,11 +1530,11 @@ public sealed class TransactionBuilderTests
                 "wonderland.universal",
                 "legacy_flag"))
             .AddInstruction(TransactionInstruction.SetAccountKeyValue(
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 "display_name",
                 JsonValue.Create("Treasury buffer")))
             .AddInstruction(TransactionInstruction.RemoveAccountKeyValue(
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 "legacy_flag"))
             .AddInstruction(TransactionInstruction.SetAssetDefinitionKeyValue(
                 "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
@@ -1341,7 +1559,7 @@ public sealed class TransactionBuilderTests
     {
         var envelope = new TransactionBuilder(
                 FixtureNetworkId,
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 EmptyAuthorityFeePayment)
             .SetDomainKeyValue(
                 "wonderland.universal",
@@ -1351,11 +1569,11 @@ public sealed class TransactionBuilderTests
                 "wonderland.universal",
                 "legacy_flag")
             .SetAccountKeyValue(
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 "display_name",
                 JsonValue.Create("Treasury buffer"))
             .RemoveAccountKeyValue(
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 "legacy_flag")
             .SetAssetDefinitionKeyValue(
                 "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
@@ -1438,7 +1656,7 @@ public sealed class TransactionBuilderTests
     {
         var builder = new TransactionBuilder(
             FixtureNetworkId,
-            "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+            "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
             EmptyAuthorityFeePayment)
             .AddInstruction(TransactionInstruction.SetNftKeyValue(
                 "dragon$wonderland.universal",
@@ -1476,7 +1694,7 @@ public sealed class TransactionBuilderTests
     {
         var envelope = new TransactionBuilder(
                 FixtureNetworkId,
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                 EmptyAuthorityFeePayment)
             .SetNftKeyValue(
                 "dragon$wonderland.universal",
@@ -1771,12 +1989,25 @@ public sealed class TransactionBuilderTests
         var multisigField = ReadField(
             envelope.SignedTransactionBytes[(offsetAfterSignature + offsetAfterPayload)..],
             out var offsetAfterMultisig);
+        var witnessField = ReadField(
+            envelope.SignedTransactionBytes[(offsetAfterSignature + offsetAfterPayload + offsetAfterMultisig)..],
+            out var offsetAfterWitness);
 
         Assert.Equal(envelope.PayloadBytes, payloadField);
         Assert.Equal(new byte[] { 0 }, multisigField);
         Assert.Equal(
             envelope.SignedTransactionBytes.Length,
-            offsetAfterSignature + offsetAfterPayload + offsetAfterMultisig);
+            offsetAfterSignature + offsetAfterPayload + offsetAfterMultisig + offsetAfterWitness);
+        // The fourth field is the signer's single-key witness, and it builds the authority.
+        var signerWitness = new WireSingleKeyWitness(CurveId.Ed25519, Ed25519Signer.GetPublicKey(privateKeySeed));
+        Assert.Equal(AuthorityWitnessCodec.Encode(NoritoWireLayout.Compact, signerWitness), witnessField);
+        Assert.True(AuthorityWitnessCodec.Binds(
+            signerWitness,
+            AccountIdCodec.Decode(
+                TransactionWireCodec.PayloadAuthorityField(envelope.PayloadBytes, "payloadBytes", NoritoWireLayout.Compact),
+                "authority",
+                "payloadBytes",
+                NoritoWireLayout.Compact)));
 
         var payloadOffset = 0;
         for (var fieldIndex = 0; fieldIndex < 8; fieldIndex++)
@@ -1812,10 +2043,28 @@ public sealed class TransactionBuilderTests
         return IrohaHash.Hash(entrypoint.ToArray());
     }
 
+    /// <summary>A single-key witness for the hand-built signed transactions below.</summary>
+    private static WireSingleKeyWitness TestWitness =>
+        new(CurveId.Ed25519, Ed25519Signer.GetPublicKey(Enumerable.Repeat((byte)0x35, 32).ToArray()));
+
+    /// <summary>
+    /// A payload whose authority (its second field) <see cref="TestWitness"/> builds, so a signed
+    /// transaction carrying that witness passes the section 5.2 binding; <paramref name="tail"/>
+    /// follows the authority unchanged.
+    /// </summary>
+    private static byte[] BoundPayload(params byte[] tail)
+    {
+        var writer = new CanonicalNoritoWriter();
+        writer.WriteField([]);
+        writer.WriteField(AccountIdCodec.Encode(NoritoWireLayout.Compact, AccountIdCodec.FromWitness(TestWitness)));
+        return [.. writer.ToArray(), .. tail];
+    }
+
     private static byte[] BuildSignedTransactionBytes(
         byte[] signatureBytes,
         byte[] payloadBytes,
-        byte[]? multisig = null)
+        byte[]? multisig = null,
+        byte[]? witness = null)
     {
         var transactionSignature = new CanonicalNoritoWriter();
         transactionSignature.WriteField(EncodeConstVec(signatureBytes));
@@ -1824,6 +2073,7 @@ public sealed class TransactionBuilderTests
         signedTransaction.WriteField(transactionSignature.ToArray());
         signedTransaction.WriteField(payloadBytes);
         signedTransaction.WriteField(multisig ?? [0]);
+        signedTransaction.WriteField(witness ?? AuthorityWitnessCodec.Encode(NoritoWireLayout.Compact, TestWitness));
         return signedTransaction.ToArray();
     }
 
@@ -1846,6 +2096,7 @@ public sealed class TransactionBuilderTests
         signedTransaction.WriteField(transactionSignature.ToArray());
         signedTransaction.WriteField(payloadBytes);
         signedTransaction.WriteField([0]);
+        signedTransaction.WriteField(AuthorityWitnessCodec.Encode(NoritoWireLayout.Compact, TestWitness));
         signedTransaction.WriteField([0]);
         return signedTransaction.ToArray();
     }
@@ -2249,17 +2500,17 @@ public sealed class TransactionBuilderTests
     {
         var builder = new TransactionBuilder(
             FixtureNetworkId,
-            "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+            "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
             EmptyAuthorityFeePayment)
             .AddInstruction(TransactionInstruction.TransferDomain(
                 "wonderland.universal",
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"))
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"))
             .AddInstruction(TransactionInstruction.TransferAssetDefinition(
                 "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"))
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"))
             .AddInstruction(TransactionInstruction.TransferNft(
                 "dragon$wonderland.universal",
-                "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"));
+                "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"));
 
         Assert.Collection(
             builder.Instructions,
@@ -2271,8 +2522,8 @@ public sealed class TransactionBuilderTests
     [Fact]
     public void BuildSignedEncodesDomainAssetDefinitionAndNftTransfers()
     {
-        var authority = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
-        var destination = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+        var authority = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
+        var destination = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
 
         var envelope = new TransactionBuilder(FixtureNetworkId, authority, EmptyAuthorityFeePayment)
             .TransferDomain("wonderland.universal", destination)

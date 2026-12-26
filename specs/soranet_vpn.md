@@ -1,525 +1,516 @@
-# SoraNet native VPN bridge
+# SoraNet paid VPN
 
-The native VPN bridge wraps IP traffic into fixed 1,024-byte SoraNet cells so
-PacketTunnel clients, exit gateways, and the governance/billing surfaces share
-the same deterministic framing.
+The paid VPN carries the IP traffic of a client through one relay to the public
+Internet. The client pays in advance on the ledger, signs for what it uses, and
+gets the rest back.
 
-- **Cell format:** `crates/iroha_data_model/src/soranet/vpn.rs` pins the header
-  (version, class, flags, circuit id, flow label, seq/ack, padding budget,
-  payload length) and exposes helpers for padding (`VpnCellV1::into_padded_frame`)
-  and control-plane/billing payloads. Payload capacity is `1024 - 42 = 982`
-  bytes; headers carry a padding budget in milliseconds. Plaintext cell owners
-  and padded frames redact their debug output and scrub their complete owned
-  allocation on drop. On receive, `VpnCellViewV1::parse` validates the complete
-  frame and borrows the payload from that storage. Its debug output redacts
-  the payload. Padded bytes remain available by guarded slice access;
-  `into_payload` and `into_bytes` are explicit ownership transfers whose callers
-  assume responsibility for clearing the returned storage.
-- **Control plane:** `crates/iroha_config/src/parameters/{defaults,user,actual}.rs`
-  adds `network.soranet_vpn.*` knobs (cell size, flow label width, cover ratio,
-  burst, heartbeat, jitter, padding budget, guard refresh, lease, DNS push
-  interval, exit class, meter family). Enabling the surface also requires
-  exactly one dedicated Ed25519 operator-key source
-  (`operator_private_key` or the owner-private `operator_private_key_file`).
-  The derived public key must exactly match the configured single-key
-  `operator_account_id`. The client API summary exposes only public policy and
-  never the signer or private-key source.
-- **Authenticated relay trust:** Enabling `network.soranet_vpn` requires an
-  exact relay Ed25519 identity, a guard-directory snapshot path, and an
-  independently provisioned exact snapshot digest. Torii authenticates those
-  bytes once at startup, selects an exit-authorized VPN endpoint
-  deterministically by priority and canonical multiaddr, and derives the TLS
-  server name, leaf SPKI SHA-256, descriptor commitment, the paired ML-DSA-65
-  relay identity, relay-certificate digest, and snapshot digest solely from
-  that signed directory entry. There is
-  no independent raw TLS-pin override. The first-release directory contract
-  limits the encoded snapshot to 5 MiB, 16 issuers, 64 relays, 1,952 issuer
-  ML-DSA-65 public-key bytes, and 64 KiB per embedded SRC bundle. Every local
-  node, relay, and CLI consumer opens only a direct regular snapshot file
-  without following its final path component, pins its identity through the
-  read, reads at most the limit plus one byte, and decodes under an explicit
-  Norito allocation budget. CLI HTTP fetches preflight `Content-Length` when
-  present and stream at most the same limit plus one byte when the response is
-  chunked or has no declared length. Complete-directory validation retains only
-  the configured relay bundle, so certificates are not decoded into a second
-  aggregate vector. Profile fields are empty and
-  `available=false` when this trust cannot cover a complete configured lease;
-  quote admission, the durable on-chain quote policy, relay helper-ticket
-  admission, and restart reconstruction all reject trust that expires before
-  the lease or differs from the currently authenticated entry.
-  Public relay IP literals must be globally routable; loopback, private,
-  link-local, shared, documentation, benchmarking, multicast, unspecified, and
-  reserved ranges are rejected by the SRCv2 validator. For a DNS multiaddr the
-  native helper performs exactly one lookup under a 10-second deadline, rejects the complete
-  answer set if any address is non-public or if more than 32 answers are
-  returned, enforces the signed `dns4`/`dns6` family, sorts and deduplicates the
-  public answers, and passes one exact socket address into QUIC. The connection
-  never re-resolves the hostname, closing DNS rebinding and local-network SSRF
-  paths. Loopback remains valid only for the separately authenticated local
-  developer proxy; it is not a relay-certificate endpoint.
-  The shipping helper currently rejects before parsing the connect payload or
-  creating a QUIC endpoint pending complete transport qualification with
-  locked `quinn 0.11.12` / `quinn-proto 0.11.18`. The dependency's memory and
-  panic fixes alone do not activate the dormant shipping path.
-- **Cover scheduling:** `xtask/src/soranet_vpn.rs` builds deterministic cover/data
-  plans from the config using a BLAKE3 XOF seeded by all 32 seed bytes, clamps
-  bursts, frames payloads with the configured padding budget, and emits billing
-  receipts keyed by the exit class.
-- **Cover ratio + seeding:** `cover_to_data_per_mille` accepts 0-1000; an explicit
-  `0` disables cover even when `vpn.cover.enabled=true`, and burst caps insert
-  data slots while resetting the cover streak. V1 accepts at most 64 consecutive
-  cover cells, clamps programmatic callers to the same bound, and generates one
-  bounded deterministic prefix rather than rebuilding every prefix. `VpnBridge` draws a non-zero
-  secret master seed from the operating system and derives a domain-separated
-  seed for every batch from that master, the circuit id, flow label, starting
-  sequence, and batch length. Equal-sized batches therefore do not repeat a
-  cover pattern. The public deterministic test hook rejects an all-zero seed,
-  and temporary batch seed owners are scrubbed after scheduling.【crates/iroha_config/src/parameters/user.rs:6380】【tools/soranet-relay/src/config.rs:740】【crates/iroha_data_model/src/soranet/vpn.rs:509】【tools/soranet-relay/src/vpn_adapter.rs:224】
-- **Flow-label enforcement:** `flow_label_bits` now clamps to 1–24 bits (default
-  24) on config/client inputs. Frame builders validate the configured width and
-  parsing helpers reject frames whose flow label exceeds the allowed width so
-  runtimes cannot silently accept oversized labels.
-- **Exit/lease validation:** Exit class labels are restricted to the
-  `standard`/`low-latency`/`high-security` allowlist (hyphen/underscore
-  variants accepted) and are canonicalised before they reach the wire; unknown
-  labels now error in client/config parsing and xtask helpers. Control-plane
-  leases must fit in `u32` seconds and are rejected early in config parsing,
-  client summaries, and control-plane builders instead of being truncated.【crates/iroha_data_model/src/soranet/vpn.rs:548】【crates/iroha_config/src/parameters/user.rs:5529】【crates/iroha_config/src/client_api.rs:1549】【xtask/src/soranet_vpn.rs:42】
-- **Client surface:** `IrohaSwift/Sources/IrohaSwift/SoranetVpnTunnel.swift`
-  provides a PacketTunnel-friendly framer that pads to 1,024 bytes, enforces the
-  header layout, and offers a small `NEPacketTunnelNetworkSettings` helper for
-  DNS/route pushes. Unit tests (`IrohaSwift/Tests/IrohaSwiftTests/`) mirror the
-  Rust layout.
-- **Native XOR lease flow:** Torii now issues account-authenticated VPN quote
-  responses before sessions.
-  Each quote binds the account, exit class, relay, client metering public key,
-  protocol-fixed XOR fee asset, deterministic per-lease custody account, and
-  tariff, and returns exactly one required Norito-framed `OpenVpnLeaseEscrow`
-  instruction as `open_lease_instruction`. Quote issuance is stateless and
-  unpaid: Torii signs and returns the response without reserving process-local
-  capacity or creating durable session authority, so a quote remains usable
-  across a Torii restart or load-balanced request.
-  Session creation only succeeds after the wallet submits that exact native
-  lease-open transaction and provides its committed entrypoint hash. In one WSV
-  view, Torii requires the account and address-slot active indexes to select the
-  same unexpired `Active` lease, then binds the retained signed quote, account,
-  lease/session identifiers, exit class, metering key, and open-transaction
-  hash to the request. Direct and sealed-reveal entrypoints are only lookup
-  handles: Torii derives the inner signed transaction hash, requires it to equal
-  the consensus lease's `open_tx_hash`, and carries only that canonical payment
-  identity into helper tickets and receipts. Native `vpn_leases` are the sole
-  authority for paid session creation and settlement. The bounded process-local
-  session and receipt maps are optional live-UX accelerators: their absence or
-  capacity exhaustion cannot reject an otherwise valid WSV-backed paid session.
-  Active session lookups can reconstruct an unexpired active session from WSV
-  after a Torii restart, and
-  `/v1/vpn/receipts` rebuilds settlement context from WSV by lease id or relay
-  receipt quote id within the on-chain grace window.
-  V1 intentionally has no Torii or SDK session-deletion operation: removing a
-  process-local cache entry cannot revoke an already issued relay ticket or an
-  active on-chain lease. Clients disconnect the authenticated local helper;
-  the relay then emits the usage artifact and the lease reaches its terminal
-  state only through authenticated settlement, expiry, or refund.
-  The fee asset and custody account are consensus policy, not deployment
-  profile inputs: Torii derives the canonical typed XOR definition and the
-  custody account from the chain, lease id, and asset. Consequently neither
-  value is configurable under `network.soranet_vpn` or advertised by the
-  pre-quote profile; quote, session, and receipt records retain the resolved
-  values needed to authorize and audit settlement.
-  Consensus preflights every signed quote before signature verification allocates
-  its signing buffer: endpoints and TLS names use the relay-certificate canonical
-  grammar, route and exclusion entries are canonical IP network CIDRs with cleared
-  host bits and decimal prefixes, and DNS resolvers are canonical unicast IP
-  literals (not unspecified, multicast, or IPv4 limited broadcast). Duplicate
-  normalized CIDRs and the exact same CIDR in both route lists are rejected;
-  a more-specific exclusion beneath a pushed default route remains intentional
-  and valid. All string/list/signature bounds precede allocation-free encoded-size
-  counting, and the same static validator runs during WSV reconstruction. Relay
-  configuration rejects route prefixes with host bits, duplicate normalized
-  routes or resolvers (including mapped/native IPv4 aliases), and non-unicast
-  resolvers before advertising the policy.
-- **Helper tickets:** Helper tickets are fixed 788-byte v1 capabilities. Each tariff
-  component occupies a fixed slot containing a canonical exact `Quantity`
-  frame, so no implicit integer nano-XOR unit crosses the helper boundary.
-  Rust producers retain the signed wire value in the redacted,
-  drop-scrubbed `VpnHelperTicketFrameV1`; extracting its raw array is an
-  explicit ownership transfer to the transport caller.
-  Torii signs every capability with the dedicated Ed25519 VPN operator key
-  configured under `network.soranet_vpn`, which is also the sole signer for
-  canonical VPN quotes. Torii's common node and proxy-bridge keys never issue
-  either artifact, and a separate shared helper secret does not exist. The
-  relay pins the corresponding public key through
-  `vpn.helper_ticket_issuer_public_key_path`, whose target is read once as a
-  single-link, owner-private, canonical 64-character lowercase-hex file.
-  Operators provision the same public key at the helper's fixed trust-anchor
-  path described below. The signature covers the session, quote, consensus
-  lease id, account hash,
-  relay id, payment hash,
-  authorized Ed25519 metering public key, full deterministic tariff, the exact
-  session-derived client IPv4 and IPv6 addresses, and the domain-separated
-  canonical hash of the selected relay endpoint, both the Ed25519 and
-  ML-DSA-65 relay identities,
-  descriptor commitment, TLS name and SPKI pin, relay certificate and directory
-  digests, padding budget, ordered route pushes, excluded routes, DNS servers,
-  the exact derived tunnel-address plan, and the fixed 1,280-byte V1 MTU.
-  The client helper and relay independently verify the signature and the
-  half-open validity window. For a same-UID replacement, the helper first
-  quiesces the prior worker and completes its journalled cleanup while treating
-  the new stdin bytes as opaque. The isolated new worker and root supervisor
-  then independently authenticate the ticket and recompute the network-policy
-  hash before any new host-network mutation. Thus a malformed replacement can
-  interrupt its owner's prior session, but can neither replace another UID's
-  session nor reach privileged network preparation. During QUIC admission it compares the live leaf
-  certificate's SPKI SHA-256 with the signed pin before normal name, validity,
-  and signature verification. `relay_certificate_sha256` identifies the
-  canonical signed relay-certificate bundle and is deliberately not
-  reinterpreted as a leaf-DER hash. The relay-authenticated SoraNet handshake
-  binds that bundle digest, both certified relay identities, the rest of the
-  exact transport trust tuple, and the ticket before the helper prepares the
-  tunnel. The live relay response must prove possession of both identity
-  secrets before ML-KEM decapsulation, so a bundle or identity mismatch fails
-  post-TLS authentication. Relays reject old-length tickets and vouchers signed by any key other
-  than the ticket metering key. A successful redemption is committed synchronously to
-  the namespace- and relay-identity-bound ledger configured by
-  `vpn.helper_ticket_replay_store_path`; the relay rejects duplicates after a
-  restart, never evicts an active redemption to admit another, and fails
-  startup or admission closed on corruption, capacity exhaustion, lock
-  contention, or persistence failure. The ledger retains exact millisecond
-  expiry plus a durable monotonic wall-clock high-water mark, so a clock
-  rollback cannot reopen a pruned ticket after restart, and rejects tickets
-  whose remaining lifetime exceeds `vpn.lease_secs`.
-- **SDK quote helpers:** JavaScript, C#, Swift, Python, Kotlin/JVM, and Java
-  Android Torii clients expose quote-first VPN helpers plus typed
-  `OpenVpnLeaseEscrow` / `SettleVpnLease` instruction DTOs. Callers should
-  submit the returned native instructions as normal signed transactions; direct
-  prepaid session creation is no longer the supported flow. Profile, quote, and
-  session responses expose `lease_fee`, while receipts expose `lease_fee`,
-  `earned_fee`, and `refunded_fee`; every fee is a canonical exact `Quantity`
-  decimal string. JSON numbers and the retired integer `*_nanos` aliases are
-  rejected rather than rounded or reinterpreted.
-  Profile, quote, and session payloads carry the same required trust tuple:
-  `relay_id_hex`, `relay_mldsa65_public_key_hex`, `descriptor_commit_hex`, `tls_server_name`,
-  `relay_tls_spki_sha256_hex`, `relay_certificate_sha256_hex`, and
-  `directory_snapshot_digest_hex`. Trust keys and digests, quote ids, lease
-  ids, and payment hashes use exact lowercase 32-byte hex encodings; the
-  ML-DSA-65 identity uses exactly 1,952 bytes (3,904 lowercase hexadecimal
-  characters). The
-  canonical VPN session id is 16 bytes (32 lowercase hexadecimal characters),
-  matching `VpnHelperTicketV1` and the consensus lease record. Clients must
-  reject missing, null, malformed, or substituted fields.
-- **Receipt/billing:** Exit gateways produce `VpnSignedSessionReceiptV1`
-  envelopes around `VpnSessionReceiptV1` values and accept client-signed
-  cumulative prepaid `VpnUsageVoucherV1` control cells. The relay envelope is
-  mandatory, signs every receipt field under a dedicated V1 domain, and uses
-  the exact Ed25519 public key bytes in `relay_id`; wrong-key, malformed,
-  unsigned, and algorithm-substituted receipts are rejected. Receipt hashes
-  commit to the complete signed envelope rather than the unsigned body. The
-  V1 voucher signature is always Ed25519 over a domain-separated, fixed-width,
-  big-endian body; bare Norito-body signatures and algorithm substitution are
-  rejected. VPN mutation requests have a protocol-specific 16 KiB HTTP limit,
-  and Torii separately bounds the decoded signed-receipt and voucher fields
-  before allocating their binary forms. Voucher, receipt, tariff-meter, and
-  account commitments use distinct BLAKE3 domains. The
-  relay verifies voucher/session/quote/relay binding, signed issuance time,
-  cumulative user-IP-payload ceilings, active-time ceilings, and the tariff-derived
-  `fee_ceiling`, which must not exceed the escrowed helper-ticket lease fee. The
-  exact escrow boundary is accepted and any larger envelope is rejected before
-  voucher/WAL/service state advances. The first valid voucher is mandatory before backend connection
-  or service; only after that metering-key proof does the relay durably redeem the
-  one-time helper ticket. `vpn.usage_voucher_setup_timeout_ms` bounds this
-  pre-service wait. `vpn.usage_voucher_credit_window_bytes` caps each direction's
-  authorized lead over observed payload (256 KiB through 16 MiB; default 1 MiB), and
-  `vpn.usage_voucher_max_age_ms` caps both voucher age and active-time lead.
-  The helper grants 256 KiB per direction and two seconds of active credit,
-  refreshes every second, and requests an earlier refresh before its remaining
-  byte credit falls below half a window. The relay reconstructs complete packet
-  frames, verifies the packet and current monotonic time against the highest
-  signed ceilings, and only then forwards it; length prefixes are never billed.
-  The helper records relay-to-client bytes only after Linux accepts the complete
-  packet in one TUN write; a short write closes the tunnel without billing the
-  unwritten packet.
-  Every client-originated cell must carry the authenticated helper session's
-  exact circuit id and derived flow label before sequence or accounting state
-  advances. V1 accepts client `Data` cells and exact signed-voucher `Control`
-  cells only: client-originated `Cover` and `KeepAlive`, empty data, non-voucher
-  control, and short non-completing packet fragments close the session. At most
-  256 valid vouchers are accepted per session. In addition to billable packet
-  ceilings, the relay caps cumulative client wire bytes at 64 times the signed
-  ingress-payload ceiling, which admits a minimum-sized IP packet in one fixed
-  1 KiB cell without offering unmetered padding/control traffic.
-  Only the highest accepted voucher enters settlement receipts. Receipt counters
-  and service time are the relay-observed values and must be no greater than the
-  voucher ceilings. Service duration is measured on the monotonic clock and
-  projected as `ended_at_ms = started_at_ms + elapsed_ms`, so a wall-clock
-  rollback cannot erase billable active time. The helper ticket is consumed
-  durably immediately after the authenticated application handshake, before
-  circuit accounting or backend work. Before any backend protocol/service, the
-  relay fsyncs an owner-private, non-submit-ready per-session
-  WAL containing a zero-usage receipt. That zero-usage WAL remains unchanged
-  during live service; prepaid ceilings are authorization limits, never evidence
-  that service was delivered. A graceful close replaces it with exact observed usage.
-  After process or host failure, the next exclusively locked relay instance
-  promotes the zero-usage receipt. The relay absorbs uncheckpointed service so
-  a crash can undercharge but can never turn unused prepaid ceilings into an
-  overcharge. An accepted initial voucher still produces a zero-usage
-  settlement artifact if backend setup fails.
-  `meter_hash` is the domain-separated hash of the signed tariff and
-  `cover_bytes` is zero because cover accounting is relay-local telemetry, not
-  authenticated consensus evidence. The earned fee is recomputed from actual
-  receipt usage under the helper-ticket tariff after consensus verifies all
-  three prepaid ceilings, so neither the voucher envelope nor an over-ceiling
-  relay receipt can raise settlement. Operator-submitted receipts
-  return `status = settlement_pending` and a Norito-framed
-  `settle_lease_instruction` containing `SettleVpnLease`; they do not remove the
-  active session or publish a settled receipt before that instruction commits.
-  Only the committed WSV lease projection reports `status = settled`, so earned
-  XOR and refunds are split from native custody instead of trusting provisional
-  relay state. Each settled lease retains the complete signed relay envelope
-  and complete signed client voucher, alongside their hashes, so snapshot
-  validation and auditors can independently reauthenticate both parties and
-  recompute every deterministic tariff invariant. Active and refunded leases
-  retain neither terminal artifact. Runtime
-  enabled VPN relays must set `vpn.receipt_spool_dir` to an existing,
-  canonical, absolute directory owned by the relay user with mode `0700`. The
-  relay takes a process-lifetime exclusive spool lock, recovers orphan WALs
-  before admitting service, revalidates custody at every transition, and uses
-  owner-owned, single-link files with mode `0600`. Every create, replacement,
-  promotion, or removal fsyncs both the file and directory; any failure poisons
-  VPN persistence and closes service. The first-release spool admits at most
-  8,192 total directory entries, including final artifacts; operators must
-  submit and remove completed artifacts before reaching that ceiling because
-  the relay has no automatic retention/drain worker. Live WAL JSON is deliberately a distinct
-  schema that `soranet-vpn-settlement` cannot submit. Only final promotion emits
-  the exact
-  `/v1/vpn/receipts` request body (`relay_receipt_hex`, `client_voucher_hex`,
-  and `lease_id_hex`) plus the audited top-level `earned_fee` as a canonical
-  decimal string whenever a helper-authenticated session closes with an
-  accepted voucher. A session that fails to provide fresh vouchers is closed
-  rather than retained without a settlement artifact.
-  `soranet-vpn-settlement` signs that artifact with
-  runtime-only operator seed material and prints deterministic Torii headers/body
-  or a ready `curl` command; do not edit the body after signing because Torii
-  verifies the canonical body hash. Runtime counters still split data vs cover
-  traffic for frames/bytes
-  (`soranet_vpn_{data,cover}_{frames,bytes}_total`), where byte counters track
-  payload bytes (derive on-wire bytes as `frames * 1024` when you need padding
-  spend). Control/keepalive cell classes are tracked separately via
-  `soranet_vpn_control_{frames,bytes}_total` and are excluded from VPN payload
-  metrics and receipts.【tools/soranet-relay/src/runtime.rs:1984】【tools/soranet-relay/src/metrics.rs:744】【tools/soranet-relay/tests/vpn_adapter.rs:1】
-- **Privileged local backend:** Relay backend bridging is configured with
-  `vpn.backend_endpoint`, not `vpn.backend_addr`. The default is a permissioned
-  Unix socket (`unix:/run/sora-vpn-backend.sock`), and V1 accepts only
-  `unix:/absolute/path` endpoints. An enabled relay must explicitly set
-  `vpn.backend_expected_uid` and `vpn.backend_expected_gid` to the backend's
-  effective identity. The relay canonicalizes and validates the socket parent
-  chain, and on every connection requires a direct, single-link socket owned by
-  that exact UID/GID with no permissions for other users. It pins the socket
-  device/inode across connect and verifies the connected process credentials
-  immediately, before sending any bootstrap byte. Filesystem custody and peer
-  credentials therefore keep unprivileged local processes outside both sides
-  of the backend admission boundary. Every
-  session also requires both relay and backend to configure owner-private direct files selected by `vpn.backend_bootstrap_secret_path` /
-  `SORANET_VPN_BACKEND_BOOTSTRAP_SECRET_PATH`.
-  Each file contains exactly 64 lowercase hexadecimal characters, with no
-  whitespace and no all-zero placeholder.
-  Bootstrap frames are Norito envelopes with timestamp, nonce, and keyed MAC;
-  the backend rejects bad MACs, stale timestamps, and replayed nonces. Replay
-  reservations and the accepted-time high-water mark are fsync-backed in the
-  private backend replay directory before admission, preserving that guarantee
-  across restarts and failing closed on clock rollback. Endpoints check peer
-  credentials against the configured allowed uid/gid;
-  peer identity does not replace the keyed bootstrap authentication.
-  After validating the client's initial prepaid voucher, the relay authenticates
-  and reserves the backend connection before durably redeeming the one-use
-  helper ticket. It sends no backend protocol bytes until the settlement WAL
-  and replay reservation commit, so a missing or spoofed local endpoint cannot
-  burn an otherwise retryable paid session.
-  The signed bootstrap carries each client's exact IPv4 and IPv6 assignment.
-  Before crossing the TUN boundary the backend rejects malformed lengths,
-  fragments, wrong client sources, and wrong client destinations. For each
-  enabled forwarding family it resolves and pins one egress interface, permits
-  only exact-client conntrack flows to that interface and established/related
-  return traffic from it, and drops every other TUN FORWARD path. V1 is
-  intentionally a public-Internet exit: userspace validation and independent
-  kernel rules both reject loopback, unspecified, link-local, private/ULA,
-  shared, benchmarking, documentation/test, multicast, reserved, IPv4-mapped,
-  and local translation destinations before the egress allow. This also blocks
-  private-LAN and metadata-service access when those routes share the default
-  egress NIC. The backend builds separate IPv4 and IPv6 range indexes from the
-  CIDRs used to install the kernel rules. A disabled forwarding family remains
-  drop-all even if the host sysctl was already enabled. MASQUERADE sources are
-  limited to the assigned
-  `/32` and `/128`.
-- **Local helper secrecy:** Connect secrets are never accepted through argv.
-  The public process authenticates the set-user-ID caller against the current
-  owner before reading at most 1 MiB of JSON from stdin under one absolute
-  deadline, then acquires the action lock and repeats that authorization against
-  freshly loaded state. It treats those bytes as opaque: a blocked root
-  supervisor receives an exact 64-byte launch frame followed by the bytes, and
-  forwards them only after its separate network child proves permanent
-  isolation. Only that unprivileged child parses JSON or secret-bearing fields.
-  The helper's private state file is a magic-prefixed Norito frame; only the CLI
-  status output remains JSON for local UX. The only ticket trust anchor is the fixed
-  `/etc/sora-vpn-controller/helper-ticket-issuer-public-key.hex` path. The
-  helper accepts an exact canonical Ed25519 public key only from a root-owned,
-  single-link, owner-private direct regular file under trusted parent
-  directories; neither the caller, environment, nor payload can select another
-  key. Both the parent and hidden worker verify the signed capability, and the
-  worker checks expiry again before privileged tunnel preparation, before the
-  `STARTED` publication barrier, and while the tunnel is active. V1 requires
-  1–64 pushed routes, 0–64 exclusions, and 1–8
-  DNS resolvers. Route entries are canonical network prefixes with cleared host
-  bits; duplicates and exact include/exclude equality are rejected, while a
-  more-specific exclusion under a pushed default remains valid. DNS literals
-  reject unspecified, multicast, and IPv4 limited-broadcast addresses. The
-  tunnel addresses must exactly equal the session-derived pair and the MTU is
-  exactly 1,280 bytes. The privileged payload must carry the exact canonical
-  metering private-key seed whose Ed25519 public key is signed into the ticket;
-  omission or substitution fails before host networking changes. Usage voucher
-  signing uses the signed tariff and one fixed one-second first-release cadence;
-  the caller cannot select a timer interval, lease lifetime, or exit class in
-  the privileged payload. The supervisor validates cumulative helper traffic
-  counters monotonically in memory, accepts at most 64 authenticated `TRAFFIC`
-  frames per one-second accounting interval, and performs at most one
-  state-file flush per interval. Orderly, error, and stopping-drain exits force
-  one latest-counter flush; stopping drains never fsync per frame.
-  First-release privileged mutations are Linux-only and fail closed unless the
-  root-owned executable was entered directly through a set-user-ID transition:
-  the real UID must be non-root while the effective and saved UIDs are root.
-  Direct root, `sudo`, unprivileged, and capability-only invocation are refused
-  until a private root daemon can authenticate clients with `SO_PEERCRED`.
-  State persists that real UID, exact session id, and authenticated network
-  policy hash. Connect cannot replace another UID's state, while disconnect and
-  repair require both the same UID and an explicit matching `--session-id`.
-  The set-user-ID process is only a supervisor: it owns the durable journal,
-  signals, TUN creation, route/DNS mutations, exact child reaping, and cleanup.
-  Both privileged child launches execute the already-running Linux inode through
-  `/proc/self/exe`; neither re-resolves the installation pathname after the
-  executable custody check, and child identity capture pins the same device and
-  inode.
-  It separately execs a network worker bound to the authenticated caller and a
-  one-launch random token over an inherited nonblocking Unix `SOCK_SEQPACKET`
-  descriptor. Before parsing the connect payload or doing DNS, QUIC, TLS,
-  SoraNet handshake/record, voucher, or packet work, that child sets
-  `no_new_privs`, disables retained/ambient capabilities, clears supplementary
-  groups, sets all real/effective/saved GIDs and UIDs to the caller, and verifies
-  the resulting IDs, empty group set, and zero capability sets. Because Linux
-  clears `PDEATHSIG` on both set-user-ID exec and later credential changes, the
-  worker installs and parent-PID-checks its kill-on-supervisor-death binding
-  both before and after the permanent drop.
-  Before parsing those bytes the child closes every inherited descriptor above
-  its fixed IPC fd with `close_range(..., CLOSE_RANGE_UNSHARE)`, disables
-  dumpability, installs a supported-architecture seccomp filter, and sends the
-  `ISOLATED` barrier. The root supervisor independently verifies the pidfd and
-  immutable start time, all four UID/GID slots, empty supplementary groups,
-  zero inheritable/permitted/effective/bounding/ambient capability sets,
-  `NoNewPrivs=1`, `Seccomp=2`, `TracerPid=0`, `Threads=1`, and root custody of
-  the child's `/proc` directory before releasing the payload. The child then
-  returns one exact 8 KiB plan containing the signed helper ticket and canonical
-  network fields. Its variable route region begins at the next 64-byte boundary
-  after the complete fixed-width ML-DSA-65 relay identity, and all intervening
-  and unused bytes must remain zero. The supervisor reparses that ticket with
-  the fixed issuer key, recomputes its policy hash, and accepts no unused or
-  nonzero padding bytes.
-  The subsequent fixed 64-byte credential-bearing IPC sequence is
-  `WORKER_READY`, `TUN_READY(fd)`, `TUN_ACK`, `START`, `STARTED`, cumulative
-  `TRAFFIC`, `STOP`, and `WORKER_EXIT`. Every datagram carries kernel peer
-  credentials and the inherited token; phases, reserved fields, values, and the
-  single-descriptor transfer are exact. Launch authenticates the supervisor's
-  effective root UID with `SO_PEERCRED`; subsequent `SCM_CREDENTIALS` frames pin
-  the same parent PID and its real caller UID/GID, matching Linux credential
-  semantics. The worker validates that descriptor as the expected
-  read/write, nonblocking, close-on-exec `/dev/net/tun` device, with the exact
-  interface name, `IFF_TUN|IFF_NO_PI`, and signed MTU. The worker cannot emit
-  `STARTED` for an expired ticket, and the supervisor rechecks both ticket
-  expiry and exact child liveness after receiving it and again immediately
-  before the durable connected-state write. Connected state is not published
-  until that final barrier succeeds. The signed expiry is retained in the
-  versioned durable state; at or after that deadline, readiness and status
-  normalize the session to repair-required even while the expiry-triggered
-  child is still shutting down. They also require the live persisted
-  network-child identity as well as the tunnel supervisor.
-  Before the first host mutation the supervisor proves that every excluded exact
-  prefix is absent against the pre-VPN route table and fsyncs the complete
-  repair-required plan. A pre-existing exact route is a configuration conflict,
-  never state that the helper borrows or replaces. Pushed defaults therefore
-  cannot become the gateways used to construct their own bypass exclusions.
-  Each exclusion is installed with exclusive `ip route add`, carries the
-  helper's numeric route-protocol marker `186`, and has its exact numeric
-  `ip -o route` readback persisted immediately after installation. Cleanup
-  accepts only absence or that exact helper-installed readback and deletes only
-  the latter's complete attributes. Missing ownership proof or live drift fails
-  closed and retains the repair journal instead of overwriting another route
-  manager's state. Preparation advances that journal after TUN creation,
-  link/route configuration, each exact
-  exclusion readback, and DNS intent. One absolute preparation deadline applies
-  across the entire sequence: it is the earlier of 45 seconds and the signed
-  ticket's remaining lifetime, and is therefore shorter than the worker's
-  60-second TUN wait. The supervisor also checks the live signed-ticket expiry
-  and pidfd liveness between every network step; individual command counts never
-  multiply the budget. Each trusted
-  `ip`/`resolvectl` subprocess enters one fixed root-custodied cgroup-v2 unit in
-  addition to its private process group and kill-on-parent-death binding. The
-  leader remains unreaped while the recursive cgroup and its pinned process
-  group are killed; only then is the exact direct child reaped, the cgroup proven
-  empty, and each bounded output drain completed under the original absolute
-  deadline. Failed-connect, disconnect, repair, and cleanup paths quiesce that
-  same fixed unit after the supervisor exits; inability to prove it empty fails
-  closed before global restoration. The cgroup directory and every opened
-  control descriptor are independently checked for root UID/GID, owner access,
-  and non-writable group/other modes. Privileged execs mark every unintended
-  descriptor close-on-exec, and public/root-supervisor entries close all
-  non-stdio inherited descriptors; only the isolated worker's authenticated fd
-  3 crosses exec. Only root-owned, non-writable `ip` and
-  `resolvectl` executables under fully root-custodied paths are allowed; set-ID
-  bits and file capabilities are rejected so `exec` cannot clear the command
-  child's death signal. That fixed command contract does not invoke any tool
-  that migrates itself or a
-  descendant out of the inherited cgroup, so even `setsid` descendants remain
-  recursively killable. Teardown always stops and reaps the exact network child,
-  closes the final TUN custody, then restores global state. V1 requires a
-  trusted `resolvectl`; it never edits or backs up `/etc/resolv.conf` directly.
-  Before each excluded-route add, the journal durably records a versioned ownership tuple
-  containing the exact prefix, gateway (when present), device, and reserved numeric protocol
-  186 marker. A successful add replaces that precommit with the exact numeric kernel readback.
-  Recovery after a crash in between accepts only a live route matching the complete precommit
-  and deletes using that live exact readback; any destination, gateway, device, or protocol
-  drift remains repair-required. Cleanup durably advances after the per-link DNS revert and
-  restores/pops each ownership-checked excluded route one at a time.
-  Every external cleanup unit is idempotent, so a failure or crash resumes from
-  the last durable phase without skipping later routes.
-  If the outer connect path observes an early supervisor exit or readiness
-  timeout, it retains the action lock, terminates and reaps that exact direct
-  child, and only then resumes progressive cleanup and publishes a terminal or
-  repair-required state. Global routes or DNS are never restored while a child
-  may still own the TUN descriptor.
-  `install-check` is a static redacted health response. `status` authenticates
-  the set-user-ID caller and returns session details only to the owning UID;
-  neither observational command persists caller-triggered state changes.
-- **End-to-end metrics harness:** The adapter suite now includes a paced
-  bridge→adapter round-trip that pumps data and cover cells over a duplex link
-  and asserts ingress/egress counters for cover/data frames and bytes on both
-  ends. It also verifies payload delivery to the exit side, tightening the
-  cover/data accounting promised in SNNet-18f7 without spinning the full relay
-  runtime.【tools/soranet-relay/tests/vpn_adapter.rs:1】
-- **Frame I/O + padding enforcement:** Relay builders rewrite padding budgets
-  from config, enforce the pinned 1,024-byte frame size and flag allowlist, and
-  async readers drop truncated frames. Egress encoding is side-effect free;
-  sequence and byte/frame accounting commit only after the complete padded
-  frame is written, so a failed or partial write cannot become billable.
-  Overlay/adapter tests guard zero padding, payload-length limits, truncated
-  stream rejection, and failed-write accounting to keep framing deterministic.【tools/soranet-relay/src/vpn.rs:1】【tools/soranet-relay/tests/vpn_overlay.rs:1】【tools/soranet-relay/tests/vpn_adapter.rs:1】【xtask/src/soranet_vpn.rs:1】
-- **Pacing + cover injection:** `schedule_frames` applies `pacing_millis` to
-  interleave cover/data frames derived from the BLAKE3-seeded plan (burst/jitter
-  caps). Each deadline is relative to the start of its batch. The sender waits
-  for future deadlines and offers cells that are already due to the writer
-  as soon as the executor allows. A blocked write does not shift later deadlines.【tools/soranet-relay/src/vpn.rs:624】【tools/soranet-relay/tests/vpn_runtime.rs:1】
-- **Runtime guard & telemetry:** Frame I/O, pacing, and receipt emission now run
-  in the relay runtime while exit-bridge/control-plane wiring proceeds. The
-  Prometheus gauge `soranet_vpn_runtime_status{state="disabled|active|stubbed"}`
-  (tagged with `vpn_session_meter`/`vpn_byte_meter` labels) plus receipt counters
-  keep operators aware when VPN handling is active vs stubbed/disabled.【tools/soranet-relay/src/runtime.rs:1】【tools/soranet-relay/src/config.rs:1】【tools/soranet-relay/src/metrics.rs:1】
+| Part | Code |
+|---|---|
+| Wire messages and cells | `crates/iroha_data_model/src/soranet/{vpn,vpn_session,vpn_packet}.rs` |
+| Quotes, sessions and receipts over HTTP | `crates/iroha_torii/src/vpn.rs` |
+| Escrow, settlement and refund | `crates/iroha_core/src/smartcontracts/isi/vpn.rs` |
+| Sessions on the relay | `tools/soranet-relay/src/runtime/vpn_tunnel/` |
+| Cells, pacing and cover on the relay | `tools/soranet-relay/src/{vpn,vpn_adapter}.rs` |
+| Exit backend | `tools/sora-vpn-backend` |
+| Client library and Linux controller | `tools/sora-vpn-helper` |
 
-Use `network.soranet_vpn` to tune the heartbeat/cover budget for deployments and
-`xtask/src/soranet_vpn.rs` to generate reproducible schedules and receipts for
-acceptance evidence.
+The [relay deployment guide](../tools/soranet-relay/deploy/README.md#vpn-exit)
+describes the operation of an exit.
+
+**State.** Client and relay open no shipping QUIC connection until the
+[transport is qualified](soranet/transport_qualification.md). `install-check` and
+`connect` of the Linux controller report that before they do anything else. No
+shipping client uses the strict constant-rate transport. The tests that need Linux,
+listed at the end, have passed in a virtual machine. They have not been run on a host
+in service or between two hosts.
+
+## What the parties learn
+
+- **The relay is the exit.** Its operator sees every packet as the Internet will see
+  it, and can link the network address of the client, the session, the destinations,
+  the times and the payment. The VPN hides traffic from the networks before the exit.
+  It does not make the payer anonymous to the exit.
+- **The ledger** shows who paid which operator, when, how much, and the totals of
+  bytes and service time of a settled lease.
+- **An observer of the connection** sees both endpoints, when a circuit starts and
+  ends, and roughly how many cells go in each direction and when. The fixed cell size
+  hides the size of a small packet. A large one needs two cells. Cover only goes to
+  the client and does not hide the volume. An observer who also sees the traffic of
+  the exit can match the two by their timing. The strict constant-rate mode would
+  hide the volume and the times inside a circuit, but no shipping client has it.
+
+The ticket and the receipt name the payer by `vpn_account_hash_v1`, which is
+derived from the session identifier and the account. It differs in every session,
+but whoever has the session identifier can test candidate accounts.
+
+### Traffic that can leave outside the tunnel
+
+The Linux controller cannot prevent these cases. Applications must not depend on
+the VPN alone for them.
+
+- **More specific routes win.** Directly connected networks stay outside the
+  tunnel, and so does every prefix longer than those of the tunnel that other
+  software installs. A DHCP server of the local network can add such routes with
+  option 121 and so redirect chosen destinations.
+- **Policy routing rules** of other software are consulted before the routes of
+  the VPN. `connect` refuses a full tunnel while such a rule leads to the relay, as
+  the one of another VPN such as `wg-quick` does: each of the two would carry the
+  packets of the other one, and nothing would arrive. The controller does not notice
+  another VPN that starts later.
+- **During `connect`** the host still uses its own routes until those of the VPN are
+  in place. A `connect` that replaces a session first undoes the old one.
+- **After a crash of the supervisor** the routes keep blocking, but the interface
+  and its name servers are gone. The host then asks its own resolver, and one in
+  the local network is reachable.
+- **Name queries past systemd-resolved.** The name servers of the VPN are only known
+  to it. `connect` refuses a host whose `/etc/resolv.conf` names another server than
+  its stub, but the file can change during a session, and a program can ask a server
+  of its own choice. One in the local network is reachable.
+- **Search domains of another network.** systemd-resolved sends a name to the
+  interface with the most specific matching domain. If the local network announces the
+  search domain `com`, its name server gets every query below `com`, outside the
+  tunnel. Single-label names are also asked in the local network with LLMNR. A user who
+  does not trust the local network must ignore its domains and name servers, for
+  example with `UseDomains=no` in systemd-networkd or `ipv4.ignore-auto-dns` and
+  `ipv6.ignore-auto-dns` in NetworkManager.
+- **Removed routes.** If other software removes routes of the VPN, traffic can leave
+  until the next [check](#changes-of-the-host), at most about 5 seconds later. After a
+  session has failed, nothing checks the routes any more.
+
+## Lease and payment
+
+1. The client asks Torii for a quote (`POST /v1/vpn/quotes`). The operator key signs
+   the relay, its transport identities, the tariff, the routes, the name servers, the
+   tunnel addresses, the metering key of the client and the expiry. Torii keeps no
+   state for a quote. It refuses a quote while the client has a lease that the ledger
+   could not release yet, and it avoids address slots in use, because a refused opening
+   still costs the network fee. A quote is valid from five seconds before its
+   signature, since the time of a block can be behind the clock of Torii.
+2. The client submits the returned `OpenVpnLeaseEscrow` instruction. The ledger
+   moves the lease fee in XOR into the custody account of that lease. A client has
+   at most one active lease, and every active lease has its own address slot.
+3. The client names the committed transaction (`POST /v1/vpn/sessions`). Torii finds
+   the active lease and returns the **helper ticket**: 789 bytes, signed with the
+   same operator key. A repeated request returns the same ticket. Torii holds no
+   authority of its own, so a restart or another node gives the same answers.
+4. The client uses the relay and signs [vouchers](#vouchers-and-billing).
+5. The operator [settles](#settlement) the lease, or the client gets a refund.
+
+`network.soranet_vpn` configures the offer. An enabled node needs the Ed25519
+operator key, the relay identity, and a guard directory whose digest is configured
+separately. Torii takes the address, the TLS pins and the ML-DSA-65 key of the relay
+only from that signed directory. It offers nothing when the trust would end before
+the lease. The tariff that Torii signs charges service time only: the lease fee
+divided by the lease duration, rounded up. The prices per MiB are zero.
+
+A public relay address must be globally routable. The client resolves a relay name
+once, refuses the answer if any address is not public, and connects to one of the
+addresses without asking again.
+
+A quote names an **exit class**: `standard`, `low-latency` or `high-security`. The class
+is only a label. It goes from the quote through the ticket into the receipt, and the
+ledger refuses a receipt with another class. It changes neither the price, the route,
+the cover traffic nor the priority of a session. Do not present a class to a user as a
+better protection.
+
+Every request except the one for the public offer (`GET /v1/vpn/profile`) is signed
+by the account. The body is limited to 16 KiB, and the answers are marked
+`private, no-store`. There is no request that deletes a
+session, because that could not revoke a ticket or a lease.
+
+## Session protocol
+
+A **session** belongs to one helper ticket. A **circuit** is one connection of that
+session. A session survives the loss of its circuit, and also a restart of the relay
+or its backend, until the ticket expires. It does not survive new trust: every circuit
+proves the directory snapshot, the certificate and the TLS key that the ticket names.
+After a relay has replaced one of them, the client of an older ticket cannot connect
+again and stays `reconnecting` until the ticket expires. The operator therefore stops
+the offer and lets the leases end before a
+[rotation](../tools/soranet-relay/deploy/README.md#rotate-the-trust-of-a-vpn-exit).
+
+### Opening and resuming
+
+Both work the same way and need one round trip before the tunnel stream:
+
+1. The client sends the open frame (`SVPNOP1\0`, at most 1,200 bytes) and its client
+   hello. The frame has the ticket, an attempt number, the client time and a
+   signature of the metering key over all of them and the client hello. A copied
+   ticket or a recorded frame is therefore useless.
+2. The relay checks the ticket, the time and the signature and answers the
+   handshake. The handshake also binds the ticket and all pinned identities of the
+   relay. Nothing is spent yet.
+3. The client opens the tunnel stream and sends the attach cell (`SVPNAT1\0`). This
+   proves that it has the keys of the circuit. It must arrive within 5 seconds.
+4. The relay records the session on disk. The ticket counts as spent from here on,
+   and only its own session can continue with it.
+5. A previous circuit of the session stops first and saves its usage. The attempt
+   number decides which circuit is newer. The relay waits at most 10 seconds.
+6. The relay sends the terms (`SVPNTM1\0`): the credit that it accepts, the usage so
+   far, and the newest voucher that it has.
+7. The client sends its first voucher. The relay then connects the exit backend and
+   starts the service clock when the backend is ready.
+
+The client offers the handshake suites NK3 and NK2 in this order. The `directory`
+program certifies relays with the same order. A circuit needs a suite that is the first
+choice of both sides, so the client refuses a relay whose certificate prefers NK2.
+
+The attempt number is the larger of the previous one plus 1 and the client clock in
+milliseconds. It therefore also grows across restarts of the client. The relay
+accepts a client clock that differs by `vpn.clock_skew_allowance_ms` (5 seconds by
+default) and checks it before anything is spent.
+
+### Cells
+
+Everything on the tunnel stream is a cell of 1,024 bytes with a header of 42 bytes.
+A packet has a length prefix of two bytes and may span several cells. The tunnel MTU
+is 1,280 bytes. Every cell carries the circuit identifier, the flow label and the
+next sequence number, all checked by the receiver.
+
+The client sends packets, vouchers and the close cell. Each data cell must complete
+a packet or be full. Any other cell ends the circuit, because it would cost work
+that nobody pays for: cover, keep-alive, empty data, small fragments, unknown
+control, a second attach.
+
+Both ends check the addresses of every packet. A client can only use the addresses
+of its lease, and the exit refuses the ranges in `vpn_packet.rs`: private, shared,
+link-local, multicast and reserved ones.
+
+**Fragments** of IP packets are not carried in either direction. A UDP datagram that
+may be fragmented and does not fit into the MTU, for example a large DNS answer, is
+lost without an answer to its sender. TCP and packets that must not be fragmented
+work. When a tunnel ends, the backend logs how many packets it discarded.
+
+### Ending
+
+On the relay, only the close cell (`SVPNCL1\0`) or the expiry of the ticket ends a
+session. A client that ends without a circuit cannot send the close cell. The relay
+then settles the session when the ticket expires.
+
+The client opens the next circuit when one ends. The pause before it doubles from
+0.5 to 30 seconds and is shortened at random by up to half. It starts again at 0.5
+seconds after a circuit that lasted 30 seconds. The client gives up for good when
+
+- the relay names a final reason: closed, expired, ticket refused, or continued on
+  another circuit;
+- the terms are malformed, claim more than the client signed, or offer less than
+  2,560 bytes or 1 second of credit;
+- a voucher cannot be priced or signed; or
+- the tunnel interface fails.
+
+A relay can therefore end a session on purpose. The host then stays
+[blocked](#when-a-session-ends). `VpnCircuitEndV1` lists the reasons of a relay. The
+client shows only these, never other text from the relay.
+
+## Vouchers and billing
+
+A voucher states the highest totals that the client will pay for: bytes in each
+direction, service time and the resulting fee. Totals never decrease, so only the
+newest voucher matters. Each one needs a higher sequence number, a time inside the
+ticket and the correct fee under the signed tariff.
+
+The relay counts whole IP packets that it delivered, without prefixes, padding or
+cover. Service time runs on a monotonic clock while a circuit is connected to the
+exit, and stops at the credit that the client signed.
+
+| Rule | Default | Setting of the relay |
+|---|---|---|
+| Byte credit ahead of the usage, per direction | 1 MiB (256 KiB to 16 MiB) | `vpn.usage_voucher_credit_window_bytes` |
+| Time credit, and longest wait for a new voucher | 15 s (2 s to 30 s) | `vpn.usage_voucher_max_age_ms` |
+| Wait for the first voucher | 30 s (at most 120 s) | `vpn.usage_voucher_setup_timeout_ms` |
+
+- The client signs at most one window ahead, and never more than 4 MiB and 30
+  seconds. It renews a voucher after about a third of the time credit, or when half
+  of the byte credit is used. A stall of 10 seconds is harmless with the defaults.
+- Without credit towards the client, the relay stops reading from the exit. It ends
+  the circuit when no voucher arrives in time.
+- Packets of a client without paid time are dropped free of charge. More than one
+  byte window of them between two vouchers ends the circuit. So does traffic above
+  the byte total that the client itself signed.
+- The number of vouchers is not limited. The relay checks 64 per second and lets
+  further ones wait. An old or repeated voucher ends the circuit.
+
+**Exposure of the client.** The lease fee is the only firm limit for a dishonest
+relay. The client cannot prove what it did not get:
+
+- The relay can claim one full window for each circuit without serving it, because
+  the next circuit continues from the count of the relay. It can end every circuit
+  after the first voucher and repeat this. Only the growing pauses between the
+  attempts slow it down.
+- It can keep a circuit open and deliver nothing. Service time counts all the same.
+- It bills every packet that it sends, also one that the client discards because of
+  its addresses. The tariff of Torii has no price for bytes.
+
+The client does refuse a count that exceeds what it has signed.
+
+**Exposure of the operator.** The relay saves the usage when a circuit ends and
+every 10 seconds before that. A crash loses at most the usage since the last save,
+that is 10 seconds and the time of one disk write. The client is never charged for
+it.
+
+### Rate
+
+`vpn.egress_rate_bytes_per_sec` limits the cells that the relay sends on one
+circuit, and `vpn.egress_burst_bytes` what it may send at once after a pause. Both
+are a decision about capacity. They do not follow from the tariff or from a
+profile, and the ledger does not know them.
+
+The default of 12,500,000 bytes per second is 100 Mbit/s of cells. A full packet
+needs two cells, so this carries 62.5 Mbit/s of full packets. On a slow path the byte
+credit is the tighter limit. A client gets at most one window for each round trip
+plus the time in which it notices the usage and signs again. Raise the credit window
+for clients with long round trips.
+
+### Cover
+
+With `vpn.cover.enabled`, the relay sends a cover cell after `heartbeat_ms` without
+traffic to the client, plus a random part of `max_jitter_millis`. During traffic it
+mixes cover cells in at the configured ratio, with a seed that is new for every
+batch. Cover uses the same rate limit and is never billed. Clients send none.
+
+## Records of the relay
+
+Two places on durable storage belong together. Neither may be restored from a
+backup.
+
+- `vpn.helper_ticket_replay_store_path` lists every spent ticket until it expires. It
+  also remembers the latest time it has seen, so a clock that goes back does not
+  make a ticket valid again.
+- `vpn.receipt_spool_dir` has one hidden record for each open session and one
+  settlement file for each finished one. The limit is 8,192 files.
+
+Every change is written to a new file, synchronized, renamed and synchronized
+again with its directory. If that fails, the relay ends all VPN service, because it
+no longer knows what is on disk. The next start reads all records. It keeps sessions
+with a valid ticket and settles the others. While the relay runs, it looks for
+expired sessions every 5 seconds. A session without a voucher leaves no settlement
+file, since nothing can be claimed for it.
+
+The relay does not start when the ticket ledger has seen a time that is more than 30
+seconds ahead of the clock. The guide says
+[what to do](../tools/soranet-relay/deploy/README.md#after-a-wrong-clock).
+
+The configuration refuses unknown keys. `VpnConfig` in
+`tools/soranet-relay/src/config.rs` lists all settings with their defaults and
+limits.
+
+## Settlement
+
+A settlement file has the receipt that the relay signed and the newest voucher of
+the client. The operator submits both in a `SettleVpnLease` instruction. The ledger
+accepts it only if
+
+- the lease is active and the operator account signs the transaction;
+- the block time is before the expiry of the lease plus its grace time;
+- receipt and voucher are not dated after the block;
+- both belong to this session, quote and relay and carry valid signatures; and
+- the usage does not exceed the totals of the voucher.
+
+The ledger computes the fee from the usage and the signed tariff. It pays that
+amount to the operator and the rest back to the client. A lease is settled or
+refunded once, and never both.
+
+`soranet_vpn_settlement --artifact FILE` verifies a settlement file and prints the
+instruction. It needs no key and no network. It refuses for the first 60 seconds after
+the newest time in the file. The time of a block may lag behind by that much, and the
+ledger would refuse the evidence as dated after the block.
+
+`iroha tx prepare`, `tx submit` and `tx resume` sign the instruction, send it and find
+out what became of it, also after a crash. The [guide](../tools/soranet-relay/deploy/README.md#submit-a-settlement)
+has the commands.
+
+After the grace time anyone may submit `RefundExpiredVpnLease`, and opening the next
+lease refunds the old one too. The whole fee then goes back to the client. The grace
+time is `network.soranet_vpn.settlement_grace_secs`, 15 minutes by default, and is
+part of the signed quote. It is not longer because the client cannot open its next
+lease before the current one is settled or refunded.
+
+`POST /v1/vpn/receipts` is an optional check. It verifies the same evidence and
+returns the same instruction. It settles nothing.
+
+## Exit backend
+
+`sora-vpn-backend` owns the TUN interfaces, the firewall and address translation, so
+the relay itself needs no network privileges. They talk over a Unix socket, and each
+checks the user and group of the other. A shared secret authenticates the first
+message, which carries the session and its addresses. The backend refuses a message
+that is older than 60 seconds or was used before, also after a restart.
+
+- A session has an interface of its own that must not exist before. A new
+  connection for the same client address first ends the previous tunnel.
+- The backend uses its own firewall chains. Clients reach the public Internet and
+  neither the host nor each other. The ranges that the relay checks in every packet
+  are blocked here as well.
+- At the end of a session the backend deletes the connection-tracking entries of
+  its addresses. A late answer cannot reach the next client with that address.
+- It changes the forwarding settings of the host once, records the previous values,
+  and restores them when it stops or after a crash at the next start. The kernel
+  changes `net.ipv4.conf.all.accept_redirects` together with IPv4 forwarding, so that
+  value is restored too. The backend does not know whether another program has come to
+  depend on forwarding in the meantime.
+- Every minute it checks that its firewall chains, the forwarding settings and the default
+  interfaces are still those of its start. If another program has changed them, it ends with an
+  error that names the change, because only a new start sets up the host again.
+- One client address can have 512 connections at a time, and it can open 512 at once
+  and 16 per second after that. The kernel would otherwise let one client fill the
+  connection table of the host, also with closed connections, which stay there for two
+  minutes. The first packets of further connections are dropped. An answered UDP
+  exchange, for example a name query, counts as open for 30 seconds or longer.
+- It serves 128 sessions at once.
+
+## Linux controller
+
+`sora-vpn-controller` is installed for root with the set-user-ID bit. It refuses to
+run for root itself and for uid 65534. Its actions are `connect`, `status`,
+`disconnect --session-id ID`, `repair --session-id ID` and `install-check`. The last
+one checks the installation: the issuer key, `ip` and `resolvectl`, `/etc/resolv.conf`,
+control groups of Linux 5.14 or newer, and the transport.
+
+### Processes
+
+1. **The action** of the user starts the supervisor and waits until the VPN is ready.
+2. **The supervisor** has root rights. It owns the interface, the routes and the
+   saved state, and never uses the network.
+3. **The network worker** talks to the relay. Before it reads the credentials it
+   gives up all rights for good. It becomes uid and gid 65534 without other groups
+   or capabilities, also inheritable ones, cannot gain new rights, and has a
+   system-call filter. The filter also refuses every device request except two harmless
+   ones, so the worker cannot make its interface persistent. The
+   supervisor checks this in `/proc` before it hands the credentials over.
+
+The worker does not run as the user, so an attacker who takes it over does not get
+the files and programs of the user. What remains is the network, services of this
+host that listen on a network address, files that everybody can read, and other
+processes with uid 65534. Some distributions run small services with that uid. Two
+measures could close more of this and are open: a uid that nothing else uses, and
+Landlock rules for files.
+
+The supervisor trusts nothing from the worker. It verifies the ticket itself with the
+issuer key and compares every parameter with what the ticket signs. The only trust
+anchor is `/etc/sora-vpn-controller/helper-ticket-issuer-public-key.hex`, a file of
+root with the operator's public key in 64 lowercase hexadecimal characters. System
+programs run with a time limit in a control group, so none of their children can
+survive.
+
+### Connect payload
+
+`connect` reads one JSON object from standard input, never from arguments or the
+environment. `payload.rs` lists its fields. All of them are required, unknown ones
+are refused, numbers are integers, and texts have their canonical form. There are 1
+to 64 pushed routes, up to 64 excluded ones and 1 to 8 name servers.
+
+### Changes of the host
+
+The controller saves the complete list of its routes before it adds the first one.
+The exempt and the blocking ones carry the protocol number 222, which iproute2
+assigns to no routing program. There are three kinds:
+
+- **Exempt routes** keep the relay and the excluded networks on the network of the
+  host.
+- **Tunnel routes** lead into the interface. A default route is split into two
+  halves, which win over every default route of the host, also over one that
+  appears later. The host's own default route stays as it is.
+- **Blocking routes** cover the same networks with a worse metric. They take over
+  when the interface disappears, for whatever reason, and stay until the user
+  disconnects.
+
+If the VPN carries only IPv4 or only IPv6, the other family is blocked and the
+status says so. The name servers belong to the interface and disappear with it.
+`/etc/resolv.conf` is not changed. It must name only the stub of systemd-resolved
+(127.0.0.53 or 127.0.0.54), usually as a link to
+`/run/systemd/resolve/stub-resolv.conf`.
+
+An exempt route uses the router of the host as the host does. That includes a router
+outside the networks of its interface (`onlink`), an IPv6 router for IPv4, and the
+source address that the host's own route names (`src`).
+
+The controller checks its routes every 5 seconds, and at once when the circuit is lost
+or comes back:
+
+- Missing blocking and tunnel routes are added again. If that fails, the session ends
+  as failed.
+- Missing exempt routes are added again. While there is no circuit, they also follow
+  the host to another network. The status names a problem, and the networks concerned
+  stay blocked until a later check succeeds. This does not work for a tunnel to some
+  networks only whose relay is reached through the policy routing rules of another one.
+
+### State and repair
+
+The state is in `/run/sora-vpn-controller`. It does not survive a restart of the
+host, and neither do the interface and the routes. There is one session per host.
+Only the user who opened it can see it, end it or replace it.
+
+`connected` in the status means that the relay has accepted the ticket and the client
+has sent its first voucher. No message confirms the voucher or the exit. If one of
+them fails, the relay ends the circuit with that reason and the status becomes
+`reconnecting`.
+
+### When a session ends
+
+| What happens | Traffic of the host |
+|---|---|
+| The circuit is lost and the client opens the next one | Blocked. The interface stays, and its packets are dropped |
+| A final error, or the ticket expires | Blocked until the user acts. The status says why |
+| The supervisor or the worker is killed | Blocked until the user acts, except for the name queries [above](#traffic-that-can-leave-outside-the-tunnel) |
+| `disconnect` or `repair` | Leaves directly again |
+| Another `connect` | Leaves directly until the new session is ready |
+| The supervisor gets Ctrl-C, or a hang-up or termination signal | Leaves directly again. The user and the system can send these |
+| `connect` fails before the session was active | Leaves directly again. `connect` reports the failure |
+| The host restarts | Leaves directly. Nothing starts the VPN again |
+
+Blocked means what the routes can block. The exempt networks and the cases listed
+[above](#traffic-that-can-leave-outside-the-tunnel) stay reachable. The protection
+belongs to one session. It is not a permanent kill switch: after the user ends the
+session, or without one, nothing is blocked.
+
+`disconnect` and `repair` do the same and can be repeated after an error or a crash.
+They remove only routes that are still exactly as the controller installed them, and
+delete the interface if it did not disappear with its last process.
+
+## SDKs
+
+The JavaScript, C#, Swift, Python and Kotlin clients cover quotes, sessions, receipts
+and the two instructions. They do not open circuits. Fees are canonical decimal
+texts, never JSON numbers. Swift also has `SoranetVpnTunnel.swift`, which builds cells
+for a packet tunnel extension.
+
+## Metrics
+
+`soranet_vpn_{data,cover,control}_{ingress,egress}_{frames,bytes}_total` count cells
+and their payload. `soranet_vpn_sessions_total` counts sessions,
+`soranet_vpn_session_receipts_total` and `soranet_vpn_receipt_*` describe the
+receipts, and `soranet_vpn_runtime_status` says whether the service is `active` or
+`disabled`. Nothing here is evidence for billing. Logs of the VPN contain no client
+address and no text that a client chose.
+
+## Tests of a whole session
+
+```
+cargo test -p soranet-relay --features dev-tools,loopback-testing --test vpn_end_to_end
+```
+
+This runs on every Unix without privileges. The client library, a certified relay and
+the session server of the exit backend exchange packets over QUIC on 127.0.0.1 and a
+Unix socket, and the settlement tool reads the result. Only the two tunnel interfaces
+and the commands of the exit host are simulated. The Linux controller takes no part.
+
+## Linux checks
+
+The other tests run on every Unix, with a simulated host. The following ones need a
+Linux kernel. They have passed on Debian 13 (arm64) in a virtual machine, the privileged
+ones in a network namespace of their own. That is no evidence for a real network
+interface or a real path. Never run the privileged ones on a host whose network matters.
+
+| What | Command |
+|---|---|
+| Processes, messages between them, and the system-call filter | `cargo test -p sora-vpn-helper` |
+| Rights of the worker, also one that root has made inheritable, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored privilege` |
+| Children of system programs, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored command` |
+| Interface of the client, also a persistent one, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored tun` in a network and mount namespace of its own, with `/sys` mounted there again |
+| Routes of a whole session with three kinds of router: preparation, `ip route flush`, roaming, a crash and the clean-up, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored kernel` in the same way |
+| Interface, firewall, limit of connections and flows of the exit | `sudo -E unshare --net cargo test -p sora-vpn-backend --lib -- --ignored` |
+
+No test exists yet for a `connect` of the installed program, a complete session between
+two hosts, or the name servers of a real host. Still to check there:
+
+- `install-check` with the `/etc/resolv.conf` of the common distributions.

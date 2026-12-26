@@ -15,6 +15,9 @@
 //! privacy_exact12_zk_x509_network::canonical_zk_x509_action_survives_four_peer_activation_replay_and_restart \
 //! -- --exact --nocapture --test-threads=1
 //! ```
+#[path = "common/transaction_details.rs"]
+mod transaction_details;
+
 use eyre::{Result, WrapErr as _, ensure, eyre};
 use integration_tests::{sandbox, sync::rebind_blocking_client};
 use iroha::{
@@ -24,20 +27,21 @@ use iroha::{
         Level, ValidationFail,
         block::{BlockHeader, consensus::SumeragiRootScope},
         isi::{
-            Grant, InstructionBox, Log, SetParameter,
+            Grant, InstructionBox, Log,
             error::{InstructionExecutionError, InvalidParameterError},
             privacy::{
                 RegisterPrivacyZkX509CertificatePolicyV1, RegisterPrivacyZkX509CrlV1,
                 RegisterPrivacyZkX509TrustAnchorV1, RotatePrivacyZkX509CrlV1,
+                SubmitPrivacyZkX509CertificateV1,
             },
         },
-        parameter::{Parameter, TransactionParameter},
+        parameter::{Parameters, system::resource_coherence::maximal_action_transaction_bytes},
         permission::Permission,
         privacy::{
             IrohaZkX509StarkP256StatementV1, PrivacyCapabilityReadinessV1,
             PrivacyCompiledProfileResultV1, PrivacyCompiledProfileSnapshotV1,
-            PrivacyExact12CapabilityManifestV1, PrivacyExecutionModeV1, PrivacyOperationSchemaV1,
-            PrivacyProofV1, PrivacyRuntimeProtocolIdV1, PrivacyStatementV1,
+            PrivacyConsensusLimitsV1, PrivacyExact12CapabilityManifestV1, PrivacyExecutionModeV1,
+            PrivacyOperationSchemaV1, PrivacyRuntimeProtocolIdV1,
         },
         query::{CommittedTransaction, error::FindError},
         sumeragi_finality::{
@@ -45,8 +49,12 @@ use iroha::{
             VerifiedSumeragiBlock,
         },
         transaction::{
-            FeePaymentIntent, PrivacySubmissionRefV1, SignedTransaction, TransactionBuilder,
-            TransactionEntrypoint, TransactionResult, error::TransactionRejectionReason,
+            Executable, FeePaymentIntent, SignedTransaction, TransactionBuilder,
+            TransactionEntrypoint, TransactionResult,
+            error::TransactionRejectionReason,
+            signed_attachments::{
+                ActionAuthorityBindingV1, ActionInvocationBindingV1, OrderedIntentDigestV1,
+            },
         },
     },
 };
@@ -87,9 +95,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ACTION_TTL: Duration = Duration::from_secs(3_600);
 const SEMANTIC_TIME_ADVANCE_MAX_BLOCKS: u64 = 16;
 const SEMANTIC_TIME_ADVANCE_NONCE_BASE: u64 = 4_000_000_000;
-const TRANSACTION_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-const TORII_CONTENT_BUDGET_BYTES: i64 = 128 * 1024 * 1024;
-const NETWORK_FRAME_BUDGET_BYTES: i64 = 128 * 1024 * 1024;
 const RESOURCE_CERTIFICATE_MAX_BYTES: usize = 64 * 1024;
 const RESOURCE_CERTIFICATE_RELATIVE_PATH: &str =
     "../fixtures/privacy/zk_x509_native_resource_v1.norito";
@@ -226,7 +231,12 @@ impl X509Peer {
         let peer = self.clone();
         let deadline = std::time::Instant::now() + PEER_CONVERGENCE_TIMEOUT;
         let reader = peer.rpc.client().with_request_deadline(deadline);
-        let height = NonZeroU64::new(reader.status().get().await?.blocks)
+        let status =
+            crate::status_poll::read_until(tokio::time::Instant::from_std(deadline), || async {
+                reader.status().get().await.map_err(Into::into)
+            })
+            .await?;
+        let height = NonZeroU64::new(status.blocks)
             .ok_or_else(|| eyre!("X.509 peer reports no committed block"))?;
         read_on_dedicated_thread(move || {
             let attestation = reader
@@ -346,38 +356,204 @@ async fn require_live_x509_submission_window(
     );
     Ok(())
 }
-fn single_zk_x509_proof_bytes<'a>(
+// Authenticate the original signed request and its exact charge. Proof validity is
+// checked separately by the native prover controls and by the four validators.
+fn signed_zk_x509_transport<'a>(
     transaction: &'a SignedTransaction,
     expected_statement: &IrohaZkX509StarkP256StatementV1,
-) -> Result<&'a [u8]> {
-    ensure!(
-        transaction.instructions().explicit_instructions().count() == 1,
-        "native ZK-X509 proof transaction must contain exactly one explicit instruction"
-    );
-    let (_, submission) = transaction
-        .privacy_transaction_intent_binding_if_present_v1()
-        .wrap_err("inspect native ZK-X509 proof transaction binding")?
-        .ok_or_else(|| eyre!("native ZK-X509 transaction omitted its direct privacy action"))?;
-    let PrivacySubmissionRefV1::Exact12(submission) = submission else {
-        return Err(eyre!(
-            "native ZK-X509 transaction must use the Exact12 instruction"
-        ));
+    profile: &PrivacyCompiledProfileSnapshotV1,
+) -> Result<(OrderedIntentDigestV1, &'a [u8])> {
+    transaction.verify_signature()?;
+    transaction.validate_signed_attachments_v1()?;
+    let Executable::Instructions(instructions) = transaction.instructions() else {
+        return Err(eyre!("expected a direct native ZK-X509 instruction"));
     };
-    match (&submission.envelope.statement, &submission.envelope.proof) {
-        (
-            PrivacyStatementV1::IrohaZkX509StarkP256V1(statement),
-            PrivacyProofV1::IrohaZkX509StarkP256V1(proof),
-        ) => {
-            ensure!(
-                statement == expected_statement && statement.context.action_index == 0,
-                "native ZK-X509 transaction did not carry its exact returned index-zero statement"
-            );
-            Ok(proof.as_bytes())
-        }
-        _ => Err(eyre!(
-            "native ZK-X509 transaction carried a different statement or proof variant"
-        )),
-    }
+    let [instruction] = instructions.as_ref() else {
+        return Err(eyre!("expected exactly one native ZK-X509 instruction"));
+    };
+    let request = instruction
+        .as_any()
+        .downcast_ref::<SubmitPrivacyZkX509CertificateV1>()
+        .ok_or_else(|| eyre!("expected a proof-free ZK-X509 certificate request"))?;
+    let attachments = transaction
+        .attachments()
+        .ok_or_else(|| eyre!("missing signed ZK-X509 proof"))?;
+    let ([action], [proof]) = (attachments.actions(), attachments.occurrences()) else {
+        return Err(eyre!("expected one signed ZK-X509 action and proof"));
+    };
+    ensure!(
+        action.authority == ActionAuthorityBindingV1::TransactionAuthority
+            && matches!(
+                action.invocation,
+                ActionInvocationBindingV1::Direct {
+                    instruction_index: 0
+                }
+            )
+            && request.proof_ref.action_index == 0
+            && expected_statement.context.action_index == 0
+            && transaction.authority() == &expected_statement.wallet_account
+            && transaction.network_id() == Some(&expected_statement.context.network_id),
+        "ZK-X509 proof must bind the transaction authority and index-zero action"
+    );
+    let limits = PrivacyConsensusLimitsV1::taira_default();
+    let ordered = transaction.ordered_intent_digest_v1()?;
+    let statement = request.materialize_statement_v1(action, ordered, &limits)?;
+    ensure!(
+        &statement == expected_statement,
+        "ZK-X509 statement differs from the original signed action"
+    );
+    let (_, charged) = request.validate_materialized_against_profile_v1(
+        &statement,
+        &proof.bytes,
+        profile,
+        &profile.protocol_limits,
+        &limits,
+    )?;
+    let request_bytes = norito::canonical_frame_len(request)?;
+    ensure!(
+        request_bytes <= SubmitPrivacyZkX509CertificateV1::canonical_frame_byte_limit_v1()
+            && request_bytes.checked_add(proof.bytes.len()) == Some(usize::try_from(charged)?),
+        "ZK-X509 charge must cover the exact request frame and raw proof"
+    );
+    let defaults = Parameters::default();
+    let caps = defaults.transaction();
+    let signatures = NonZeroU64::try_from(u64::try_from(transaction.signature_count())?)?;
+    let bound = maximal_action_transaction_bytes(u32::try_from(charged)?, signatures)
+        .ok_or_else(|| eyre!("ZK-X509 signed frame bound overflowed"))?;
+    let frame = transaction.canonical_frame_len()?;
+    let frame_bytes = u64::try_from(frame)?;
+    let wire = transaction.wire_plan_v1()?.wire_length();
+    ensure!(
+        SignedTransaction::canonical_frame_len_from_wire_len_v1(wire) == Some(frame)
+            && signatures <= caps.max_signatures()
+            && frame_bytes <= bound
+            && bound <= caps.max_tx_bytes().get()
+            && u64::try_from(attachments.total_occurrence_bytes())?
+                <= caps.max_decompressed_bytes().get(),
+        "ZK-X509 signed frame {frame} (wire {wire}, charge {charged}, bound {bound}) exceeds the shipped transport budget"
+    );
+    Ok((ordered, &proof.bytes))
+}
+
+// Structural fixture only. This never supplies release evidence or authorizes a network run.
+#[test]
+fn signed_zk_x509_transport_binds_the_proof_slot_and_ordered_intent() -> Result<()> {
+    use iroha::{
+        crypto::{Algorithm, KeyPair},
+        data_model::{
+            account::AccountId,
+            privacy::{
+                PrivacyRuntimeStatementV1, PrivacyTransactionIntentDigestV1,
+                privacy_action_role_samples_v1,
+            },
+            transaction::signed_attachments::{
+                ActionAttachmentRefV1, ActionOperationV1, ActionRoleV1, AttachmentKindV1,
+                AttachmentRoleV1, PlannedActionV1, PlannedAttachmentV1,
+                SIGNED_ATTACHMENT_OCCURRENCE_MAX_BYTES_V1, SignedAttachmentErrorV1,
+                SignedAttachmentPlanV1,
+            },
+        },
+    };
+    init_instruction_registry();
+    let sample = privacy_action_role_samples_v1()?
+        .into_iter()
+        .find(|sample| sample.envelope.protocol_id == ZK_X509_PROTOCOL)
+        .ok_or_else(|| eyre!("missing structural ZK-X509 sample"))?;
+    let PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(mut statement) =
+        sample.envelope.statement
+    else {
+        return Err(eyre!("incorrect ZK-X509 sample statement"));
+    };
+    let key = KeyPair::from_seed(vec![0x51; 32], Algorithm::MlDsa87);
+    statement.wallet_account = AccountId::new(key.public_key().clone());
+    statement.context.transaction_intent_digest = PrivacyTransactionIntentDigestV1::new([0; 32]);
+    let request = SubmitPrivacyZkX509CertificateV1::new(
+        statement.clone(),
+        ActionAttachmentRefV1 {
+            action_index: 0,
+            slot_index: 0,
+        },
+    );
+    let sign = |nonce: u32, bytes: Vec<u8>| -> Result<SignedTransaction> {
+        let mut plan = SignedAttachmentPlanV1::new();
+        plan.push_action(PlannedActionV1 {
+            operation: ActionOperationV1::NativeInstruction(
+                SubmitPrivacyZkX509CertificateV1::WIRE_ID.into(),
+            ),
+            role: ActionRoleV1::ProofEffect,
+            authority: ActionAuthorityBindingV1::TransactionAuthority,
+            invocation: ActionInvocationBindingV1::Direct {
+                instruction_index: 0,
+            },
+            public_inputs_digest: request.public_inputs_digest_v1()?,
+            attachments: vec![PlannedAttachmentV1 {
+                kind: AttachmentKindV1::Proof,
+                role: AttachmentRoleV1::ActionProof,
+                bytes,
+            }],
+        });
+        let mut builder = TransactionBuilder::new(
+            request.statement.context.network_id,
+            request.statement.wallet_account.clone(),
+            no_fee(),
+        )
+        .with_instructions([request.clone()]);
+        builder.set_creation_time(Duration::from_secs(1_800_000_001));
+        builder.set_nonce(NonZeroU32::try_from(nonce)?);
+        builder.set_ttl(ACTION_TTL);
+        Ok(builder
+            .with_attachment_plan(plan)?
+            .try_sign(key.private_key())?)
+    };
+    let proof_cap =
+        usize::try_from(PrivacyConsensusLimitsV1::taira_default().max_proof_bytes_per_action)?;
+    assert_eq!(proof_cap, 9 * 1024 * 1024);
+    assert_eq!(proof_cap, SIGNED_ATTACHMENT_OCCURRENCE_MAX_BYTES_V1);
+    assert_eq!(
+        Parameters::default().transaction().max_tx_bytes().get(),
+        10 * 1024 * 1024
+    );
+    let canonical = sign(50_002, vec![0x5a; proof_cap])?;
+    statement.context.transaction_intent_digest = PrivacyTransactionIntentDigestV1::new(
+        *canonical.attachments().unwrap().actions()[0]
+            .statement_digest
+            .as_bytes(),
+    );
+    let frame = norito::encode_canonical(&canonical)?;
+    assert_eq!(canonical.canonical_frame_len()?, frame.len());
+    let decoded: SignedTransaction = norito::decode_canonical(&frame)?;
+    assert_eq!(decoded.encode_wire_v1()?, canonical.encode_wire_v1()?);
+    let (ordered, proof) = signed_zk_x509_transport(&decoded, &statement, &sample.profile)?;
+    assert_eq!(proof.len(), proof_cap);
+    let mut changed = proof.to_vec();
+    changed[0] ^= 0x80;
+    let malformed = sign(50_002, changed)?;
+    let (same_ordered, altered) =
+        signed_zk_x509_transport(&malformed, &statement, &sample.profile)?;
+    assert_eq!(same_ordered, ordered);
+    assert_ne!(canonical.hash(), malformed.hash());
+    assert_ne!(proof[0], altered[0]);
+    let replay = sign(50_008, vec![0x6b; 32])?;
+    assert!(signed_zk_x509_transport(&replay, &statement, &sample.profile).is_err());
+    statement.context.transaction_intent_digest = PrivacyTransactionIntentDigestV1::new(
+        *replay.attachments().unwrap().actions()[0]
+            .statement_digest
+            .as_bytes(),
+    );
+    assert_ne!(
+        signed_zk_x509_transport(&replay, &statement, &sample.profile)?.0,
+        ordered
+    );
+    let oversized = sign(50_002, vec![0x5a; proof_cap + 1]).unwrap_err();
+    assert_eq!(
+        oversized.downcast_ref::<SignedAttachmentErrorV1>(),
+        Some(&SignedAttachmentErrorV1::OccurrenceTooLarge {
+            index: 0,
+            actual: proof_cap + 1,
+            maximum: proof_cap,
+        })
+    );
+    Ok(())
 }
 async fn canonical_genesis_hash(client: &X509Peer) -> Result<[u8; 32]> {
     let peer = client.clone();
@@ -1241,48 +1417,14 @@ async fn canonical_zk_x509_action_survives_four_peer_activation_replay_and_resta
         eyre!("initialize exact authenticated X.509 release worker pool: {error}")
     })?;
     init_instruction_registry();
-    let transaction_budget =
-        NonZeroU64::new(TRANSACTION_BUDGET_BYTES).expect("fixed transaction budget is nonzero");
+    // The certified reader fetches full proof-bearing transactions after restart.
+    // Give it the same local query budget as the 10 MiB resource-policy test.
     let builder = NetworkBuilder::new()
+        .with_config_layer(transaction_details::maximum_frame_budget)
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_block_cadence(TEST_BLOCK_CADENCE)
-        .with_permissioned_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write(["torii", "max_content_len"], TORII_CONTENT_BUDGET_BYTES)
-                .write(
-                    ["torii", "query_fanout_max_retained_bytes"],
-                    TORII_CONTENT_BUDGET_BYTES,
-                )
-                .write(["network", "max_frame_bytes"], NETWORK_FRAME_BUDGET_BYTES)
-                .write(
-                    ["network", "max_frame_bytes_consensus"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                )
-                .write(
-                    ["network", "max_frame_bytes_control"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                )
-                .write(
-                    ["network", "max_frame_bytes_block_sync"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                )
-                .write(
-                    ["network", "max_frame_bytes_other"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                )
-                .write(
-                    ["network", "max_frame_bytes_tx_gossip"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                );
-        })
-        .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
-            TransactionParameter::MaxTxBytes(transaction_budget),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
-            TransactionParameter::MaxDecompressedBytes(transaction_budget),
-        )));
+        .with_permissioned_consensus();
     let network = sandbox::start_network_async_or_skip(builder, RELEASE_TEST_NAME)
         .await?
         .ok_or_else(|| {
@@ -1382,22 +1524,20 @@ async fn canonical_zk_x509_action_survives_four_peer_activation_replay_and_resta
                 && !actions.statement.certificate_nullifier.is_zero(),
             "native ZK-X509 action did not carry its exact governed revisions"
         );
+        let (original_intent, canonical_proof) = signed_zk_x509_transport(
+            &actions.canonical_transaction, &actions.statement, &compiled_snapshot,
+        )?;
+        let (malformed_intent, malformed_proof) = signed_zk_x509_transport(
+            &actions.malformed_transaction, &actions.statement, &compiled_snapshot,
+        )?;
         ensure!(
             actions.canonical_transaction.nonce() == NonZeroU32::new(50_002)
                 && actions.malformed_transaction.nonce() == NonZeroU32::new(50_002)
                 && actions.malformed_transaction.hash() != actions.canonical_transaction.hash()
-                && actions
-                    .canonical_transaction
-                    .privacy_transaction_intent_digest_v1()
-                    .wrap_err("derive canonical native ZK-X509 transaction intent")?
-                    == actions.statement.context.transaction_intent_digest
-                && actions
-                    .malformed_transaction
-                    .privacy_transaction_intent_digest_v1()
-                    .wrap_err("derive malformed native ZK-X509 transaction intent")?
-                    == actions.statement.context.transaction_intent_digest,
-            "native ZK-X509 canonical/malformed controls lost their exact nonce, intent, or \
-             distinct signed hashes"
+                && malformed_intent == original_intent
+                && malformed_proof[0] == canonical_proof[0] ^ 0x80
+                && malformed_proof[1..] == canonical_proof[1..],
+            "native ZK-X509 malformed control must change only the signed proof's magic bit"
         );
         let governance_transactions = [
             submit_instruction(
@@ -1692,14 +1832,9 @@ async fn canonical_zk_x509_action_survives_four_peer_activation_replay_and_resta
                     )
                 })?
                 .map_err(|error| eyre!("fresh native ZK-X509 prover task failed: {error}"))??;
-        let original_intent = actions
-            .canonical_transaction
-            .privacy_transaction_intent_digest_v1()
-            .wrap_err("derive original native ZK-X509 transaction intent")?;
-        let semantic_intent = semantic_replay
-            .transaction
-            .privacy_transaction_intent_digest_v1()
-            .wrap_err("derive fresh native ZK-X509 transaction intent")?;
+        let (semantic_intent, semantic_proof) = signed_zk_x509_transport(
+            &semantic_replay.transaction, &semantic_replay.statement, &compiled_snapshot,
+        )?;
         ensure!(
             actions.statement.context.action_index == 0
                 && semantic_replay.statement.context.action_index == 0
@@ -1707,18 +1842,15 @@ async fn canonical_zk_x509_action_survives_four_peer_activation_replay_and_resta
                 && semantic_replay.transaction.nonce() == NonZeroU32::new(50_008)
                 && semantic_replay.transaction.nonce()
                     != actions.canonical_transaction.nonce()
-                && semantic_intent == semantic_replay.statement.context.transaction_intent_digest
+                && semantic_replay.statement.context.transaction_intent_digest
+                    != actions.statement.context.transaction_intent_digest
                 && semantic_intent != original_intent
                 && semantic_replay.transaction.hash() != actions.canonical_transaction.hash(),
             "fresh native ZK-X509 semantic replay did not preserve index zero while changing its \
              nonce, intent, and signed transaction hash"
         );
         ensure!(
-            single_zk_x509_proof_bytes(&actions.canonical_transaction, &actions.statement)?
-                != single_zk_x509_proof_bytes(
-                    &semantic_replay.transaction,
-                    &semantic_replay.statement,
-                )?,
+            canonical_proof != semantic_proof,
             "fresh native ZK-X509 semantic replay reproduced the original proof bytes"
         );
         let expected_semantic_time = semantic_trusted_block_timestamp_ms / 1_000;

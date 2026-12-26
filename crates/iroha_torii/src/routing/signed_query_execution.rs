@@ -176,39 +176,34 @@ fn consume_signed_query_replay_key(
         )?;
         std::io::Write::write_all(writer, payload.network_id.as_bytes())?;
         std::io::Write::write_all(writer, &payload.nonce)?;
-        let public_key = payload
+        // The replay identity is the authority ID's canonical bytes: one
+        // single-key ID per key, so it separates nonces exactly as the key
+        // would, and it needs no key (`specs/account_id_commitment.md`
+        // section 5.5). Admission already refused any other class.
+        if payload.authority.class() != iroha_data_model::account::AccountClass::SingleKey {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "signed-query authority is not single-key",
+            ));
+        }
+        let authority = payload
             .authority
-            .controller()
-            .single_signatory()
-            .ok_or_else(|| {
+            .to_account_address()
+            .and_then(|address| address.canonical_bytes())
+            .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "signed-query authority is not single-key",
+                    "signed-query authority cannot be encoded",
                 )
             })?;
-        let (algorithm, key_payload) = public_key.try_to_bytes().map_err(|_| {
+        let authority_len = u32::try_from(authority.len()).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "signed-query public key is malformed",
+                "signed-query authority exceeds replay-key framing",
             )
         })?;
-        let algorithm = algorithm.as_static_str().as_bytes();
-        let algorithm_len = u16::try_from(algorithm.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "signed-query algorithm name exceeds replay-key framing",
-            )
-        })?;
-        let key_len = u32::try_from(key_payload.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "signed-query public key exceeds replay-key framing",
-            )
-        })?;
-        std::io::Write::write_all(writer, &algorithm_len.to_be_bytes())?;
-        std::io::Write::write_all(writer, algorithm)?;
-        std::io::Write::write_all(writer, &key_len.to_be_bytes())?;
-        std::io::Write::write_all(writer, key_payload)?;
+        std::io::Write::write_all(writer, &authority_len.to_be_bytes())?;
+        std::io::Write::write_all(writer, &authority)?;
         if let Some(route) = route {
             std::io::Write::write_all(writer, &route.lane_id.as_u32().to_be_bytes())?;
             std::io::Write::write_all(writer, &route.dataspace_id.as_u64().to_be_bytes())?;
@@ -264,6 +259,12 @@ fn verify_signed_query_request_at(
     consume_signed_query_nonce(&payload, admission)?;
     Ok(payload)
 }
+/// The fixed `NotPermitted` reason for a signed query whose carried `authority_key` is not a
+/// single key or does not bind the query's authority (`AuthorityKeyMismatch`,
+/// `specs/account_id_commitment.md` section 5.5). A bound key whose signature fails stays
+/// "query signature failed verification".
+const SIGNED_QUERY_AUTHORITY_KEY_MISMATCH: &str =
+    "signed query authority key does not bind the query authority";
 fn authenticate_signed_query_request_at(
     query: SignedQuery,
     admission: &SignedQueryAdmission,
@@ -279,6 +280,9 @@ fn authenticate_signed_query_request_at(
         let reason = match error {
             SignedQueryValidationError::AuthorityNotSingleKey => {
                 "signed query authority must use a single-key controller".to_owned()
+            }
+            SignedQueryValidationError::AuthorityKeyMismatch => {
+                SIGNED_QUERY_AUTHORITY_KEY_MISMATCH.to_owned()
             }
             SignedQueryValidationError::InvalidSignatureMaterial => {
                 "query signature material failed admission".to_owned()
@@ -420,7 +424,26 @@ mod signed_query_verification_tests {
         let admission = admission_for(network_id);
         let mut signed_payload = fresh_signed_find_abi_version(&signer, network_id, 2);
         signed_payload.payload.authority = AccountId::new(other.public_key().clone());
-        assert!(verify_signed_query_request_at(signed_payload, &admission, NOW_MS).is_err());
+        // The carried key is the signer's and does not bind `other`: the binding refusal
+        // (`AuthorityKeyMismatch`), not a failed signature.
+        match verify_signed_query_request_at(signed_payload, &admission, NOW_MS) {
+            Err(Error::Query(ValidationFail::NotPermitted(reason))) => {
+                assert_eq!(reason, SIGNED_QUERY_AUTHORITY_KEY_MISMATCH);
+            }
+            Err(error) => {
+                panic!("a key that does not bind the authority must be NotPermitted: {error:?}")
+            }
+            Ok(_) => {
+                panic!("a key that does not bind the authority must be NotPermitted, not admitted")
+            }
+        }
+        // Positive control: the same signer's bound query is admitted.
+        verify_signed_query_request_at(
+            fresh_signed_find_abi_version(&signer, network_id, 5),
+            &admission,
+            NOW_MS,
+        )
+        .expect("a query signed by its authority's bound key is admitted");
     }
     #[test]
     fn verify_signed_query_rejects_multisig_authority_without_panicking() {
@@ -654,6 +677,51 @@ mod signed_query_verification_tests {
             Err(error) => error,
         };
         assert!(format!("{error:?}").contains("nonce already used"));
+    }
+    #[test]
+    fn signed_query_replay_keys_separate_authorities_and_refuse_other_classes() {
+        let first = checked_routing_fixture_keypair(
+            0xe6,
+            Algorithm::Ed25519,
+            "derive first signed-query replay authority fixture key",
+        );
+        let second = checked_routing_fixture_keypair(
+            0xe7,
+            Algorithm::Ed25519,
+            "derive second signed-query replay authority fixture key",
+        );
+        let network_id = network_id(0x4b);
+        let admission = admission_for(network_id);
+        let mut payload = verify_signed_query_request_at(
+            fresh_signed_find_abi_version(&first, network_id, 13),
+            &admission,
+            NOW_MS,
+        )
+        .expect("the first authority consumes its nonce");
+        verify_signed_query_request_at(
+            fresh_signed_find_abi_version(&second, network_id, 13),
+            &admission,
+            NOW_MS,
+        )
+        .expect("the same nonce of another authority is not a replay");
+        payload.authority = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(first.public_key().clone(), 1)
+                        .expect("multisig member"),
+                ],
+            )
+            .expect("multisig policy"),
+        );
+        let error = consume_signed_query_nonce(&payload, &admission)
+            .expect_err("only a single-key authority has a replay identity");
+        assert!(matches!(
+            error,
+            Error::Query(ValidationFail::QueryFailed(
+                QueryExecutionFail::CapacityLimit
+            ))
+        ));
     }
     #[test]
     fn fanout_route_replay_keys_are_exact_route_scoped() {

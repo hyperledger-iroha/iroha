@@ -68,35 +68,13 @@ where
     T: JsonSerialize,
 {
     fn write_json(&self, out: &mut String) {
-        out.push('[');
-        let mut iter = self.0.iter();
-        if let Some(first) = iter.next() {
-            JsonSerialize::json_serialize(first, out);
-            for item in iter {
-                out.push(',');
-                JsonSerialize::json_serialize(item, out);
-            }
-        }
-        out.push(']');
+        self.0.as_ref().json_serialize(out);
     }
     fn write_json_to(
         &self,
         out: &mut dyn json::JsonWriteSink,
     ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), json::BoundedJsonError> {
-            out.push('[')?;
-            for (index, item) in self.0.iter().enumerate() {
-                if index != 0 {
-                    out.push(',')?;
-                }
-                JsonSerialize::json_serialize_to(item, out)?;
-            }
-            out.push(']')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
+        self.0.as_ref().json_serialize_to(out)
     }
 }
 #[cfg(feature = "json")]
@@ -116,41 +94,11 @@ impl<T: SerializePayload> SerializePayload for ConstVec<T> {
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        let slice: &[T] = &self.0;
-        let len = slice.len();
-        let seq_hdr = ncore::seq_len_prefix_len(len);
-        if ncore::dense_layout_active() && T::__norito_byte_elements(&[]).is_some() {
-            // A dense byte sequence is raw after its count.
-            return seq_hdr.checked_add(len);
-        }
-        let flags = ncore::effective_decode_flags().unwrap_or_else(ncore::default_encode_flags);
-        let mut total = seq_hdr;
-        for item in slice {
-            let elem_len = item
-                .encoded_len_exact()
-                .or_else(|| item.encoded_len_hint())?;
-            let len_bytes = ncore::len_prefix_len_with_flags(elem_len, flags);
-            total = total.checked_add(len_bytes)?;
-            total = total.checked_add(elem_len)?;
-        }
-        Some(total)
+        ncore::sequence_encoded_len_hint(self.iter())
     }
+
     fn encoded_len_exact(&self) -> Option<usize> {
-        let slice: &[T] = &self.0;
-        let len = slice.len();
-        let seq_hdr = ncore::seq_len_prefix_len(len);
-        if ncore::dense_layout_active() && T::__norito_byte_elements(&[]).is_some() {
-            return seq_hdr.checked_add(len);
-        }
-        let flags = ncore::effective_decode_flags().unwrap_or_else(ncore::default_encode_flags);
-        let mut total = seq_hdr;
-        for item in slice {
-            let elem_exact = item.encoded_len_exact()?;
-            let len_bytes = ncore::len_prefix_len_with_flags(elem_exact, flags);
-            total = total.checked_add(len_bytes)?;
-            total = total.checked_add(elem_exact)?;
-        }
-        Some(total)
+        ncore::sequence_encoded_len_exact(self.iter())
     }
 }
 impl<'a, T> ncore::DecodeFromSlice<'a> for ConstVec<T>
@@ -250,6 +198,7 @@ mod tests {
     use norito::{
         DeserializePayload, NoritoSerialize, SerializePayload,
         codec::{self, Decode, Encode},
+        core::{WireLayout, WireLayoutGuard},
     };
     use std::cell::Cell;
     #[repr(transparent)]
@@ -532,6 +481,26 @@ mod tests {
         assert_eq!(json, "[3,5,8]");
         assert_eq!(decoded.into_vec(), vec![3, 5, 8]);
     }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn nested_vectors_share_checked_json_array_framing() {
+        use crate::{small::SmallVec, unique_vec::UniqueVec};
+        type Rows = ConstVec<UniqueVec<SmallVec<[u8; 2]>>>;
+        let expected = "[[[0,127,255],[]],[[1,2]]]";
+        let rows: Rows = norito::json::from_str(expected).unwrap();
+        assert!(rows[0][0].0.spilled());
+        assert!(!rows[1][0].0.spilled());
+        assert_eq!(norito::json::to_json(&rows).unwrap(), expected);
+        assert_eq!(
+            norito::json::to_json_bounded(&rows, expected.len()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            norito::json::to_json_bounded(&rows, expected.len() - 1),
+            Err(norito::json::BoundedJsonError::BodyTooLarge)
+        );
+    }
     #[test]
     fn matches_vec_encoding_canonical_flags() {
         let items = vec![vec![0xAAu8; 17], vec![0xBBu8; 9], vec![0xCCu8; 23]];
@@ -571,24 +540,33 @@ mod tests {
         assert_eq!(decoded, expected_plain);
     }
     #[test]
-    fn unpacked_encoded_len_exact_is_none_when_element_exact_len_is_unknown() {
-        let _guard = ncore::DecodeFlagsGuard::enter(0);
+    fn hint_only_elements_keep_exact_length_unknown_in_every_layout() {
         let value = ConstVec::from(vec![InexactByte(1), InexactByte(2), InexactByte(3)]);
-        let mut bytes = Vec::new();
-        ncore::serialize_to_buffer(&value, &mut bytes).expect("serialize const vec");
-        assert_eq!(value.encoded_len_exact(), None);
-        assert_eq!(value.encoded_len_hint(), Some(bytes.len()));
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _guard = WireLayoutGuard::enter(layout);
+            let mut bytes = Vec::new();
+            ncore::serialize_to_buffer(&value, &mut bytes).unwrap();
+            assert_eq!(value.encoded_len_exact(), None);
+            assert_eq!(value.encoded_len_hint(), Some(bytes.len()));
+        }
     }
     #[test]
-    fn compact_len_updates_encoded_lengths() {
-        let flags = ncore::header_flags::COMPACT_LEN;
-        let _guard = ncore::DecodeFlagsGuard::enter(flags);
-        let value = ConstVec::from(vec![1_u8, 2_u8]);
-        let mut bytes = Vec::new();
-        ncore::serialize_to_buffer(&value, &mut bytes).expect("serialize const vec");
-        assert_eq!(value.encoded_len_exact(), Some(bytes.len()));
-        assert_eq!(value.encoded_len_hint(), Some(bytes.len()));
-        assert_eq!(bytes.len(), 12);
+    fn byte_lengths_match_the_declared_layout() {
+        for (layout, count, expected) in [
+            (WireLayout::Fixed, 2, 26),
+            (WireLayout::Compact, 2, 12),
+            (WireLayout::Dense, 0, 1),
+            (WireLayout::Dense, 127, 128),
+            (WireLayout::Dense, 128, 130),
+        ] {
+            let _guard = WireLayoutGuard::enter(layout);
+            let value = ConstVec::from(vec![0xAB_u8; count]);
+            let mut bytes = Vec::new();
+            ncore::serialize_to_buffer(&value, &mut bytes).unwrap();
+            assert_eq!(bytes.len(), expected);
+            assert_eq!(value.encoded_len_exact(), Some(expected));
+            assert_eq!(value.encoded_len_hint(), Some(expected));
+        }
     }
     #[test]
     fn encoded_len_exact_matches_compat_offsets() {

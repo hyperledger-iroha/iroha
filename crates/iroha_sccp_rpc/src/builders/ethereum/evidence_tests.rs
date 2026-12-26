@@ -56,7 +56,7 @@ impl EthereumSource for MemorySource {
     fn finality_update(&self) -> Result<EthereumNativeLightClientUpdateV1, BuildError> {
         self.finality
             .clone()
-            .ok_or_else(|| BuildError::Unavailable("no finality".into()))
+            .ok_or_else(|| BuildError::NotServed("no finality".into()))
     }
 
     fn committee_updates(
@@ -73,10 +73,11 @@ impl EthereumSource for MemorySource {
         &self,
         _tx_hash: &[u8; 32],
         _max_proof_bytes: usize,
+        _finalized: u64,
     ) -> Result<EvmEventBlockV1, BuildError> {
         self.event
             .clone()
-            .ok_or_else(|| BuildError::Unavailable("not mined".into()))
+            .ok_or_else(|| BuildError::NotServed("not mined".into()))
     }
 
     fn headers(&self, first: u64, last: u64) -> Result<Vec<Vec<u8>>, BuildError> {
@@ -85,7 +86,7 @@ impl EthereumSource for MemorySource {
                 self.headers
                     .get(&number)
                     .cloned()
-                    .ok_or_else(|| BuildError::Unavailable(format!("block {number} is not served")))
+                    .ok_or_else(|| BuildError::NotServed(format!("block {number}")))
             })
             .collect()
     }
@@ -96,9 +97,10 @@ impl EthereumSource for MemorySource {
         _event: u64,
         _event_hash: [u8; 32],
     ) -> Result<EthereumHistoryProofV1, BuildError> {
-        self.history.get(&anchor).cloned().ok_or_else(|| {
-            BuildError::Unavailable(format!("the state of block {anchor} is not served"))
-        })
+        self.history
+            .get(&anchor)
+            .cloned()
+            .ok_or_else(|| BuildError::NotServed(format!("the state of block {anchor}")))
     }
 }
 
@@ -309,7 +311,11 @@ fn beyond_the_windows_evidence_backfills_from_the_checkpoint() {
         bare.replay.sets().expect("sets"),
         Vec::new(),
     );
-    assert!(matches!(build(&bare), Err(BuildError::Unavailable(_))));
+    assert!(matches!(build(&bare), Err(BuildError::NotServed(_))));
+    // Within the window an endpoint that serves the state would still anchor it.
+    let mut unserved = scenario(300, false);
+    unserved.replay = bare.replay;
+    assert!(matches!(build(&unserved), Err(BuildError::NotServed(_))));
 }
 
 #[test]
@@ -350,7 +356,7 @@ fn unfinalized_and_lying_sources_are_refused() {
     let mut event = scenario.source.event.clone().expect("event");
     event.number = scenario.anchor + 1;
     scenario.source.event = Some(event);
-    assert!(matches!(build(&scenario), Err(BuildError::Unavailable(_))));
+    assert!(matches!(build(&scenario), Err(BuildError::NotServed(_))));
     // A header chain that does not link to the anchor is caught before submission.
     let mut scenario = self::scenario(4, false);
     let wrong = scenario.source.headers[&(EVENT + 1)].clone();
@@ -395,10 +401,11 @@ fn advances_step_a_light_client_twelve_periods_behind_under_256_kib() {
     // In one piece the advance exceeds the keeper's default budget and used to be dropped.
     let whole = build_advance(
         &source,
-        PERIOD,
+        &replay.light_client().expect("installed").head,
         AdvanceBudgetV1 {
             max_items: 16,
             max_bytes: usize::MAX,
+            partial: false,
         },
     )
     .expect("advance");
@@ -409,7 +416,7 @@ fn advances_step_a_light_client_twelve_periods_behind_under_256_kib() {
         if head.latest_finalized.source_height == finalized {
             break;
         }
-        let advance = build_advance(&source, head.latest_set_id, budget).expect("advance");
+        let advance = build_advance(&source, &head, budget).expect("advance");
         assert!(advance.len() <= budget.max_bytes);
         let delta = replay
             .advance(&advance, now)
@@ -419,6 +426,22 @@ fn advances_step_a_light_client_twelve_periods_behind_under_256_kib() {
         assert!(advances <= 3, "the light client catches up in a few steps");
     }
     assert!(advances >= 2);
+    // The same finality again, or an older one, verifies but moves nothing. It must not pass
+    // for an advance, or a keeper would stay on a frozen endpoint.
+    let head = replay.light_client().expect("installed").head;
+    assert!(matches!(
+        build_advance(&source, &head, budget),
+        Err(BuildError::UpToDate(_))
+    ));
+    let older = PERIOD * SLOTS_PER_PERIOD + 200;
+    let frozen = MemorySource {
+        finality: Some(beacon.finality_update_for(beacon.synthetic_execution(older), older + 65)),
+        ..MemorySource::default()
+    };
+    assert!(matches!(
+        build_advance(&frozen, &head, budget),
+        Err(BuildError::UpToDate(_))
+    ));
     assert_eq!(
         replay.light_client().expect("installed").head.latest_set_id,
         head_period
@@ -552,10 +575,10 @@ fn captured_mainnet_responses_build_advances_and_select_ancestry() {
         ETH,
         &initial,
     );
-    let stored = replay.light_client().expect("installed").head.latest_set_id;
-    assert_eq!(stored, 1_867);
+    let stored = replay.light_client().expect("installed").head;
+    assert_eq!(stored.latest_set_id, 1_867);
     let budget = AdvanceBudgetV1::for_params(&params(), 262_144);
-    let advance = build_advance(&source, stored, budget).expect("advance");
+    let advance = build_advance(&source, &stored, budget).expect("advance");
     replay
         .advance(&advance, now)
         .expect("the captured advance verifies");

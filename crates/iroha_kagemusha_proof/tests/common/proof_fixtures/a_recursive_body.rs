@@ -1333,7 +1333,9 @@ pub fn bootstrap_from_source(
             == (SourceProfile::Tagged {
                 buses: iroha_kagemusha_proof::a_relation::native::bootstrap::SOURCE_RANGE_BUSES,
             }) {
-        use iroha_kagemusha_proof::a_relation::native::bootstrap as native;
+        use iroha_kagemusha_proof::a_relation::native::{
+            Error as NativeError, bootstrap as native,
+        };
         let native_plan = native::Plan::new(
             operation.clone(),
             bootstrap_objects::policy(),
@@ -1456,7 +1458,7 @@ pub fn bootstrap_from_source(
             .prepare(input.clone(), MemoryBudget::DEFAULT)
             .unwrap()
             .into_retained();
-        assert!(matches!(other.resume(detached), Err(native::Error::Input)));
+        assert!(matches!(other.resume(detached), Err(NativeError::Input)));
         drop(other);
         let (actual, actual_public) = prepared.terminal_circuit().unwrap();
         assert_eq!(actual_public, public[0], "native unsplit frame");
@@ -1484,7 +1486,7 @@ pub fn bootstrap_from_source(
                 common::fresh_randomness(),
                 ProverConfig::default()
             ),
-            Err(native::Error::Artifact)
+            Err(NativeError::Artifact)
         ));
         let terminal_seal = installed.import_terminal(&original.pk, read).unwrap();
         let terminal_key = installed.bind_terminal(&terminal_seal, None).unwrap();
@@ -1500,7 +1502,7 @@ pub fn bootstrap_from_source(
                     ..ProverConfig::default()
                 }
             ),
-            Err(native::Error::Cancelled)
+            Err(NativeError::Cancelled)
         ));
         // D6a: the terminal runs on a session detached and resumed between fold calls.
         let session = installed.resume(session.into_retained()).unwrap();
@@ -1721,9 +1723,9 @@ impl NativeBootstrapOriginal {
         &self,
     ) -> Result<
         iroha_kagemusha_proof::a_relation::native::artifact::KeyArtifact<C>,
-        iroha_kagemusha_proof::a_relation::native::bootstrap::Error,
+        iroha_kagemusha_proof::a_relation::native::Error,
     > {
-        use iroha_kagemusha_proof::a_relation::native::{artifact::KeyArtifact, bootstrap::Error};
+        use iroha_kagemusha_proof::a_relation::native::{Error, artifact::KeyArtifact};
         let binding = iroha_plonk::DescriptorBinding::decode_v2(&self.descriptor)
             .map_err(|_| Error::Artifact)?;
         let key =
@@ -1738,7 +1740,7 @@ fn install_native_bootstrap(
     config: iroha_plonk::keys::pk::artifact::ReadConfig,
 ) -> Result<
     iroha_kagemusha_proof::a_relation::native::bootstrap::Prover,
-    iroha_kagemusha_proof::a_relation::native::bootstrap::Error,
+    iroha_kagemusha_proof::a_relation::native::Error,
 > {
     use iroha_kagemusha_proof::a_relation::native::bootstrap::Prover;
     let prover = Prover::from_artifacts(plan, original.metadata()?)?;

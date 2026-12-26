@@ -15,8 +15,6 @@ structure State where
   /-- Key-image namespace for FCMP++, nullifier namespace for IVM and PQ-MASP. -/
   spent : RootGroup → Nat → Option Spent
   bridge : Bridge.State
-  inputSlots : Nat
-  outputSlots : Nat
 
 def bridgeLens : Lens State Bridge.State where
   get := State.bridge
@@ -64,6 +62,8 @@ No membership anchor participates in appending to the mutation head. -/
 def successor (c : Evidence) (e : Submission.Envelope Statement) (v : View) (s : State) :=
   restored c.tree e.statement.group (v.rows ++ outputRows c e v s)
 
+/-- Native checks on a completed attempt. Local refusals while reserving nullifier and output
+buffers defer before the successor is published. -/
 def nativeChecks (c : Evidence) (e : Submission.Envelope Statement) (v : View) (s : State) :=
   let x := e.statement
   let g := x.group
@@ -82,7 +82,6 @@ def nativeChecks (c : Evidence) (e : Submission.Envelope Statement) (v : View) (
     | _ => reserve.isNone,.policy),
    ((batch c e s).valid g.protocol,.policy),
    (sizeBound v.config (v.head.latest.epoch+1) (v.rows.length+(x.outputs c).length),.arithmetic),
-   (g.protocol == .fcmp || decide (x.inputs.length ≤ s.inputSlots ∧ (x.outputs c).length ≤ s.outputSlots),.arithmetic),
    (decide (v.rows.length + (x.outputs c).length ≤ u64Max),.arithmetic),
    (s.common.consensus.retention != 0,.policy),
    (decide (min (v.history.length+1) s.common.consensus.retention ≤ u32Max),.arithmetic)]

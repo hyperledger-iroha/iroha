@@ -30,7 +30,7 @@ test("proof page captures original trust bytes, credentials and request before l
     localSigningContext: new LocalSigningContext(network, 753),
     fetchImpl: async () => assert.fail("the captured request owner must be used"),
     [TORII_TEST_NATIVE_BINDING]: {
-      connectNoritoBridgeAbiVersion: () => 33,
+      connectNoritoBridgeAbiVersion: () => 34,
       validationFeeCurrentPolicyProofRequestV1(bytes) {
         assert.deepEqual(bytes, Buffer.from([100, 57])); return Buffer.of(8);
       },
@@ -61,6 +61,69 @@ test("proof page captures original trust bytes, credentials and request before l
   const result = await pending;
   assert.equal(requests, 1);
   assert.equal(result.projection.evaluated_block_height, 127n);
+});
+
+test("proof verification receives a snapshot of each chunk even when the reader reuses storage", async () => {
+  const client = new ToriiClient("https://torii.invalid", {
+    localSigningContext: new LocalSigningContext(network, 753),
+    [TORII_TEST_NATIVE_BINDING]: {
+      connectNoritoBridgeAbiVersion: () => 34,
+      validationFeeCurrentPolicyProofRequestV1: () => Buffer.of(8),
+      validationFeeVerifyCurrentPolicyProofV1(proof) {
+        assert.deepEqual(proof, Buffer.of(9, 10));
+        return { projectionJson: JSON.stringify(projection()), promotedCheckpointNorito: Buffer.from([127, 189]) };
+      },
+    },
+  });
+  const chunk = Buffer.of(0);
+  let reads = 0;
+  client._request = async () => ({
+    status: 200,
+    headers: new Headers({ "content-type": "application/x-norito", "content-length": "2" }),
+    body: { getReader: () => ({
+      async read() {
+        if (reads === 2) return { done: true, value: undefined };
+        chunk[0] = 9 + reads++;
+        return { done: false, value: chunk };
+      },
+      releaseLock() {},
+    }) },
+  });
+  const page = await client.getValidationFeeCurrentPolicyProofPage(trust(), null, {
+    canonicalAuth: { accountId, privateKey: Buffer.alloc(32, 0x31) },
+  });
+  assert.deepEqual(page.proofNorito, Buffer.of(9, 10));
+});
+
+test("proof pages reject truncated and aborted bodies before verification", { timeout: 2000 }, async () => {
+  const client = new ToriiClient("https://torii.invalid", {
+    localSigningContext: new LocalSigningContext(network, 753),
+    [TORII_TEST_NATIVE_BINDING]: {
+      connectNoritoBridgeAbiVersion: () => 34,
+      validationFeeCurrentPolicyProofRequestV1: () => Buffer.of(8),
+      validationFeeVerifyCurrentPolicyProofV1() { assert.fail("incomplete proof reached verification"); },
+    },
+  });
+  const controller = new AbortController();
+  const read = () => client.getValidationFeeCurrentPolicyProofPage(trust(), null, {
+    signal: controller.signal, canonicalAuth: { accountId, privateKey: Buffer.alloc(32, 0x31) },
+  });
+  const headers = { "content-type": "application/x-norito", "content-length": "2" };
+  client._request = async () => new Response(Buffer.of(9), { headers });
+  await assert.rejects(read(), /Content-Length/u);
+
+  const reading = Promise.withResolvers();
+  let cancelled = false;
+  client._request = async () => new Response(new ReadableStream({
+    pull() { reading.resolve(); },
+    cancel() { cancelled = true; return new Promise(() => {}); },
+  }, { highWaterMark: 0 }), { headers });
+  const pending = read();
+  await reading.promise;
+  const reason = new Error("stop reading proof");
+  controller.abort(reason);
+  await assert.rejects(pending, (error) => error === reason);
+  assert.equal(cancelled, true);
 });
 
 test("catch-up retains initial trust, options and page owner across every await", async () => {

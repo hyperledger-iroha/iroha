@@ -83,6 +83,7 @@ fn test_state_value_gas(path: &impl AsRef<str>, value_len: usize) -> u64 {
 }
 include!("host/core_codec_and_contract_tests.rs");
 include!("host/native_event_tests.rs");
+include!("host/point_state_tests.rs");
 
 #[test]
 fn remote_spend_asset_scope_respects_registered_balance_policy() {
@@ -982,7 +983,7 @@ fn dispatch_call_contract_syscall(
     (result, vm, durable_state_overlay, target_ptr)
 }
 fn install_nested_dispatch_fixture(state: &State, authority: &AccountId, caller: &ContractAddress) {
-    use ivm_abi::baseline::{encoding::wide, instruction::wide::arithmetic};
+    use ivm_abi::{encoding::wide, instruction::wide::arithmetic};
     let mut code = Vec::new();
     // The generic authenticated probe owns its root result table. Separate
     // staging registers preserve all six typed-call operands across root setup.
@@ -992,10 +993,9 @@ fn install_nested_dispatch_fixture(state: &State, authority: &AccountId, caller:
         );
     }
     code.extend_from_slice(
-        &crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_CALL_CONTRACT).to_le_bytes(),
+        &ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_CALL_CONTRACT).to_le_bytes(),
     );
-    // The caller is a registered contract that the ABI V1 root runs on the baseline engine.
-    let program = build_authenticated_baseline_test_contract_program(&code, false);
+    let program = build_authenticated_test_contract_program(&code, false);
     rebind_test_contract_program(state, authority, caller, program);
 }
 
@@ -1204,7 +1204,9 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         build_fixture_account(&subscriber, &provider),
     ];
     let world = World::with_assets(domains, accounts, [plan_def, charge_def], [asset], [nft]);
-    let bytecode = IvmBytecode::from_compiled(ivm::ProgramMetadata::default().encode());
+    let bytecode = IvmBytecode::from_compiled(
+        iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+    );
     let mut trigger_metadata = Metadata::default();
     let trigger_ref_key: Name = SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse().unwrap();
     trigger_metadata.insert(
@@ -1213,6 +1215,14 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
             subscription_nft_id: nft_id.clone(),
         }),
     );
+    use crate::smartcontracts::isi::triggers::{BILLING_DEFERRED_AT_MS, progress};
+    trigger_metadata.insert(
+        iroha_torii_shared::subscriptions::subscription_billing_binding_key(&nft_id),
+        Json::new(true),
+    );
+    let renewal_metadata = trigger_metadata.clone();
+    trigger_metadata.insert(progress::DECLARATION_KEY.parse().unwrap(), Json::new(4_u32));
+    progress::initialize(&mut trigger_metadata, 3);
     // Runtime registration metadata is present on real triggers and must be stripped
     // before re-registering, otherwise registration rejects reserved keys.
     trigger_metadata.insert(
@@ -1222,6 +1232,11 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
     trigger_metadata.insert(
         "__registered_at_ms".parse().unwrap(),
         Json::from(12_345_u64),
+    );
+    let deferred_at_ms = 13_000_u64;
+    trigger_metadata.insert(
+        BILLING_DEFERRED_AT_MS.parse().unwrap(),
+        Json::from(deferred_at_ms),
     );
     let schedule = Schedule {
         start_ms: scheduled_at_ms,
@@ -1234,7 +1249,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         TimeEventFilter(ExecutionTime::Schedule(schedule)),
     )
     .expect("test scheduled trigger action satisfies its authority invariant");
-    action.metadata = trigger_metadata.clone();
+    action.metadata = trigger_metadata;
     let trigger = SpecializedTrigger::new(trigger_id.clone(), action);
     {
         let mut block = world.triggers.block();
@@ -1254,7 +1269,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
     host.set_telemetry(StateTelemetry::new(Arc::clone(&metrics), true));
     host.set_query_state(&view);
     host.set_trigger_id(trigger_id.clone());
-    host.set_block_time_ms(scheduled_at_ms);
+    host.set_block_time_ms(deferred_at_ms + 1);
     let mut vm = IVM::new(1_000_000);
     let gas = host
         .syscall(ivm_sys::SYSCALL_SUBSCRIPTION_BILL, &mut vm)
@@ -1279,7 +1294,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         subscription_nft_id: nft_id.clone(),
         period_start_ms: scheduled_at_ms - period_ms,
         period_end_ms: scheduled_at_ms,
-        attempted_at_ms: scheduled_at_ms,
+        attempted_at_ms: deferred_at_ms + 1,
         amount: amount.clone(),
         asset_definition: charge_asset_id.clone(),
         status: SubscriptionInvoiceStatus::Paid,
@@ -1303,14 +1318,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         TimeEventFilter(ExecutionTime::Schedule(expected_schedule)),
     )
     .expect("trigger action fixture satisfies validation invariants")
-    .with_metadata({
-        let mut metadata = trigger_metadata;
-        let registered_height_key: Name = "__registered_block_height".parse().unwrap();
-        metadata.remove(&registered_height_key);
-        let registered_time_key: Name = "__registered_at_ms".parse().unwrap();
-        metadata.remove(&registered_time_key);
-        metadata
-    });
+    .with_metadata(renewal_metadata);
     let expected_trigger = Trigger::new(trigger_id.clone(), expected_action);
     let expected_register = InstructionBox::from(Register::trigger(expected_trigger));
     assert_eq!(
@@ -2654,7 +2662,7 @@ fn execute_instruction_syscall_accepts_code_literal_ballot_instruction() {
             seiyaku_name: "CodeLiteralBallotHarness".to_owned(),
             compiler_fingerprint: "iroha-core-host-tests".to_owned(),
             // A C10 harness program (C10 header and encoders): it binds C10's ABI V1 surface.
-            abi_hash: ivm_sys::compute_c10_abi_hash(ivm::SyscallPolicy::AbiV1),
+            abi_hash: ivm_sys::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
             features_bitmap: ivm::CONTRACT_FEATURE_BIT_ZK,
             access_set_hints: None,
             kotoba: Vec::new(),
@@ -3998,6 +4006,55 @@ fn get_authority_allocates_in_input_bump() {
     assert_eq!(decoded, authority);
 }
 #[test]
+fn core_query_account_filter_defers_enclosing_decode_refusal() {
+    let mut vm = IVM::new(1_000_000);
+    let account = fixture_account("alice");
+    let pointer = store_tlv(&mut vm, PointerType::AccountId, &norito_blob(&account));
+    let exhausted = norito::core::DecodeLimits::new(0, 0, 0, 0, 0);
+    let refused = norito::core::with_decode_limits_scope(exhausted, || {
+        CoreQueryAccountFilter::decode(&vm, pointer)
+    })
+    .err()
+    .expect("the enclosing scope refuses the account filter");
+    assert!(matches!(
+        refused,
+        ivm::VMError::Deferred(VmDeferral::DecodeDeferred(_))
+    ));
+    assert_eq!(refused.metered_gas(), None);
+    let retried = CoreQueryAccountFilter::decode(&vm, pointer).unwrap();
+    assert_eq!(retried.account, Some(account));
+}
+#[test]
+fn typed_pointer_decode_defers_local_refusal_and_traps_malformed_payloads() {
+    let mut vm = IVM::new(1_000_000);
+    let path = state_path_for_test(&"orders/1");
+    let pointer = store_state_path_tlv(&mut vm, &"orders/1");
+    let exhausted =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refused = norito::core::with_decode_limits_scope(exhausted, || {
+        CoreHost::decode_tlv_typed::<StatePath>(&vm, pointer, PointerType::NoritoBytes)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ivm::VMError::Deferred(VmDeferral::DecodeDeferred(_))
+        ),
+        "local decoder capacity cannot become a deterministic trap: {refused:?}"
+    );
+    assert_eq!(refused.metered_gas(), None);
+    assert_eq!(
+        CoreHost::decode_tlv_typed::<StatePath>(&vm, pointer, PointerType::NoritoBytes)
+            .expect("decode with capacity"),
+        path
+    );
+    let malformed = store_tlv(&mut vm, PointerType::NoritoBytes, &[0xFF]);
+    assert!(matches!(
+        CoreHost::decode_tlv_typed::<StatePath>(&vm, malformed, PointerType::NoritoBytes),
+        Err(ivm::VMError::Trap(VmTrap::DecodeError))
+    ));
+}
+#[test]
 fn get_authority_spills_to_owned_heap_after_input_exhaustion() {
     let authority: AccountId = fixture_account("alice");
     let mut host = CoreHost::new(authority.clone());
@@ -4065,7 +4122,7 @@ fn resolve_account_alias_syscall_reads_current_alias_binding() {
     let mut tx = block.transaction();
     seed_test_call_hash(&mut tx, 0xA1);
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     let alias = AccountAlias::domainless("merchant".parse().expect("alias label"), paynet);
     tx.world_mut_for_testing().add_account_permission(
         &authority,
@@ -4143,7 +4200,7 @@ fn resolve_account_alias_syscall_rejects_invalid_alias_literal_without_trimming(
     let mut tx = block.transaction();
     seed_test_call_hash(&mut tx, 0xA3);
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     tx.apply();
     block
         .commit_world_overlay_for_testing()
@@ -4178,7 +4235,7 @@ fn resolve_account_alias_syscall_requires_authoritative_alias_binding() {
     let mut tx = block.transaction();
     seed_test_call_hash(&mut tx, 0xA4);
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     tx.world_mut_for_testing().add_account_permission(
         &authority,
         Permission::from(CanResolveAccountAlias {
@@ -4224,7 +4281,7 @@ fn resolve_account_alias_syscall_requires_dataspace_permission() {
     let mut tx = block.transaction();
     seed_test_call_hash(&mut tx, 0xB1);
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     tx.world_mut_for_testing().add_account_permission(
         &authority,
         Permission::from(CanManageAccountAlias {
@@ -4302,7 +4359,7 @@ fn resolve_account_alias_syscall_reads_current_domain_qualified_binding() {
     let mut block = state.block(header);
     let mut tx = block.transaction();
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     seed_test_call_hash(&mut tx, 0xF1);
     SeedTestAccountAliasLease::new(
         alias.clone(),
@@ -4434,7 +4491,7 @@ fn resolve_account_alias_syscall_requires_domain_permission_for_domain_qualified
     let mut block = state.block(header);
     let mut tx = block.transaction();
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     seed_test_call_hash(&mut tx, 0xF2);
     tx.world_mut_for_testing().add_account_permission(
         &authority,
@@ -4541,7 +4598,7 @@ fn resolve_account_alias_syscall_accepts_domain_permission_without_dataspace_per
     let mut block = state.block(header);
     let mut tx = block.transaction();
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     seed_test_call_hash(&mut tx, 0xF3);
     tx.world_mut_for_testing().add_account_permission(
         &authority,
@@ -4869,8 +4926,8 @@ fn typed_contract_call_rejects_private_witness_callee_before_execution() {
         "seiyaku PrivateCallee { kotoage fn main() authorize(anyone) {} }",
         1,
     );
-    let syscall = crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_GET_PRIVATE_INPUT);
-    let program = build_authenticated_baseline_test_contract_program(&syscall.to_le_bytes(), true);
+    let syscall = ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_GET_PRIVATE_INPUT);
+    let program = build_authenticated_test_contract_program(&syscall.to_le_bytes(), true);
     assert_eq!(
         crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program.clone()))
             .unwrap()
@@ -6625,11 +6682,12 @@ fn artifact_test_signed_root(
     } else {
         panic!("artifact fixture requires a known actual signer");
     };
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     TransactionBuilder::new(
         network_id,
         authority.clone(),
@@ -7175,7 +7233,7 @@ fn seed_alias_contract_case(
         seed_test_call_hash(&mut tx, seed);
     }
     tx.nexus.dataspace_catalog = fixture.state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = fixture.state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = fixture.state.nexus.read().dataspace_catalog.clone();
     let mut rebound_alias = None;
     match case.setup {
         AliasContractSetupV1::DomainlessCurrent
@@ -11118,6 +11176,7 @@ fn registered_stark_batch_fixture(
     envelope
 }
 include!("host/zk_verification_tests.rs");
+include!("host/decode_refusal_tests.rs");
 #[test]
 fn input_publish_tlv_is_forwarded_to_default_host() {
     // Build a minimal program that calls INPUT_PUBLISH_TLV and then HALT
@@ -11498,7 +11557,7 @@ fn runtime_obligation_profile_vm(gas: u64) -> IVM {
     let compiler = kotodama_lang::compiler::Compiler::new_with_options(
         kotodama_lang::compiler::CompilerOptions {
             host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
-            ..kotodama_lang::compiler::CompilerOptions::c10()
+            ..kotodama_lang::compiler::CompilerOptions::default()
         },
     );
     let bytes = compiler
@@ -11623,7 +11682,7 @@ fn runtime_obligation_host_gas_refusal_publishes_no_effect_or_return() {
     let compiler = kotodama_lang::compiler::Compiler::new_with_options(
         kotodama_lang::compiler::CompilerOptions {
             host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
-            ..kotodama_lang::compiler::CompilerOptions::c10()
+            ..kotodama_lang::compiler::CompilerOptions::default()
         },
     );
     let program = compiler

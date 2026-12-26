@@ -28,64 +28,16 @@ isi! {
 impl crate::seal::Instruction for ClaimTwitterFollowReward {}
 impl crate::seal::Instruction for SendToTwitter {}
 impl crate::seal::Instruction for CancelTwitterEscrow {}
-fn social_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for ClaimTwitterFollowReward {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = social_decode_flags();
-        let mut offset = 0usize;
-        let binding_hash = super::decode_aos_canonical_field::<crate::oracle::KeyedHash>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { binding_hash }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SendToTwitter {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = social_decode_flags();
-        let mut offset = 0usize;
-        let binding_hash = super::decode_aos_canonical_field::<crate::oracle::KeyedHash>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let amount = super::decode_aos_canonical_field::<iroha_primitives::numeric::Quantity>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                binding_hash,
-                amount,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for CancelTwitterEscrow {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = social_decode_flags();
-        let mut offset = 0usize;
-        let binding_hash = super::decode_aos_canonical_field::<crate::oracle::KeyedHash>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { binding_hash }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(ClaimTwitterFollowReward {
+    binding_hash: crate::oracle::KeyedHash,
+});
+super::impl_aos_decode_from_slice!(SendToTwitter {
+    binding_hash: crate::oracle::KeyedHash,
+    amount: iroha_primitives::numeric::Quantity,
+});
+super::impl_aos_decode_from_slice!(CancelTwitterEscrow {
+    binding_hash: crate::oracle::KeyedHash,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

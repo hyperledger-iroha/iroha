@@ -26,14 +26,14 @@
 use crate::{
     BFV_EXACT_EVALUATOR_MAX_MULTIPLICATIVE_DEPTH_U8, BfvAffineCircuit, BfvCiphertext, BfvError,
     BfvEvaluationKeyBundle, BfvIdentifierCiphertext, BfvIdentifierPublicParameters, BfvParameters,
-    BfvRnsModulusChain, BfvSecretKey, Hash, RAM_LFE_BFV_IDENTIFIER_MAX_INPUT_BYTES,
-    RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT, RAM_LFE_BFV_PLAINTEXT_MODULUS, add_ciphertexts_rns_exact,
-    add_plain_scalar, decrypt, decrypt_identifier, derive_identifier_key_material_from_seed,
-    evaluate_affine_circuit, multiply_ciphertexts_rns_exact, multiply_plain_scalar,
-    registered_bfv_parameter_digest, registered_bfv_rns_modulus_chain,
-    subtract_ciphertexts_rns_exact, validate_registered_bfv_parameters,
+    BfvRnsModulusChain, BfvSecretKey, Hash, LocalCodecRefusal,
+    RAM_LFE_BFV_IDENTIFIER_MAX_INPUT_BYTES, RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT,
+    RAM_LFE_BFV_PLAINTEXT_MODULUS, add_ciphertexts_rns_exact, add_plain_scalar, decrypt_identifier,
+    derive_identifier_key_material_from_seed, evaluate_affine_circuit,
+    multiply_ciphertexts_rns_exact, multiply_plain_scalar, registered_bfv_parameter_digest,
+    registered_bfv_rns_modulus_chain, subtract_ciphertexts_rns_exact,
+    validate_registered_bfv_parameters,
 };
-use hex::FromHex as _;
 use hkdf::SimpleHkdf;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
@@ -66,6 +66,8 @@ mod phone_control;
 mod reference;
 #[cfg(test)]
 mod specification_tests;
+mod taira;
+mod taira_bfv;
 mod trace;
 pub use bgv_affine::{
     RamLfeBgvAffineErrorV1, RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1,
@@ -125,6 +127,12 @@ pub use reference::{
     RamLfeReferenceExecutionV1, RamLfeReferenceInputV1, RamLfeReferenceTraceV1,
     ram_lfe_reference_evaluate_v1, ram_lfe_reference_execute_v1,
 };
+#[cfg(feature = "rand")]
+pub use taira::{TairaAffineError, evaluate_taira_affine};
+pub use taira::{TairaAffineEvaluation, expected_taira_affine};
+#[cfg(feature = "rand")]
+pub use taira_bfv::encrypt_taira_bfv_input;
+pub use taira_bfv::{evaluate_taira_bfv_with_hidden_program, taira_bfv_key_material};
 pub use trace::RamLfeProgramExecutionTrace;
 use trace::{OwnedCiphertext, OwnedCiphertexts};
 mod policy_secret;
@@ -162,9 +170,30 @@ const RAM_LFE_PROOF_BACKEND_MAX_BYTES: usize = 128;
 const RAM_LFE_PROOF_CIRCUIT_ID_MAX_BYTES: usize = 256;
 const RAM_LFE_PROOF_VERIFYING_KEY_MAX_BYTES: usize = 1_048_576;
 const MAX_INPUT_BYTES: usize = 1_048_576;
+/// Minimum byte length for a uniformly generated resolver key targeting 128-bit quantum search.
+/// Length alone cannot establish entropy. Provision keys using an OS cryptographic RNG.
+pub const RAM_LFE_SECRET_MIN_BYTES: usize = 32;
 /// Maximum hidden RAM-LFE secret size accepted by evaluators and runtime configuration.
 pub const RAM_LFE_SECRET_MAX_BYTES: usize = 4096;
 const RAM_LFE_SECRET_REDACTED: &str = "[REDACTED RAM-LFE secret]";
+
+/// Check the pinned signing suite and public-key envelope for RAM-LFE and identifier attestations.
+///
+/// # Errors
+/// Returns [`crate::Error::BadSignature`] for every other suite or a malformed key.
+pub fn require_attestation_key(key: &crate::PublicKey) -> Result<(), crate::Error> {
+    let (algorithm, bytes) = key.try_to_bytes().map_err(|_| crate::Error::BadSignature)?;
+    if algorithm != crate::Algorithm::MlDsa87 {
+        return Err(crate::Error::BadSignature);
+    }
+    crate::validate_public_key_structure(algorithm, bytes).map_err(|_| crate::Error::BadSignature)
+}
+
+fn weak_resolver_secret(secret: &[u8]) -> bool {
+    secret.len() < RAM_LFE_SECRET_MIN_BYTES
+        || secret.iter().fold(0_u8, |acc, &byte| acc | byte) == 0
+}
+
 /// Validated, zeroizing hidden RAM-LFE secret material.
 ///
 /// Clones share one allocation so passing configuration into a runtime does not leave additional
@@ -173,6 +202,22 @@ const RAM_LFE_SECRET_REDACTED: &str = "[REDACTED RAM-LFE secret]";
 #[derive(Clone, PartialEq, Eq)]
 pub struct RamLfeSecret(Arc<Zeroizing<Vec<u8>>>);
 impl RamLfeSecret {
+    /// Generate a fresh 256-bit resolver secret using operating-system entropy.
+    ///
+    /// # Errors
+    /// Returns [`RamLfeSecretError::EntropyUnavailable`] if the entropy source fails.
+    #[cfg(feature = "rand")]
+    pub fn generate() -> Result<Self, RamLfeSecretError> {
+        use rand_core::TryRng as _;
+        let mut bytes = Zeroizing::new(vec![0_u8; RAM_LFE_SECRET_MIN_BYTES]);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|_| RamLfeSecretError::EntropyUnavailable)?;
+        if bytes.iter().all(|&byte| byte == bytes[0]) {
+            return Err(RamLfeSecretError::EntropyUnavailable);
+        }
+        Ok(Self(Arc::new(bytes)))
+    }
     /// Borrow the validated secret bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
@@ -220,6 +265,9 @@ impl TryFrom<Vec<u8>> for RamLfeSecret {
                 maximum: RAM_LFE_SECRET_MAX_BYTES,
             });
         }
+        if weak_resolver_secret(&bytes) {
+            return Err(RamLfeSecretError::Weak);
+        }
         Ok(Self(Arc::new(bytes)))
     }
 }
@@ -231,8 +279,15 @@ impl FromStr for RamLfeSecret {
             .strip_prefix("0x")
             .or_else(|| value.strip_prefix("0X"))
             .unwrap_or(value);
-        let bytes = Vec::from_hex(value).map_err(RamLfeSecretError::InvalidHex)?;
-        Self::try_from(bytes)
+        if value.len() > RAM_LFE_SECRET_MAX_BYTES * 2 {
+            return Err(RamLfeSecretError::TooLarge {
+                actual: value.len().div_ceil(2),
+                maximum: RAM_LFE_SECRET_MAX_BYTES,
+            });
+        }
+        let mut bytes = Zeroizing::new(vec![0_u8; value.len() / 2]);
+        hex::decode_to_slice(value, &mut bytes).map_err(RamLfeSecretError::InvalidHex)?;
+        Self::try_from(std::mem::take(&mut *bytes))
     }
 }
 #[cfg(feature = "json")]
@@ -248,9 +303,17 @@ impl json::JsonDeserialize for RamLfeSecret {
 /// Errors raised while constructing hidden RAM-LFE secret material.
 #[derive(Debug, Clone, Copy, Error)]
 pub enum RamLfeSecretError {
+    /// The OS random source failed or produced a constant block.
+    #[error("RAM-LFE key generation could not obtain fresh entropy")]
+    EntropyUnavailable,
     /// The secret is empty.
     #[error("RAM-LFE secret must not be empty")]
     Empty,
+    /// The secret is too short or all zero.
+    #[error(
+        "RAM-LFE secret must contain at least {RAM_LFE_SECRET_MIN_BYTES} bytes and cannot be all zero"
+    )]
+    Weak,
     /// The secret exceeds the evaluator limit.
     #[error("RAM-LFE secret is {actual} bytes; maximum is {maximum} bytes")]
     TooLarge {
@@ -426,7 +489,7 @@ pub struct BfvProgrammedPublicParameters {
 pub enum RamLfeBackend {
     /// HKDF-SHA3-512 commitment-bound PRF evaluator.
     HkdfSha3_512PrfV1,
-    /// BFV-backed secret affine evaluator producing a 32-byte opaque seed.
+    /// BFV-backed secret affine evaluator returning 32 encrypted byte slots.
     BfvAffineV1,
     /// BFV-backed stateful secret program with non-linear per-slot transforms.
     BfvProgrammedV1,
@@ -548,6 +611,11 @@ pub enum RamLfeError {
     /// The hidden policy secret must not be empty.
     #[error("policy secret must not be empty")]
     EmptySecret,
+    /// The resolver secret does not meet the minimum length and nonzero requirements.
+    #[error(
+        "resolver secret must contain at least {RAM_LFE_SECRET_MIN_BYTES} bytes and cannot be all zero"
+    )]
+    WeakResolverSecret,
     /// The hidden policy secret exceeded the backend limit.
     #[error("policy secret exceeds the maximum supported length")]
     SecretTooLarge,
@@ -560,6 +628,10 @@ pub enum RamLfeError {
     /// Norito failed to encode an internal transcript.
     #[error("policy transcript encoding failed: {0}")]
     TranscriptEncoding(String),
+    /// This process did not finish decoding or encoding public material. It says nothing about
+    /// the material, so no node may commit it as a verdict.
+    #[error("RAM-LFE codec work did not finish: {0}")]
+    CodecUnfinished(LocalCodecRefusal),
     /// HKDF failed to expand the requested output material.
     #[error("HKDF expansion failed")]
     DerivationFailed,
@@ -573,7 +645,7 @@ pub enum RamLfeError {
     #[error("phone nullifier requires canonical E.164 input")]
     NonCanonicalPhone,
     /// The private phone-nullifier key must carry at least 256 bits of entropy.
-    #[error("phone nullifier secret must be at least 32 bytes")]
+    #[error("phone nullifier secret must contain at least 32 bytes and cannot be all zero")]
     WeakPhoneNullifierSecret,
     /// The declared class does not admit an instruction of the hidden program.
     #[error("instruction {instruction} ({opcode}) is not admitted by RAM-LFE class {class}")]
@@ -649,8 +721,8 @@ pub enum RamLfeError {
 ///
 /// Returns [`RamLfeError::NonCanonicalPhone`] unless `canonical_phone` is exact
 /// E.164 (`+`, a nonzero leading digit, 2..=15 digits in total),
-/// [`RamLfeError::WeakPhoneNullifierSecret`] when `secret` is shorter than 32
-/// bytes, and [`RamLfeError::DerivationFailed`] if HKDF expansion fails.
+/// [`RamLfeError::WeakPhoneNullifierSecret`] when `secret` is all zero or shorter than
+/// 32 bytes, and [`RamLfeError::DerivationFailed`] if HKDF expansion fails.
 pub fn derive_phone_retail_nullifier_v1(
     secret: &[u8],
     network_id: &[u8; Hash::LENGTH],
@@ -665,7 +737,7 @@ pub fn derive_phone_retail_nullifier_v1(
     {
         return Err(RamLfeError::NonCanonicalPhone);
     }
-    if secret.len() < Hash::LENGTH {
+    if weak_resolver_secret(secret) {
         return Err(RamLfeError::WeakPhoneNullifierSecret);
     }
     let hkdf = SimpleHkdf::<Sha3_512>::new(Some(network_id), secret);
@@ -787,6 +859,10 @@ pub fn policy_commitment(
     secret: &[u8],
     public_parameters: Vec<u8>,
 ) -> Result<PolicyCommitment, RamLfeError> {
+    validate_secret(secret)?;
+    if weak_resolver_secret(secret) {
+        return Err(RamLfeError::WeakResolverSecret);
+    }
     build_policy_commitment(secret, public_parameters, RamLfeBackend::HkdfSha3_512PrfV1)
 }
 /// Return the default public execution profile for the programmed BFV backend.
@@ -851,7 +927,7 @@ pub fn identifier_hashes_from_output_hash(program_id: &[u8], output_hash: &Hash)
 ///
 /// # Errors
 /// Returns [`RamLfeError`] when the encryption parameters are not registered
-/// production BFV parameters or the evaluation-key metadata is invalid.
+/// diagnostic BFV parameters or the evaluation-key metadata is invalid.
 pub fn try_bfv_programmed_public_parameters(
     encryption: BfvIdentifierPublicParameters,
     evaluation_keys: BfvEvaluationKeyBundle,
@@ -868,7 +944,7 @@ pub fn try_bfv_programmed_public_parameters(
 ///
 /// # Errors
 /// Returns [`RamLfeError`] when the encryption parameters are not registered
-/// production BFV parameters, the evaluation keys are not valid for the
+/// diagnostic BFV parameters, the evaluation keys are not valid for the
 /// programmed backend, or the hidden-program/proof metadata fails admission.
 pub fn try_bfv_programmed_public_parameters_with_program(
     encryption: BfvIdentifierPublicParameters,
@@ -904,12 +980,18 @@ pub fn try_bfv_programmed_public_parameters_with_program(
 /// Decode programmed BFV public parameters.
 ///
 /// # Errors
-/// Returns [`RamLfeError`] when the public parameter payload is malformed.
+/// Returns [`RamLfeError`] when the public parameter payload is malformed, and
+/// [`RamLfeError::CodecUnfinished`] when this process could not finish reading it.
 pub fn decode_bfv_programmed_public_parameters(
     public_parameters: &[u8],
 ) -> Result<BfvProgrammedPublicParameters, RamLfeError> {
     let value: BfvProgrammedPublicParameters = norito::decode_from_bytes(public_parameters)
-        .map_err(|err| RamLfeError::TranscriptEncoding(err.to_string()))?;
+        .map_err(|err| {
+            LocalCodecRefusal::of_decode(&err).map_or_else(
+                || RamLfeError::TranscriptEncoding(err.to_string()),
+                RamLfeError::CodecUnfinished,
+            )
+        })?;
     value
         .encryption
         .validate()
@@ -1176,6 +1258,41 @@ fn hkdf_request_transcript(
 #[path = "ram_lfe/canonical_transcript_tests.rs"]
 mod canonical_transcript_tests;
 
+/// Recompute Taira's public opaque identifier and receipt hash for the
+/// returned BFV ciphertext frame. Verify the resolver signature separately.
+///
+/// # Errors
+/// Returns an error for non-BFV commitments.
+pub fn taira_bfv_output_hashes(
+    commitment: &PolicyCommitment,
+    output: &[u8],
+) -> Result<(Hash, Hash), RamLfeError> {
+    let (opaque_domain, receipt_domain) = match commitment.backend {
+        RamLfeBackend::BfvAffineV1 => (
+            BFV_AFFINE_OPAQUE_HASH_DOMAIN,
+            BFV_AFFINE_RECEIPT_HASH_DOMAIN,
+        ),
+        RamLfeBackend::BfvProgrammedV1 => (
+            BFV_PROGRAM_OPAQUE_HASH_DOMAIN,
+            BFV_PROGRAM_RECEIPT_HASH_DOMAIN,
+        ),
+        RamLfeBackend::HkdfSha3_512PrfV1 => {
+            return Err(RamLfeError::UnsupportedBackend(
+                commitment.backend.as_str().into(),
+            ));
+        }
+    };
+    let opaque_id =
+        Hash::new_from_chunks(&[opaque_domain, commitment.policy_hash.as_ref(), output]);
+    let receipt_hash = Hash::new_from_chunks(&[
+        receipt_domain,
+        commitment.policy_hash.as_ref(),
+        output,
+        opaque_id.as_ref(),
+    ]);
+    Ok((opaque_id, receipt_hash))
+}
+
 fn evaluate_bfv_affine(
     secret: &[u8],
     commitment: &PolicyCommitment,
@@ -1186,7 +1303,7 @@ fn evaluate_bfv_affine(
         return Err(RamLfeError::CommitmentMismatch);
     }
     let public_parameters = decode_bfv_public_parameters(&commitment.public_parameters)?;
-    let (derived_public_parameters, secret_key, _) = derive_identifier_key_material_from_seed(
+    let (derived_public_parameters, _, _) = derive_identifier_key_material_from_seed(
         &public_parameters.parameters,
         public_parameters.max_input_bytes,
         secret,
@@ -1202,18 +1319,9 @@ fn evaluate_bfv_affine(
     let outputs =
         evaluate_affine_circuit(&public_parameters.parameters, &circuit, &ciphertext.slots)
             .map_err(|err| map_bfv_error(&err))?;
-    let output_bytes = decrypt_affine_outputs(&public_parameters, &secret_key, &outputs)?;
-    let opaque_id = Hash::new_from_chunks(&[
-        BFV_AFFINE_OPAQUE_HASH_DOMAIN,
-        commitment.policy_hash.as_ref(),
-        output_bytes.as_slice(),
-    ]);
-    let receipt_hash = Hash::new_from_chunks(&[
-        BFV_AFFINE_RECEIPT_HASH_DOMAIN,
-        commitment.policy_hash.as_ref(),
-        output_bytes.as_slice(),
-        opaque_id.as_ref(),
-    ]);
+    // Return ciphertext on both BFV paths. A resolver must never open caller inputs.
+    let output_bytes = OwnedCiphertexts::from_vec(outputs).encode_output()?;
+    let (opaque_id, receipt_hash) = taira_bfv_output_hashes(commitment, &output_bytes)?;
     Ok(EvalResponse {
         output: output_bytes,
         opaque_id,
@@ -1331,17 +1439,8 @@ fn evaluate_bfv_programmed_inner(
         .transpose()?;
     let output_bytes =
         execute_hidden_program(&execution, program, &inputs, &mut state, trace.as_mut())?;
-    let opaque_id = Hash::new_from_chunks(&[
-        BFV_PROGRAM_OPAQUE_HASH_DOMAIN,
-        commitment.policy_hash.as_ref(),
-        output_bytes.as_slice(),
-    ]);
-    let receipt_hash = Hash::new_from_chunks(&[
-        BFV_PROGRAM_RECEIPT_HASH_DOMAIN,
-        commitment.policy_hash.as_ref(),
-        output_bytes.as_slice(),
-        opaque_id.as_ref(),
-    ]);
+    let (opaque_id, receipt_hash) = taira_bfv_output_hashes(commitment, &output_bytes)?;
+    // Publish the completed trace only after the entire response has succeeded.
     if let Some(destination) = trace_output {
         *destination = trace;
     }
@@ -2018,6 +2117,9 @@ fn derive_secret_affine_circuit(
         .map_err(|err| map_bfv_error(&err))?;
     Ok(circuit)
 }
+// Only test owners open these outputs to check byte semantics. The resolver
+// signs the canonical ciphertext and has no plaintext output path.
+#[cfg(test)]
 fn decrypt_affine_outputs(
     public_parameters: &BfvIdentifierPublicParameters,
     secret_key: &crate::BfvSecretKey,
@@ -2026,7 +2128,7 @@ fn decrypt_affine_outputs(
     let mut bytes = Zeroizing::new(Vec::with_capacity(outputs.len()));
     for output in outputs {
         let plaintext = Zeroizing::new(
-            decrypt(&public_parameters.parameters, secret_key, output)
+            crate::decrypt(&public_parameters.parameters, secret_key, output)
                 .map_err(|err| map_bfv_error(&err))?,
         );
         if plaintext
@@ -2048,7 +2150,10 @@ fn decrypt_affine_outputs(
     Ok(std::mem::take(&mut *bytes))
 }
 fn map_bfv_error(err: &BfvError) -> RamLfeError {
-    RamLfeError::Bfv(err.to_string())
+    match err {
+        BfvError::EncodingUnfinished(refusal) => RamLfeError::CodecUnfinished(*refusal),
+        err => RamLfeError::Bfv(err.to_string()),
+    }
 }
 fn validate_request(request: &ClientRequest) -> Result<(), RamLfeError> {
     if request.normalized_input.is_empty() {
@@ -2079,10 +2184,12 @@ mod tests {
     };
     #[test]
     fn ram_lfe_secret_is_validated_shared_and_redacted() {
-        let secret: RamLfeSecret = "0X01020304".parse().expect("valid RAM-LFE secret");
+        let secret: RamLfeSecret = format!("0X{}", "01020304".repeat(8))
+            .parse()
+            .expect("valid RAM-LFE secret");
         let clone = secret.clone();
-        assert_eq!(secret.as_bytes(), &[1, 2, 3, 4]);
-        assert_eq!(secret.len(), 4);
+        assert_eq!(secret.as_bytes(), &[1, 2, 3, 4].repeat(8));
+        assert_eq!(secret.len(), 32);
         assert!(Arc::ptr_eq(&secret.0, &clone.0));
         let debug = format!("{secret:?}");
         assert!(debug.contains("REDACTED"));
@@ -2092,16 +2199,23 @@ mod tests {
     #[test]
     fn ram_lfe_secret_json_parsing_validates_bounds() {
         let secret: RamLfeSecret =
-            norito::json::from_str("\"0x01020304\"").expect("valid RAM-LFE secret JSON");
-        assert_eq!(secret.as_bytes(), &[1, 2, 3, 4]);
+            norito::json::from_str(&format!("\"0x{}\"", "01020304".repeat(8)))
+                .expect("valid RAM-LFE secret JSON");
+        assert_eq!(secret.as_bytes(), &[1, 2, 3, 4].repeat(8));
         assert!("".parse::<RamLfeSecret>().is_err());
+        assert!("a".repeat(65).parse::<RamLfeSecret>().is_err());
+        assert!(matches!(
+            "ab".repeat(RAM_LFE_SECRET_MAX_BYTES + 1)
+                .parse::<RamLfeSecret>(),
+            Err(super::RamLfeSecretError::TooLarge { .. })
+        ));
         let oversized = vec![0_u8; RAM_LFE_SECRET_MAX_BYTES + 1];
         assert!(RamLfeSecret::try_from(oversized).is_err());
         assert!(norito::json::from_str::<RamLfeSecret>("\"not-hex\"").is_err());
     }
     #[test]
     fn policy_commitment_roundtrip_evaluates() {
-        let secret = b"resolver-secret";
+        let secret = &[0x64; 32];
         let commitment = policy_commitment(secret, b"phone#retail".to_vec()).expect("commitment");
         let request = ClientRequest {
             normalized_input: b"+15551234567".to_vec(),
@@ -2114,12 +2228,12 @@ mod tests {
     #[test]
     fn policy_commitment_rejects_wrong_secret() {
         let commitment =
-            policy_commitment(b"secret-a", b"phone#retail".to_vec()).expect("commitment");
+            policy_commitment(&[0x61; 32], b"phone#retail".to_vec()).expect("commitment");
         let request = ClientRequest {
             normalized_input: b"+15551234567".to_vec(),
             associated_data: b"phone#retail".to_vec(),
         };
-        let err = evaluate_commitment(b"secret-b", &commitment, &request)
+        let err = evaluate_commitment(&[0x62; 32], &commitment, &request)
             .expect_err("wrong secret must fail");
         assert_eq!(err, RamLfeError::CommitmentMismatch);
     }
@@ -2161,7 +2275,7 @@ mod tests {
         );
         assert_eq!(opaque_id, legacy_opaque_id);
         assert_eq!(receipt_hash, legacy_receipt_hash);
-        let secret = b"resolver-secret";
+        let secret = &[0x64; 32];
         let public_parameters = b"phone#retail".to_vec();
         let commitment =
             policy_commitment(secret, public_parameters.clone()).expect("policy commitment");
@@ -2358,6 +2472,71 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(scalars, vec![5, 6, 5]);
+    }
+    /// Reading published parameters under a caller's exhausted allowance is unfinished work. The
+    /// same bytes are accepted outside it, and malformed bytes keep their completed refusal.
+    #[test]
+    fn programmed_parameter_reads_separate_local_refusals_from_verdicts() {
+        let (public_parameters, _, relinearization_key) = derive_identifier_key_material_from_seed(
+            &ram_lfe_bfv_parameters_v1(),
+            63,
+            b"resolver-secret-local-refusal",
+            b"local-refusal",
+        )
+        .expect("derive BFV public parameters");
+        let params = try_bfv_programmed_public_parameters(
+            public_parameters,
+            BfvEvaluationKeyBundle {
+                relinearization_key,
+                rotation_keys: Vec::new(),
+                galois_keys: Vec::new(),
+                bootstrap_key: None,
+            },
+        )
+        .expect("programmed parameters");
+        let bytes = norito::encode_canonical(&params).expect("canonical parameters");
+        decode_bfv_programmed_public_parameters(&bytes).expect("a completed read");
+        let refused = norito::core::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+            || decode_bfv_programmed_public_parameters(&bytes),
+        );
+        assert_eq!(
+            refused,
+            Err(RamLfeError::CodecUnfinished(LocalCodecRefusal::CallerLimit))
+        );
+        assert!(matches!(
+            decode_bfv_programmed_public_parameters(&[0xFF, 0x00]),
+            Err(RamLfeError::TranscriptEncoding(_))
+        ));
+        let mut unfinished = None;
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: 64,
+        };
+        let _ = norito::core::with_bounded_encode_work(limits, || {
+            unfinished = Some((
+                registered_bfv_parameter_digest(&params.encryption.parameters),
+                crate::bfv_public_key_digest(
+                    &params.encryption.parameters,
+                    &params.encryption.public_key,
+                ),
+                params.evaluation_keys.digest(&params.encryption.parameters),
+                validate_programmed_public_parameters(&params),
+            ));
+            Ok(())
+        });
+        let refusal = BfvError::EncodingUnfinished(LocalCodecRefusal::CallerLimit);
+        assert_eq!(
+            unfinished,
+            Some((
+                Err(refusal.clone()),
+                Err(refusal.clone()),
+                Err(refusal),
+                Err(RamLfeError::CodecUnfinished(LocalCodecRefusal::CallerLimit)),
+            ))
+        );
     }
     #[test]
     fn try_bfv_programmed_public_parameters_rejects_unregistered_profile() {

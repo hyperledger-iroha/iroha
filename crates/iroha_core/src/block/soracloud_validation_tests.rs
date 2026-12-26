@@ -15,8 +15,8 @@ impl CountingSoracloudRuntime {
     }
 }
 impl SoracloudRuntimeReadHandle for CountingSoracloudRuntime {
-    fn snapshot(&self) -> SoracloudRuntimeSnapshot {
-        SoracloudRuntimeSnapshot::default()
+    fn snapshot(&self) -> Arc<SoracloudRuntimeSnapshot> {
+        Arc::default()
     }
     fn state_dir(&self) -> PathBuf {
         PathBuf::from("/tmp/iroha-soracloud-runtime-test")

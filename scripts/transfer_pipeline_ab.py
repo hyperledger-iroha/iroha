@@ -6,7 +6,12 @@ is odd, cancelling slow drift in host load), each with the same benchmark argume
 their `--json` output. Per run and per (workload, n, phase) it takes the median process CPU of
 the measured blocks; per pair it takes the difference B - A. It prints, per phase, the median
 and mean paired delta (ms per block and µs per transfer), the relative change, the number of
-pairs in which B was cheaper, and the exact two-sided sign-test p-value.
+pairs in which B was cheaper, and the exact two-sided sign-test p-value. Independently of
+the selected metric, compare signed block identity and report the elapsed execution and
+block budgets, with State and worker CPU where the host exposes thread snapshots.
+For settled full blocks from `--one-second`, also compare execution against the default
+four-validator fresh proposal hint and report how often the same block fits both budgets.
+These in-process observations do not measure network finality.
 
 Usage:
   scripts/transfer_pipeline_ab.py --a BIN_A --b BIN_B [--pairs 7] [--out DIR] [--metric M]
@@ -41,6 +46,8 @@ from pathlib import Path
 
 DEFAULT_BENCH_ARGS = ["--sizes", "2048", "--reps", "3", "--warmup", "512"]
 DERIVED_PREFIX = "derived:"
+# Sumeragi §9.1 with the four-validator localnet defaults, independent of cadence.
+FRESH_PROPOSAL_HINT_MS = min(4_000, 2_000 // 4)
 
 
 def load1() -> float:
@@ -118,6 +125,114 @@ def run_medians(json_path: Path, metric: str) -> dict[tuple[str, int, str], floa
             for name, sample in record.get("derived", {}).items():
                 values[key + (DERIVED_PREFIX + name,)].append(float(sample[metric]))
     return {key: statistics.median(v) for key, v in values.items()}
+
+
+def transfer_budgets(pairs: list[tuple[Path, Path]]) -> list[dict]:
+    """Compare identical signed workloads and count actual blocks inside each budget."""
+    groups = defaultdict(list)
+    identity = ("height", "workload", "rep", "measured", "n", "max_inputs", "cadence_ms", "wire_hash")
+    for paths in pairs:
+        runs = []
+        for path in paths:
+            records = (json.loads(line) for line in path.read_text().splitlines() if line.strip())
+            runs.append([r for r in records if r["kind"] == "block"])
+        if not runs[0] or len(runs[0]) != len(runs[1]):
+            raise ValueError(f"missing or unequal block counts in {paths}")
+        for a, b in zip(*runs, strict=True):
+            for field in identity:
+                if a[field] != b[field]:
+                    raise ValueError(f"{field} differs at height {a['height']} in {paths}")
+            if not a["measured"]:
+                continue
+            for arm, block in (("A", a), ("B", b)):
+                key = (block["workload"], block["n"], block["cadence_ms"], arm)
+                groups[key].append(block)
+
+    rows = []
+    for (workload, n, cadence, arm), blocks in sorted(groups.items()):
+        execution = [r["phases"]["execute"] for r in blocks]
+        wall = [e["wall_ms"] for e in execution]
+        path = [r["derived"]["block_path"]["wall_ms"] for r in blocks]
+        other = [total - elapsed for total, elapsed in zip(path, wall, strict=True)]
+        state, pool = [], []
+        for sample in execution:
+            threads = sample["threads"]
+            workers = [ms for name, ms, count in threads if name == "sumeragi-state-exec" and count == 1]
+            if len(workers) == 1:
+                state.append(workers[0])
+                pool.append(sum(ms for name, ms, _ in threads if name.startswith("pipeline-worker-")))
+        # Missing snapshots cannot establish a zero cost. Never substitute the
+        # calling thread's clock for the State thread that executed the block.
+        row = {
+            "workload": workload, "n": n, "cadence_ms": cadence, "arm": arm,
+            "blocks": len(blocks),
+            "execute_us_per_transfer": statistics.median(wall) * 1000 / n,
+            "state_cpu_us_per_transfer": statistics.median(state) * 1000 / n if len(state) == len(blocks) else None,
+            "pool_cpu_us_per_transfer": statistics.median(pool) * 1000 / n if len(pool) == len(blocks) else None,
+            "other_path_ms": statistics.median(other),
+            "block_path_ms": statistics.median(path),
+            "within_50us": sum(ms * 1000 <= 50 * n for ms in wall),
+            "within_cadence": sum(ms <= cadence for ms in path),
+            "unsettled": sum(not r["settled"] for r in blocks),
+        }
+        if n == 20_000 and cadence == 1_000 and all(r["max_inputs"] == n for r in blocks):
+            settled = [
+                (elapsed, total)
+                for block, elapsed, total in zip(blocks, wall, path, strict=True)
+                if block["settled"]
+            ]
+            row["full_block"] = {
+                "settled": len(settled),
+                "proposal_hint_ms": FRESH_PROPOSAL_HINT_MS,
+                "max_execute_ms": max((elapsed for elapsed, _ in settled), default=None),
+                "max_block_path_ms": max((total for _, total in settled), default=None),
+                "within_hint": sum(elapsed <= FRESH_PROPOSAL_HINT_MS for elapsed, _ in settled),
+                "within_hint_and_cadence": sum(
+                    elapsed <= FRESH_PROPOSAL_HINT_MS and total <= cadence
+                    for elapsed, total in settled
+                ),
+            }
+        rows.append(row)
+    if not rows:
+        raise ValueError("no measured transfer blocks")
+    return rows
+
+
+def render_budgets(rows: list[dict]) -> str:
+    """Show elapsed budgets separately from process and thread CPU comparisons."""
+    lines = [
+        "Measured blocks, medians and counts within each budget (in-process only)",
+        "workload      n arm   wall us/tx  State CPU  pool CPU  other ms    path ms  <=50 us  cadence ms  <=cadence  unsettled",
+    ]
+    for row in rows:
+        state, pool = row["state_cpu_us_per_transfer"], row["pool_cpu_us_per_transfer"]
+        cpu = f"{state:10.2f} {pool:9.2f}" if state is not None else f"{'n/a':>10} {'n/a':>9}"
+        count = row["blocks"]
+        lines.append(
+            f"{row['workload']:<9} {row['n']:>5} {row['arm']:>3} {row['execute_us_per_transfer']:>12.2f}"
+            f" {cpu} {row['other_path_ms']:>9.2f} {row['block_path_ms']:>10.2f}"
+            f" {row['within_50us']:>4}/{count:<3} {row['cadence_ms']:>10}"
+            f" {row['within_cadence']:>6}/{count:<3} {row['unsettled']:>9}"
+        )
+    full = [row for row in rows if "full_block" in row]
+    if full:
+        lines.extend([
+            "",
+            "Settled 20,000-transfer blocks (in-process only, 1,000 ms cadence)",
+            "workload  arm  settled  max exec ms  max path ms  fresh hint ms  <=hint  <=both",
+        ])
+    for row in full:
+        stats = row["full_block"]
+        count = stats["settled"]
+        prefix = f"{row['workload']:<9} {row['arm']:>3} {count:>8}"
+        if not count:
+            lines.append(f"{prefix}   no settled blocks")
+            continue
+        lines.append(
+            f"{prefix} {stats['max_execute_ms']:>12.2f} {stats['max_block_path_ms']:>12.2f}"
+            f" {stats['proposal_hint_ms']:>14} {stats['within_hint']:>7} {stats['within_hint_and_cadence']:>7}"
+        )
+    return "\n".join(lines)
 
 
 def run_once(binary: Path, bench_args: list[str], out: Path, label: str) -> tuple[Path, dict]:
@@ -250,6 +365,7 @@ def main(argv: list[str] | None = None) -> int:
         + "\n"
     )
     pairs = []
+    paths = []
     loads = []
     for pair in range(args.pairs):
         order = ["A", "B"] if pair % 2 == 0 else ["B", "A"]
@@ -264,15 +380,18 @@ def main(argv: list[str] | None = None) -> int:
                 f" page faults {host.get('page_faults', 'n/a')}{' PAGING' if host['paging'] else ''})",
                 flush=True,
             )
+        paths.append((result["A"][0], result["B"][0]))
         pairs.append(
             (run_medians(result["A"][0], args.metric), run_medians(result["B"][0], args.metric))
         )
         loads.append({"pair": pair, "order": "".join(order), "a": result["A"][1], "b": result["B"][1]})
     rows = summarize(pairs, args.metric)
-    text = render(rows, loads, args.a, args.b)
+    budgets = transfer_budgets(paths)
+    text = render(rows, loads, args.a, args.b) + "\n\n" + render_budgets(budgets)
     print(text)
     (out / "summary.txt").write_text(text + "\n")
-    (out / "summary.json").write_text(json.dumps({"rows": rows, "loads": loads}, indent=1) + "\n")
+    summary = {"rows": rows, "loads": loads, "budgets": budgets}
+    (out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
     return 0
 
 

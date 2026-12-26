@@ -7,7 +7,8 @@ use crate::tests_runtime_handlers::{
     world_with_account,
 };
 use iroha_config::parameters::actual::ToriiMcpProfile;
-const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+const TEST_ACCOUNT_I105: &str =
+    "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
 
 fn test_account_header_hex() -> String {
     AccountAddress::parse_encoded(TEST_ACCOUNT_I105, None)
@@ -22,6 +23,14 @@ fn canonical_test_witness_header() -> String {
         .to_account_id()
         .expect("fixture account id");
     let signer = checked_torii_test_ed25519_keypair(0x73, "derive MCP witness fixture signer");
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
+                .expect("witness fixture member"),
+        ],
+    )
+    .expect("witness fixture policy");
     crate::app_auth::witness_header_value(&iroha_data_model::soracloud::CanonicalRequestWitnessV1 {
         schema_version: iroha_data_model::soracloud::CANONICAL_REQUEST_WITNESS_VERSION_V1,
         subject_account,
@@ -30,13 +39,14 @@ fn canonical_test_witness_header() -> String {
         canonical_request_hash: iroha_crypto::Hash::new(b"bounded MCP witness fixture"),
         signatures: vec![
             iroha_data_model::soracloud::CanonicalRequestSignatureWitnessV1 {
-                signer: signer.public_key().clone(),
+                member: 0,
                 signature: iroha_crypto::Signature::new(
                     signer.private_key(),
                     b"bounded MCP witness fixture signature",
                 ),
             },
         ],
+        policy,
     })
     .expect("bounded canonical witness header")
 }
@@ -420,7 +430,8 @@ fn canonical_target_headers_require_one_complete_unambiguous_proof() {
         "X-Iroha-Account": "operator@sora",
         "X-Iroha-Signature": "AQ==",
         "X-Iroha-Timestamp-Ms": "1725000000123",
-        "X-Iroha-Nonce": "nonce"
+        "X-Iroha-Nonce": "nonce",
+        "X-Iroha-Public-Key": "AQ=="
     });
     let mut out = HeaderMap::new();
     apply_extra_headers_with_policy(
@@ -446,6 +457,13 @@ fn canonical_target_headers_require_one_complete_unambiguous_proof() {
         norito::json!({
             "X-Iroha-Account": "operator@sora",
             "x-iroha-account": "case alias",
+            "X-Iroha-Signature": "AQ==",
+            "X-Iroha-Timestamp-Ms": "1725000000123",
+            "X-Iroha-Nonce": "nonce",
+            "X-Iroha-Public-Key": "AQ=="
+        }),
+        norito::json!({
+            "X-Iroha-Account": "operator@sora",
             "X-Iroha-Signature": "AQ==",
             "X-Iroha-Timestamp-Ms": "1725000000123",
             "X-Iroha-Nonce": "nonce"
@@ -508,7 +526,8 @@ fn canonical_target_headers_reject_noncanonical_wire_values_before_dispatch() {
             "X-Iroha-Account": account,
             "X-Iroha-Signature": signature,
             "X-Iroha-Timestamp-Ms": timestamp,
-            "X-Iroha-Nonce": nonce
+            "X-Iroha-Nonce": nonce,
+            "X-Iroha-Public-Key": "AQ=="
         })
     };
     let oversized_signature =
@@ -808,7 +827,7 @@ fn every_mcp_post_response_is_private_and_non_cacheable() {
     );
 }
 fn checked_submission_receipt_signer_fixture() -> iroha_crypto::KeyPair {
-    iroha_crypto::KeyPair::try_random()
+    iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
         .expect("generate checked MCP submission-receipt fixture signer keypair")
 }
 #[test]
@@ -2438,7 +2457,7 @@ fn one_of_requires_exactly_one_matching_branch_in_any_position() {
             .collect::<Vec<_>>();
         let result =
             validate_json_schema_value(&norito::json!({ "oneOf": (branches) }), &value, "x");
-        if mask.count_ones() == 1 {
+        if mask.is_power_of_two() {
             assert!(result.is_ok());
         } else {
             assert_eq!(

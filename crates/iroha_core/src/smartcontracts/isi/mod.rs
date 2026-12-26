@@ -15,6 +15,8 @@ pub mod asset_uid_reader;
 pub mod block;
 /// Native bond-servicing kernel handlers.
 pub mod bond;
+/// Public referenda that citizens create and vote in.
+pub mod citizen_referendum;
 /// Content lane instruction handlers.
 pub mod content;
 /// DeFi-native instruction handlers.
@@ -51,6 +53,8 @@ pub mod parliament_anonymous;
 pub mod privacy;
 /// Atomic private cross-dataspace settlement carrier execution.
 pub mod private_settlement;
+/// Swap-pool administration and priced private-settlement carrier execution.
+pub mod private_swap;
 pub mod query;
 pub mod ram_lfe;
 pub mod repo;
@@ -376,10 +380,12 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::game::RegisterExecutionProofProfileV1>,
     dispatch_instruction::<iroha_data_model::isi::game::VerifyExecutionProofV1>,
     dispatch_instruction::<iroha_data_model::isi::game::SettleGameSessionV1>,
+    dispatch_instruction::<iroha_data_model::isi::game::SettleStockSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::OpenGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::JoinGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::StartGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::CommitGameCheckpointV1>,
+    dispatch_instruction::<iroha_data_model::isi::game::CommitStockCheckpointV1>,
     dispatch_instruction::<iroha_data_model::isi::game::ChallengeGameSessionV1>,
     dispatch_instruction::<iroha_data_model::isi::game::CommitGameInputsV1>,
     dispatch_instruction::<iroha_data_model::isi::game::RevealGameInputsV1>,
@@ -429,6 +435,7 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::taira_activation::ScheduleTairaTimeIronwoodV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::child_runtime::AuthorizeChildRuntimeActionV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::child_runtime::AttestChildRuntimeSupportV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
@@ -474,6 +481,13 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::game_partition::CancelGameUnitExportRequestV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::game_partition::CancelReservedGameUnitImportV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::account_signing_key::SetAccountSigningKeyV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::PruneKaigiV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::SetKaigiTariffV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::FundKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     // The anonymous Parliament family records facts, intents and credentials; it moves no
     // asset. Core derives every authority its reducer needs (design §8.1).
     dispatch_instruction::<iroha_data_model::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
@@ -931,6 +945,12 @@ define_instruction_handlers! {
         iroha_data_model::isi::private_settlement::ActivatePrivateSettlementPoolV1
     > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<
+        iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
+        iroha_data_model::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
         iroha_data_model::isi::private_settlement::RotatePrivateSettlementPoolPolicyV1
     > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<
@@ -942,22 +962,38 @@ define_instruction_handlers! {
     dispatch_instruction::<
         iroha_data_model::isi::private_settlement::FinalizeAtomicPrivateSettlementV1
     > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    // The `iroha.private_swap.v1` addition. Core enforces every rule; a priced completion moves
+    // shielded value between notes of the shared pools and no numeric asset balance.
+    dispatch_instruction::<iroha_data_model::isi::private_swap::RegisterPrivateSwapPoolV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::private_swap::UpdatePrivateSwapPoolV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
+        iroha_data_model::isi::private_swap::RegisterPricedSettlementPrepareV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
+        iroha_data_model::isi::private_swap::RecordPricedSettlementCommitV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
+        iroha_data_model::isi::private_swap::ReleaseExpiredPricedSettlementV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     // Core enforces every SCCP v1 rule (`specs/sccp.md` §4.19); exact user payments and
     // protected custody retain the common numeric mutation and fee checks.
-    dispatch_instruction::<iroha_data_model::isi::sccp::InitializeSccpV1> => CoreAuthorized,
+    dispatch_instruction::<iroha_data_model::isi::sccp::InitializeSccpV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::sccp::AcceptSccpPausePanelSeatV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::sccp::EndorseSccpFastPauseV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::chain::Keepalive> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
-    dispatch_instruction::<iroha_data_model::isi::sccp::RecordSccpMessage> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpInboundMessageV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::SettleSccpV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpOutboundVoidV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::ProveSccpForgedMintV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::AdvanceSccpLightClientV1> => CoreAuthorized,
+    dispatch_instruction::<iroha_data_model::isi::sccp::RecordSccpMessage> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpInboundMessageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::SettleSccpV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpOutboundVoidV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::ProveSccpForgedMintV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::sccp::FundSccpReconciliationV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::ProveSccpRotationV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    // Evidence records a pending offence. The penalty pipeline owns any later slash.
+    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::sccp::AdvanceSccpLightClientV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<
         iroha_data_model::isi::sccp::ReportSccpLightClientEquivocationV1
-    > => CoreAuthorized,
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
 }
 /// Enforce the selected owner policy before executing the unchanged native mutation.
 fn dispatch_restricted_dataspace_read_successor(
@@ -975,6 +1011,61 @@ fn dispatch_restricted_dataspace_read_successor(
                 .attempt_error_to_validation_fail(error)
                 .to_string(),
         )));
+    }
+    NATIVE_INSTRUCTIONS
+        .get(instruction)
+        .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+}
+
+/// The successor shares the typed decoder with its predecessor. Each instruction's
+/// owner checks the entire governed binding group before applying the new rules.
+fn dispatch_sorafs_reliability(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    NATIVE_INSTRUCTIONS
+        .get(instruction)
+        .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+}
+
+/// Keep new Kaigi calls in the typed tables. The typed handlers take a call that is stored there,
+/// and every new one; relay registration and calls in domain metadata stay with the first ones.
+fn dispatch_kaigi_sessions(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    kaigi::session::dispatch(instruction, authority, state_transaction).or_else(|| {
+        NATIVE_INSTRUCTIONS
+            .get(instruction)
+            .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+    })
+}
+
+/// Let every citizen vote in a referendum of the citizen table. A ballot for any other selector
+/// stays with the first handlers.
+fn dispatch_citizen_referenda(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    citizen_referendum::dispatch(instruction, authority, state_transaction).or_else(|| {
+        NATIVE_INSTRUCTIONS
+            .get(instruction)
+            .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+    })
+}
+
+/// Resolve the five rebound SCCP entry points together. Check the complete selection,
+/// including both storage owners, before dispatching any proof or monetary effect.
+fn dispatch_sccp_risk(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    if let Err(error) = sccp::risk::require_selected(&*state_transaction.world) {
+        return Some(Err(error));
     }
     NATIVE_INSTRUCTIONS
         .get(instruction)
@@ -1010,6 +1101,8 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         iroha_data_model::isi::governance::SubmitParliamentLifecycleTransitionV1,
     >;
     let restricted_read: InstructionHandler = dispatch_restricted_dataspace_read_successor;
+    let indexed_ledger: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1>;
     let spartan_ledger: InstructionHandler = kagemusha_wallet::dispatch_spartan_ledger;
     let multisig_registration: InstructionHandler = dispatch_multisig_registration_successor;
     let native_amx_begin: InstructionHandler =
@@ -1022,12 +1115,85 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
+    let reliability: InstructionHandler = dispatch_sorafs_reliability;
+    let sccp_risk: InstructionHandler = dispatch_sccp_risk;
+    let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
+    // Candidate admission, signature checks and escrow stay identical. The bound
+    // implementation changes how the epoch boundary draws from the admitted pool.
+    let candidate: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::staking::RegisterPublicLaneCandidate>;
+    // The handler resolves the same binding during advert admission and placement reconciliation.
+    let inrou_advert: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::soracloud::AdvertiseSoracloudInrouHost>;
+    let citizen_referenda: InstructionHandler = dispatch_citizen_referenda;
+    let unclassified_pool: InstructionHandler = private_settlement::refuse_unclassified_pool;
     let native_game_import: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ImportGameUnitV1>;
     std::collections::BTreeMap::from([
         (
+            crate::runtime::catalog::additions::PRIVATE_SETTLEMENT_PADDING.module,
+            crate::runtime::catalog::additions::PRIVATE_SETTLEMENT_PADDING
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, unclassified_pool))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::SCCP_RISK.module,
+            crate::runtime::catalog::additions::SCCP_RISK
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, sccp_risk))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::KAIGI_SESSIONS.module,
+            crate::runtime::catalog::additions::KAIGI_SESSIONS
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, kaigi_sessions))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::CITIZEN_REFERENDA.module,
+            crate::runtime::catalog::additions::CITIZEN_REFERENDA
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, citizen_referenda))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::SORAFS_RELIABILITY.module,
+            crate::runtime::catalog::additions::SORAFS_RELIABILITY
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, reliability))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::NPOS_ELECTION.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::NPOS_ELECTION.rebinds[0],
+                candidate,
+            )]),
+        ),
+        (
+            crate::runtime::catalog::additions::INROU_WATERMARKS.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::INROU_WATERMARKS.rebinds[0],
+                inrou_advert,
+            )]),
+        ),
+        (
             crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,
             std::collections::BTreeMap::from([(CustomInstruction::WIRE_ID, multisig_registration)]),
+        ),
+        (
+            crate::runtime::catalog::additions::KAGEMUSHA_REDEMPTION.module,
+            std::collections::BTreeMap::from([(
+                iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID,
+                indexed_ledger,
+            )]),
         ),
         (
             crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,
@@ -1125,8 +1291,12 @@ pub(crate) fn execute_borrowed_instruction(
         } else {
             crate::runtime::resolve_executing(state_transaction, instruction)?
         };
-    crate::executor::root_scope::ensure_instruction_scope(instruction, state_transaction)
-        .map_err(|error| Error::from(error.to_string()))?;
+    crate::executor::root_scope::ensure_instruction_scope(
+        instruction,
+        authority,
+        state_transaction,
+    )
+    .map_err(|error| Error::from(error.to_string()))?;
     iroha_logger::debug!(isi=%instruction, "Executing");
     if let Some(result) = native_handler(implementation, instruction)
         .and_then(|handler| handler(instruction, authority, state_transaction))
@@ -1367,6 +1537,30 @@ mod registry_dispatch_tests {
         );
     }
     #[test]
+    fn typed_kaigi_calls_have_reviewed_authority_and_numeric_effects() {
+        use iroha_data_model::isi::kaigi_session::{
+            ClaimKaigiUsageV1, FundKaigiUsageV1, RefundKaigiUsageV1,
+        };
+        let family = "iroha_data_model::isi::kaigi_session::";
+        assert_reviewed_initial_family(family, &BTreeSet::new());
+        // Only the three deposit steps move money.
+        assert_reviewed_asset_effect_family(
+            family,
+            6,
+            &(BTreeSet::from([
+                core::any::type_name::<FundKaigiUsageV1>(),
+                core::any::type_name::<ClaimKaigiUsageV1>(),
+                core::any::type_name::<RefundKaigiUsageV1>(),
+            ])),
+        );
+    }
+    #[test]
+    fn citizen_referendum_creation_has_reviewed_authority_and_no_numeric_effect() {
+        let family = "iroha_data_model::isi::citizen_referendum::";
+        assert_reviewed_initial_family(family, &BTreeSet::new());
+        assert_reviewed_asset_effect_family(family, 1, &BTreeSet::new());
+    }
+    #[test]
     fn every_soracloud_wire_instruction_has_a_reviewed_initial_disposition() {
         assert_reviewed_initial_family(
             "iroha_data_model::isi::soracloud::",
@@ -1382,13 +1576,90 @@ mod registry_dispatch_tests {
     }
     #[test]
     fn every_sccp_wire_instruction_has_a_reviewed_initial_disposition() {
-        assert_reviewed_initial_family("iroha_data_model::isi::sccp::", &(BTreeSet::new()));
+        use iroha_data_model::isi::sccp::{
+            FundSccpReconciliationV1, RecordSccpMessage, SettleSccpV1, SubmitSccpInboundMessageV1,
+            SubmitSccpOutboundVoidV1,
+        };
+        let family = "iroha_data_model::isi::sccp::";
+        assert_reviewed_initial_family(family, &BTreeSet::new());
+        assert_reviewed_asset_effect_family(
+            family,
+            13,
+            &BTreeSet::from([
+                core::any::type_name::<RecordSccpMessage>(),
+                core::any::type_name::<FundSccpReconciliationV1>(),
+                core::any::type_name::<SettleSccpV1>(),
+                core::any::type_name::<SubmitSccpInboundMessageV1>(),
+                core::any::type_name::<SubmitSccpOutboundVoidV1>(),
+            ]),
+        );
         for instruction in crate::smartcontracts::isi::sccp::test_support::SampleInstructions::all()
         {
             assert_eq!(
                 registered_native_instruction_initial_admission(&instruction),
                 Some(InitialNativeInstructionAdmission::CoreAuthorized),
                 "{instruction:?}"
+            );
+        }
+    }
+    #[test]
+    fn sccp_rebound_handlers_require_the_complete_accounting_selection() {
+        use crate::{
+            runtime::catalog::additions::SCCP_RISK,
+            smartcontracts::isi::sccp::test_support::{
+                SampleInstructions, authority, blank_state, header,
+            },
+        };
+        let state = blank_state();
+        crate::runtime::activate_additions_for_testing(&state.world, SCCP_RISK.module).unwrap();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        let signer = authority(1);
+        let mut rebound = Vec::new();
+        for instruction in SampleInstructions::all() {
+            let wire = iroha_data_model::isi::instruction_wire_id(&instruction).unwrap();
+            if !SCCP_RISK.rebinds.contains(&wire) {
+                continue;
+            }
+            let binding = stx
+                .world
+                .runtime_selection()
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == wire)
+                .unwrap();
+            let handler = native_handler(Some(binding.implementation), &instruction).unwrap();
+            // With a complete selection the typed handler decides the missing route.
+            if instruction
+                .as_any()
+                .is::<iroha_data_model::isi::sccp::RecordSccpMessage>()
+            {
+                let error = handler(&instruction, &signer, &mut stx)
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("SCCP does not exist on this network")
+                );
+            }
+            rebound.push((instruction, handler));
+        }
+        assert_eq!(rebound.len(), SCCP_RISK.rebinds.len());
+        // Even a previously resolved handler must refuse an incomplete group.
+        stx.world
+            .runtime_selection
+            .get_mut()
+            .bindings
+            .retain(|binding| binding.wire_id != SCCP_RISK.instructions[0]);
+        for (instruction, handler) in rebound {
+            let error = handler(&instruction, &signer, &mut stx)
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("SCCP risk accounting is not selected")
             );
         }
     }
@@ -1421,10 +1692,12 @@ mod registry_dispatch_tests {
         assert_native_registration::<game::RegisterExecutionProofProfileV1>();
         assert_native_registration::<game::VerifyExecutionProofV1>();
         assert_native_registration::<game::SettleGameSessionV1>();
+        assert_native_registration::<game::SettleStockSessionV1>();
         assert_native_registration::<game::OpenGameSessionV1>();
         assert_native_registration::<game::JoinGameSessionV1>();
         assert_native_registration::<game::StartGameSessionV1>();
         assert_native_registration::<game::CommitGameCheckpointV1>();
+        assert_native_registration::<game::CommitStockCheckpointV1>();
         assert_native_registration::<game::ChallengeGameSessionV1>();
         assert_native_registration::<game::CommitGameInputsV1>();
         assert_native_registration::<game::RevealGameInputsV1>();
@@ -1489,15 +1762,24 @@ mod registry_dispatch_tests {
                 core::any::type_name::<privacy::SubmitPrivacyIronwoodProofV1>(),
             ])),
         );
+        // Pool activation and rotation, each also in its padded form, and the three atomic
+        // settlement steps.
         assert_reviewed_asset_effect_family(
             "iroha_data_model::isi::private_settlement::",
-            5,
+            7,
             &(BTreeSet::new()),
         );
         assert_reviewed_initial_family(
             "iroha_data_model::isi::private_settlement::",
             &(BTreeSet::new()),
         );
+        // The five priced-settlement instructions of the `iroha.private_swap.v1` addition.
+        assert_reviewed_asset_effect_family(
+            "iroha_data_model::isi::private_swap::",
+            5,
+            &(BTreeSet::new()),
+        );
+        assert_reviewed_initial_family("iroha_data_model::isi::private_swap::", &(BTreeSet::new()));
     }
     #[test]
     fn default_instruction_registry_entries_have_core_dispatch_handlers() {
@@ -1843,12 +2125,15 @@ mod tests {
     };
     use std::sync::Arc;
     use tokio::test;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("ISI module fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("ISI module fixture key generation should succeed")
     }
     #[test]
-    async fn checked_keypair_helper_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    async fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     fn minimal_contract_artifact() -> (
         Vec<u8>,
@@ -1858,7 +2143,7 @@ mod tests {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            max_cycles: 1_000,
+            max_cycles: 0,
             abi_version: 1,
         };
         let interface = ivm::EmbeddedContractInterfaceV1 {
@@ -1900,34 +2185,29 @@ mod tests {
         };
         let mut code = Vec::new();
         for instruction in [
-            ivm_abi::baseline::encoding::wide::encode_store(
-                ivm_abi::baseline::instruction::wide::memory::STORE64,
+            ivm_abi::encoding::wide::encode_store(
+                ivm_abi::instruction::wide::memory::STORE64,
                 12,
                 0,
                 0,
             ),
-            ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 10,
                 12,
                 0,
             ),
-            ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 11,
                 0,
                 1,
             ),
-            ivm_abi::baseline::encoding::wide::encode_rr(
-                ivm_abi::baseline::instruction::wide::control::JALR,
-                0,
-                1,
-                0,
-            ),
+            ivm_abi::encoding::wide::encode_rr(ivm_abi::instruction::wide::control::JALR, 0, 1, 0),
         ] {
             code.extend_from_slice(&instruction.to_le_bytes());
         }
-        let mut artifact = crate::ivm_test_support::baseline_header(meta.clone());
+        let mut artifact = meta.clone().encode();
         artifact.extend_from_slice(&interface.encode_section());
         artifact.extend_from_slice(&code);
         let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)

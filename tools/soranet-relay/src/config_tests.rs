@@ -1,5 +1,7 @@
 // Test body included from the parent module to keep its production source budget bounded.
 use super::*;
+#[cfg(windows)]
+use crate::tests::{PrivateTestDir as TempDir, private_test_tempfile};
 use crate::{
     incentive_log::{INCENTIVE_MAX_TRUSTED_VERIFIERS_V1, IncentiveLogError},
     incentives::{
@@ -12,7 +14,9 @@ use hex::FromHex;
 use iroha_crypto::KeyPair;
 use iroha_data_model::account::AccountId;
 use std::collections::BTreeSet;
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::NamedTempFile;
+#[cfg(not(windows))]
+use tempfile::TempDir;
 macro_rules! config_fixture {
     ($name:literal) => {
         concat!(
@@ -21,15 +25,21 @@ macro_rules! config_fixture {
         )
     };
 }
+#[cfg(not(windows))]
+fn private_test_tempfile() -> NamedTempFile {
+    NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
+        .expect("create private test file")
+}
+fn json_path(path: &Path) -> String {
+    norito::json::to_string(path.to_str().expect("UTF-8 test path")).expect("encode path")
+}
 fn write_config(json: &str) -> NamedTempFile {
-    let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create temp file");
+    let file = private_test_tempfile();
     std::fs::write(file.path(), json).expect("write config");
     file
 }
 fn write_manifest(json: &str) -> NamedTempFile {
-    let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create manifest file");
+    let file = private_test_tempfile();
     std::fs::write(file.path(), json).expect("write manifest");
     file
 }
@@ -77,8 +87,7 @@ fn descriptor_manifest_error_message(json: &str) -> String {
     }
 }
 fn write_vpn_issuer_public_key(byte: u8) -> NamedTempFile {
-    let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create VPN issuer public-key file");
+    let file = private_test_tempfile();
     let key_pair = KeyPair::try_from_seed(vec![byte; 32], Algorithm::Ed25519)
         .expect("derive VPN issuer keypair");
     let (_, payload) = key_pair
@@ -89,8 +98,7 @@ fn write_vpn_issuer_public_key(byte: u8) -> NamedTempFile {
     file
 }
 fn write_vpn_secret(byte: u8) -> NamedTempFile {
-    let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create VPN secret file");
+    let file = private_test_tempfile();
     std::fs::write(file.path(), hex::encode([byte; 32])).expect("write VPN secret file");
     file
 }
@@ -98,16 +106,33 @@ struct VpnConfigCredentials {
     _issuer: NamedTempFile,
     _receipt_spool: TempDir,
 }
+const VPN_UNAVAILABLE: &str = "vpn.enabled requires Unix socket peer UID and GID authentication";
+
+fn expected_vpn_error(unix_message: &str) -> &str {
+    if cfg!(unix) {
+        unix_message
+    } else {
+        VPN_UNAVAILABLE
+    }
+}
+
+// Bounds, defaults and syntax are still checked on hosts without a Unix backend.
+fn check_enabled_vpn(config: &mut VpnConfig) {
+    assert!(config.enabled);
+    let result = config.validate();
+    #[cfg(unix)]
+    result.expect("valid enabled VPN configuration");
+    #[cfg(not(unix))]
+    assert!(matches!(result, Err(ConfigError::Vpn(message)) if message == VPN_UNAVAILABLE));
+}
+
 fn vpn_config_with_credentials(byte: u8) -> (VpnConfig, VpnConfigCredentials) {
     let file = write_vpn_issuer_public_key(byte);
-    let receipt_spool = tempfile::tempdir_in(std::env::current_dir().expect("current directory"))
-        .expect("create VPN receipt spool directory");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(receipt_spool.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("protect VPN receipt spool directory");
-    }
+    #[cfg(windows)]
+    let base = std::env::temp_dir();
+    #[cfg(not(windows))]
+    let base = std::env::current_dir().expect("current directory");
+    let receipt_spool = crate::tests::private_test_tempdir_in(base);
     let backend_socket = receipt_spool.path().join("backend.sock");
     let config = VpnConfig {
         enabled: true,
@@ -128,8 +153,7 @@ fn vpn_config_with_credentials(byte: u8) -> (VpnConfig, VpnConfigCredentials) {
     )
 }
 fn assert_config_json_admission_rejected(bytes: &[u8]) {
-    let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create admission input");
+    let file = private_test_tempfile();
     std::fs::write(file.path(), bytes).expect("write admission input");
     let error = RelayConfig::load(file.path()).expect_err("JSON admission must reject input");
     assert!(
@@ -137,19 +161,79 @@ fn assert_config_json_admission_rejected(bytes: &[u8]) {
         "unexpected error: {error:?}"
     );
 }
+fn assert_unknown_config_field(json: &str, field: &str) {
+    let path = write_config(json);
+    let error = RelayConfig::load(path).expect_err("an unknown field must stop the relay");
+    assert!(matches!(error, ConfigError::Json(_)), "{field}: {error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown field") && message.contains(field),
+        "{field}: {message}"
+    );
+}
+#[test]
+fn a_misspelled_setting_is_refused_in_every_section() {
+    assert_unknown_config_field(
+        r#"{"mode":"Entry","listen":"127.0.0.1:0","private_reads":null}"#,
+        "private_reads",
+    );
+    for section in [
+        "tls",
+        "pow",
+        "padding",
+        "congestion",
+        "compliance",
+        "incentives",
+        "handshake",
+        "privacy",
+        "guard_directory",
+        "constant_rate_capability",
+        "exit_routing",
+        "shutdown",
+        "vpn",
+        "private_read",
+    ] {
+        let json =
+            format!(r#"{{"mode":"Entry","listen":"127.0.0.1:0","{section}":{{"mispelled":1}}}}"#);
+        assert_unknown_config_field(&json, "mispelled");
+    }
+    for section in [
+        "token",
+        "emergency",
+        "slowloris",
+        "quotas",
+        "quotas_per_mode",
+        "puzzle",
+    ] {
+        let json = format!(
+            r#"{{"mode":"Entry","listen":"127.0.0.1:0","pow":{{"{section}":{{"mispelled":1}}}}}}"#
+        );
+        assert_unknown_config_field(&json, "mispelled");
+    }
+    for section in ["kem", "signatures", "grease"] {
+        let json = format!(
+            r#"{{"mode":"Entry","listen":"127.0.0.1:0","handshake":{{"{section}":[{{"mispelled":1}}]}}}}"#
+        );
+        assert_unknown_config_field(&json, "mispelled");
+    }
+    assert_unknown_config_field(
+        r#"{"mode":"Entry","listen":"127.0.0.1:0","handshake":{"certificate":{"mispelled":1}}}"#,
+        "mispelled",
+    );
+}
 #[test]
 fn relay_config_file_limit_accepts_exact_and_rejects_plus_one() {
-    let exact = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create exact config");
+    let exact = private_test_tempfile();
     let mut valid = br#"{"mode":"Entry","listen":"127.0.0.1:0"}"#.to_vec();
     valid.resize(RELAY_CONFIG_JSON_MAX_BYTES_V1, b' ');
     std::fs::write(exact.path(), &valid).expect("write exact config");
     let loaded = RelayConfig::load(exact.path()).expect("exact-limit config must load");
     assert_eq!(loaded.mode, RelayMode::Entry);
-    let plus_one = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create oversized config");
-    plus_one
-        .as_file()
+    let plus_one = private_test_tempfile();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(plus_one.path())
+        .expect("open fixture for sizing")
         .set_len(
             u64::try_from(RELAY_CONFIG_JSON_MAX_BYTES_V1 + 1).expect("fixed config limit fits u64"),
         )
@@ -159,6 +243,18 @@ fn relay_config_file_limit_accepts_exact_and_rejects_plus_one() {
         matches!(error, ConfigError::Io(ref source) if source.kind() == std::io::ErrorKind::InvalidData),
         "unexpected error: {error:?}"
     );
+}
+/// The flag has a different value on ARM Linux, so the open itself must refuse, without the checks
+/// around it.
+#[cfg(unix)]
+#[test]
+fn a_direct_open_of_a_file_refuses_a_symlink() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+    std::fs::write(&target, b"ab").expect("target");
+    std::os::unix::fs::symlink(&target, &link).expect("link");
+    assert!(open_direct_regular_file(&target).is_ok());
+    assert!(open_direct_regular_file(&link).is_err());
 }
 #[cfg(unix)]
 #[test]
@@ -224,7 +320,7 @@ fn relay_config_requires_trusted_leaf_mode_and_single_link() {
         matches!(error, ConfigError::Io(ref source) if source.kind() == std::io::ErrorKind::PermissionDenied)
     );
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn relay_config_rejects_relative_path() {
     let error = RelayConfig::load(std::path::Path::new("relative-relay-config.json"))
@@ -279,8 +375,7 @@ fn relay_config_pins_canonical_parent_before_opening_through_alias() {
 #[test]
 fn private_file_reader_rejects_group_permissions_inside_the_identity_chain() {
     use std::os::unix::fs::PermissionsExt as _;
-    let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create private input");
+    let file = private_test_tempfile();
     std::fs::write(file.path(), b"private material").expect("write private input");
     std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o640))
         .expect("set unsafe private input permissions");
@@ -338,10 +433,20 @@ fn private_file_reader_rejects_hard_linked_secret() {
         .expect_err("hard-linked private input must fail");
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
 #[test]
-fn private_file_reader_fails_closed_without_unix_custody_checks() {
-    let error = trusted_private_file_path(Path::new("secret"), "private test input")
+fn private_file_reader_rejects_relative_and_drive_relative_paths() {
+    for path in ["secret", r"C:secret", r"\secret"] {
+        let error = read_bounded_private_regular_file(Path::new(path), 64, "private test input")
+            .expect_err("private input must have an absolute path");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("must be absolute"));
+    }
+}
+#[cfg(not(any(unix, windows)))]
+#[test]
+fn private_file_reader_fails_closed_without_native_custody_checks() {
+    let error = read_bounded_private_regular_file(Path::new("secret"), 64, "private test input")
         .expect_err("platform without an equivalent private ACL policy must fail closed");
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
 }
@@ -445,8 +550,7 @@ fn relay_config_preflight_rejects_depth_count_and_string_budgets() {
 }
 #[test]
 fn descriptor_manifest_file_limit_accepts_exact_and_rejects_plus_one() {
-    let exact = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create exact manifest");
+    let exact = private_test_tempfile();
     let mut manifest =
         valid_descriptor_manifest_json([0x11; ED25519_IDENTITY_SEED_LEN_V1]).into_bytes();
     manifest.resize(DESCRIPTOR_MANIFEST_JSON_MAX_BYTES_V1, b' ');
@@ -461,10 +565,11 @@ fn descriptor_manifest_file_limit_accepts_exact_and_rejects_plus_one() {
     let (ed25519, mldsa65) = secrets.into_private_keys();
     assert_eq!(ed25519, [0x11; ED25519_IDENTITY_SEED_LEN_V1]);
     assert_eq!(mldsa65.len(), MlDsaSuite::MlDsa65.secret_key_len());
-    let plus_one = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create oversized manifest");
-    plus_one
-        .as_file()
+    let plus_one = private_test_tempfile();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(plus_one.path())
+        .expect("open fixture for sizing")
         .set_len(
             u64::try_from(DESCRIPTOR_MANIFEST_JSON_MAX_BYTES_V1 + 1)
                 .expect("fixed manifest limit fits u64"),
@@ -656,25 +761,26 @@ fn handshake_validation_enforces_producer_collection_limit() {
 fn handshake_validation_bounds_worst_case_relay_capability_vector() {
     // The canonical worst-case v1 response occupies 73 bytes before GREASE:
     // KEM, signature, descriptor, role, padding, constant-rate, and two suites.
-    // One GREASE TLV adds a four-byte header, leaving 4,019 value bytes.
+    // The reply also repeats the client's GREASE, for which 1,024 bytes stay free.
+    // One GREASE TLV adds a four-byte header, leaving 2,995 value bytes.
     let mut policy = HandshakePolicy {
         grease: vec![GreasePolicyEntry {
             typ: 0x7F10,
-            value_hex: "aa".repeat(4_019),
+            value_hex: "aa".repeat(2_995),
         }],
         ..HandshakePolicy::default()
     };
     policy
         .validate()
-        .expect("capability vector at the exact wire limit must validate");
+        .expect("capability vector at the exact limit must validate");
 
     policy.grease[0].value_hex.push_str("aa");
     let error = policy
         .validate()
-        .expect_err("capability vector one byte above the wire limit must fail");
+        .expect_err("capability vector one byte above the limit must fail");
     assert!(
         matches!(error, ConfigError::Handshake(ref message)
-            if message.contains("4097 bytes") && message.contains("4096 bytes")),
+            if message.contains("3073 bytes") && message.contains("3072 bytes")),
         "unexpected error: {error:?}"
     );
 }
@@ -682,8 +788,7 @@ fn handshake_validation_bounds_worst_case_relay_capability_vector() {
 fn strict_identity_manifest_loads_exact_v1_key_material() {
     let manifest_json = valid_descriptor_manifest_json([0x11; ED25519_IDENTITY_SEED_LEN_V1]);
     let manifest = write_manifest(&manifest_json);
-    let manifest_path = manifest.path().display().to_string();
-    let manifest_json_path = format!("{manifest_path:?}");
+    let manifest_json_path = json_path(manifest.path());
     let config_json = format!(
         r#"{{
                 "mode": "Entry",
@@ -890,14 +995,13 @@ fn load_minimal_structural_config_in_test_build() {
 fn assert_vpn_config_error(config_json: &str, expected: &str) {
     let mut config: RelayConfig =
         norito::json::from_str(config_json).expect("parse incomplete VPN trust fixture");
-    // These cases exercise relay-level VPN trust requirements. Keep the VPN
-    // component itself valid so newly mandatory backend custody fields do not
-    // mask the cross-field error under test.
+    // Relay-level trust is checked only after the host admits the VPN transport.
     let (vpn, _credentials) = vpn_config_with_credentials(0xAB);
     config.vpn = Some(vpn);
     let error = config
         .validate()
         .expect_err("incomplete VPN trust must fail closed");
+    let expected = expected_vpn_error(expected);
     assert!(
         matches!(error, ConfigError::Vpn(ref message) if message.contains(expected)),
         "expected VPN error containing {expected:?}, got {error:?}"
@@ -990,7 +1094,7 @@ fn vpn_requires_persistent_identity_and_authenticated_directory() {
     assert_vpn_config_error(&missing_directory, "authenticated guard_directory");
 }
 #[test]
-fn every_guard_directory_rejects_the_retired_missing_entry_bypass() {
+fn no_setting_bypasses_the_guard_directory_membership() {
     for value in [false, true] {
         let config = format!(
             r#"{{
@@ -1004,17 +1108,17 @@ fn every_guard_directory_rejects_the_retired_missing_entry_bypass() {
             }}"#,
             "ee".repeat(32),
         );
-        assert_config_json_admission_rejected(config.as_bytes());
+        assert_unknown_config_field(&config, "allow_missing_entry");
     }
 }
 #[test]
-fn relay_config_rejects_retired_self_signed_transport_field() {
-    let config = br#"{
+fn no_setting_selects_a_self_signed_certificate() {
+    let config = r#"{
         "mode": "Entry",
         "listen": "127.0.0.1:0",
         "tls": { "self_signed_subject": "attacker-controlled.example" }
     }"#;
-    assert_config_json_admission_rejected(config);
+    assert_unknown_config_field(config, "self_signed_subject");
 }
 #[test]
 fn production_transport_validation_rejects_incomplete_trust_chain() {
@@ -1129,9 +1233,7 @@ fn constant_rate_capability_rejects_strict_mode_without_silent_downgrade() {
         .validate()
         .expect_err("strict mode remains gated on bounded DATAGRAM entry accounting");
     assert!(
-        error
-            .to_string()
-            .contains("Quinn 0.11.12 / quinn-proto 0.11.18")
+        error.to_string().contains("locked Quinn / quinn-proto")
             && error
                 .to_string()
                 .contains("end-to-end transport requalification"),
@@ -1187,6 +1289,67 @@ fn constant_rate_capability_returns_none_when_disabled() {
     assert!(cfg.constant_rate_capability().is_none());
 }
 #[test]
+fn strict_constant_rate_is_never_ignored() {
+    let error = ConstantRateCapabilityConfig {
+        enabled: false,
+        version: 1,
+        strict: true,
+    }
+    .validate()
+    .expect_err("the operator asked for a guarantee");
+    assert!(error.to_string().contains("enabled"), "{error}");
+}
+#[test]
+fn cover_cannot_be_turned_off_by_its_interval() {
+    let padding = |max_idle_millis| PaddingConfig {
+        max_idle_millis,
+        ..PaddingConfig::default()
+    };
+    for accepted in [1, PaddingConfig::MAX_IDLE_MILLIS] {
+        padding(accepted).validate().expect("cover is sent");
+    }
+    for refused in [0, PaddingConfig::MAX_IDLE_MILLIS + 1, u64::MAX] {
+        let error = padding(refused).validate().expect_err("no cover");
+        assert!(error.to_string().contains("max_idle_millis"), "{error}");
+    }
+}
+#[test]
+fn the_padding_budget_of_the_samples_covers_every_circuit() {
+    let entry = include_str!("../deploy/config/relay.entry.json");
+    let kubernetes = include_str!("../deploy/kubernetes/soranet-relay.yaml")
+        .split_once("  relay.json: |\n")
+        .expect("relay configuration")
+        .1
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with("    "))
+        .collect::<String>();
+    for json in [entry, &kubernetes] {
+        let mut config: RelayConfig = norito::json::from_str(json).expect("parse the sample");
+        config.validate().expect("the sample is valid");
+        let circuits = config.congestion_config().max_active_circuits;
+        assert_eq!(
+            config.padding_config().covered_circuits(),
+            Some(u64::try_from(circuits).expect("circuit limit"))
+        );
+    }
+    let unlimited = PaddingConfig::default();
+    assert_eq!(unlimited.covered_circuits(), None);
+}
+#[test]
+fn a_compliance_log_has_room_for_every_record() {
+    let compliance = |max_log_bytes| ComplianceConfig {
+        max_log_bytes,
+        ..ComplianceConfig::default()
+    };
+    compliance(ComplianceConfig::MIN_LOG_BYTES)
+        .apply_defaults()
+        .expect("smallest log");
+    let error = compliance(ComplianceConfig::MIN_LOG_BYTES - 1)
+        .apply_defaults()
+        .expect_err("a record might not fit");
+    assert!(error.to_string().contains("max_log_bytes"), "{error}");
+}
+#[test]
 fn incentive_log_defaults_when_enabled() {
     let verifier = KeyPair::try_from_seed(vec![0x91; 32], Algorithm::Ed25519)
         .expect("derive trusted incentive verifier");
@@ -1204,6 +1367,11 @@ fn incentive_log_defaults_when_enabled() {
         incentives: Some(IncentiveLogConfig {
             enable: true,
             spool_dir: None,
+            network_id: Some(iroha_data_model::NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+                    b"relay-test",
+                )),
+            )),
             max_active_epochs: 0,
             max_measurements_per_epoch: 0,
             trusted_verifier_ids: BTreeSet::from([AccountId::new(verifier.public_key().clone())]),
@@ -1214,6 +1382,8 @@ fn incentive_log_defaults_when_enabled() {
         guard_directory: None,
         constant_rate_capability: None,
         constant_rate_profile: ConstantRateProfileName::Core,
+        shutdown: ShutdownConfig::default(),
+        private_read: None,
     };
     cfg.validate().expect("validate config");
     let incentives = cfg.incentive_log_config();
@@ -1229,10 +1399,45 @@ fn incentive_log_defaults_when_enabled() {
     );
 }
 #[test]
+fn private_reads_and_incentives_belong_to_one_network() {
+    let network = |name: &[u8]| {
+        iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(name)),
+        )
+    };
+    let load = |incentives: iroha_data_model::NetworkId| {
+        RelayConfig::load(write_config(&format!(
+            r#"{{
+                "mode": "Entry",
+                "listen": "127.0.0.1:0",
+                "incentives": {{ "enable": false, "network_id": "{incentives}" }},
+                "private_read": {{
+                    "listen": "127.0.0.1:0",
+                    "tls_certificate_path": "/etc/soranet/read.pem",
+                    "tls_private_key_path": "/etc/soranet/read.key",
+                    "tls_roots_path": "/etc/soranet/roots.pem",
+                    "network_id": "{reads}",
+                    "chain_id": "test",
+                    "directory_path": "/var/lib/soranet/directory",
+                    "state_path": "/var/lib/soranet/reads"
+                }}
+            }}"#,
+            reads = network(b"one"),
+        )))
+    };
+    load(network(b"one")).expect("one network");
+    let error = load(network(b"another")).expect_err("two networks");
+    assert!(matches!(
+        error,
+        ConfigError::PrivateRead(message) if message.contains("incentives.network_id")
+    ));
+}
+#[test]
 fn incentive_memory_geometry_accepts_exact_aggregate_and_rejects_max_plus_one() {
     let mut exact = IncentiveLogConfig {
         enable: false,
         spool_dir: None,
+        network_id: None,
         max_active_epochs: INCENTIVE_MAX_ACTIVE_EPOCHS_V1,
         max_measurements_per_epoch: INCENTIVE_MAX_RETAINED_MEASUREMENTS_V1
             / INCENTIVE_MAX_ACTIVE_EPOCHS_V1,
@@ -1255,6 +1460,7 @@ fn enabled_incentive_ingestion_rejects_an_empty_verifier_roster() {
         spool_dir: None,
         max_active_epochs: 1,
         max_measurements_per_epoch: 1,
+        network_id: None,
         trusted_verifier_ids: BTreeSet::new(),
     };
     assert!(matches!(
@@ -1280,6 +1486,9 @@ fn incentive_verifier_roster_accepts_sixty_four_and_rejects_sixty_five() {
         spool_dir: None,
         max_active_epochs: 1,
         max_measurements_per_epoch: 1,
+        network_id: Some(iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"relay-test")),
+        )),
         trusted_verifier_ids,
     };
     exact.validate().expect("the exact verifier-roster limit");
@@ -1298,74 +1507,45 @@ fn incentive_verifier_roster_accepts_sixty_four_and_rejects_sixty_five() {
     ));
 }
 #[test]
-fn exit_routing_validation_rejects_plain_http() {
-    let mut routing = ExitRoutingConfig {
-        norito_stream: Some(NoritoStreamRoutingConfig {
-            torii_ws_url: "http://localhost:8080/ws".into(),
-            connect_timeout_millis: 0,
-            padding_target_millis: 0,
-            gar_category_read_only: None,
-            gar_category_authenticated: None,
-            spool_dir: None,
-            route_refresh_secs: 0,
-        }),
-        ..ExitRoutingConfig::default()
+fn exit_routing_refuses_a_service_that_the_relay_does_not_have() {
+    let load = |routing: &str| {
+        RelayConfig::load(write_config(&format!(
+            r#"{{ "mode": "Entry", "listen": "127.0.0.1:0", "exit_routing": {routing} }}"#
+        )))
     };
-    let err = routing.validate().expect_err("validation must fail");
-    match err {
-        ConfigError::Routing(message) => {
-            assert!(
-                message.contains("wss://"),
-                "unexpected routing error message: {message}"
-            );
-        }
-        other => panic!("unexpected error {other:?}"),
-    }
+    load("{}").expect("no exit service");
+    let refused = load(r#"{ "norito_stream": { "torii_ws_url": "wss://torii.test/ws" } }"#);
+    assert!(format!("{:?}", refused.expect_err("unknown service")).contains("norito_stream"));
 }
 #[test]
 fn exit_routing_validation_requires_bounded_canonical_gar_categories() {
-    assert!(is_canonical_gar_category_v1("stream.norito.read_only"));
-    assert!(!is_canonical_gar_category_v1("Stream.Norito.ReadOnly"));
-
-    let mut routing = ExitRoutingConfig {
-        norito_stream: Some(NoritoStreamRoutingConfig {
-            torii_ws_url: "wss://localhost:8080/ws".into(),
-            connect_timeout_millis: 0,
-            padding_target_millis: 0,
-            gar_category_read_only: Some("Stream.Norito.ReadOnly".into()),
-            gar_category_authenticated: None,
-            spool_dir: None,
-            route_refresh_secs: 0,
-        }),
-        ..ExitRoutingConfig::default()
-    };
-    let error = routing.validate().expect_err("mixed-case label must fail");
-    assert!(
-        matches!(error, ConfigError::Routing(message) if message.contains("canonical lowercase ASCII"))
-    );
-
-    routing
-        .norito_stream
-        .as_mut()
-        .expect("route retained")
-        .gar_category_read_only = Some("a".repeat(GAR_CATEGORY_MAX_BYTES_V1 + 1));
-    let error = routing.validate().expect_err("oversized label must fail");
-    assert!(
-        matches!(error, ConfigError::Routing(message) if message.contains("canonical lowercase ASCII"))
-    );
+    assert!(is_canonical_gar_category_v1("stream.kaigi.public"));
+    assert!(!is_canonical_gar_category_v1("Stream.Kaigi.Public"));
+    let oversized = "a".repeat(GAR_CATEGORY_MAX_BYTES_V1 + 1);
+    for label in ["Stream.Kaigi.Public", &oversized] {
+        let routing = ExitRoutingConfig {
+            kaigi_stream: Some(KaigiStreamRoutingConfig {
+                gar_category_public: Some(label.to_owned()),
+                ..KaigiStreamRoutingConfig::default()
+            }),
+        };
+        let error = routing.validate().expect_err("label must fail");
+        assert!(
+            matches!(error, ConfigError::Routing(message) if message.contains("canonical lowercase ASCII"))
+        );
+    }
 }
 #[test]
 fn exit_routing_validation_rejects_kaigi_plain_http() {
-    let mut routing = ExitRoutingConfig {
+    let routing = ExitRoutingConfig {
         kaigi_stream: Some(KaigiStreamRoutingConfig {
-            hub_ws_url: "http://localhost:9090/ws".into(),
-            connect_timeout_millis: 0,
-            gar_category_public: None,
-            gar_category_authenticated: None,
-            spool_dir: None,
-            route_refresh_secs: 0,
+            hubs: vec![KaigiHubConfig {
+                public_key_hex: "11".repeat(32),
+                ws_url: "http://localhost:9090/ws".into(),
+                trust_anchor_path: None,
+            }],
+            ..KaigiStreamRoutingConfig::default()
         }),
-        ..ExitRoutingConfig::default()
     };
     let err = routing.validate().expect_err("validation must fail");
     match err {
@@ -1379,10 +1559,39 @@ fn exit_routing_validation_rejects_kaigi_plain_http() {
     }
 }
 #[test]
+fn kaigi_hubs_require_exit_mode() {
+    let key = KeyPair::try_from_seed(vec![7; 32], Algorithm::Ed25519).expect("hub key");
+    let (_, key) = key.public_key().try_to_bytes().expect("hub public key");
+    let file = write_config(config_fixture!("pow_defaults.json"));
+    let mut config = RelayConfig::load(file.path()).expect("load baseline config");
+    config.exit_routing.kaigi_stream = Some(KaigiStreamRoutingConfig::default());
+    config.mode = RelayMode::Middle;
+    config
+        .validate()
+        .expect("a section without hubs constrains no mode");
+    config
+        .exit_routing
+        .kaigi_stream
+        .as_mut()
+        .expect("section retained")
+        .hubs
+        .push(KaigiHubConfig {
+            public_key_hex: hex::encode(key),
+            ws_url: "wss://hub.example/kaigi".into(),
+            trust_anchor_path: None,
+        });
+    assert!(matches!(
+        config.validate(),
+        Err(ConfigError::Routing(message)) if message.contains("mode Exit")
+    ));
+    config.mode = RelayMode::Exit;
+    config.validate().expect("an exit relay serves hubs");
+}
+#[test]
 fn exit_routing_validation_pins_canonical_wss_origins() {
-    validate_wss_endpoint_v1("kaigi_stream.hub_ws_url", "wss://kaigi.example:443/hub")
+    validate_wss_endpoint_v1("kaigi_stream.hubs.ws_url", "wss://kaigi.example:443/hub")
         .expect("canonical TLS WebSocket endpoint");
-    validate_wss_endpoint_v1("kaigi_stream.hub_ws_url", "wss://[2001:db8::1]:443/hub")
+    validate_wss_endpoint_v1("kaigi_stream.hubs.ws_url", "wss://[2001:db8::1]:443/hub")
         .expect("canonical IPv6 TLS WebSocket endpoint");
 
     for hostile in [
@@ -1399,7 +1608,7 @@ fn exit_routing_validation_pins_canonical_wss_origins() {
         "wss://kaigi.example\\internal/hub",
     ] {
         assert!(
-            validate_wss_endpoint_v1("kaigi_stream.hub_ws_url", hostile).is_err(),
+            validate_wss_endpoint_v1("kaigi_stream.hubs.ws_url", hostile).is_err(),
             "hostile or ambiguous endpoint must fail closed: {hostile}"
         );
     }
@@ -1431,6 +1640,63 @@ fn pow_revocation_store_capacity_enforces_first_release_ceiling() {
             if message.contains("revocation_store_capacity")
                 && message.contains("first-release limit")
     ));
+}
+#[test]
+fn a_ticket_that_the_replay_store_could_not_keep_is_a_configuration_error() {
+    let mut pow = PowConfig {
+        max_future_skew_secs: 600,
+        revocation_store_ttl_secs: 599,
+        ..PowConfig::default()
+    };
+    assert!(matches!(
+        pow.apply_defaults(),
+        Err(ConfigError::TicketReplayStore(message))
+            if message.contains("revocation_store_ttl_secs")
+                && message.contains("max_future_skew_secs")
+    ));
+    pow.revocation_store_ttl_secs = 600;
+    pow.apply_defaults().expect("equal lifetimes");
+}
+#[test]
+fn tickets_that_live_long_cannot_fill_the_replay_store() {
+    let mut pow = PowConfig {
+        max_future_skew_secs: MAX_TICKET_LIFETIME_SECS,
+        ..PowConfig::default()
+    };
+    pow.apply_defaults().expect("longest ticket lifetime");
+    pow.max_future_skew_secs += 1;
+    pow.revocation_store_ttl_secs = u64::MAX;
+    assert!(matches!(
+        pow.apply_defaults(),
+        Err(ConfigError::Puzzle(message)) if message.contains("max_future_skew_secs")
+    ));
+}
+#[test]
+fn a_file_that_refuses_clients_is_read_at_least_every_hour() {
+    let config = |token: u64, emergency: u64| {
+        let mut pow = PowConfig {
+            token: Some(TokenConfig {
+                revocation_refresh_secs: Some(token),
+                ..TokenConfig::default()
+            }),
+            emergency: Some(EmergencyThrottleConfig {
+                descriptor_commit_hex: Vec::new(),
+                file_path: None,
+                cooldown_secs: 1,
+                refresh_secs: emergency,
+            }),
+            ..PowConfig::default()
+        };
+        pow.apply_defaults()
+    };
+    config(MAX_REFRESH_SECS, MAX_REFRESH_SECS).expect("one hour");
+    for (token, emergency) in [
+        (MAX_REFRESH_SECS + 1, MAX_REFRESH_SECS),
+        (MAX_REFRESH_SECS, MAX_REFRESH_SECS + 1),
+    ] {
+        let error = config(token, emergency).expect_err("too long");
+        assert!(error.to_string().contains("refresh_secs"), "{error}");
+    }
 }
 #[test]
 fn omitted_pow_policy_fields_use_secure_first_release_defaults() {
@@ -1667,9 +1933,10 @@ fn puzzle_parameters_reject_inverted_ticket_timing_without_panic() {
         min_ticket_ttl_secs: 30,
         ..PowConfig::default()
     };
+    let expected = "max_future_skew 10s must exceed min_ticket_ttl 30s";
     match pow.puzzle_parameters() {
         Err(ConfigError::Puzzle(message)) => assert!(
-            message.contains("invalid pow.puzzle timing parameters"),
+            message.contains(expected),
             "unexpected puzzle timing error: {message}"
         ),
         other => panic!("expected puzzle timing error, got {other:?}"),
@@ -1677,7 +1944,7 @@ fn puzzle_parameters_reject_inverted_ticket_timing_without_panic() {
     let mut pow = pow;
     match pow.apply_defaults() {
         Err(ConfigError::Puzzle(message)) => assert!(
-            message.contains("invalid pow.puzzle timing parameters"),
+            message.contains(expected),
             "unexpected puzzle defaults error: {message}"
         ),
         other => panic!("expected puzzle defaults error, got {other:?}"),
@@ -1852,8 +2119,7 @@ fn pow_defaults_populate_missing_fields() {
 #[test]
 fn rejects_removed_inline_identity_private_key_field() {
     let json = config_fixture!("short_identity_key.json");
-    let path = write_config(json);
-    RelayConfig::load(path).expect_err("removed private-key field must be unknown");
+    assert_unknown_config_field(json, "identity_private_key_hex");
 }
 #[test]
 fn custom_congestion_config_validates() {
@@ -1913,13 +2179,13 @@ fn compliance_salt_decodes() {
                 "compliance": {{
                     "enable": true,
                     "log_path": "/tmp/logger.jsonl",
-                    "hash_salt_path": "{}",
+                    "hash_salt_path": {},
                     "max_log_bytes": 123456,
                     "max_backup_files": 3,
                     "pipeline_spool_dir": "/tmp/spool"
                 }}
             }}"#,
-        salt_file.path().display()
+        json_path(salt_file.path())
     );
     let path = write_config(&json);
     let cfg = RelayConfig::load(path).expect("load config");
@@ -1960,7 +2226,7 @@ fn compliance_enabled_requires_private_salt_path_and_debug_redacts_it() {
     assert!(!rendered.contains("compliance-hash-salt.hex"));
 }
 #[test]
-fn compliance_rejects_retired_inline_hash_salt() {
+fn compliance_accepts_no_inline_hash_salt() {
     let json = r#"{
         "mode": "Entry",
         "listen": "127.0.0.1:0",
@@ -1969,12 +2235,11 @@ fn compliance_rejects_retired_inline_hash_salt() {
             "hash_salt_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
     }"#;
-    let path = write_config(json);
-    RelayConfig::load(path).expect_err("inline compliance secrets must not be accepted");
+    assert_unknown_config_field(json, "hash_salt_hex");
 }
 #[cfg(unix)]
 #[test]
-fn compliance_salt_rejects_permissions_symlinks_and_noncanonical_encoding() {
+fn compliance_salt_rejects_unsafe_permissions_and_symlinks() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     let canonical = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
@@ -1999,7 +2264,11 @@ fn compliance_salt_rejects_permissions_symlinks_and_noncanonical_encoding() {
     symlink(salt_file.path(), &link_path).expect("create salt symlink");
     config.hash_salt_path = Some(link_path);
     assert!(config.hash_salt_bytes().is_err());
-
+}
+#[test]
+fn compliance_salt_rejects_noncanonical_encoding_and_degenerate_keys() {
+    let canonical = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+    let mut config = ComplianceConfig::default();
     let uppercase = write_manifest(&canonical.to_ascii_uppercase());
     config.hash_salt_path = Some(uppercase.path().to_path_buf());
     let error = config
@@ -2031,13 +2300,13 @@ fn identity_manifest_is_loaded() {
             }}"#,
         fixture_mldsa65_private_key_hex(),
     ));
-    let manifest_path = manifest.path().to_str().expect("manifest path utf-8");
+    let manifest_path = json_path(manifest.path());
     let json = format!(
         r#"{{
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest_path}"
+                    "descriptor_manifest_path": {manifest_path}
                 }}
             }}"#
     );
@@ -2165,10 +2434,6 @@ fn deploy_sample_config_validates() {
         cfg.privacy_config().force_flush_buckets,
         DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS
     );
-    assert_eq!(
-        cfg.privacy_config().max_completed_buckets,
-        DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS
-    );
 }
 #[test]
 fn deployment_secret_samples_expose_only_the_exact_v1_identity_schema() {
@@ -2216,6 +2481,7 @@ fn deployment_secret_samples_expose_only_the_exact_v1_identity_schema() {
 fn deployment_samples_materialize_direct_config_and_persist_audit_state() {
     let kubernetes = include_str!("../deploy/kubernetes/soranet-relay.yaml");
     for required in [
+        "mkdir -p /config/secrets",
         "cp /var/run/soranet-relay-config-source/relay.json /config/relay.json",
         "snapshot_source=/var/run/soranet-relay-snapshot-source/current_snapshot.norito",
         "cp \"$snapshot_source\" /private/current_snapshot.norito",
@@ -2409,21 +2675,6 @@ fn kubernetes_guard_snapshot_uses_a_dedicated_volume_instead_of_a_secret() {
     }
 }
 #[test]
-fn runtime_shutdown_contract_handles_sigterm_and_keeps_quic_close() {
-    let runtime = include_str!("runtime.rs");
-    for required in [
-        "async fn shutdown_signal()",
-        "tokio::signal::ctrl_c()",
-        "SignalKind::terminate()",
-        "endpoint.close(0u32.into(), b\"shutdown\")",
-    ] {
-        assert!(
-            runtime.contains(required),
-            "runtime shutdown contract is missing `{required}`"
-        );
-    }
-}
-#[test]
 fn token_config_merges_inline_and_file_revocations() {
     use iroha_crypto::soranet::token::compute_issuer_fingerprint;
     use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
@@ -2439,6 +2690,9 @@ fn token_config_merges_inline_and_file_revocations() {
     );
     let json = norito::json::to_string_pretty(&json_value).expect("serialise revocations");
     let directory = crate::tests::private_test_tempdir_in(std::env::temp_dir());
+    #[cfg(windows)]
+    let file = crate::tests::private_test_tempfile_in(directory.path());
+    #[cfg(not(windows))]
     let file = NamedTempFile::new_in(directory.path()).expect("revocation file");
     std::fs::write(file.path(), format!("{json}\n")).expect("write revocation file");
     let mut cfg = TokenConfig {
@@ -2457,9 +2711,23 @@ fn token_config_merges_inline_and_file_revocations() {
         .build_policy()
         .expect("build policy")
         .expect("policy enabled");
-    assert_eq!(policy.revocations.len(), 3);
+    assert_eq!(policy.revocations, [[0x33; 32]]);
+    let listed = policy
+        .revocation_file
+        .as_ref()
+        .expect("revocation file")
+        .token_ids();
+    assert_eq!(listed, [[0x11; 32], [0x22; 32]]);
     let expected_fp = compute_issuer_fingerprint(keypair.public_key());
     assert_eq!(policy.verifier.issuer_fingerprint(), &expected_fp);
+
+    // A policy holds the exclusive lock on its replay store.
+    drop(policy);
+    cfg.revocation_list_path = Some(directory.path().join("absent.json"));
+    let error = cfg
+        .build_policy()
+        .expect_err("a configured list that is absent must stop the relay");
+    assert!(error.to_string().contains("missing or empty"), "{error}");
 }
 #[test]
 fn certificate_config_rejects_all_zero_issuer_ed25519_key_material() {
@@ -2601,8 +2869,6 @@ fn privacy_config_overrides_are_applied() {
     assert_eq!(privacy.min_handshakes, 8);
     assert_eq!(privacy.flush_delay_buckets, 2);
     assert_eq!(privacy.force_flush_buckets, 4);
-    assert_eq!(privacy.max_completed_buckets, 12);
-    assert_eq!(privacy.expected_shares, 3);
     assert_eq!(privacy.event_buffer_capacity, 2_048);
 }
 #[test]
@@ -2639,29 +2905,15 @@ fn privacy_config_enforces_first_release_memory_limits() {
     let mut exact = PrivacyTelemetryConfig {
         flush_delay_buckets: PRIVACY_MAX_OPEN_BUCKETS_V1,
         force_flush_buckets: PRIVACY_MAX_OPEN_BUCKETS_V1,
-        max_completed_buckets: PRIVACY_MAX_COMPLETED_BUCKETS_V1,
-        expected_shares: PRIVACY_MAX_EXPECTED_SHARES_V1,
         event_buffer_capacity: PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1,
         ..PrivacyTelemetryConfig::default()
     };
     exact.apply_defaults().expect("exact privacy limits");
     let mut overflow = exact.clone();
-    overflow.max_completed_buckets = PRIVACY_MAX_COMPLETED_BUCKETS_V1 + 1;
-    assert!(matches!(
-        overflow.apply_defaults(),
-        Err(ConfigError::Privacy(message)) if message.contains("max_completed_buckets")
-    ));
-    let mut overflow = exact.clone();
     overflow.event_buffer_capacity = PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1 + 1;
     assert!(matches!(
         overflow.apply_defaults(),
         Err(ConfigError::Privacy(message)) if message.contains("event_buffer_capacity")
-    ));
-    let mut overflow = exact.clone();
-    overflow.expected_shares = PRIVACY_MAX_EXPECTED_SHARES_V1 + 1;
-    assert!(matches!(
-        overflow.apply_defaults(),
-        Err(ConfigError::Privacy(message)) if message.contains("expected_shares")
     ));
     let mut overflow = exact;
     overflow.force_flush_buckets = PRIVACY_MAX_OPEN_BUCKETS_V1 + 1;
@@ -2669,136 +2921,6 @@ fn privacy_config_enforces_first_release_memory_limits() {
         overflow.apply_defaults(),
         Err(ConfigError::Privacy(message)) if message.contains("flush windows")
     ));
-}
-#[test]
-fn vpn_route_push_rejects_invalid_cidr() {
-    let mut cfg = VpnConfig {
-        enabled: true,
-        route_push: vec!["not-a-cidr".to_string()],
-        ..VpnConfig::default()
-    };
-    let err = cfg
-        .validate()
-        .expect_err("expected CIDR validation failure");
-    match err {
-        ConfigError::Vpn(message) => {
-            assert!(
-                message.contains("CIDR"),
-                "unexpected vpn route error: {message}"
-            );
-        }
-        other => panic!("unexpected error {other:?}"),
-    }
-}
-#[test]
-fn vpn_route_push_rejects_host_bits() {
-    let mut cfg = VpnConfig {
-        enabled: true,
-        route_push: vec!["10.1.2.3/24".to_string()],
-        ..VpnConfig::default()
-    };
-    let err = cfg
-        .validate()
-        .expect_err("route prefixes with host bits must fail");
-    match err {
-        ConfigError::Vpn(message) => {
-            assert!(message.contains("host bits"), "unexpected error: {message}");
-            assert!(
-                message.contains("10.1.2.0/24"),
-                "unexpected error: {message}"
-            );
-        }
-        other => panic!("unexpected error {other:?}"),
-    }
-}
-#[test]
-fn vpn_route_push_rejects_semantic_duplicates() {
-    let mut cfg = VpnConfig {
-        enabled: true,
-        route_push: vec!["2001:0db8::/64".to_string(), "2001:db8::/64".to_string()],
-        ..VpnConfig::default()
-    };
-    let err = cfg
-        .validate()
-        .expect_err("semantically duplicate route prefixes must fail");
-    assert!(
-        matches!(&err, ConfigError::Vpn(message) if message.contains("duplicate")),
-        "unexpected error: {err:?}"
-    );
-}
-#[test]
-fn vpn_dns_override_rejects_non_ip() {
-    let mut cfg = VpnConfig {
-        enabled: true,
-        dns_overrides: vec!["example.com".to_string()],
-        ..VpnConfig::default()
-    };
-    let err = cfg.validate().expect_err("expected dns validation failure");
-    match err {
-        ConfigError::Vpn(message) => {
-            assert!(
-                message.contains("dns_overrides"),
-                "unexpected vpn dns error: {message}"
-            );
-        }
-        other => panic!("unexpected error {other:?}"),
-    }
-}
-#[test]
-fn vpn_dns_override_rejects_non_unicast_addresses() {
-    for dns in [
-        "0.0.0.0",
-        "224.0.0.1",
-        "255.255.255.255",
-        "::",
-        "ff02::1",
-        "::ffff:0.0.0.0",
-        "::ffff:224.0.0.1",
-        "::ffff:255.255.255.255",
-    ] {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            dns_overrides: vec![dns.to_string()],
-            ..VpnConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("non-unicast DNS overrides must fail");
-        assert!(
-            matches!(&err, ConfigError::Vpn(message) if message.contains("unicast")),
-            "unexpected error for {dns}: {err:?}"
-        );
-    }
-}
-#[test]
-fn vpn_dns_override_rejects_semantic_duplicates() {
-    let mut cfg = VpnConfig {
-        enabled: true,
-        dns_overrides: vec!["2001:0db8::1".to_string(), "2001:db8::1".to_string()],
-        ..VpnConfig::default()
-    };
-    let err = cfg
-        .validate()
-        .expect_err("semantically duplicate DNS overrides must fail");
-    assert!(
-        matches!(&err, ConfigError::Vpn(message) if message.contains("duplicate")),
-        "unexpected error: {err:?}"
-    );
-}
-#[test]
-fn vpn_dns_override_rejects_mapped_ipv4_duplicates() {
-    let mut cfg = VpnConfig {
-        enabled: true,
-        dns_overrides: vec!["1.1.1.1".to_string(), "::ffff:1.1.1.1".to_string()],
-        ..VpnConfig::default()
-    };
-    let err = cfg
-        .validate()
-        .expect_err("mapped and native IPv4 DNS overrides must be semantic duplicates");
-    assert!(
-        matches!(&err, ConfigError::Vpn(message) if message.contains("duplicate")),
-        "unexpected error: {err:?}"
-    );
 }
 #[test]
 fn vpn_cover_ratio_allows_zero_when_enabled() {
@@ -2810,13 +2932,13 @@ fn vpn_cover_ratio_allows_zero_when_enabled() {
         max_cover_burst: 1,
         max_jitter_millis: 1,
     };
-    cfg.validate().expect("vpn config should validate");
+    check_enabled_vpn(&mut cfg);
     assert_eq!(cfg.cover.cover_to_data_per_mille, 0);
 }
 #[test]
 fn vpn_helper_ticket_issuer_public_key_loads_private_file() {
     let (mut cfg, _issuer_key_file) = vpn_config_with_credentials(0xAB);
-    cfg.validate().expect("vpn config should validate");
+    check_enabled_vpn(&mut cfg);
     let expected = KeyPair::try_from_seed(vec![0xAB; 32], Algorithm::Ed25519)
         .expect("derive expected issuer keypair")
         .public_key()
@@ -2832,7 +2954,7 @@ fn vpn_helper_ticket_replay_store_defaults_are_mandatory() {
     let (mut cfg, _issuer_key) = vpn_config_with_credentials(0xAB);
     cfg.helper_ticket_replay_store_capacity = 0;
     cfg.helper_ticket_replay_store_path = PathBuf::new();
-    cfg.validate().expect("VPN replay-store defaults validate");
+    check_enabled_vpn(&mut cfg);
     assert_eq!(
         cfg.helper_ticket_replay_store_capacity,
         DEFAULT_VPN_HELPER_TICKET_REPLAY_STORE_CAPACITY
@@ -2848,7 +2970,7 @@ fn vpn_helper_ticket_replay_store_preserves_operator_settings() {
     cfg.helper_ticket_replay_store_capacity = 32_768;
     cfg.helper_ticket_replay_store_path =
         PathBuf::from("/var/lib/soranet/vpn-helper-replays.norito");
-    cfg.validate().expect("custom VPN replay store validates");
+    check_enabled_vpn(&mut cfg);
     assert_eq!(cfg.helper_ticket_replay_store_capacity, 32_768);
     assert_eq!(
         cfg.helper_ticket_replay_store_path,
@@ -2877,8 +2999,7 @@ fn vpn_helper_ticket_replay_capacity_enforces_first_release_ceiling() {
 }
 #[test]
 fn vpn_helper_ticket_issuer_public_key_rejects_short_file() {
-    let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create short VPN secret");
+    let file = private_test_tempfile();
     std::fs::write(file.path(), "ab".repeat(16)).expect("write short VPN secret");
     let cfg = VpnConfig {
         helper_ticket_issuer_public_key_path: Some(file.path().to_path_buf()),
@@ -2898,8 +3019,7 @@ fn vpn_helper_ticket_issuer_public_key_requires_canonical_nonzero_encoding() {
         (format!("{}\n", "ab".repeat(32)), "no newline"),
         ("00".repeat(32), "all-zero"),
     ] {
-        let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-            .expect("create noncanonical VPN secret");
+        let file = private_test_tempfile();
         std::fs::write(file.path(), contents).expect("write noncanonical VPN secret");
         let config = VpnConfig {
             helper_ticket_issuer_public_key_path: Some(file.path().to_path_buf()),
@@ -2915,7 +3035,7 @@ fn vpn_helper_ticket_issuer_public_key_requires_canonical_nonzero_encoding() {
     }
 }
 #[test]
-fn vpn_rejects_retired_inline_secrets() {
+fn vpn_accepts_no_inline_secrets() {
     for field in ["helper_ticket_secret_hex", "backend_bootstrap_secret_hex"] {
         let json = format!(
             r#"{{
@@ -2925,10 +3045,10 @@ fn vpn_rejects_retired_inline_secrets() {
             }}"#,
             "ab".repeat(32)
         );
-        let path = write_config(&json);
-        RelayConfig::load(path).expect_err("removed inline VPN secret field must be unknown");
+        assert_unknown_config_field(&json, field);
     }
 }
+#[cfg(unix)]
 #[test]
 fn vpn_backend_endpoint_normalizes_unix_endpoint() {
     let (mut cfg, credentials) = vpn_config_with_credentials(0xAB);
@@ -2943,10 +3063,16 @@ fn vpn_backend_endpoint_normalizes_unix_endpoint() {
         Some(format!("unix:{}", canonical_socket.display()))
     );
     assert_eq!(
-        cfg.backend_endpoint()
-            .map(|endpoint| endpoint.path().to_path_buf()),
-        Some(canonical_socket)
+        cfg.try_backend_endpoint().expect("secure folder").path(),
+        canonical_socket
     );
+}
+#[test]
+fn vpn_backend_endpoint_defaults_to_the_socket_of_the_backend() {
+    let endpoint = VpnConfig::default()
+        .try_backend_endpoint()
+        .expect("default endpoint");
+    assert_eq!(endpoint.to_string(), "unix:/run/sora-vpn-backend.sock");
 }
 #[cfg(unix)]
 #[test]
@@ -2969,6 +3095,7 @@ fn vpn_backend_endpoint_rejects_unsafely_writable_parent() {
         matches!(error, ConfigError::Vpn(message) if message.contains("not be unsafely writable"))
     );
 }
+#[cfg(unix)]
 #[test]
 fn vpn_backend_endpoint_requires_secret_for_unix_socket() {
     let (mut cfg, _issuer_key) = vpn_config_with_credentials(0xAB);
@@ -2983,8 +3110,10 @@ fn vpn_backend_endpoint_requires_secret_for_unix_socket() {
     cfg.backend_bootstrap_secret_path = Some(bootstrap_secret.path().to_path_buf());
     cfg.validate().expect("Unix endpoint with secret");
     assert!(
-        cfg.backend_endpoint()
-            .is_some_and(|endpoint| endpoint.path().is_absolute())
+        cfg.try_backend_endpoint()
+            .expect("secure folder")
+            .path()
+            .is_absolute()
     );
     assert_eq!(
         cfg.try_backend_bootstrap_secret_bytes()
@@ -2999,9 +3128,14 @@ fn vpn_backend_tcp_endpoints_are_rejected() {
     cfg.backend_bootstrap_secret_path = Some(bootstrap_secret.path().to_path_buf());
     for endpoint in ["tcp://127.0.0.1:19090", "tcp://192.0.2.1:19090"] {
         cfg.backend_endpoint = Some(endpoint.to_owned());
+        #[cfg(unix)]
         let err = cfg
             .validate()
             .expect_err("every TCP backend must fail closed");
+        #[cfg(not(unix))]
+        let err = cfg
+            .try_backend_endpoint()
+            .expect_err("TCP is never a valid backend");
         assert!(
             matches!(&err, ConfigError::Vpn(message) if message.contains("TCP")),
             "unexpected backend error for {endpoint}: {err:?}"
@@ -3012,22 +3146,23 @@ fn vpn_backend_tcp_endpoints_are_rejected() {
 fn vpn_backend_peer_uid_and_gid_are_mandatory() {
     let (mut cfg, _credentials) = vpn_config_with_credentials(0xAB);
     cfg.backend_expected_uid = None;
+    assert_eq!(cfg.backend_expected_peer_ids(), None);
     let uid_error = cfg
         .validate()
         .expect_err("VPN backend UID must be explicitly pinned");
-    assert!(
-        matches!(uid_error, ConfigError::Vpn(message) if message.contains("backend_expected_uid"))
-    );
+    let expected = expected_vpn_error("backend_expected_uid");
+    assert!(matches!(uid_error, ConfigError::Vpn(message) if message.contains(expected)));
 
     cfg.backend_expected_uid = Some(0);
     cfg.backend_expected_gid = None;
+    assert_eq!(cfg.backend_expected_peer_ids(), None);
     let gid_error = cfg
         .validate()
         .expect_err("VPN backend GID must be explicitly pinned");
-    assert!(
-        matches!(gid_error, ConfigError::Vpn(message) if message.contains("backend_expected_gid"))
-    );
+    let expected = expected_vpn_error("backend_expected_gid");
+    assert!(matches!(gid_error, ConfigError::Vpn(message) if message.contains(expected)));
 }
+#[cfg(unix)]
 #[test]
 fn vpn_fallible_accessors_decode_valid_private_files() {
     let (mut cfg, credentials) = vpn_config_with_credentials(0xAB);
@@ -3041,12 +3176,7 @@ fn vpn_fallible_accessors_decode_valid_private_files() {
             .display()
     ));
     cfg.backend_bootstrap_secret_path = Some(bootstrap_secret.path().to_path_buf());
-    cfg.billing = VpnBillingConfig {
-        meter_hash_hex: "ef".repeat(32),
-        ..VpnBillingConfig::default()
-    };
     cfg.validate().expect("vpn config validates");
-    assert_eq!(cfg.try_meter_hash_bytes().expect("meter hash"), [0xEF; 32]);
     let expected_issuer = KeyPair::try_from_seed(vec![0xAB; 32], Algorithm::Ed25519)
         .expect("derive expected issuer keypair")
         .public_key()
@@ -3059,7 +3189,8 @@ fn vpn_fallible_accessors_decode_valid_private_files() {
     assert!(
         cfg.try_backend_endpoint()
             .expect("backend endpoint")
-            .is_some_and(|endpoint| endpoint.path().is_absolute())
+            .path()
+            .is_absolute()
     );
     assert_eq!(cfg.backend_expected_peer_ids(), Some((0, 0)));
     assert_eq!(
@@ -3068,18 +3199,48 @@ fn vpn_fallible_accessors_decode_valid_private_files() {
         Some([0xCD; 32])
     );
     let overlay = VpnOverlay::try_from_config(cfg).expect("vpn overlay");
-    assert_eq!(overlay.meter_hash(), [0xEF; 32]);
+    assert_eq!(overlay.backend_bootstrap_secret(), Some(&[0xCD; 32]));
+}
+#[cfg(windows)]
+#[test]
+fn vpn_private_inputs_do_not_substitute_for_authenticated_unix_sockets() {
+    let (mut cfg, credentials) = vpn_config_with_credentials(0xAB);
+    let bootstrap_secret = write_vpn_secret(0xCD);
+    cfg.backend_bootstrap_secret_path = Some(bootstrap_secret.path().to_owned());
+    cfg.backend_endpoint = Some("unix:/tmp/backend.sock".to_owned());
+    check_enabled_vpn(&mut cfg);
+    assert_eq!(cfg.backend_expected_peer_ids(), Some((0, 0)));
+    assert!(
+        matches!(cfg.try_backend_endpoint(), Err(ConfigError::Vpn(message))
+        if message.contains("Unix socket custody cannot be verified"))
+    );
+    assert_eq!(
+        cfg.try_backend_bootstrap_secret_bytes()
+            .expect("private bootstrap secret"),
+        Some([0xCD; 32])
+    );
+    assert_eq!(
+        cfg.parse_receipt_spool_dir()
+            .expect("owner-private receipt directory")
+            .as_deref(),
+        Some(credentials._receipt_spool.path())
+    );
+    cfg.receipt_spool_dir = Some(PathBuf::from("relative-receipts"));
+    assert!(matches!(
+        cfg.parse_receipt_spool_dir(),
+        Err(ConfigError::Vpn(message)) if message.contains("must be absolute")
+    ));
 }
 #[test]
 fn vpn_overlay_try_from_config_rejects_invalid_issuer_key_without_panic() {
-    let file = NamedTempFile::new_in(std::env::current_dir().expect("current directory"))
-        .expect("create invalid issuer key");
+    let file = private_test_tempfile();
     std::fs::write(file.path(), "not-hex").expect("write invalid issuer key");
     let (mut cfg, _credentials) = vpn_config_with_credentials(0xA9);
     cfg.helper_ticket_issuer_public_key_path = Some(file.path().to_path_buf());
+    let expected = expected_vpn_error("64 lowercase hexadecimal");
     match VpnOverlay::try_from_config(cfg) {
         Err(ConfigError::Vpn(message)) => assert!(
-            message.contains("64 lowercase hexadecimal"),
+            message.contains(expected),
             "unexpected vpn config error: {message}"
         ),
         other => panic!("expected vpn config error, got {other:?}"),
@@ -3089,9 +3250,14 @@ fn vpn_overlay_try_from_config_rejects_invalid_issuer_key_without_panic() {
 fn vpn_backend_endpoint_rejects_invalid_endpoint() {
     let (mut cfg, _issuer_key) = vpn_config_with_credentials(0xAB);
     cfg.backend_endpoint = Some("not-a-socket".to_string());
+    #[cfg(unix)]
     let err = cfg
         .validate()
         .expect_err("expected backend endpoint validation failure");
+    #[cfg(not(unix))]
+    let err = cfg
+        .try_backend_endpoint()
+        .expect_err("invalid backend endpoint");
     match err {
         ConfigError::Vpn(message) => {
             assert!(
@@ -3102,14 +3268,13 @@ fn vpn_backend_endpoint_rejects_invalid_endpoint() {
         other => panic!("unexpected error {other:?}"),
     }
 }
+#[cfg(unix)]
 #[test]
 fn vpn_receipt_spool_dir_preserves_operator_path() {
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     let (mut cfg, _issuer_key) = vpn_config_with_credentials(0xAB);
     let spool = tempfile::tempdir_in(std::env::current_dir().expect("current directory"))
         .expect("create receipt spool directory");
-    #[cfg(unix)]
     std::fs::set_permissions(spool.path(), std::fs::Permissions::from_mode(0o700))
         .expect("protect receipt spool directory");
     cfg.receipt_spool_dir = Some(spool.path().to_path_buf());
@@ -3127,9 +3292,8 @@ fn enabled_vpn_requires_durable_receipt_spool() {
     let error = cfg
         .validate()
         .expect_err("enabled VPN must not discard settlement artifacts");
-    assert!(
-        matches!(error, ConfigError::Vpn(message) if message.contains("receipt_spool_dir must be set"))
-    );
+    let expected = expected_vpn_error("receipt_spool_dir must be set");
+    assert!(matches!(error, ConfigError::Vpn(message) if message.contains(expected)));
 }
 #[cfg(unix)]
 #[test]
@@ -3151,23 +3315,4 @@ fn vpn_receipt_spool_dir_rejects_relative_or_permissive_paths() {
     cfg.receipt_spool_dir = Some(spool.path().to_path_buf());
     let mode_error = cfg.validate().expect_err("permissive spool must fail");
     assert!(matches!(mode_error, ConfigError::Vpn(message) if message.contains("mode 0700")));
-}
-#[test]
-fn vpn_control_plane_threads_routes_and_dns() {
-    let (mut cfg, _issuer_key) = vpn_config_with_credentials(0xAB);
-    cfg.lease_secs = 45;
-    cfg.route_push = vec!["10.0.0.0/24".to_string()];
-    cfg.dns_overrides = vec!["1.1.1.1".to_string()];
-    cfg.validate().expect("vpn config validates");
-    let overlay = VpnOverlay::from_config(cfg);
-    let entry_guard = [0xAA; 32];
-    let exit_guard = [0xBB; 32];
-    let envelope = overlay.control_plane_envelope(entry_guard, exit_guard);
-    assert_eq!(envelope.entry_guard, entry_guard);
-    assert_eq!(envelope.exit_guard, exit_guard);
-    assert_eq!(envelope.lease_seconds, 45);
-    assert_eq!(envelope.exit_class, VpnExitClassV1::Standard);
-    assert_eq!(envelope.dns_servers, vec!["1.1.1.1".to_string()]);
-    assert_eq!(envelope.routes.len(), 1);
-    assert_eq!(envelope.routes[0].cidr, "10.0.0.0/24");
 }

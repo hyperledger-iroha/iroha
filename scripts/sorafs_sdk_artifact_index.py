@@ -17,6 +17,7 @@ import re
 import stat
 from typing import BinaryIO
 
+from check_sorafs_release_version_map import SEMVER_RE
 from release_manifest_signing import _open_release_output_parent
 from sorafs_evidence_json import decode_evidence_json
 
@@ -29,7 +30,6 @@ MAX_FILE_BYTES = 1024 * 1024 * 1024
 MAX_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _COMMIT = re.compile(r"[0-9a-f]{40}\Z")
-_VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\Z")
 
 
 class IndexError(ValueError):
@@ -136,7 +136,7 @@ def parse_index(raw: bytes, *, expected_source_commit: str, expected_source_mani
         row = _object(row, {"consumer", "version", "artifact", "execution", "inputs"}, "consumer")
         if row["consumer"] != name:
             raise IndexError("consumer order and names must match the sole V1 inventory")
-        if type(row["version"]) is not str or _VERSION.fullmatch(row["version"]) is None:
+        if type(row["version"]) is not str or SEMVER_RE.fullmatch(row["version"]) is None:
             raise IndexError("consumer version is not canonical SemVer")
         artifact, execution = _path(row["artifact"]), _path(row["execution"])
         if not artifact.endswith(suffix) or not execution.endswith(".zip"):

@@ -137,3 +137,90 @@ fn private_settlement_snapshot_rejects_duplicate_recipients_in_prior_outputs() {
     );
     assert_eq!(json::to_json(&world).unwrap(), encoded);
 }
+
+#[test]
+fn private_settlement_snapshot_lock_indexes_follow_replacement() {
+    let world = crate::private_settlement::global_state::tests::prepared_world_fixture();
+    let (id, expiry, count) = {
+        let owners = world.private_settlement_lock_counts.view();
+        let (id, count) = owners.first_key_value().expect("one prepared bundle");
+        let deadlines = world.private_settlement_lock_expiries.view();
+        let ((expiry, bundle), ()) = deadlines.first_key_value().expect("one deadline");
+        assert_eq!(id, bundle);
+        assert_eq!(*count, world.private_settlement_staged_locks.view().len());
+        (*id, *expiry, *count)
+    };
+    // Reproduce a snapshot at H after release: current locks are empty but
+    // H-1 still owns the complete registration. Only the source is serialized.
+    {
+        let keys: Vec<_> = world
+            .private_settlement_staged_locks
+            .view()
+            .iter()
+            .map(|(k, _)| *k)
+            .collect();
+        let mut released = world.private_settlement_staged_locks.block();
+        for key in keys {
+            released.remove(key);
+        }
+        released.commit();
+    }
+    let ivm = IVM::new(0);
+    let seed = IvmSeed {
+        ivm: &ivm,
+        _marker: PhantomData,
+    };
+    let parse = |encoded: &str| {
+        parse_world(
+            &iroha_allocation::AllocationBudget::new(
+                iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+            ),
+            SnapshotJsonMap::parse_world_fixture(encoded).unwrap(),
+            &seed,
+        )
+        .map_err(crate::state::deserialize::snapshot_format_error_for_test)
+        .unwrap()
+    };
+    let snapshot = json::to_json(&world).unwrap();
+    assert!(!snapshot.contains("private_settlement_lock_counts"));
+    assert!(!snapshot.contains("private_settlement_lock_expiries"));
+    let restored = parse(&snapshot);
+    assert!(restored.private_settlement_staged_locks.view().is_empty());
+    assert!(restored.private_settlement_lock_counts.view().is_empty());
+    assert!(restored.private_settlement_lock_expiries.view().is_empty());
+    for publish in [false, true] {
+        let prior = restored.block_and_revert();
+        assert_eq!(prior.private_settlement_lock_counts.len(), 1);
+        assert_eq!(prior.private_settlement_lock_counts.get(&id), Some(&count));
+        assert_eq!(prior.private_settlement_lock_expiries.len(), 1);
+        assert_eq!(
+            prior.private_settlement_lock_expiries.get(&(expiry, id)),
+            Some(&())
+        );
+        assert_eq!(prior.private_settlement_staged_locks.len(), count);
+        if publish {
+            prior.commit();
+        } else {
+            drop(prior);
+            assert_eq!(json::to_json(&restored).unwrap(), snapshot);
+            assert!(restored.private_settlement_lock_counts.view().is_empty());
+            assert!(restored.private_settlement_lock_expiries.view().is_empty());
+        }
+    }
+    let restarted = parse(&json::to_json(&restored).unwrap());
+    assert_eq!(
+        restarted.private_settlement_staged_locks.view().len(),
+        count
+    );
+    assert_eq!(
+        restarted.private_settlement_lock_counts.view().get(&id),
+        Some(&count)
+    );
+    assert_eq!(
+        restarted
+            .private_settlement_lock_expiries
+            .view()
+            .get(&(expiry, id)),
+        Some(&())
+    );
+}

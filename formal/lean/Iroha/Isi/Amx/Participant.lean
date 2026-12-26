@@ -5,12 +5,29 @@ import Iroha.Isi.Amx.CoordinatorSteps
 
 namespace Iroha.Isi.Amx
 
-/-- `AmxTransferLegV1`. -/
+/-- The reviewed fee and the treasury selected by its original policy. The assessment
+identity abstracts its signed month, counter, policy, expiry, state and intent commitments. -/
+structure Assessment where
+  payer : AccountId
+  payments : Nat
+  fee : Nat
+  treasury : AccountId
+  identity : Nat
+  deriving DecidableEq, Repr
+
+/-- `AmxTransferLegV1`. A reviewed zero fee is distinct from an ordinary transfer. -/
 structure TransferLeg where
   source : AssetKey
   destination : AccountId
+  assessment : Option Assessment
   amount : Nat
   deriving DecidableEq, Repr
+
+def TransferLeg.fee (l : TransferLeg) : Nat := l.assessment.elim 0 (·.fee)
+def TransferLeg.funded (l : TransferLeg) : Nat := l.amount + l.fee
+
+def TransferLeg.assessmentMatches (l : TransferLeg) : Bool :=
+  l.assessment.all fun a => a.payer == l.source.account && a.payments == 1
 
 structure Escrow where
   tx : Nat
@@ -45,6 +62,8 @@ structure Participant where
   held : List Held
   contexts : List Epoch
   custody : AccountId
+  /-- Logical history of funded obligations. Closed rows outlive their native storage
+  here so the trace can state agreement across time. `Amx.Resident.rows` models publication. -/
   escrows : List Escrow
   deriving DecidableEq, Repr
 
@@ -74,12 +93,23 @@ def custodyOf (custody : AccountId) (l : TransferLeg) : AssetKey :=
 
 /-- The asset family's policy below the sealed AMX capability. -/
 structure PKernel (A : Type) where
-  /-- `native_amx_leg_supported`: no party or asset of the leg is enrolled in retail monetary. -/
-  supported : A → AssetKey → AccountId → Bool
+  /-- Check the entire signed payment, the exact current assessment for a governed asset,
+  and the absence of an assessment on other assets. A failed read produces no vote. -/
+  supported : A → Ledger → TransferLeg → Option Bool
+  /-- Source funds after any maintenance due at this ledger cut. -/
+  projected : A → Ledger → AssetKey → Option Nat
+  /-- Check the original payer, payee, scoped asset and amount before custody funding.
+  An incoming or holding-limit denial returns `some false`. A failed validation or a local
+  resource refusal yields no vote. The model abstracts both failures as `none`. -/
+  delivery : A → Ledger → TransferLeg → Option Bool
   charges : A → Ledger → Move → List Move × A
-  admit : Bool → A → Ledger → Move → Bool
+  /-- The separate policy of the debit from payer to protected custody. -/
+  fundingAllowed : A → Ledger → Move → Bool
   apply : Bool → A → Move → A
   transcript : Bool → A → Move → Bool
+  /-- Validate the frozen policy revision and post the collection transcript, receipt and
+  reserved billing position, including zero-fee payments, in the same transaction. -/
+  collect : A → Escrow → Option A
 
 structure PState (A : Type) where
   participant : Option Participant
@@ -100,9 +130,9 @@ structure PCtx (A : Type) where
   signedGenesis : Bool
   /-- The participant graph is authenticated in this State's own pool. -/
   owned : Bool
+  /-- Derived custody account: a protocol account, which has no controller, so registration
+  checks no controller policy (`ensure_custody_account`). -/
   custody : AccountId
-  /-- Controller policy admits the derived custody account. -/
-  controllerOk : Bool
   decode : List Nat → Option TransferLeg
   effects : TransferLeg → Nat
   /-- Direct approval token of one transaction and debited balance on this root. -/
@@ -110,7 +140,7 @@ structure PCtx (A : Type) where
   /-- Global genesis and H2 successor authenticate this coordinator tracker for the parent. -/
   coordinator : Nat → Nat → Option Tracker
   opening : Participant → PEntry → Escrow → Nat
-  /-- Remaining intrinsic checks of the canonical participant graph. -/
+  /-- Remaining intrinsic checks of the canonical graph on its resident projection. -/
   graphOk : Participant → Bool
 
 variable {A : Type}
@@ -128,7 +158,6 @@ def registerParticipant (ctx : PCtx A) (d source : Nat) : Prog (PState A) Unit :
   require (ctx.signedGenesis && w.fam.participant.isNone) .policy
   let t ← expect (ctx.coordinator s.1 source) .verification
   require (t.valid ctx.crypto && t.global && ctx.graphOk (newParticipant ctx d s.1 t)) .malformed
-  require ctx.controllerOk .policy
   ledgers (if w.ledger.account ctx.custody then [] else [.account ctx.custody true])
   setFam { w.fam with participant := some (newParticipant ctx d s.1 t) }
 
@@ -145,26 +174,26 @@ theorem registerParticipant_ok {ctx : PCtx A} {d source : Nat} {w w' : World (PS
       ∃ s t, ctx.scope.filter (fun s => s.2 == d) = some s ∧ ctx.signedGenesis = true ∧
         w.fam.participant = none ∧ ctx.coordinator s.1 source = some t ∧
         t.valid ctx.crypto = true ∧ t.global = true ∧
-        ctx.graphOk (newParticipant ctx d s.1 t) = true ∧ ctx.controllerOk = true ∧
+        ctx.graphOk (newParticipant ctx d s.1 t) = true ∧
         w' = ⟨custodyCreated w.ledger ctx.custody, w.authz,
           { w.fam with participant := some (newParticipant ctx d s.1 t) }⟩ := by
   simp only [registerParticipant, bind_ok_iff, view_ok_iff, expect_ok_iff, require_ok_iff,
     ledgers_ok, setFam_ok_iff, Bool.and_eq_true, Option.isNone_iff_eq_none]
   constructor
   · rintro ⟨s, _, ⟨h1, rfl⟩, _, _, ⟨rfl, rfl⟩, _, _, ⟨⟨h2, h3⟩, rfl⟩, t, _, ⟨h4, rfl⟩,
-      _, _, ⟨⟨⟨h5, h6⟩, h7⟩, rfl⟩, _, _, ⟨h8, rfl⟩, _, _, ⟨l, hl, rfl⟩, rfl⟩
+      _, _, ⟨⟨⟨h5, h6⟩, h7⟩, rfl⟩, _, _, ⟨l, hl, rfl⟩, rfl⟩
     rw [replay_custody, Except.ok.injEq] at hl
     subst hl
-    exact ⟨s, t, h1, h2, h3, h4, h5, h6, h7, h8, rfl⟩
-  · rintro ⟨s, t, h1, h2, h3, h4, h5, h6, h7, h8, rfl⟩
+    exact ⟨s, t, h1, h2, h3, h4, h5, h6, h7, rfl⟩
+  · rintro ⟨s, t, h1, h2, h3, h4, h5, h6, h7, rfl⟩
     exact ⟨s, w, ⟨h1, rfl⟩, w, w, ⟨rfl, rfl⟩, (), w, ⟨⟨h2, h3⟩, rfl⟩, t, w, ⟨h4, rfl⟩,
-      (), w, ⟨⟨⟨h5, h6⟩, h7⟩, rfl⟩, (), w, ⟨h8, rfl⟩, (), _, ⟨_, replay_custody _ _, rfl⟩, rfl⟩
+      (), w, ⟨⟨⟨h5, h6⟩, h7⟩, rfl⟩, (), _, ⟨_, replay_custody _ _, rfl⟩, rfl⟩
 
 theorem registerParticipant_within (ctx : PCtx A) (d source : Nat) :
     (registerParticipant ctx d source).Within { fam := true, registers := true } := by
   unfold registerParticipant
   refine .bind (.expect _ _) fun _ => .bind .view fun w => .bind (.require _ _) fun _ =>
-    .bind (.expect _ _) fun _ => .bind (.require _ _) fun _ => .bind (.require _ _) fun _ =>
+    .bind (.expect _ _) fun _ => .bind (.require _ _) fun _ =>
       .bind (ledgers_within ?_) fun _ => .setFam rfl _
   intro e he
   split at he <;> simp at he
@@ -176,7 +205,7 @@ theorem registerParticipant_authority {ctx : PCtx A} {d source : Nat} {w w' : Wo
     ctx.signedGenesis = true ∧ w.fam.participant = none ∧ scopeOk ctx d = true ∧
       ∃ p, w'.fam.participant = some p ∧ p.dataspace = d ∧ p.custody = ctx.custody ∧
         p.prepared = [] ∧ p.escrows = [] ∧ p.tracker.global = true := by
-  obtain ⟨s, t, h1, h2, h3, _, _, h6, _, _, rfl⟩ := registerParticipant_ok.1 h
+  obtain ⟨s, t, h1, h2, h3, _, _, h6, _, rfl⟩ := registerParticipant_ok.1 h
   simp only [Option.filter_eq_some_iff] at h1
   refine ⟨h2, h3, by simp [scopeOk, h1.1, h1.2], _, rfl, rfl, rfl, rfl, rfl, h6⟩
 
@@ -198,13 +227,14 @@ isi "iroha.sumeragi.amx.register_participant.v1" where
 
 /-! ## The sealed movement -/
 
-/-- `execute_verified_amx_movement` below its capability checks. -/
+/-- `execute_verified_amx_movement` below its capability checks. Only funding rechecks
+debit policy. Both directions require a transcript and a checked ledger movement. -/
 def transfer (ctx : PCtx A) (funding : Bool) (m : Move) : Prog (PState A) Unit := do
   let w ← view
   let fees := ctx.kernel.charges w.fam.asset w.ledger m
   ledgers (fees.1.map moveEvent)
   let v ← view
-  require (m.2.2 != 0 && ctx.kernel.admit funding fees.2 v.ledger m) .policy
+  require (m.2.2 != 0 && (!funding || ctx.kernel.fundingAllowed fees.2 v.ledger m)) .policy
   require (ctx.kernel.transcript funding fees.2 m) .policy
   ledgers [moveEvent m]
   setFam { w.fam with asset := ctx.kernel.apply funding fees.2 m }
@@ -212,7 +242,8 @@ def transfer (ctx : PCtx A) (funding : Bool) (m : Move) : Prog (PState A) Unit :
 def Transferred (ctx : PCtx A) (funding : Bool) (m : Move) (w w' : World (PState A)) : Prop :=
   let fees := ctx.kernel.charges w.fam.asset w.ledger m
   ∃ l₁ l₂, replay (fees.1.map moveEvent) w.ledger = .ok l₁ ∧ m.2.2 ≠ 0 ∧
-    ctx.kernel.admit funding fees.2 l₁ m = true ∧ ctx.kernel.transcript funding fees.2 m = true ∧
+    (!funding || ctx.kernel.fundingAllowed fees.2 l₁ m) = true ∧
+    ctx.kernel.transcript funding fees.2 m = true ∧
     l₁.move m.1 m.2.1 m.2.2 = .ok l₂ ∧
     w' = ⟨l₂, w.authz, { w.fam with asset := ctx.kernel.apply funding fees.2 m }⟩
 

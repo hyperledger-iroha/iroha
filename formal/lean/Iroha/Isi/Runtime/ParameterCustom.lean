@@ -1,7 +1,8 @@
 import Iroha.Isi.Runtime.ParameterNative
 
 /-! SetParameter for stored custom parameters. Identities with a native rule of their own are written
-out; every other typed identity is checked by `typedOk` against its committed predecessor. Identities
+out; every other typed identity is checked by `typedOk` against its committed predecessor. A staking
+policy is also checked against the accounts and enrollments that a due slash needs. Identities
 that are commands (committee operation, catalog transition, data-space retirement) never reach the
 store and are modelled separately. -/
 
@@ -9,6 +10,16 @@ namespace Iroha.Isi.Runtime.Parameters
 
 def nposId : String := "sumeragi_npos_parameters"
 def clockId : String := "governance_clock_v1"
+def servicePolicies : List String := [clockId, "parliament_lifecycle_v1", "parliament_ballot_v1"]
+
+/-- An absent policy has its canonical default. NPoS contributes only its epoch length,
+which `nposGuards` already preserves in every post-genesis update. -/
+def customContinuity (e : Env) (s : State) (id : String) (p : Nat) : Bool :=
+  (protectedService e s).all fun q =>
+    if servicePolicies.contains id then
+      q.covered && p == (s.custom id).getD (q.defaultPolicy id)
+    else id != nposId || q.covered
+
 def handshakeId : String := "consensus_handshake_meta"
 def feesId : String := "root_fees_v1"
 def codeCapId : String := "max_contract_code_bytes"
@@ -16,11 +27,27 @@ def childId : String := "runtime_child_foundation_v1"
 def candidateId : String := "parliament_candidate_testing_v1"
 def checkpointId : String := "runtime_checkpoint_policy_v1"
 def operatorId : String := "sccp_test_network_operator"
+def pqBeaconId : String := "sumeragi_pq_beacon"
+def votingId : String := "validator_voting_upgrade_v1"
+def protectedNamespacesId : String := "gov_protected_namespaces"
 
-/-- Runtime policies and other typed values whose payload alone decides admission. -/
+/-- Publication is strictly before selection. Read the previous order from the original table,
+so an undecodable value cannot free the election or its preparation epoch. -/
+def votingPublication (v : VotingInputs) (p : Nat) (s : State) : Bool :=
+  s.height != 1 && (v.decode p).any fun plan =>
+    plan.valid && (v.ready s.height).any fun current =>
+      current.network == v.network && current.npos && current.network == plan.network &&
+      current.incumbent == plan.source && decide (current.index < plan.selectionEpoch) &&
+      (s.custom votingId).all fun raw => (v.decode raw).any fun old =>
+        old.valid && old.network == plan.network && decide (satAdd old.selectionEpoch 2 ≤ current.index)
+
+/-- Policies with a strict payload schema. `typedOk` additionally checks the proposed
+ballot budgets at the signed cadence against the retained live casting windows. For the protected
+contract namespaces, `policyOk` is the parser that the deployment and call gates read with. -/
 def policyIds : List String :=
   ["runtime_upgrade_policy_v1", "runtime_provenance_policy_v1", "runtime_emergency_panel_v1",
-   "parliament_lifecycle_v1", "private_dataspace_admission_v1"]
+   "parliament_lifecycle_v1", "parliament_ballot_v1", "private_dataspace_admission_v1",
+   protectedNamespacesId]
 
 /-- Never written by SetParameter. -/
 def reservedIds : List String :=
@@ -55,10 +82,13 @@ def handshakeGuards (e : Env) (p : Nat) (s : State) : Guards :=
 
 def feeGuards (e : Env) (p : Nat) (s : State) : Guards :=
   [(s.feeScope.isSome, .policy), ((e.fee p).isSome, .malformed), (s.feeScope.any (fun sc => e.feeScopeOk p sc), .policy),
-   (s.height == 1 || ((s.custom feesId).bind e.fee).all (fun old => e.fee p == some old), .policy)]
+   (initialGenesis s || ((s.custom feesId).bind e.fee).all (fun old => e.fee p == some old), .policy)]
 
 def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : Guards :=
   [(!reservedIds.contains id, .closed), (!commandIds.contains id, .malformed),
+   (id != pqBeaconId || (s.height == 1 && p == e.voting.pqV1), .policy),
+   (id != votingId || votingPublication e.voting p s, .policy),
+   (customContinuity e s id p, .policy),
    (id != operatorId || (initialGenesis s && s.authenticatedGlobalInput && (s.custom id).isNone), .policy),
    (id != operatorId || (e.operatorAccount p).isSome, .malformed),
    (id != candidateId || (!s.callback && (s.custom candidateId).isNone && s.candidate == some (p, a)), .unauthorized),
@@ -70,6 +100,15 @@ def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : 
    (id != codeCapId || (e.codeCap p).any (fun c => decide (c ≤ portableCodeMax) && uploadsFit c s.uploads), .policy)] ++
   (if id = nposId then nposGuards e p s else []) ++ (if id = clockId then clockGuards e p s else []) ++
   (if id = handshakeId then handshakeGuards e p s else []) ++ (if id = feesId then feeGuards e p s else [])
+
+def stakingId : String := "public_lane_staking_v1"
+
+/-- Signed genesis may set the staking policy before it registers these accounts. Later, a sink that
+cannot receive a due slash would stop every proposer, so the escrow and the slash sink must be
+registered and hold an active enrollment of the staking asset. -/
+def stakingGuards (e : Env) (id : String) (p : Nat) (w : World State) : Guards :=
+  [(id != stakingId || initialGenesis w.fam || (e.stakingCustody p).any (fun (d, escrow, sink) =>
+      [escrow, sink].all fun a => w.ledger.account a && w.fam.beneficial d a), .policy)]
 
 def settlementId : String := "private_settlement_policy_v1"
 
@@ -86,11 +125,12 @@ def withCustom (e : Env) (id : String) (p : Nat) (s : State) : State :=
 def permFor (id : String) : Perm := if isHijiri id then canSetHijiri else canSet
 
 def setCustom (e : Env) (a : AccountId) (id : String) (p : Nat) : Prog State Unit :=
-  update (fun w => admission (permFor id) a w ++ classGuards e a id p w.fam ++ [(e.admits (withCustom e id p w.fam), .policy)])
+  update (fun w => admission (permFor id) a w ++ (classGuards e a id p w.fam ++ stakingGuards e id p w) ++
+      [(e.admits (withCustom e id p w.fam), .policy)])
     (fun w => withCustom e id p w.fam)
 
 theorem setCustom_ok (e a id p) (w w' : World State) : (setCustom e a id p).run w = .ok ((), w') ↔
-    Admitted (permFor id) a w ∧ (∀ g ∈ classGuards e a id p w.fam, g.1 = true) ∧
+    Admitted (permFor id) a w ∧ (∀ g ∈ classGuards e a id p w.fam ++ stakingGuards e id p w, g.1 = true) ∧
       e.admits (withCustom e id p w.fam) = true ∧ w' = { w with fam := withCustom e id p w.fam } := by
   rw [setCustom, update_ok]
   simp only [List.forall_mem_append, admission_ok, List.forall_mem_cons, List.not_mem_nil, false_implies,
@@ -106,8 +146,34 @@ theorem setCustom_reserved {e a id p} {w w' : World State} (r : id ∈ reservedI
   have g := ((setCustom_ok ..).1 h).2.1
   simp only [classGuards, List.forall_mem_append, List.forall_mem_cons] at g
   rcases r with r | r
-  · have := g.1.1.1.1.1; simp [r] at this
-  · have := g.1.1.1.1.2.1; simp [r] at this
+  · have := g.1.1.1.1.1.1; simp [r] at this
+  · have := g.1.1.1.1.1.2.1; simp [r] at this
+
+/-- Every strict policy can be decoded in the committed parameter table. -/
+def PoliciesReadable (e : Env) (s : State) : Prop :=
+  ∀ id ∈ policyIds, ∀ p, s.custom id = some p → e.policyOk id p = true
+
+/-- A policy with a strict payload is stored as proposed, and only if its own parser accepts it.
+This holds at every height, genesis included. -/
+theorem setCustom_policy {e a id p} {w w' : World State} (policy : id ∈ policyIds)
+    (h : (setCustom e a id p).run w = .ok ((), w')) :
+    e.policyOk id p = true ∧ w'.fam.custom id = some p := by
+  obtain ⟨_, g, _, rfl⟩ := (setCustom_ok ..).1 h
+  have accepted := g (!policyIds.contains id || e.policyOk id p, .malformed) (by simp [classGuards])
+  have ordinary : id ≠ settlementId := by rintro rfl; revert policy; decide
+  exact ⟨by simpa [policy] using accepted, by simp [withCustom, stored, ordinary]⟩
+
+/-- No custom update leaves an unreadable strict policy behind. -/
+theorem setCustom_policies_readable {e a id p} {w w' : World State} (readable : PoliciesReadable e w.fam)
+    (h : (setCustom e a id p).run w = .ok ((), w')) : PoliciesReadable e w'.fam := by
+  intro other policy raw found
+  by_cases same : other = id
+  · subst same
+    obtain ⟨accepted, written⟩ := setCustom_policy policy h
+    rw [written] at found
+    exact Option.some.inj found ▸ accepted
+  · obtain ⟨_, _, _, rfl⟩ := (setCustom_ok ..).1 h
+    exact readable other policy raw (by simpa [withCustom, put_ne same] using found)
 
 /-- Installing the test-network operator requires the authenticated Global genesis input, a vacant
 slot and a decodable account. Even an identical second assignment fails the vacancy check. -/
@@ -122,6 +188,74 @@ theorem setCustom_operator_once {e a p} {w w' : World State}
   obtain ⟨auth, empty⟩ := Bool.and_eq_true_iff.mp slot
   obtain ⟨gen, source⟩ := Bool.and_eq_true_iff.mp auth
   exact ⟨gen, source, by simpa using empty, Option.isSome_iff_exists.mp payload⟩
+
+/-- After initial genesis a stored staking policy names a registered escrow and slash sink, each with
+an active enrollment of the staking asset. -/
+theorem setCustom_staking_custody {e a p} {w w' : World State} (later : initialGenesis w.fam = false)
+    (h : (setCustom e a stakingId p).run w = .ok ((), w')) :
+    ∃ d escrow sink, e.stakingCustody p = some (d, escrow, sink) ∧
+      ∀ x ∈ [escrow, sink], w.ledger.account x = true ∧ w.fam.beneficial d x = true := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have named := g _ (List.mem_append_right _ (List.mem_singleton.2 rfl))
+  simp only [bne_self_eq_false, later, Bool.false_or, Option.any_eq_true] at named
+  obtain ⟨⟨d, escrow, sink⟩, he, all⟩ := named
+  refine ⟨d, escrow, sink, he, fun x hx => ?_⟩
+  simpa using List.all_eq_true.1 all x hx
+
+/-- Against a qualified service, the ballot, lifecycle and clock policies retain their
+effective values and the fast-pause hold covers the entire qualified service time. -/
+theorem setCustom_service {e a id p q} {w w' : World State}
+    (active : protectedService e w.fam = some q) (relevant : id ∈ servicePolicies)
+    (h : (setCustom e a id p).run w = .ok ((), w')) :
+    q.bound ≠ 0 ∧ q.bound < u64Max ∧ q.bound ≤ q.hold ∧
+    p = (w.fam.custom id).getD (q.defaultPolicy id) := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have keep := g (customContinuity e w.fam id p, .policy) (by simp [classGuards])
+  simpa [customContinuity, active, relevant, SccpService.covered, and_assoc] using keep
+
+/-- Only the exact signed-genesis beacon policy can be installed. -/
+theorem setCustom_pq_genesis {e a p} {w w' : World State}
+    (h : (setCustom e a pqBeaconId p).run w = .ok ((), w')) :
+    w.fam.height = 1 ∧ p = e.voting.pqV1 ∧ w'.fam.custom pqBeaconId = some p := by
+  obtain ⟨_, g, _, rfl⟩ := (setCustom_ok ..).1 h
+  have q := g (w.fam.height == 1 && p == e.voting.pqV1, .policy) (by simp [classGuards])
+  simp only [Bool.and_eq_true, beq_iff_eq] at q
+  exact ⟨q.1, q.2, by simp [withCustom, stored, pqBeaconId, settlementId]⟩
+
+/-- A published order belongs to this NPoS network, matches its incumbent and reserves a future
+election. Every previous order must have reached its activation boundary on the same network. -/
+theorem setCustom_voting_order {e a p} {w w' : World State}
+    (h : (setCustom e a votingId p).run w = .ok ((), w')) :
+    w'.fam.custom votingId = some p ∧ w.fam.height ≠ 1 ∧
+    ∃ plan, e.voting.decode p = some plan ∧ plan.valid = true ∧
+    ∃ current, e.voting.ready w.fam.height = some current ∧ current.network = e.voting.network ∧
+      current.npos = true ∧ current.network = plan.network ∧ current.incumbent = plan.source ∧
+      current.index < plan.selectionEpoch ∧
+      ∀ raw, w.fam.custom votingId = some raw → ∃ old, e.voting.decode raw = some old ∧
+        old.valid = true ∧ old.network = plan.network ∧ old.selectionEpoch + 2 ≤ current.index := by
+  obtain ⟨_, g, _, rfl⟩ := (setCustom_ok ..).1 h
+  have q := g (votingPublication e.voting p w.fam, .policy) (by simp [classGuards])
+  simp only [votingPublication, Bool.and_eq_true, bne_iff_ne, Option.any_eq_true, Option.all_eq_true,
+    beq_iff_eq, decide_eq_true_eq, and_assoc] at q
+  obtain ⟨height, plan, decoded, valid, current, ready, network, mode, same, source, future, previous⟩ := q
+  refine ⟨by simp [withCustom, stored, votingId, settlementId], height, plan, decoded, valid,
+    current, ready, network, mode, same, source, future, ?_⟩
+  intro raw storedOld
+  obtain ⟨old, readOld, validOld, sameOld, elapsed⟩ := previous raw storedOld
+  have fits := (old.valid_iff.mp validOld).2.2.1
+  exact ⟨old, readOld, validOld, sameOld, by simpa [satAdd, Nat.min_eq_right fits] using elapsed⟩
+
+/-- Once a block is committed, even a height-one header preserves the fee asset and sponsor custody. -/
+theorem setCustom_fees_preserve_identity {e : Env} {a p old} {w w' : World State}
+    (history : w.fam.noHistory = false)
+    (original : (w.fam.custom feesId).bind e.fee = some old)
+    (h : (setCustom e a feesId p).run w = .ok ((), w')) :
+    e.fee p = some old := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have identity := g (initialGenesis w.fam ||
+      ((w.fam.custom feesId).bind e.fee).all (fun prior => e.fee p == some prior), .policy)
+    (by simp [classGuards, feeGuards])
+  simpa [initialGenesis, history, original] using identity
 
 /-- The signed handshake metadata and the cadence it fixes are immutable after genesis. -/
 theorem setCustom_handshake {e a id p} {w w' : World State} (hg : w.fam.height ≠ 1)

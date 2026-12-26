@@ -12,9 +12,14 @@ from pathlib import Path
 import re
 import unittest
 
+if __package__:
+    from .rust_delimiters import GuardError, delimiters
+else:
+    from rust_delimiters import GuardError, delimiters
+
+
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_PATH = ROOT / "crates/iroha_core/src/state.rs"
-RAW_STRING_PREFIX = re.compile(r'(?:b?r)#+"')
 GROUP_PATTERN = re.compile(
     r"(?ms)^    \((?P<name>[a-z_]+), \$mode:ident\) => \{\n"
     r"        world_ro_accessors!\(@items \$mode;\n"
@@ -23,10 +28,6 @@ GROUP_PATTERN = re.compile(
     r"^    \};"
 )
 CALL_PATTERN = re.compile(r"world_ro_accessors!\(([a-z_]+), (declaration|implementation)\);")
-
-
-class GuardError(AssertionError):
-    """The schema violates its typed read-only ownership contract."""
 
 
 @dataclass(frozen=True)
@@ -40,70 +41,17 @@ class Accessor:
     parts: tuple[str, ...]
 
 
-def _skip_quoted(source: str, index: int) -> int:
-    raw = re.match(r'(?:b?r)(#*)"', source[index:])
-    if raw:
-        terminator = '"' + raw.group(1)
-        end = source.find(terminator, index + raw.end())
-        if end < 0:
-            raise GuardError("unterminated Rust raw string")
-        return end + len(terminator)
-    quote_index = index + (1 if source.startswith('b"', index) else 0)
-    quote = source[quote_index]
-    cursor = quote_index + 1
-    while cursor < len(source):
-        if source[cursor] == "\\":
-            cursor += 2
-            continue
-        if source[cursor] == quote:
-            return cursor + 1
-        cursor += 1
-    raise GuardError("unterminated Rust quoted literal")
-
-
 def _matching_brace(source: str, start: int) -> int:
     if source[start] != "{":
         raise GuardError("brace matcher did not start on an opening brace")
     depth = 0
-    cursor = start
-    while cursor < len(source):
-        if source.startswith("//", cursor):
-            newline = source.find("\n", cursor + 2)
-            cursor = len(source) if newline < 0 else newline + 1
-            continue
-        if source.startswith("/*", cursor):
-            comment_depth = 1
-            cursor += 2
-            while cursor < len(source) and comment_depth:
-                if source.startswith("/*", cursor):
-                    comment_depth += 1
-                    cursor += 2
-                elif source.startswith("*/", cursor):
-                    comment_depth -= 1
-                    cursor += 2
-                else:
-                    cursor += 1
-            if comment_depth:
-                raise GuardError("unterminated Rust block comment")
-            continue
-        if source[cursor] == '"' or source.startswith(('b"', 'r"', 'br"'), cursor):
-            cursor = _skip_quoted(source, cursor)
-            continue
-        if RAW_STRING_PREFIX.match(source, cursor):
-            cursor = _skip_quoted(source, cursor)
-            continue
-        if source[cursor] == "'" and cursor + 2 < len(source):
-            closing = cursor + 2 if source[cursor + 1] != "\\" else cursor + 3
-            if closing < len(source) and source[closing] == "'":
-                cursor = closing + 1
-                continue
-        if source[cursor] == "{":
+    for index, token in delimiters(source, start, literal_name="quoted literal"):
+        if token == "{":
             depth += 1
-        elif source[cursor] == "}":
+        elif token == "}":
             depth -= 1
             if depth == 0:
-                return cursor
-        cursor += 1
+                return index
     raise GuardError("unterminated Rust brace region")
 
 
@@ -233,6 +181,12 @@ class StateWorldReadOnlyAccessorSchemaSourceTests(unittest.TestCase):
 
     def test_current_schema_contract(self) -> None:
         validate_source(self.source)
+
+    def test_schema_boundary_counts_only_braces(self) -> None:
+        source = 'item { [ { r#"}"# } ) } tail'
+        self.assertEqual(_matching_brace(source, 5), source.rindex("}"))
+        with self.assertRaisesRegex(GuardError, "unterminated Rust quoted literal"):
+            _matching_brace('{"}', 0)
 
     def test_documentation_may_evolve_without_changing_access(self) -> None:
         validate_source(self.mutated(

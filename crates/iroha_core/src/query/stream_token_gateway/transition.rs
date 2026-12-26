@@ -56,7 +56,11 @@ impl<'a, R: GatewayRows> Prepared<'a, R> {
             .policy
             .validate()
             .map_err(|_| TransitionError::BindingMismatch)?;
-        if !input.policy.operators.contains(&input.execution.authority) {
+        if !input
+            .policy
+            .operators
+            .contains_key(&input.execution.authority)
+        {
             return Err(TransitionError::BindingMismatch);
         }
         let execution_precedes_head =

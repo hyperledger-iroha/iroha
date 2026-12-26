@@ -41,6 +41,7 @@ use iroha_data_model::{
             SCCP_MIN_HEARTBEAT_MS_V1, SCCP_PIN_MARGIN_MS_V1, SccpParameterContextV1,
             SccpParametersError, SccpParametersV1,
         },
+        registry::SCCP_SOURCE_CHAINS_V1,
     },
 };
 use norito::{
@@ -58,8 +59,9 @@ const BSC: SccpNetworkV1 = SccpNetworkV1::BscMainnet;
 const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
-const EXTERNAL: [SccpNetworkV1; 4] = [ETH, BSC, TON, TON_TEST];
-const NETWORKS: [SccpNetworkV1; 5] = [TAIRA, ETH, BSC, TON, TON_TEST];
+const TON_KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
+const EXTERNAL: [SccpNetworkV1; 5] = [ETH, BSC, TON, TON_TEST, TON_KUSD];
+const NETWORKS: [SccpNetworkV1; 6] = [TAIRA, ETH, BSC, TON, TON_TEST, TON_KUSD];
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -555,7 +557,7 @@ fn every_type_roundtrips_through_binary_frame_and_json() {
         }
     }
 
-    for network in EXTERNAL {
+    for network in SCCP_SOURCE_CHAINS_V1 {
         roundtrip(&lc_params(network));
         roundtrip(&initialize(network).bootstrap);
     }
@@ -940,10 +942,10 @@ fn retired_tron_network_and_deployment_family_do_not_decode() {
 #[test]
 fn deployments_fit_exactly_their_networks() {
     let cases = [
-        (evm([0x22; 20]), [false, true, true, false, false]),
-        (ton([0x33; 32]), [false, false, false, true, true]),
-        (evm([0; 20]), [false; 5]),
-        (ton([0; 32]), [false; 5]),
+        (evm([0x22; 20]), [false, true, true, false, false, false]),
+        (ton([0x33; 32]), [false, false, false, true, true, true]),
+        (evm([0; 20]), [false; 6]),
+        (ton([0; 32]), [false; 6]),
     ];
     for (deployment, fits) in cases {
         for (network, expected) in NETWORKS.into_iter().zip(fits) {
@@ -1066,9 +1068,9 @@ fn committee_ttl_and_amount_rules_hold_at_and_beyond_their_bounds() {
         E::OutboundTtlOutOfRange,
     );
     assert_boundary(
-        "outbound_ttl_ms ceiling",
-        |p| p.outbound_ttl_ms = 90 * DAY_MS,
-        |p| p.outbound_ttl_ms = 90 * DAY_MS + 1,
+        "outbound_ttl_ms ceiling at the default validity and heartbeat",
+        |p| p.outbound_ttl_ms = 12 * DAY_MS,
+        |p| p.outbound_ttl_ms = 12 * DAY_MS + 1,
         E::OutboundTtlOutOfRange,
     );
     assert_boundary(
@@ -1239,15 +1241,16 @@ fn joint_committee_validity_rule_holds_at_and_beyond_its_bound() {
         },
         E::CommitteeValidityTooShort,
     );
-    // The smallest admissible configuration: 1 h heartbeat, 5 min endorse window, 10 min renew
-    // lead and a 20 min hold.
-    let smallest = 20 * MINUTE_MS + 2 * HOUR_MS + DAY_MS;
+    // At the 1 h heartbeat and minimum hold the one-day TTL plus the pin margin
+    // determines the smallest validity.
+    let smallest = 2 * DAY_MS + HOUR_MS;
     let small = |validity: u64| {
         move |p: &mut SccpParametersV1| {
             p.committee_heartbeat_ms = HOUR_MS;
             p.fast_pause_endorse_window_ms = 5 * MINUTE_MS;
             p.fast_pause_renew_lead_ms = 10 * MINUTE_MS;
             p.fast_pause_hold_ms = 20 * MINUTE_MS;
+            p.outbound_ttl_ms = DAY_MS;
             p.committee_validity_ms = validity;
         }
     };
@@ -1255,7 +1258,7 @@ fn joint_committee_validity_rule_holds_at_and_beyond_its_bound() {
         "validity floor at the smallest heartbeat and hold",
         small(smallest),
         small(smallest - 1),
-        E::CommitteeValidityTooShort,
+        E::OutboundTtlOutOfRange,
     );
     // The largest heartbeat under the 30 d ceiling at the default hold.
     let largest_heartbeat = (30 * DAY_MS - 10 * DAY_MS - DAY_MS) / 2;
@@ -1440,18 +1443,23 @@ fn parameters_reject_the_retired_roster_and_attestation_fields() {
 #[test]
 fn light_client_defaults_follow_the_per_chain_table() {
     assert_eq!(SccpLightClientParamsV1::defaults_for(TAIRA), None);
+    assert_eq!(SccpLightClientParamsV1::defaults_for(TON_KUSD), None);
     let expected = [
-        (ETH, 14 * DAY_MS, 8_192),
-        (BSC, 5 * DAY_MS, 8_192),
-        (TON, 0, 0),
-        (TON_TEST, 0, 0),
+        (ETH, 14 * DAY_MS, 28, 8_192),
+        (BSC, 5 * DAY_MS, 10, 8_192),
+        (TON, 0, 7, 0),
+        (TON_TEST, 0, 7, 0),
     ];
-    for (network, ws_bound_ms, stride) in expected {
+    for (network, ws_bound_ms, retention_days, stride) in expected {
         let params = lc_params(network);
         assert_eq!(params.network, network);
         assert_eq!(params.ws_bound_ms, ws_bound_ms, "{network:?}");
         assert_eq!(params.checkpoint_stride, stride, "{network:?}");
-        assert_eq!(params.set_retention_ms, 180 * DAY_MS, "{network:?}");
+        assert_eq!(
+            params.set_retention_ms,
+            retention_days * DAY_MS,
+            "{network:?}"
+        );
         assert_eq!(params.checkpoint_prune_after_ms, 30 * DAY_MS, "{network:?}");
         assert_eq!(params.max_backfill_headers, 256, "{network:?}");
         assert!(params.max_advance_bytes >= 262_144, "{network:?}");
@@ -1745,6 +1753,34 @@ fn every_network_bearing_action_rejects_taira() {
     }
 }
 
+/// A light client follows a chain, not a route: the KUSD route of the TON testnet chain has
+/// none of its own, so only actions on the chain's own profile may change it.
+#[test]
+fn light_client_actions_name_a_source_chain() {
+    for network in EXTERNAL {
+        let actions = [
+            SccpGovernanceActionV1::InitializeLightClient(SccpInitializeLightClientActionV1 {
+                network,
+                ..initialize(network.source_chain())
+            }),
+            install_checkpoint(network, checkpoint()),
+            freeze(network),
+            activate_profile(network, 2),
+        ];
+        for action in actions {
+            let refused = validate(vec![freeze(ETH), action.clone()])
+                == Err(SccpGovernanceStaticError::NotSourceChain { action: 1 });
+            assert_eq!(refused, network == TON_KUSD, "{action:?}");
+        }
+        // The route's own actions are unaffected.
+        assert_eq!(
+            validate(vec![taira_paused(network, true)]),
+            Ok(()),
+            "{network:?}"
+        );
+    }
+}
+
 #[test]
 fn light_client_profile_activation_starts_at_version_two_with_a_nonzero_hash() {
     assert_eq!(validate(vec![activate_profile(ETH, 2)]), Ok(()));
@@ -1855,12 +1891,14 @@ fn register_route_deployment_must_fit_its_network() {
     for (network, deployment) in [
         (TON, evm([0x22; 20])),
         (TON_TEST, evm([0x22; 20])),
+        (TON_KUSD, evm([0x22; 20])),
         (ETH, ton([0x33; 32])),
         (BSC, ton([0x33; 32])),
         (ETH, evm([0; 20])),
         (BSC, evm([0; 20])),
         (TON, ton([0; 32])),
         (TON_TEST, ton([0; 32])),
+        (TON_KUSD, ton([0; 32])),
     ] {
         assert_eq!(
             validate(vec![register(network, deployment)]),
@@ -2010,7 +2048,7 @@ fn initialize_light_client_checks() {
         })
     );
 
-    for network in EXTERNAL {
+    for network in SCCP_SOURCE_CHAINS_V1 {
         let mut unusable = initialize(network);
         unusable.expected = SccpLcInitExpectationV1::Unusable;
         assert_eq!(

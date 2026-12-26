@@ -32,6 +32,36 @@ import type { SubscriptionActionResponse, SubscriptionAuthorityActionRequest, Su
 import type { SorafsOrderbookSignedTransaction, SorafsOrderbookSubmissionReceipt, SorafsOrderbookTransactionSubmitOptions } from "./dist/sorafsOrderbookSubmission.js";
 import { NetworkId } from "./dist/networkId.js";
 export { NetworkId, OperatorSigningContext };
+
+/** Independently authenticated seal and a fresh public whole-board read for the same scope. */
+export interface AnonymousBallotRecordsV1 {
+  authenticatedSeal: Uint8Array;
+  board: Uint8Array;
+}
+
+/** Local Node wallet. Credentials and proving tapes stay in native custody. */
+export class AnonymousBallotWalletV1 {
+  constructor(directory: string, networkId: NetworkId);
+  /** Returns the public values for draftAnonymousParliamentInstructionV1("credentials", ...). */
+  prepareRegistration(
+    input: { accountId: string; bodyContext: Uint8Array; assignmentId: string },
+    signal?: AbortSignal,
+  ): Promise<{
+    instruction: {
+      governance_attempt_id: string;
+      election_attempt_id: string;
+      registration: { commitment: string; authorization: string; proof: string };
+    };
+    expectedFrame: Uint8Array;
+  }>;
+  /** Show the entire disclosure to the voter before taking their acknowledgement. */
+  disclosure(input: AnonymousBallotRecordsV1): Promise<string>;
+  /** A cancelled job joins and discards its result. Its durable choice lock can remain. */
+  prepareBallot(
+    input: AnonymousBallotRecordsV1 & { choice: "aye" | "nay" | "abstain"; acknowledgement: string },
+    signal?: AbortSignal,
+  ): Promise<Uint8Array>;
+}
 export interface TairaTestnetProfile {
   readonly toriiBaseUrl: "https://taira.sora.org";
   readonly chainId: "fc56984b-2be7-431d-840e-21514d1883f0";
@@ -165,7 +195,7 @@ export const SM2_PRIVATE_KEY_LENGTH: number;
 export const SM2_PUBLIC_KEY_LENGTH: number;
 export const SM2_SIGNATURE_LENGTH: number;
 export const SM2_DEFAULT_DISTINGUISHED_ID: string;
-export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: 33;
+export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: 34;
 
 export interface SignedTransactionResult {
   /** Exact canonical VersionedSignedTransaction V1 bytes. */
@@ -192,10 +222,9 @@ export const AccountAddressErrorCode: {
   readonly UNEXPECTED_NETWORK_PREFIX: "ERR_UNEXPECTED_NETWORK_PREFIX";
   readonly UNKNOWN_ADDRESS_CLASS: "ERR_UNKNOWN_ADDRESS_CLASS";
   readonly UNEXPECTED_EXTENSION_FLAG: "ERR_UNEXPECTED_EXTENSION_FLAG";
-  readonly UNKNOWN_CONTROLLER_TAG: "ERR_UNKNOWN_CONTROLLER_TAG";
   readonly INVALID_PUBLIC_KEY: "ERR_INVALID_PUBLIC_KEY";
   readonly UNKNOWN_CURVE: "ERR_UNKNOWN_CURVE";
-  readonly UNEXPECTED_TRAILING_BYTES: "ERR_UNEXPECTED_TRAILING_BYTES";
+  readonly INVALID_CURVE_BYTE: "ERR_INVALID_CURVE_BYTE";
   readonly I105_TOO_SHORT: "ERR_I105_TOO_SHORT";
   readonly INVALID_I105_CHAR: "ERR_INVALID_I105_CHAR";
   readonly UNSUPPORTED_ADDRESS_FORMAT: "ERR_UNSUPPORTED_ADDRESS_FORMAT";
@@ -236,24 +265,10 @@ export interface AccountAddressDisplay {
   i105Warning: string;
 }
 
-/** Normalized admitted controller with frozen records and caller-owned key-byte copies. */
-export type AccountAddressControllerInfo =
-  | {
-      readonly tag: 0;
-      readonly curve: number;
-      readonly publicKey: Uint8Array;
-    }
-  | {
-      readonly tag: 1;
-      readonly version: number;
-      readonly threshold: number;
-      readonly members: ReadonlyArray<{
-        readonly curve: number;
-        readonly weight: number;
-        readonly publicKey: Uint8Array;
-      }>;
-    };
-
+/**
+ * One canonical account ID: the 50-byte commitment of
+ * specs/account_id_commitment.md section 2. It carries no key or policy.
+ */
 export class AccountAddress {
   static fromAccount(options: {
     publicKey:
@@ -264,6 +279,20 @@ export class AccountAddress {
       | number[]
       | string;
     algorithm?: CryptoAlgorithm;
+  }): AccountAddress;
+  /**
+   * The ID of a multisig policy: version 1, a threshold from 1 to the total
+   * weight and 1 to 65,535 members in any order. The ID commits to the
+   * canonical member order, so a repeated key is refused.
+   */
+  static fromMultisigPolicy(policy: {
+    version?: 1;
+    threshold: number;
+    members: ReadonlyArray<{
+      curve: number;
+      weight: number;
+      publicKey: Buffer | Uint8Array | ArrayBuffer | ArrayBufferView | number[] | string;
+    }>;
   }): AccountAddress;
   static fromCanonicalBytes(
     bytes: Buffer | Uint8Array | ArrayBuffer | ArrayBufferView,
@@ -280,8 +309,7 @@ export class AccountAddress {
     input: string,
     expectedPrefix?: number | string | bigint,
   ): { address: AccountAddress; chainDiscriminant?: number };
-  /** Return a fresh controller snapshot; mutable key-byte copies never alias the account. */
-  controllerInfo(): AccountAddressControllerInfo;
+  /** The 50 ID bytes, as a fresh copy. */
   canonicalBytes(): Uint8Array;
   canonicalHex(): string;
   toI105(prefix?: number | string | bigint): string;
@@ -299,6 +327,29 @@ export function decodeI105AccountAddress(
   encoded: string,
   options?: { expectDiscriminant?: number | string | bigint },
 ): Uint8Array;
+
+/** Trusted wallet configuration. The I105 discriminant is supplied locally. */
+export interface PaymentQrContextV1 {
+  readonly networkId: NetworkId;
+  readonly chainDiscriminant: number;
+}
+
+/** A positive canonical decimal amount must identify its asset definition. */
+export type PaymentQrFieldsV1 = Readonly<
+  | { assetDefinitionId: string; amount?: string; description?: string }
+  | { description: string; assetDefinitionId?: never; amount?: never }
+>;
+
+/** Unsigned details for review before the wallet constructs a transfer. */
+export interface PaymentQrRequestV1 {
+  readonly accountId: string;
+  readonly fields: PaymentQrFieldsV1;
+}
+
+/** Return ASCII digits to render as a single numeric QR segment. */
+export function encodePaymentQrV1(request: PaymentQrRequestV1, context: PaymentQrContextV1): string;
+/** Validate the network and canonical frame, then render the payee's I105 for this chain. */
+export function decodePaymentQrV1(digits: string, context: PaymentQrContextV1): PaymentQrRequestV1;
 
 export interface InspectAccountIdOptions {
   chainDiscriminant?: number | string | bigint;
@@ -323,9 +374,17 @@ export interface MultisigProposalTtlPreview {
   wasCapped: boolean;
 }
 
+/**
+ * The data model's `MultisigSpec`: the account's multisig policy (its controller, whose
+ * commitment is the account ID) and the proposal TTL cap. Members are keys in the policy's
+ * canonical order (algorithm name, then key bytes).
+ */
 export class MultisigSpec {
-  readonly signatories: ReadonlyMap<string, number>;
-  readonly quorum: number;
+  readonly policy: Readonly<{
+    version: 1;
+    threshold: number;
+    members: ReadonlyArray<Readonly<MultisigSpecMember>>;
+  }>;
   readonly transactionTtlMs: number;
   previewProposalExpiry(options?: {
     requestedTtlMs?: number | bigint | null;
@@ -335,26 +394,34 @@ export class MultisigSpec {
     requestedTtlMs?: number | bigint | null;
     nowMs?: number | bigint;
   }): MultisigProposalTtlPreview;
-  toPayload(): {
-    signatories: Record<string, number>;
-    quorum: number;
-    transaction_ttl_ms: number;
-  };
+  /** The account the policy controls; its ID is the policy's commitment. */
+  accountAddress(): AccountAddress;
+  toPayload(): MultisigSpecPayload;
   toJSON(prettyPrinted?: boolean): string;
 }
 
 export class MultisigSpecBuilder {
-  setQuorum(quorum: number | bigint): this;
+  /** A u16 of at least 1, at most the members' total weight. */
+  setThreshold(threshold: number | bigint): this;
   setTransactionTtlMs(ttlMs: number | bigint): this;
-  addSignatory(accountId: string, weight: number | bigint): this;
-  removeSignatory(accountId: string): this;
+  /** A member key (`PublicKey` multihash text) and its u16 weight (at least 1). */
+  addMember(publicKey: string, weight: number | bigint): this;
+  removeMember(publicKey: string): this;
+  hasMember(publicKey: string): boolean;
   build(): MultisigSpec;
   toJSON(prettyPrinted?: boolean): string;
 }
 
+/** A version-1 multisig policy: threshold and members, in canonical member order. */
+export interface MultisigPolicyPayload {
+  version: 1;
+  threshold: number;
+  members: MultisigSpecMember[];
+}
+
+/** The data model's `MultisigSpec` JSON, as instruction builders send it. */
 export interface MultisigSpecPayload {
-  signatories: Record<string, number>;
-  quorum: number;
+  policy: MultisigPolicyPayload;
   transaction_ttl_ms: number;
 }
 
@@ -601,9 +668,21 @@ export interface MultisigContractCallResponse {
   signing_message_b64: string | null;
 }
 
+/** A multisig policy member: its key's multihash and its u16 weight (at least 1). */
+export interface MultisigSpecMember {
+  public_key: string;
+  weight: number;
+}
+
+/** The data model's `MultisigSpec`, assembled from the account's controller record. */
+export interface MultisigSpecRead {
+  policy: MultisigPolicyPayload;
+  transaction_ttl_ms: number | bigint;
+}
+
 export interface MultisigSpecResponse {
   resolved_multisig_account_id: string;
-  spec: JsonValue;
+  spec: MultisigSpecRead;
 }
 
 /**
@@ -692,8 +771,8 @@ export interface IsoBridgeParty {
 
 export interface IsoBridgeAmount {
   currency: string;
-  value?: string | number;
-  amount?: string | number;
+  /** Use decimal text to retain every digit of a payment. */
+  value: string | number;
 }
 
 export interface DefiOracleAttestationQuery {
@@ -727,7 +806,18 @@ export interface IsoNexusSettlement {
   assetDefinitionId: string;
 }
 
-export interface BuildPacs008Options {
+interface IsoPaymentHeader {
+  /** BIC of the authenticated sender. Defaults to the instructing agent's BIC. */
+  fromBic?: string;
+  /** BIC of the receiving participant. Defaults to the instructed agent's BIC. */
+  toBic?: string;
+  /** AppHdr/BizMsgIdr defaults to the group message ID. */
+  businessMessageId?: string;
+  /** AppHdr/BizSvc required by the selected rail, if any. */
+  businessService?: string;
+}
+
+export interface BuildPacs008Options extends IsoPaymentHeader {
   /** Payer-retained UUID, canonicalized to lowercase; never a gateway MsgId. */
   uetr: string;
   nexusSettlement: IsoNexusSettlement;
@@ -751,12 +841,11 @@ export interface BuildPacs008Options {
   supplementaryData?: Record<string, unknown>;
 }
 
-export interface BuildPacs009Options {
+export interface BuildPacs009Options extends IsoPaymentHeader {
   /** Payer-retained UUID, canonicalized to lowercase; never a gateway MsgId. */
   uetr: string;
   nexusSettlement: IsoNexusSettlement;
   messageId?: string;
-  businessMessageId?: string;
   messageDefinitionId?: string;
   creationDateTime: string | Date;
   instructionId: string;
@@ -1007,7 +1096,7 @@ export function blake2b256(
   },
 ): Uint8Array;
 
-export const IVM_PROGRAM_HEADER_LENGTH: 49;
+export const IVM_PROGRAM_HEADER_LENGTH: 48;
 export const IVM_ARTIFACT_MAX_BYTES: 4194304;
 
 /** Compute ledger/Core body identity and full-artifact SHA-256 identity. */
@@ -1163,6 +1252,22 @@ export interface CanonicalRequestOptions {
 export interface RequiredCanonicalRequestOptions {
   signal?: AbortSignal;
   canonicalAuth: CanonicalRequestAuth;
+}
+
+/**
+ * JSON form of an `AuthorityWitness` (the `AccountController` JSON): each key is
+ * the canonical `PublicKey` multihash text (lowercase header, uppercase payload).
+ */
+export type AuthorityWitnessJson =
+  | { kind: "Single"; payload: string }
+  | {
+      kind: "Multisig";
+      payload: { version: number; threshold: number; members: { public_key: string; weight: number }[] };
+    };
+
+/** Fee quote options: the witness the signed transaction will carry is billed (spec section 5.8). */
+export interface FeeQuoteOptions extends RequiredCanonicalRequestOptions {
+  authorityWitness: AuthorityWitnessJson;
 }
 
 export interface AbortSignalOptions {
@@ -1588,6 +1693,16 @@ export interface ToriiAccountHistoryItem {
   expires_at_ms?: number;
   finalized_at_ms?: number;
   requesting_fi_id?: string;
+  /** A settled account debit, reported once per transaction. */
+  nexus_fee_receipt?: {
+    version: 2;
+    /** 64 uppercase hexadecimal digits identifying the committed input. */
+    source_id: string;
+    block_height: number;
+    debit_source: { kind: "account"; value: string };
+    fee_asset_id: string;
+    fee_amount: string;
+  };
 }
 
 export interface ToriiContractActivityItem {
@@ -1889,7 +2004,11 @@ export interface ToriiExplorerBlock {
   /** Canonical uppercase hash:<HEX>#<CRC> literal, with checksum validated. */
   hash: string;
   height: number;
-  createdAt: string;
+  /**
+   * RFC 3339 UTC time, or null when Torii does not know it because it cannot read the block's
+   * body. The transaction counts are then unknown too, although they read zero.
+   */
+  createdAt: string | null;
   /** Canonical hash literal, or null for genesis. */
   prevBlockHash: string | null;
   /** Canonical hash literal, or null when the transaction root is unavailable. */
@@ -2149,8 +2268,9 @@ export type ToriiTransactionRejectionCode =
   | "limit_check"
   | "validation"
   | "instruction_execution"
-  | "ivm_execution"
-  | "trigger_execution";
+  | "ivm_fault"
+  | "trigger_execution"
+  | "anonymous_ballot";
 
 /** Fields shared by every transaction event. */
 export interface ToriiPipelineTransactionEventFields {
@@ -2175,6 +2295,8 @@ export interface ToriiPipelineTransactionRejectedEvent
   extends ToriiPipelineTransactionEventFields {
   readonly status: "Rejected";
   readonly rejection_code: ToriiTransactionRejectionCode;
+  /** Execution details supplied for an `ivm_fault` rejection. */
+  readonly fault?: IvmFaultV1;
   /** Fixed public text for `rejection_code`. */
   readonly rejection_reason: string;
 }
@@ -2540,6 +2662,8 @@ export interface ConnectQueueJournalAppendOptions {
   ttlMs?: number;
   retentionMs?: number;
   receivedAtMs?: number;
+  /** Time used to prune expired entries on append. Defaults to receivedAtMs. */
+  nowMs?: number;
 }
 
 export interface ConnectQueueJournalReadOptions {
@@ -3013,7 +3137,7 @@ export interface SorafsLocalProxyCarBridgeOptions {
 export interface SorafsLocalProxyKaigiBridgeOptions {
   spoolDir: string;
   extension?: string;
-  roomPolicy?: "public" | "authenticated";
+  roomPolicy: "public";
 }
 
 export interface SorafsLocalProxyOptions {
@@ -3031,7 +3155,9 @@ export interface SorafsLocalProxyOptions {
 }
 
 export interface SorafsGatewayFetchOptions {
+  /** Nonempty canonical standard base64 of the exact council-approval JSON, at most 64 KiB encoded. */
   manifestEnvelopeB64?: string;
+  /** Canonical lowercase hex of the 36-byte CIDv1 dag-cbor/BLAKE3-256 manifest root. */
   manifestCidHex?: string;
   /** Expected cache version advertised by successful gateway responses. */
   cacheVersion?: string;
@@ -3279,11 +3405,16 @@ export function buildIdentifierRequestForPolicy(
   policySummary: IdentifierPolicyClientSummary,
   options: IdentifierRequestForPolicyOptions,
 ): IdentifierRequestForPolicy;
-/** Verify the resolver signature for an independently selected network. Core admission also checks policy, opener and independent phone authority. */
+/** Verify the ML-DSA-87 resolver signature for an independently selected network. Core admission also checks the opener and independent phone authority. */
 export function verifyIdentifierResolutionReceipt(
   receipt: IdentifierResolutionReceipt,
   policySummary: IdentifierPolicyClientSummary,
   intendedNetwork: NetworkId,
+): boolean;
+/** Check a signed HKDF execution receipt against an independent active ML-DSA-87 resolver policy. The authenticated transport supplies the network scope. */
+export function verifyRamLfeExecutionReceipt(
+  receipt: RamLfeExecutionReceipt,
+  policySummary: RamLfeProgramPolicySummary,
 ): boolean;
 
 type IrohaJsPublicApi = typeof import("./index.js");
@@ -3355,7 +3486,8 @@ type ToriiRuntimeNamespaceExport =
   | "openConnectWebSocket"
   | "openSorafsOrderbookEventsWebSocket"
   | "statusLivenessElapsedMs"
-  | "verifyIdentifierResolutionReceipt";
+  | "verifyIdentifierResolutionReceipt"
+  | "verifyRamLfeExecutionReceipt";
 
 type NoritoRuntimeNamespaceExport =
   | "encodeRetailFeeQuoteRequestV1"
@@ -3368,6 +3500,10 @@ type NoritoRuntimeNamespaceExport =
   | "validateValidatorStakingPreparationV1"
   | "encodeValidatorStakingValueV1"
   | "decodeValidatorStakingValueV1"
+  | "buildRegisterPublicLaneValidatorInstruction"
+  | "buildBondPublicLaneStakeInstruction"
+  | "buildFinalizePublicLaneUnbondInstruction"
+  | "buildClaimPublicLaneRewardsInstruction"
   | "CONFIDENTIAL_MEMO_MAX_CIPHERTEXT_BYTES_V1"
   | "CONFIDENTIAL_MEMO_RECIPIENT_SLOTS_V1"
   | "CONFIDENTIAL_MEMO_WIRE_MAGIC_V1"
@@ -3417,6 +3553,8 @@ type CryptoRuntimeNamespaceExport =
   | "buildKaigiAuthorizationProofV1"
   | "buildKaigiUsageProofV1"
   | "generateKaigiBlindingV1"
+  | "kaigiStaleStateV1"
+  | "verifyKaigiProofV1"
   | "deriveConfidentialDiversifierV2"
   | "deriveConfidentialKeyset"
   | "deriveConfidentialKeysetFromHex"
@@ -3786,12 +3924,12 @@ export type ConnectQueueState =
   | "disabled";
 
 export interface ConnectQueueDirectionStats {
-  depth: number;
-  bytes: number;
-  oldest_sequence: number | null;
-  newest_sequence: number | null;
-  oldest_timestamp_ms: number | null;
-  newest_timestamp_ms: number | null;
+  depth: number | bigint;
+  bytes: number | bigint;
+  oldest_sequence: number | bigint | null;
+  newest_sequence: number | bigint | null;
+  oldest_timestamp_ms: number | bigint | null;
+  newest_timestamp_ms: number | bigint | null;
 }
 
 export interface ConnectQueueSnapshot {
@@ -3801,16 +3939,16 @@ export interface ConnectQueueSnapshot {
   reason: string | null;
   warning_watermark: number;
   drop_watermark: number;
-  last_updated_ms: number;
+  last_updated_ms: number | bigint;
   app_to_wallet: ConnectQueueDirectionStats;
   wallet_to_app: ConnectQueueDirectionStats;
 }
 
 export interface ConnectQueueMetricsSample {
-  timestamp_ms?: number;
+  timestamp_ms?: number | bigint;
   state?: ConnectQueueState;
-  app_to_wallet_depth?: number;
-  wallet_to_app_depth?: number;
+  app_to_wallet_depth?: number | bigint;
+  wallet_to_app_depth?: number | bigint;
   reason?: string | null;
 }
 
@@ -3878,7 +4016,8 @@ export function updateConnectQueueSnapshot(
   sid: BinaryLike | string,
   updater:
     | Partial<ConnectQueueSnapshot>
-    | ((snapshot: ConnectQueueSnapshot) => ConnectQueueSnapshot | void),
+    | ((snapshot: ConnectQueueSnapshot) =>
+        ConnectQueueSnapshot | void | Promise<ConnectQueueSnapshot | void>),
   options?: ConnectQueueRootOptions & {
     warningWatermark?: number;
     dropWatermark?: number;
@@ -4053,8 +4192,8 @@ export interface ClientConnectWebSocketOptions<T = unknown>
 /**
  * Exact protocol `u64` decoded from JSON.
  *
- * Values through `Number.MAX_SAFE_INTEGER` remain numbers; larger values are
- * returned as bigint so typed Sumeragi reads never round wire integers.
+ * Values through `Number.MAX_SAFE_INTEGER` remain numbers. Larger values are
+ * returned as bigint so typed Torii reads preserve wire integers exactly.
  */
 export type ToriiU64 = number | bigint;
 
@@ -4178,7 +4317,7 @@ export interface ToriiRuntimeChangeSet {
   predecessor: string;
   /** Exact selection the change produces. */
   successor: string;
-  /** First height executed under the successor; at most `Number.MAX_SAFE_INTEGER`. */
+  /** Earliest activation height, at most `Number.MAX_SAFE_INTEGER`. */
   effective_height: number;
   publish: ReadonlyArray<Readonly<{ kind: string; content: unknown }>>;
   transitions: ReadonlyArray<Readonly<{ kind: string; content: unknown }>>;
@@ -4622,9 +4761,14 @@ export interface ToriiGovernanceUnlockStats {
   last_sweep_height: number;
 }
 
-export interface ToriiProtectedNamespacesApplyResponse {
-  ok: boolean;
-  applied: number;
+/** Unsigned draft; the policy changes only after its instruction is signed and committed. */
+export interface ToriiProtectedNamespacesDraft {
+  ok: true;
+  namespace_count: number;
+  submitted: false;
+  tx_instructions: readonly [{ wire_id: "iroha.set_parameter"; payload_hex: string }];
+  /** Null unless the request named an `authority`. */
+  signable_transaction_b64: string | null;
 }
 
 export interface ToriiProtectedNamespacesGetResponse {
@@ -4970,6 +5114,348 @@ export function buildParliamentTransitionDraftRequestV1(
   governanceAttemptId: string,
   transition: ParliamentLifecycleTransitionV1,
 ): ParliamentTransitionDraftRequestV1;
+/** The transitions in which a member acts for their own seat or invitation. */
+export type ParliamentMemberTransitionV1 =
+  | {
+      transition: "RecordInvitationResponse";
+      payload: {
+        election_attempt_id: string;
+        body: ParliamentBodyNameV1;
+        decision: { decision: "Accept" | "Decline"; details?: null };
+      };
+    }
+  | {
+      transition: "RecordAttemptAbsence";
+      payload: { body_instance_id: string; assignment_id: string };
+    }
+  | {
+      transition: "EndorsePublicFinding";
+      payload: { body_instance_id: string; result_root: ReadonlyArray<number> | Buffer };
+    };
+/** The canonical payloads of `ParliamentMemberTransitionV1`. */
+export type ParliamentMemberTransitionJsonV1 =
+  | {
+      transition: "RecordInvitationResponse";
+      payload: {
+        election_attempt_id: string;
+        body: ParliamentBodyNameV1;
+        decision: { decision: "Accept" | "Decline"; details: null };
+      };
+    }
+  | {
+      transition: "RecordAttemptAbsence";
+      payload: { body_instance_id: string; assignment_id: string };
+    }
+  | {
+      transition: "EndorsePublicFinding";
+      payload: { body_instance_id: string; result_root: number[] };
+    };
+/** Committed ledger time behind one governance read. Heights and times are decimal strings. */
+export interface GovernanceLedgerClockV1 {
+  readonly current_height: string;
+  readonly current_block_timestamp_ms: string;
+  readonly target_block_time_ms: string;
+}
+/** Options of one page of a governance read. */
+export interface GovernancePageOptionsV1 extends RequiredCanonicalRequestOptions {
+  /** Rows to return, from 1 to 50. The node's default is 25. */
+  limit?: number;
+  /** `next_cursor` of the page before. */
+  cursor?: string;
+}
+export type GovernanceReferendumCreationRefusalV1 =
+  | "FEATURE_NOT_ACTIVE"
+  | "PLAIN_VOTING_DISABLED"
+  | "CITIZENSHIP_REQUIRED"
+  | "ACTIVE_REFERENDUM_EXISTS";
+export interface GovernanceReferendumCreationV1 {
+  readonly available: boolean;
+  readonly refusal: GovernanceReferendumCreationRefusalV1 | null;
+  readonly active_referendum_id: string | null;
+  readonly earliest_start_height: string;
+  readonly latest_start_height: string;
+  readonly minimum_window_blocks: string;
+  readonly maximum_window_blocks: string;
+  readonly title_max_bytes: number;
+  readonly question_max_bytes: number;
+}
+export interface GovernanceReferendumTallyV1 {
+  readonly approve: string;
+  readonly reject: string;
+  readonly abstain: string;
+  readonly ballots: string;
+}
+export type GovernanceBallotRefusalV1 =
+  | "PLAIN_VOTING_DISABLED"
+  | "NOT_OPEN_YET"
+  | "CLOSED"
+  | "CITIZENSHIP_REQUIRED"
+  | "BALLOT_PERMISSION_REQUIRED"
+  | "BALLOT_SLASHED"
+  /** The ledger retains as many public ballots as it can, over all referenda and citizens. */
+  | "BALLOT_CAPACITY_REACHED";
+export interface GovernanceReferendumRowV1 {
+  readonly referendum_id: string;
+  readonly origin: "CITIZEN" | "STANDALONE";
+  readonly mode: "PLAIN" | "ZK";
+  readonly status: "PROPOSED" | "OPEN" | "CLOSED";
+  readonly start_height: string;
+  readonly end_height: string;
+  readonly proposal: {
+    readonly proposer: string;
+    readonly title: string;
+    readonly question: string;
+    readonly details_digest: string | null;
+    readonly created_at_height: string;
+  } | null;
+  readonly policy: {
+    readonly asset_definition_id: string;
+    readonly asset_scale: number;
+    readonly conviction_step_blocks: string;
+    readonly max_conviction: string;
+    readonly approval_threshold_numerator: string;
+    readonly approval_threshold_denominator: string;
+    readonly minimum_turnout: string;
+    readonly minimum_bond: string;
+    readonly bond_escrow_account: string;
+    readonly slash_receiver_account: string;
+  } | null;
+  readonly tally: GovernanceReferendumTallyV1;
+  readonly decision: {
+    readonly approve: string;
+    readonly reject: string;
+    readonly abstain: string;
+    readonly approved: boolean;
+  } | null;
+  /** The caller's ballot, never another account's. */
+  readonly own_ballot: {
+    readonly direction: "AYE" | "NAY" | "ABSTAIN";
+    readonly amount: string;
+    readonly slashed: string;
+    readonly duration_blocks: string;
+    readonly expiry_height: string;
+    readonly weight: string;
+  } | null;
+  /** What the next block accepts from the caller; exactly one of the first two is non-null. */
+  readonly ballot: {
+    readonly action: "CAST_PLAIN_BALLOT" | "UPDATE_PLAIN_CONVICTION" | null;
+    readonly refusal: GovernanceBallotRefusalV1 | null;
+    readonly minimum_amount: string;
+    readonly minimum_duration_blocks: string;
+  } | null;
+}
+export interface GovernanceReferendaPageV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly creation: GovernanceReferendumCreationV1;
+  readonly referenda: ReadonlyArray<GovernanceReferendumRowV1>;
+  readonly next_cursor: string | null;
+}
+export type ParliamentProposalKindNameV1 =
+  | "DEPLOY_CONTRACT"
+  | "RUNTIME_UPGRADE"
+  | "SCCP_ROUTE_GOVERNANCE"
+  | "VALIDATION_FEE_POLICY"
+  | "VALIDATION_FEE_PAYOUT_LIFECYCLE"
+  | "MUSUBI_REGISTRY_GOVERNANCE"
+  | "SORAFS_PROVIDER_GOVERNANCE"
+  | "CONTRACT_LIFECYCLE_GOVERNANCE"
+  | "CONTRACT_EMERGENCY_HOLD"
+  | "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE"
+  | "SORAFS_AUTHORITY";
+/** A transition that the next block accepts from the caller. IDs that it does not need are null. */
+export interface ParliamentMemberActionV1 {
+  readonly kind:
+    | "RECORD_INVITATION_RESPONSE"
+    | "RECORD_ATTEMPT_ABSENCE"
+    | "ENDORSE_PUBLIC_FINDING"
+    | "REGISTER_BALLOT_PARTICIPANT"
+    | "RECORD_BALLOT_DROPOUT";
+  readonly body: ParliamentBodyNameV1;
+  readonly election_attempt_id: string | null;
+  readonly body_instance_id: string | null;
+  readonly assignment_id: string | null;
+  readonly ballot_attempt_id: string | null;
+  /** Last height at which the action is accepted. */
+  readonly deadline_height: string | null;
+}
+export interface ParliamentAttemptRowV1 {
+  readonly governance_attempt_id: string;
+  readonly proposal_content_id: string;
+  readonly proposal_kind: ParliamentProposalKindNameV1;
+  readonly proposer: string;
+  readonly sequence: number;
+  readonly risk_tier: "ROUTINE" | "STANDARD" | "CONSTITUTIONAL" | "EMERGENCY";
+  readonly stage:
+    | "QUALIFICATION"
+    | "RULES"
+    | "AGENDA"
+    | "INTEREST"
+    | "REVIEW"
+    | "COORDINATION"
+    | "MPC"
+    | "FMA"
+    | "OVERSIGHT"
+    | "POLICY_JURY"
+    | "CONFIRMATION_JURY"
+    | "CERTIFICATION"
+    | "ENACTMENT";
+  readonly status:
+    | "ACTIVE"
+    | "CERTIFIED"
+    | "REJECTED"
+    | "ENACTED"
+    | "SUPERSEDED"
+    | "EXECUTION_FAILED";
+  readonly terminal_height: string | null;
+  readonly bodies: ReadonlyArray<{
+    readonly body: ParliamentBodyNameV1;
+    readonly decision_mode: "PUBLIC_FINDING" | "HIDDEN_BINDING_BALLOT";
+    readonly body_status:
+      | "AWAITING_SORTITION"
+      | "ACCEPTING_INVITATIONS"
+      | "ROSTER_SEALED"
+      | "DELIBERATING"
+      | "BALLOTING"
+      | "APPROVED"
+      | "REJECTED"
+      | "NO_QUORUM"
+      | "NO_RESULT"
+      | "SUPERSEDED"
+      | null;
+    readonly deliberation_phase:
+      | "ORIENTATION"
+      | "EVIDENCE"
+      | "QUESTIONS"
+      | "RESPONSES"
+      | "DELIBERATION"
+      | "REFLECTION"
+      | "VOTE"
+      | null;
+  }>;
+  readonly own_seats: ReadonlyArray<{
+    readonly body: ParliamentBodyNameV1;
+    readonly body_instance_id: string;
+    readonly assignment_id: string;
+    readonly absent: boolean;
+    readonly endorsed_result_root: string | null;
+  }>;
+  readonly own_invitations: ReadonlyArray<{
+    readonly body: ParliamentBodyNameV1;
+    readonly election_attempt_id: string;
+    readonly rank: "PRIMARY" | "ALTERNATE";
+    readonly response: "ACCEPTED" | "DECLINED" | null;
+    readonly close_height: string | null;
+  }>;
+  readonly actions: ReadonlyArray<ParliamentMemberActionV1>;
+}
+export interface ParliamentAttemptsPageV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly attempts: ReadonlyArray<ParliamentAttemptRowV1>;
+  readonly next_cursor: string | null;
+}
+interface CitizenshipBondHeldByReferendumV1<Code extends string> {
+  readonly code: Code;
+  readonly referendum_id: string;
+  readonly governance_attempt_id: null;
+}
+interface CitizenshipBondHeldByAttemptV1<Code extends string> {
+  readonly code: Code;
+  readonly referendum_id: null;
+  readonly governance_attempt_id: string;
+}
+/** What holds a citizenship bond. Every code is its own member, so checking `code` narrows. */
+export type CitizenshipBondBlockerV1 =
+  | CitizenshipBondHeldByReferendumV1<"OPEN_REFERENDUM_PROPOSAL">
+  | CitizenshipBondHeldByReferendumV1<"OPEN_REFERENDUM_BALLOT">
+  | CitizenshipBondHeldByAttemptV1<"PARLIAMENT_ATTEMPT">
+  | CitizenshipBondHeldByAttemptV1<"ANONYMOUS_PARLIAMENT_ATTEMPT">;
+export interface CitizenshipReleaseV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly account_id: string;
+  readonly is_citizen: boolean;
+  readonly bonded_amount: string | null;
+  readonly releasable: boolean;
+  /** In this order: the caller's own open referendum, ballots, then attempts. */
+  readonly blockers: ReadonlyArray<CitizenshipBondBlockerV1>;
+  readonly blockers_truncated: boolean;
+}
+export type AssetEscrowActionV1 =
+  | "ACCEPT_ASSET_ESCROW"
+  | "MARK_ESCROW_PAYMENT_SENT"
+  | "RELEASE_ASSET_ESCROW"
+  | "CANCEL_ASSET_ESCROW"
+  | "OPEN_ESCROW_DISPUTE"
+  | "RESOLVE_ESCROW_DISPUTE";
+export interface AssetEscrowRowV1 {
+  readonly escrow_id: string;
+  readonly kind: "MARKETPLACE" | "LOCK" | "CONDITIONAL";
+  readonly status:
+    | "OPEN"
+    | "ACCEPTED"
+    | "PAYMENT_SENT"
+    | "DISPUTED"
+    | "RELEASED"
+    | "CANCELLED"
+    | "RESOLVED"
+    | "LOCKED"
+    | "DRAWN_DOWN"
+    | "EXPIRED";
+  readonly seller: string;
+  readonly buyer: string | null;
+  readonly asset_definition_id: string;
+  readonly amount: string;
+  readonly remaining_amount: string;
+  readonly custody: string;
+  readonly release_authority: string | null;
+  readonly expires_at_ms: string | null;
+  readonly condition_count: number;
+  readonly evidence_hashes: ReadonlyArray<string>;
+  readonly created_at_ms: string;
+  readonly accepted_at_ms: string | null;
+  readonly payment_sent_at_ms: string | null;
+  readonly disputed_at_ms: string | null;
+  readonly closed_at_ms: string | null;
+  readonly resolution: {
+    readonly resolver: string;
+    readonly buyer_amount: string;
+    readonly seller_amount: string;
+    readonly evidence_hashes: ReadonlyArray<string>;
+    readonly resolved_at_ms: string;
+  } | null;
+  readonly caller_role: "SELLER" | "BUYER" | null;
+  readonly actions: ReadonlyArray<AssetEscrowActionV1>;
+}
+export interface AssetEscrowsPageV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly escrows: ReadonlyArray<AssetEscrowRowV1>;
+  readonly next_cursor: string | null;
+}
+export interface AssetEscrowReadV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly escrow: AssetEscrowRowV1;
+}
+export interface CourtDocketPageV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly status: "DISPUTED" | "RESOLVED";
+  readonly disputes: ReadonlyArray<AssetEscrowRowV1>;
+  readonly next_cursor: string | null;
+}
+/** Build the instruction in which a member acts for their own seat or invitation. */
+export function buildParliamentTransitionInstruction(options: {
+  governanceAttemptId: string;
+  transition: ParliamentMemberTransitionV1;
+}): {
+  SubmitParliamentLifecycleTransitionV1: {
+    governance_attempt_id: string;
+    transition: ParliamentMemberTransitionJsonV1;
+  };
+};
 export function normalizeParliamentAttemptDraftResponseV1(
   value: unknown,
   bindings: {
@@ -5225,9 +5711,8 @@ export interface ToriiPipelinePreflight {
     signature_batch_max_pqc: number;
     signature_batch_max_bls: number;
     overlay_max_instructions: number;
-    ivm_max_cycles_upper_bound: number;
-    ivm_admission_cycle_limit: number;
-    ivm_max_decoded_instructions: number;
+    ivm_max_cycles_upper_bound: ToriiU64;
+    ivm_max_decoded_instructions: ToriiU64;
   };
   queue: {
     size: number;
@@ -5493,15 +5978,14 @@ export interface ToriiRuntimeReleaseSupport {
 }
 
 /**
- * Where a change set stands. `Scheduled` waits for its effective height; `Activated`, `Lapsed`
- * (the effective height passed without complete, current support or notice) and `Cancelled`
- * (withdrawn by governance) record the height at which that happened.
+ * `Scheduled` waits for activation. `Activated`, `Lapsed` and `Cancelled` record the
+ * actual transition height, using bigint above `Number.MAX_SAFE_INTEGER`.
  */
 export type ToriiRuntimeChangeSetStatus =
   | Readonly<{ kind: "Scheduled" }>
-  | Readonly<{ kind: "Activated"; height: number }>
-  | Readonly<{ kind: "Lapsed"; height: number }>
-  | Readonly<{ kind: "Cancelled"; height: number }>;
+  | Readonly<{ kind: "Activated"; height: number | bigint }>
+  | Readonly<{ kind: "Lapsed"; height: number | bigint }>
+  | Readonly<{ kind: "Cancelled"; height: number | bigint }>;
 
 /** Notice policy frozen for a change set when its proposal was admitted. */
 export interface ToriiRuntimeNotice {
@@ -5521,10 +6005,12 @@ export interface ToriiRuntimeChangeSetListItem {
   successorHex: string;
   status: ToriiRuntimeChangeSetStatus;
   notice: ToriiRuntimeNotice;
+  /** Positive number of candidate activation heights frozen at scheduling. */
+  supportWindowBlocks: number | bigint;
   /**
    * The complete `ChangeSetRecordV1` JSON object (`change_set`, `status`, `proposed_ms`,
-   * `approved_height`, `approved_ms`, `notice`, `attestations`); integers above
-   * `Number.MAX_SAFE_INTEGER` are bigint.
+   * `approved_height`, `approved_ms`, `notice`, `support_window_blocks`, `attestations`).
+   * Integers above `Number.MAX_SAFE_INTEGER` are bigint.
    */
   record: Readonly<Record<string, unknown>>;
 }
@@ -5538,10 +6024,11 @@ export interface ToriiRuntimeUpgradesSnapshot {
   selectionIdHex: string;
   /** The committed `RootSelectionV1` JSON object; integers above the safe range are bigint. */
   selection: Readonly<Record<string, unknown>>;
-  /** Public keys (multihash) of the validators that attest a change set before it activates. */
+  /**
+   * Validator public keys (multihash) scheduled for the next block.
+   * Membership can change before activation. Signed support follows the validator key.
+   */
   committee: ReadonlyArray<string>;
-  /** Committee digest an attestation binds, 32-byte lowercase hex. */
-  committeeDigestHex: string;
   /** Recorded change sets by effective height, then identity. */
   items: ReadonlyArray<ToriiRuntimeChangeSetListItem>;
 }
@@ -5829,6 +6316,8 @@ export interface KaigiRelaySummary {
   domain: string;
   bandwidth_class: number;
   hpke_fingerprint_hex: string;
+  /** Exclusive operator lease cutoff in committed ledger milliseconds since Unix epoch. */
+  lease_expires_at_ms: ToriiU64;
   status?: KaigiRelayHealthStatus | null;
   reported_at_ms?: ToriiU64 | null;
 }
@@ -5914,6 +6403,36 @@ export interface KaigiCallEventRef {
   call_name: string;
 }
 
+/** The tariff of a typed call as Torii reports it. */
+export interface KaigiTariffView {
+  /** Canonical asset definition ID. */
+  asset: string;
+  /** Positive price of one minute, a canonical decimal. */
+  price_per_minute: string;
+  /** Time after the end of the call in which the host can claim. */
+  claim_window_ms: number;
+}
+
+/** A member's open deposit in a typed call. */
+export interface KaigiDepositView {
+  /** Serial number that vouchers for this deposit name. */
+  serial: ToriiU64;
+  /** Public half of the key that signs those vouchers, in hex. */
+  voucher_key: string;
+  /** Everything the member paid in, a canonical decimal. */
+  funded: string;
+  /** Everything the host was paid out, a canonical decimal. */
+  paid: string;
+  /** Service that the host was paid for. */
+  claimed_ms: ToriiU64;
+  /** Time in the call before the current presence, counted from the deposit. */
+  metered_ms: ToriiU64;
+  /** Set while the member is in the call. */
+  present_since_ms: ToriiU64 | null;
+  /** Set once the member has left. */
+  departed_at_ms: ToriiU64 | null;
+}
+
 export interface KaigiCallView {
   call_id: string;
   domain: string;
@@ -5930,12 +6449,19 @@ export interface KaigiCallView {
   privacy_mode: "transparent" | "private";
   room_policy: "public" | "authenticated";
   relay_manifest?: Record<string, unknown> | null;
+  /** Root that the next host proof binds: the roster's root or, for a typed call, its instance. */
   roster_root_hex: string;
+  /** Typed calls only: the run of the call that deposits and vouchers name. */
+  instance_hex?: string;
+  /** Typed calls only: what a member agrees to pay, once the host has set it. */
+  tariff?: KaigiTariffView;
   participant_count?: number | null;
   commitment_count: number;
   nullifier_count: number;
   usage_commitment_count: number;
-  status: "active" | "ended";
+  status: "active" | "ended" | "expired";
+  /** Exclusive call cutoff in committed ledger time, in milliseconds. */
+  expires_at_ms: ToriiU64;
   created_at_ms: ToriiU64;
   ended_at_ms?: ToriiU64 | null;
   total_duration_ms: ToriiU64;
@@ -6021,14 +6547,27 @@ export interface KaigiCallEventsOptions {
   canonicalAuth?: CanonicalRequestAuth;
 }
 
+/**
+ * The participation read answered for another account than the requested one. Pass
+ * `namedAccountId` as `originalAccountId` if it is a former ID of yours.
+ */
+export interface KaigiParticipationAccountErrorV1 extends TypeError {
+  readonly code: "INVALID_STATEMENT";
+  readonly namedAccountId: string;
+}
+
 /** The signed account's own standing in one call, from a single committed state. */
 export interface KaigiCallParticipation {
   call_id: string;
   privacy_mode: "transparent" | "private";
-  status: "active" | "ended";
+  status: "active" | "ended" | "expired";
+  /** Exclusive call cutoff in committed ledger time, in milliseconds. */
+  expires_at_ms: ToriiU64;
   is_host: boolean;
   /** Whether the account is the host or currently holds roster membership. */
   active: boolean;
+  /** Whether current room policy permits the signed caller to attempt a join. */
+  admission_granted: boolean;
   /** Retained subject that the next authorization proof must bind. */
   original_account_id: string;
   /** Returned only to the host and to retained participants. */
@@ -6037,7 +6576,12 @@ export interface KaigiCallParticipation {
   sequence?: ToriiU64;
   /** Private calls only: the stored host or live participant commitment. */
   active_commitment_hex?: string;
+  /** Root that the next host proof binds: the roster's root or, for a typed call, its instance. */
   roster_root_hex: string;
+  /** Typed calls only: the run of the call that deposits and vouchers name. */
+  instance_hex?: string;
+  /** Typed calls only: the account's own open deposit. */
+  deposit?: KaigiDepositView;
   segments_recorded: number;
 }
 
@@ -6108,22 +6652,33 @@ export interface KaigiAuthorizationProofV1 {
   readonly commitment: Buffer;
   readonly nullifier: Buffer;
   readonly authorization: Buffer;
+  /** Copy this action-specific digest into the instruction's rosterRoot field. */
   readonly preRosterRoot: Buffer;
   readonly proof: Buffer;
 }
 
-export interface KaigiAuthorizationProofOptionsV1 {
+export type KaigiAuthorizationProofOptionsV1 = {
   networkId: NetworkId;
   callId: { domainId: string; callName: string };
   hostId: string;
   /** Retained original participant identity, or original host for host actions. */
   subjectId: string;
   participationSequence: bigint;
-  action: "hostCreate" | "join" | "leave" | "hostEnd";
-  preRosterRoot: Uint8Array;
   /** Mutable canonical nonzero Pasta Fp bytes, consumed and cleared on every call. */
   blinding: Uint8Array;
-}
+} & (
+  | { action: "hostCreate"; preRosterRoot: Uint8Array; activeCommitment?: never; hostCommitment?: never }
+  | { action: "join"; preRosterRoot?: never; activeCommitment?: never; hostCommitment?: never }
+  | { action: "leave"; activeCommitment: Uint8Array; preRosterRoot?: never; hostCommitment?: never }
+  | {
+      action: "hostEnd";
+      /** The certified `roster_root_hex`. */
+      preRosterRoot: Uint8Array;
+      /** Stored host commitment established by hostCreate. */
+      hostCommitment: Uint8Array;
+      activeCommitment?: never;
+    }
+);
 
 /** Public outputs of the exact final V1 host usage relation. */
 export interface KaigiUsageProofV1 {
@@ -6150,6 +6705,56 @@ export interface KaigiUsageProofOptionsV1 {
   /** Original host opening; mutable canonical nonzero Fp bytes, consumed and cleared. */
   blinding: Uint8Array;
 }
+
+/** Public statement, outputs and envelope of one Kaigi proof, with the pinned key hash. */
+export type KaigiProofVerificationOptionsV1 = {
+  networkId: NetworkId;
+  callId: { domainId: string; callName: string };
+  /** Retained original host account identity. */
+  hostId: string;
+  /** Pre-state digest of the proof; for hostEnd and usage the certified `roster_root_hex`. */
+  preRosterRoot: Uint8Array;
+  /** Canonical proof envelope. */
+  proof: Uint8Array;
+  /** Verifying-key hash that the network's certified ZK policy pins for this relation. */
+  verifyingKeyHash: Uint8Array;
+} & (
+  | {
+      action: "hostCreate" | "join" | "leave" | "hostEnd";
+      /** Original participant identity, or the host for host actions. */
+      subjectId: string;
+      /** Zero for host actions. */
+      participationSequence: bigint;
+      /** For leave and hostEnd, the commitment stored by the ledger. */
+      commitment: Uint8Array;
+      nullifier: Uint8Array;
+    }
+  | {
+      action: "usage";
+      segmentIndex: number;
+      durationMs: bigint;
+      billedGas: bigint;
+      /** Stored host commitment established by hostCreate. */
+      hostCommitment: Uint8Array;
+      usageCommitment: Uint8Array;
+    }
+);
+
+/**
+ * Failure class that the native host reports as the `code` of a refused Kaigi call. A wrong
+ * secret for a stored commitment is `BLINDING_MISMATCH`; the other SDKs use the same names.
+ */
+export type KaigiProofErrorCodeV1 =
+  | "INVALID_INPUT"
+  | "INVALID_STATEMENT"
+  | "BLINDING_MISMATCH"
+  | "PROOF_REJECTED"
+  | "KEY_MISMATCH"
+  | "UNAVAILABLE"
+  | "INTERNAL";
+
+/** Call state that changed after a proof was made: read it again and prove again. */
+export type KaigiStaleStateV1 = "rosterRoot" | "usageContext";
 
 export interface RegisterDomainInput {
   networkId: NetworkId;
@@ -6973,7 +7578,7 @@ export interface FinalizeElectionInstructionInput {
   tallyProof: ProofAttachmentInput;
 }
 
-export type IsoBridgeStatus = "Pending" | "Accepted" | "Rejected" | "Committed";
+export type IsoBridgeStatus = "Pending" | "Accepted" | "Rejected";
 export type Pacs002StatusCode =
   | "ACTC"
   | "ACSP"
@@ -6981,6 +7586,37 @@ export type Pacs002StatusCode =
   | "ACWC"
   | "PDNG"
   | "RJCT";
+
+/** Node-reported recovery data for one native intent. Frames are padded base64. */
+export interface IsoNativePayment {
+  intent_frame: string;
+  /** Outcome of the attempted transaction, which may differ from the business outcome. */
+  carrier: {
+    height: number | bigint;
+    applied: boolean;
+    rejection: string | null;
+  } | null;
+  /** The original successful transaction and retained receipt, even after a rejected retry. */
+  business_settlement: {
+    transaction_hash: string;
+    receipt_frame: string;
+    nexus_fee_frame: string | null;
+  } | null;
+  conflicting_intent: boolean;
+  /** Reports this Torii process's reauthentication. Independent verification is still required. */
+  verified: boolean;
+}
+
+/** An inbound pacs.004 report linked to an original payment. It does not establish a refund. */
+export interface IsoReportedReturn {
+  disposition: "pending_original" | "external_report" | "original_rejected" | "original_not_submitted" | "invalid_terms";
+  original_message_id: string;
+  original_payload_hash: string | null;
+  original_transaction_hash: string | null;
+  amount: string;
+  currency: string;
+  reason_code: string | null;
+}
 
 export interface IsoMessageSubmissionResponseBase {
   message_id: string;
@@ -7004,6 +7640,8 @@ export interface IsoMessageSubmissionResponseBase {
   pinned_profile_id: string | null;
   pinned_signature_policy: string | null;
   status_history: ReadonlyArray<IsoStatusHistoryEntry>;
+  native_payment: IsoNativePayment | null;
+  reported_return: IsoReportedReturn | null;
   hold_reason_code: string | null;
   change_reason_codes: ReadonlyArray<string>;
   rejection_reason_code: string | null;
@@ -7046,7 +7684,7 @@ export interface IsoPacs009SubmissionResponse
 export interface IsoMessageStatusResponse
   extends IsoMessageSubmissionResponseBase {
   detail: string | null;
-  updated_at_ms: number;
+  updated_at_ms: number | null;
 }
 
 export interface IsoStatusHistoryEntry {
@@ -7068,6 +7706,7 @@ export interface IsoMessageWaitOptions {
   pollIntervalMs?: number;
   signal?: AbortSignal;
   retryProfile?: string;
+  /** Return on any Accepted observation, including ACSP before settlement. */
   resolveOnAcceptedWithoutTransaction?: boolean;
   /**
    * Alias for {@link resolveOnAcceptedWithoutTransaction}.
@@ -7084,6 +7723,13 @@ export interface SubmitIsoMessageOptions {
   signal?: AbortSignal;
   retryProfile?: string;
   wait?: IsoMessageWaitOptions;
+}
+
+/** Torii checks both IBAN bindings against the explicit settlement accounts. */
+interface IsoPaymentBindings {
+  settlementDate: string | Date;
+  debtorAccount: IsoBridgeAccount & { iban: string };
+  creditorAccount: IsoBridgeAccount & { iban: string };
 }
 
 type ContractRequiredAliasPair<
@@ -7743,8 +8389,8 @@ export interface DaGatewayFetchRequestBase {
   chunkPlan?: SorafsChunkFetchPlanV1;
   planJson?: string;
   chunkerHandle?: string;
+  /** Direct gateway transport policy is checked before storage ticket lookup. */
   fetchOptions?: SorafsGatewayFetchOptions;
-  gatewayOptions?: SorafsGatewayFetchOptions;
   proofSummary?: boolean | DaProofSummaryOptions;
   signal?: AbortSignal;
 }
@@ -7912,7 +8558,8 @@ export interface DaIngestArtifactPaths {
 }
 
 export interface DaIngestSubmitResponse {
-  status: "prepared" | "pending_pin_authorization" | "accepted";
+  /** A finalized Taikai pin is published locally. Other DA submissions return accepted. */
+  status: "prepared" | "pending_pin_authorization" | "accepted" | "published";
   duplicate: boolean;
   /** Exact JSON response for independent operator-signature and complete commitment verification. */
   responseBytes: Uint8Array | null;
@@ -9878,7 +10525,8 @@ export declare class ToriiCollection<
   constructor(
     path: string,
     execute: (path: string, query: ListQuery, options?: O) => Promise<Page<unknown>>,
-    options?: { history?: boolean },
+    /** `decode` checks each complete row (not projected or aggregate rows) after the page checks. */
+    options?: { history?: boolean; decode?: (row: unknown) => T },
   );
   /** The collection path, e.g. `/v1/assets/definitions`. */
   readonly path: string;
@@ -10006,11 +10654,29 @@ export interface ToriiDomainRow extends ToriiCollectionRowExtras {
 }
 
 /** `/v1/accounts` row. */
+/**
+ * An account's controller as account reads carry it (`specs/account_id_commitment.md`
+ * section 7.1): the recorded `AccountController` JSON, `absent` when no controller is
+ * recorded, or `too_large` when the record exceeds the route's bound (read it with
+ * `FindAccountController`). Any other status is refused.
+ */
+export type ToriiAccountControllerRead =
+  | {
+      readonly status: "recorded";
+      readonly record:
+        | { readonly kind: "Single"; readonly payload: string }
+        | { readonly kind: "Multisig"; readonly payload: ToriiJsonObject };
+    }
+  | { readonly status: "absent" }
+  | { readonly status: "too_large" };
+
 export interface ToriiAccountRow extends ToriiCollectionRowExtras {
   readonly id: string;
   readonly label?: string | null;
   readonly uaid?: string | null;
   readonly metadata?: ToriiJsonObject | null;
+  /** Required on complete rows; a `select` projection carries only the selected fields. */
+  readonly controller: ToriiAccountControllerRead;
 }
 
 /** `/v1/assets/definitions` row: the complete definition record. */
@@ -10163,8 +10829,11 @@ export declare class TransactionBatchAdmissionAmbiguousError extends Error {
     expectedCount: number,
     acceptedCount?: number | null,
     cause?: unknown,
+    transactionHashes?: ReadonlyArray<string>,
   );
   readonly expectedCount: number;
+  /** Locally derived lowercase hashes in submission order, for independent reconciliation. */
+  readonly transactionHashes: ReadonlyArray<string>;
   readonly acceptedCount: number | null;
   readonly ambiguous: true;
   readonly retryable: false;
@@ -10260,12 +10929,8 @@ export interface ToriiBrowserTransactionStatusOptions {
   scope?: "local" | "global";
 }
 
-export interface ToriiBrowserTransactionStatusPollOptions {
-  signal?: AbortSignal;
+export interface ToriiBrowserTransactionStatusPollOptions extends TransactionStatusPollOptions {
   headers?: Record<string, string>;
-  intervalMs?: number;
-  timeoutMs?: number;
-  maxAttempts?: number;
 }
 
 export interface ToriiBrowserSubmitTransactionAndWaitOptions
@@ -10327,6 +10992,11 @@ export interface ToriiBrowserCanonicalRequestAuth {
   readonly sign: (
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
+  /**
+   * Canonical bytes of the key `sign` signs with (1 to 8,258 bytes); Torii never
+   * derives it from the account (`specs/account_id_commitment.md` section 6.3).
+   */
+  readonly publicKey: Uint8Array;
 }
 
 export interface ToriiBrowserContractDeploymentStateOptions
@@ -10336,6 +11006,11 @@ export interface ToriiBrowserContractDeploymentStateOptions
   sign?: (
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
+  /**
+   * Canonical bytes of the key `sign` signs with (1 to 8,258 bytes); Torii never
+   * derives it from the account (`specs/account_id_commitment.md` section 6.3).
+   */
+  publicKey?: Uint8Array;
   timestampMs?: number;
   nonce?: string;
 }
@@ -10347,6 +11022,11 @@ export interface ToriiBrowserCanonicalRequestOptions
   sign: (
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
+  /**
+   * Canonical bytes of the key `sign` signs with (1 to 8,258 bytes); Torii never
+   * derives it from the account (`specs/account_id_commitment.md` section 6.3).
+   */
+  publicKey: Uint8Array;
   timestampMs?: number;
   nonce?: string;
 }
@@ -10675,6 +11355,12 @@ export interface ValidationFeePolicyProofCatchUpV1
 }
 
 export declare class ToriiClient {
+  /** Verify a detached response against the local fee draft. Transport authentication is separate. */
+  static validateFeeQuoteForDraft(
+    payload: Record<string, unknown> | TransactionPayloadDraftResult,
+    quote: unknown,
+    context?: string,
+  ): FeeQuoteResponse;
   /** Bounded, unverified original bytes. Requires independent native verification before trust. */
   getKagemushaWalletLoadIssuanceOriginalV1(selection: KagemushaWalletLoadSelectionV1, options: KagemushaWalletReadOptionsV1): Promise<KagemushaWalletOriginalV1<KagemushaWalletLoadSelectionV1>>;
   /** Bounded, unverified original bytes. Requires independent native verification before trust. */
@@ -10795,7 +11481,7 @@ export declare class ToriiClient {
   preparePublicLanePlan(request: StakingPreparationRequestV1, xorAssetDefinitionId: string, options?: { signal?: AbortSignal }): Promise<StakingPreparationV1>;
   quoteFees(
     payload: Record<string, unknown> | TransactionPayloadDraftResult,
-    options: RequiredCanonicalRequestOptions,
+    options: FeeQuoteOptions,
   ): Promise<FeeQuoteResponse>;
   getValidationFeeCurrentPolicyProofPage(
     binding: ValidationFeeLedgerBindingV1,
@@ -11027,6 +11713,8 @@ export declare class ToriiClient {
   recordSorafsPorProof(input: {
     proof?: string | ArrayBuffer | ArrayBufferView | Buffer;
     proofB64?: string;
+    /** Canonical CAR witness rows in the signed sample order, as bytes or padded base64. */
+    witnesses: string | ArrayBuffer | ArrayBufferView | Buffer;
     signal?: AbortSignal;
   }): Promise<SorafsPorSubmissionResponse>;
   recordSorafsPorVerdict(input: {
@@ -11060,6 +11748,7 @@ export declare class ToriiClient {
     payload: VersionedSignedTransactionV1,
     options?: { signal?: AbortSignal },
   ): Promise<unknown>;
+  /** On ambiguous admission, reconcile each entry of `TransactionBatchAdmissionAmbiguousError.transactionHashes` in input order. */
   submitTransactionBatch(
     payloads: ReadonlyArray<VersionedSignedTransactionV1>,
     options?: { signal?: AbortSignal },
@@ -11273,6 +11962,13 @@ export declare class ToriiClient {
   ): Promise<ToriiGovernanceLocksResult>;
   getGovernanceUnlockStats(options: RequiredCanonicalRequestOptions): Promise<Record<string, unknown> | null>;
   getGovernanceUnlockStatsTyped(options: RequiredCanonicalRequestOptions): Promise<ToriiGovernanceUnlockStats>;
+  /** Only public instruction JSON and its locally trusted compact Norito frame. */
+  draftAnonymousParliamentInstructionV1(
+    kind: "attempts" | "transitions" | "credentials",
+    instruction: Record<string, unknown>,
+    expectedFrame: Uint8Array,
+    options: RequiredCanonicalRequestOptions,
+  ): Promise<ParliamentInstructionDraftV1>;
   draftParliamentAttemptV1(
     proposal: ParliamentProposalV1,
     attemptSequence: number,
@@ -11282,6 +11978,23 @@ export declare class ToriiClient {
     governanceAttemptId: string,
     options: RequiredCanonicalRequestOptions,
   ): Promise<ParliamentAttemptReadResponseV1>;
+  /** Referenda with the caller's own ballots, and whether the caller can create one. */
+  listGovernanceReferendaV1(options: GovernancePageOptionsV1): Promise<GovernanceReferendaPageV1>;
+  /** Parliament attempts with only the caller's seats, invitations and legal actions. */
+  listParliamentAttemptsV1(options: GovernancePageOptionsV1): Promise<ParliamentAttemptsPageV1>;
+  /** Whether the caller's citizenship bond can be released, and what holds it. */
+  getCitizenshipReleaseV1(options: RequiredCanonicalRequestOptions): Promise<CitizenshipReleaseV1>;
+  /** The escrows in which the caller is the seller or the buyer. */
+  listAssetEscrowsV1(options: GovernancePageOptionsV1): Promise<AssetEscrowsPageV1>;
+  /** One escrow by its hash literal, or `null` when the caller may not read such an escrow. */
+  getAssetEscrowV1(
+    escrowId: string,
+    options: RequiredCanonicalRequestOptions,
+  ): Promise<AssetEscrowReadV1 | null>;
+  /** The court docket, for holders of `CanResolveEscrowDispute`. */
+  listCourtDisputesV1(
+    options: GovernancePageOptionsV1 & { status?: "DISPUTED" | "RESOLVED" },
+  ): Promise<CourtDocketPageV1>;
   draftParliamentTransitionV1(
     governanceAttemptId: string,
     transition: ParliamentLifecycleTransitionV1,
@@ -11299,22 +12012,23 @@ export declare class ToriiClient {
     payload: ToriiGovernanceDeployContractProposalRequest,
     options: RequiredCanonicalRequestOptions,
   ): Promise<ToriiGovernanceProposalDraftResponseV1>;
-  governanceSubmitPlainBallot(
+  draftGovernancePlainBallot(
     payload: ToriiGovernancePlainBallotRequest,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
   ): Promise<ToriiGovernanceBallotResponse>;
-  governanceSubmitZkBallotV1(
+  draftGovernanceZkBallotV1(
     payload: ToriiGovernanceZkBallotV1Request,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
   ): Promise<ToriiGovernanceBallotResponse>;
-  governanceSubmitZkBallotProofV1(
+  draftGovernanceZkBallotProofV1(
     payload: ToriiGovernanceZkBallotProofRequest,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
   ): Promise<ToriiGovernanceBallotResponse>;
-  setProtectedNamespaces(
+  /** Requires `ToriiClientOptions.operatorSigningContext`. Changes nothing on the chain. */
+  draftProtectedNamespaces(
     namespaces: string | string[],
-    options?: { signal?: AbortSignal },
-  ): Promise<ToriiProtectedNamespacesApplyResponse>;
+    options?: { authority?: string; signal?: AbortSignal },
+  ): Promise<ToriiProtectedNamespacesDraft>;
   getProtectedNamespaces(options: RequiredCanonicalRequestOptions): Promise<ToriiProtectedNamespacesGetResponse>;
   getSumeragiStatus(options?: {
     signal?: AbortSignal;
@@ -11372,9 +12086,18 @@ export declare class ToriiClient {
     callId: string,
     options?: { signal?: AbortSignal },
   ): Promise<KaigiCallView | null>;
+  /** Refuses an answer for another account with {@link KaigiParticipationAccountErrorV1}. */
   getKaigiCallParticipation(
     callId: string,
-    options?: { signal?: AbortSignal; canonicalAuth?: CanonicalRequestAuth },
+    options?: {
+      signal?: AbortSignal;
+      canonicalAuth?: CanonicalRequestAuth;
+      /**
+       * Identity that the ledger keeps across rekeys. Defaults to the signer; pass it when
+       * the signing account was rekeyed or signs under an alias.
+       */
+      originalAccountId?: string;
+    },
   ): Promise<KaigiCallParticipation | null>;
   listKaigiCallSignals(
     callId: string,
@@ -11460,8 +12183,20 @@ export declare class ToriiClient {
     },
   ): Promise<IsoMessageStatusResponse>;
   submitIsoMessage(
-    message: BuildPacs008Options | BuildPacs009Options,
-    options?: SubmitIsoMessageOptions,
+    message: BuildPacs008Options & IsoPaymentBindings & {
+      debtorAgent: IsoBridgeAgent;
+      creditorAgent: IsoBridgeAgent;
+    },
+    options?: SubmitIsoMessageOptions & { kind?: "pacs.008"; messageKind?: "pacs.008" },
+  ): Promise<
+    IsoMessageSubmissionResponseBase | IsoMessageStatusResponse | null
+  >;
+  submitIsoMessage(
+    message: BuildPacs009Options & IsoPaymentBindings,
+    options: SubmitIsoMessageOptions & (
+      | { kind: "pacs.009"; messageKind?: "pacs.009" }
+      | { kind?: "pacs.009"; messageKind: "pacs.009" }
+    ),
   ): Promise<
     IsoMessageSubmissionResponseBase | IsoMessageStatusResponse | null
   >;
@@ -11523,7 +12258,7 @@ export declare class ToriiClient {
     baseUrl: string,
     options: ConnectWebSocketParams,
   ): string;
-  setContractAlias(
+  draftContractAlias(
     request: SetContractAliasRequest,
   ): Promise<SetContractAliasResponse>;
   prepareContractCall(
@@ -11750,6 +12485,19 @@ export function buildKaigiAuthorizationProofV1(
 export function buildKaigiUsageProofV1(
   options: KaigiUsageProofOptionsV1,
 ): KaigiUsageProofV1;
+
+/**
+ * Verify a Kaigi proof under a pinned key hash. Returns only if the envelope proves
+ * exactly this statement and these outputs; throws otherwise. Call state, sequence
+ * ownership and nullifier freshness remain the ledger's decision.
+ */
+export function verifyKaigiProofV1(options: KaigiProofVerificationOptionsV1): void;
+
+/**
+ * Name the call state that changed after a proof was made, or return `null`. An error
+ * is read together with the errors that caused it.
+ */
+export function kaigiStaleStateV1(rejection: unknown): KaigiStaleStateV1 | null;
 
 export function signEd25519(
   message: ArrayBufferView | ArrayBuffer | Buffer | string,
@@ -12126,11 +12874,16 @@ export function noritoDecodeInstruction(
 ): JsonValue;
 export interface SubscriptionTriggerActionSummary {
   version: 1;
-  kind: "billing" | "usage";
+  kind: "billing" | "usage" | "owner";
+  /** Source status and permitted operations of a guarded one-shot owner update. */
+  paused?: boolean;
+  actions?: ReadonlyArray<"cancel" | "keep" | "resume" | "pause" | "charge_now">;
+  resulting_subscription?: SubscriptionCreateResponse["resulting_subscription"];
   authority: string;
-  max_cycles: string;
-  charge_at_ms?: number;
-  subscription_id?: string;
+  /** Scheduled billing time, or null for a one-shot PreCommit charge. */
+  charge_at_ms?: number | null;
+  /** Canonical NFT bound by the inspected billing, usage, or owner action. */
+  subscription_id: string;
   trigger_id?: string;
 }
 export function inspectSubscriptionTriggerAction(
@@ -12402,7 +13155,7 @@ export function feePaymentFromQuote(
 ): BrowserFeePayment;
 
 /**
- * Quote a service-authored twin payload and build the wallet-authored payload
+ * Quote the wallet draft as that account and build the wallet-authored payload
  * with the quoted charge kinds and assets and scaled maxima.
  */
 export function prepareExternalSignerTransactionPayload(
@@ -12410,6 +13163,8 @@ export function prepareExternalSignerTransactionPayload(
   input: TransactionPayloadDraftInput,
   options: {
     canonicalAuth: CanonicalRequestAuth;
+    /** The transaction witness must bind the wallet authority, even with an off-chain HTTP key. */
+    authorityWitness: AuthorityWitnessJson;
     /** Multiplier for quoted maxima in basis points; default 20000 (2x), minimum 10000. */
     feeLimitMarginBps?: number;
     signal?: AbortSignal;
@@ -12475,7 +13230,7 @@ export function signQuotedIvmProvedTransactionPayload(
 export const VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH: "/v1/validation-fee/policy/current/proof";
 export const VALIDATION_FEE_LEDGER_BINDING_SCHEMA: "iroha.validation-fee-ledger-binding.v1";
 export const VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES: 4194304;
-export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION: 33;
+export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION: 34;
 export const VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA: "iroha.validation_fee.verified_policy_projection.v1";
 
 export function normalizeValidationFeeCheckpointV1(
@@ -12749,7 +13504,8 @@ export function submitSignedTransaction(
   options?: {
     waitForCommit?: boolean;
     pollIntervalMs?: number;
-    timeoutMs?: number;
+    timeoutMs?: number | null;
+    signal?: AbortSignal;
   } & (
     | { privateKey?: undefined; networkId?: undefined }
     | {
@@ -13271,7 +14027,8 @@ export function buildMultisigExecuteTriggerNorito(
 ): Buffer;
 
 /**
- * Build a multisig registration instruction payload.
+ * Build a multisig registration instruction payload. `accountId` must be the account the
+ * spec's policy commits to (`spec.accountAddress()`); any other is refused.
  */
 export function buildRegisterMultisigInstruction({
   accountId,
@@ -13482,6 +14239,122 @@ export function buildSetKaigiRelayManifestInstruction(
   manifest: SetKaigiRelayManifestInput,
 ): object;
 
+/** Call whose ledger state a typed-call instruction changes. */
+export interface KaigiSessionCallIdV1 {
+  domainId: string;
+  callName: string;
+}
+
+/** Price of service in a typed call. The host sets it once. */
+export interface KaigiTariffV1 {
+  /** Canonical asset definition ID. */
+  asset: string;
+  /** Positive price of one minute. */
+  pricePerMinute: QuantityInput;
+  /** Time after the end of the call in which the host can claim: 10 minutes to 24 hours. */
+  claimWindowMs: number;
+}
+
+/** What a member acknowledges to the host. */
+export interface KaigiUsageVoucherBodyV1 {
+  networkId: NetworkId;
+  /** The certified `instance_hex` of the typed call. */
+  instance: Uint8Array;
+  /** The member's original account. */
+  payerId: string;
+  /** Deposit that the voucher draws on. */
+  serial: bigint;
+  /** All service received since that deposit; at least one millisecond. */
+  cumulativeMs: bigint;
+}
+
+/** A voucher as read from its canonical frame. Reading does not check the signature. */
+export interface KaigiUsageVoucherV1 extends Readonly<KaigiUsageVoucherBodyV1> {
+  readonly signature: Uint8Array;
+}
+
+export interface FundKaigiUsageInput {
+  callId: KaigiSessionCallIdV1;
+  /** The certified `instance_hex` of the typed call. */
+  instance: Uint8Array;
+  /** Exactly the tariff that the call stores. */
+  tariff: KaigiTariffV1;
+  /** Public half of the key that signs this deposit's vouchers. */
+  voucherPublicKey: Uint8Array;
+  amount: QuantityInput;
+}
+
+/** Shortest and longest `claimWindowMs` that the ledger accepts. */
+export const KAIGI_CLAIM_WINDOW_MIN_MS_V1: 600000;
+export const KAIGI_CLAIM_WINDOW_MAX_MS_V1: 86400000;
+
+/**
+ * The run of a typed call that deposits and vouchers name. A call without one is refused with
+ * `code` `"INVALID_STATEMENT"`.
+ */
+export function kaigiCallInstanceV1(answer: KaigiCallView | KaigiCallParticipation): Buffer;
+
+/** Hash that names a media key in the roster, from the key's canonical multihash text. */
+export function kaigiMediaKeyIdV1(publicKey: string): Buffer;
+
+/**
+ * Create the Ed25519 key that signs one deposit's vouchers. Use a new key for each deposit, keep
+ * its bytes under owner-only custody until the deposit is closed, and overwrite them afterwards.
+ */
+export function generateKaigiVoucherKeyV1(): Uint8Array;
+
+/** The public half of a voucher key, which the deposit names. */
+export function kaigiVoucherPublicKeyV1(voucherKey: Uint8Array): Buffer;
+
+/** Digest that a voucher key signs for one body. */
+export function kaigiUsageVoucherDigestV1(body: KaigiUsageVoucherBodyV1): Buffer;
+
+/** Acknowledge service and return the canonical voucher frame for the host. */
+export function signKaigiUsageVoucherV1(body: KaigiUsageVoucherBodyV1, voucherKey: Uint8Array): Buffer;
+
+/** Read one canonical voucher frame. This does not check the signature. */
+export function decodeKaigiUsageVoucherV1(voucher: Uint8Array): KaigiUsageVoucherV1;
+
+/** Return only if the deposit's public voucher key signed exactly this voucher; throw otherwise. */
+export function verifyKaigiUsageVoucherV1(voucher: Uint8Array, voucherPublicKey: Uint8Array): void;
+
+/** Vouch for the signer's media key in one typed call. */
+export function buildSetKaigiMediaKeyInstruction(
+  options: { callId: KaigiSessionCallIdV1; mediaKeyId: Uint8Array },
+): object;
+
+/** Withdraw the signer's media key, which ends the signer's part in media. */
+export function buildWithdrawKaigiMediaKeyInstruction(options: { callId: KaigiSessionCallIdV1 }): object;
+
+/** Set the price of the call. Only the host can, and only once. */
+export function buildSetKaigiTariffInstruction(
+  options: { callId: KaigiSessionCallIdV1; tariff: KaigiTariffV1 },
+): object;
+
+/** Open a deposit that covers at least one minute at the tariff. */
+export function buildFundKaigiUsageInstruction(options: FundKaigiUsageInput): object;
+
+/** Add any positive amount to the open deposit that names the same voucher key. */
+export function buildTopUpKaigiUsageInstruction(options: FundKaigiUsageInput): object;
+
+/** Claim payment with a member's newest voucher, verified under the deposit's public voucher key. */
+export function buildClaimKaigiUsageInstruction(options: {
+  callId: KaigiSessionCallIdV1;
+  networkId: NetworkId;
+  /** The certified `instance_hex` of the typed call. */
+  instance: Uint8Array;
+  voucher: Uint8Array;
+  voucherPublicKey: Uint8Array;
+}): object;
+
+/** Return the rest of a deposit to the member's original account and close it. */
+export function buildRefundKaigiUsageInstruction(
+  options: { callId: KaigiSessionCallIdV1; payerId: string },
+): object;
+
+/** Remove a bounded part of a call that closed at least seven days ago. */
+export function buildPruneKaigiInstruction(options: { callId: KaigiSessionCallIdV1 }): object;
+
 export function buildRegisterKaigiRelayInstruction(
   relay: RegisterKaigiRelayInput,
 ): object;
@@ -13508,6 +14381,34 @@ export function buildCastPlainBallotInstruction(
 export function buildUpdatePlainConvictionInstruction(
   input: UpdatePlainConvictionInstructionInput,
 ): object;
+/** Bond the signer as a citizen. `amount` is the total bond, not an increase. */
+export function buildRegisterCitizenInstruction(options: {
+  owner: string;
+  amount: QuantityInput;
+}): { RegisterCitizen: { owner: string; amount: string } };
+/** End the signer's citizenship and release the bond. */
+export function buildUnregisterCitizenInstruction(options: {
+  owner: string;
+}): { UnregisterCitizen: { owner: string } };
+/** Ask every citizen a public question. The voting window counts both heights. */
+export function buildCreateCitizenReferendumInstruction(options: {
+  referendumId: string;
+  title: string;
+  question: string;
+  /** Exact hash literal of a longer document kept off the ledger. */
+  detailsDigest?: string | null;
+  startHeight: NumericLike;
+  endHeight: NumericLike;
+}): {
+  CreateCitizenReferendumV1: {
+    referendum_id: string;
+    title: string;
+    question: string;
+    details_digest: string | null;
+    start_height: number | bigint;
+    end_height: number | bigint;
+  };
+};
 
 export function buildSubmitAgendaProposalInstruction(input: {
   proposal: Record<string, unknown>;
@@ -13734,6 +14635,56 @@ export function buildAttestEscrowConditionInstruction(options: {
 export function buildExpireConditionalEscrowInstruction(options: {
   escrowId: string;
 }): { ExpireConditionalEscrow: { escrow_id: string } };
+
+/** Offer an asset in a marketplace escrow. The signer is the seller. */
+export function buildOpenAssetEscrowInstruction(options: {
+  escrowId: string;
+  assetDefinitionId: string;
+  amount: QuantityInput;
+  evidenceHashes?: ReadonlyArray<string> | null;
+}): {
+  OpenAssetEscrow: {
+    escrow_id: string;
+    asset_definition: string;
+    amount: string;
+    evidence_hashes: string[];
+  };
+};
+/** Become the buyer of an open escrow. */
+export function buildAcceptAssetEscrowInstruction(options: {
+  escrowId: string;
+}): { AcceptAssetEscrow: { escrow_id: string } };
+/** Say, as the buyer, that the payment was sent. */
+export function buildMarkEscrowPaymentSentInstruction(options: {
+  escrowId: string;
+}): { MarkEscrowPaymentSent: { escrow_id: string } };
+/** Give the asset to the buyer, as the seller. */
+export function buildReleaseAssetEscrowInstruction(options: {
+  escrowId: string;
+}): { ReleaseAssetEscrow: { escrow_id: string } };
+/** Take the asset back, as the seller, before the payment is marked as sent. */
+export function buildCancelAssetEscrowInstruction(options: {
+  escrowId: string;
+}): { CancelAssetEscrow: { escrow_id: string } };
+/** Give the escrow to the court, as the seller or the buyer. */
+export function buildOpenEscrowDisputeInstruction(options: {
+  escrowId: string;
+  evidenceHashes?: ReadonlyArray<string> | null;
+}): { OpenEscrowDispute: { escrow_id: string; evidence_hashes: string[] } };
+/** Decide a dispute, as a court member. The amounts must add up to the escrow amount. */
+export function buildResolveEscrowDisputeInstruction(options: {
+  escrowId: string;
+  buyerAmount: QuantityInput;
+  sellerAmount: QuantityInput;
+  evidenceHashes?: ReadonlyArray<string> | null;
+}): {
+  ResolveEscrowDispute: {
+    escrow_id: string;
+    buyer_amount: string;
+    seller_amount: string;
+    evidence_hashes: string[];
+  };
+};
 
 export interface SettleAtomicMovementInput {
   sourceAssetHoldingId: string;
@@ -14335,7 +15286,20 @@ export function reviewTransactionPayload(
   },
 ): TransactionReview;
 
-/** Claim testnet funds through the V1 proof-of-work faucet (Node.js). */
+/** Reconcile the original transaction after a failed claim. */
+export declare class FaucetClaimError extends Error {
+  constructor(hashHex: string, requestId: string, submissionState: "unknown" | "submitted" | "rejected", cause?: unknown);
+  readonly submissionState: "unknown" | "submitted" | "rejected";
+  readonly hashHex: string;
+  readonly requestId: string;
+  readonly retryable: false;
+  readonly cause: unknown;
+}
+
+/**
+ * Claim testnet funds through the V1 proof-of-work faucet (Node.js).
+ * @throws FaucetClaimError Carries the original hash and request ID after dispatch.
+ */
 export function claimFaucet(
   torii: ToriiClient,
   request: { accountId: string; networkId: NetworkId | string },
@@ -14345,10 +15309,19 @@ export function claimFaucet(
     concurrency?: number;
     /** Caller-owned 64-hex request identity; random by default. */
     requestId?: string;
+    /** Execution window after policy discovery, shared by all puzzle attempts. Defaults to 10 minutes. */
     executionTtlMs?: number;
     timeoutMs?: number;
-    /** Trusted faucet policy; defaults to the advertised policy of the selected network. */
-    policy?: { authority: string; assetDefinitionId: string; amount: string };
+    /**
+     * Trusted faucet policy; defaults to the advertised policy of the selected network.
+     * `authorityPublicKey` is required and must bind `authority`.
+     */
+    policy?: {
+      authority: string;
+      authorityPublicKey: string;
+      assetDefinitionId: string;
+      amount: string;
+    };
   },
 ): Promise<{ hash: string; blockHeight: number }>;
 
@@ -14959,7 +15932,9 @@ export interface StakingMonetaryPlanV1 {
 export interface StakingFeeRewardClaimV1 {
   lifecycle_seal: Uint8Array; beneficiary_id: string; beneficiary_revision: StakingUnsignedV1;
   source_asset: StakingAssetIdV1; destination_asset: StakingAssetIdV1;
-  amount: string; expected_claim_sequence: StakingUnsignedV1;
+  amount: string;
+  /** Number of successful claims by this original beneficiary across owner revisions. */
+  expected_claim_sequence: StakingUnsignedV1;
 }
 export interface StakingRewardClaimPlanV1 {
   network_scope: StakingScopeV1; valid_until_height: StakingUnsignedV1;
@@ -14972,7 +15947,7 @@ export interface StakingEpochAuthorizationV1 {
   version: StakingUnsignedV1; network_id: NetworkId; epoch: StakingUnsignedV1;
   first_height: StakingUnsignedV1; last_height: StakingUnsignedV1; authority_generation: StakingUnsignedV1;
   authority_id: Uint8Array;
-  beacon: { kind: "bootstrap"; value: null } | { kind: "installed"; value: { session_id: Uint8Array; transcript_hash: Uint8Array } };
+  beacon: { kind: "bootstrap"; value: null } | { kind: "installed"; value: { session_id: Uint8Array; transcript_hash: Uint8Array } } | { kind: "pq_v1"; value: null };
   previous_authorization_id: Uint8Array; transition_id: Uint8Array;
   decision: { kind: "genesis" | "activate" | "retain" | "retain_and_cancel"; value: null };
 }
@@ -15003,6 +15978,69 @@ export interface StakingPreparationV1 {
 export function encodeValidatorStakingPreparationFrameV1<K extends "PreparationRequest" | "Preparation">(name: K, value: ValidatorStakingValueMapV1[K]): Buffer;
 export function decodeValidatorStakingPreparationFrameV1<K extends "PreparationRequest" | "Preparation">(name: K, payload: Uint8Array): ValidatorStakingValueMapV1[K];
 export function validateValidatorStakingPreparationV1(prepared: StakingPreparationV1, request: StakingPreparationRequestV1, networkId: NetworkId, xorDefinition: string): StakingPreparationV1;
+
+/** JSON whose integers are exact: above 2^53 - 1 they are bigint, never a rounded number. */
+export type StakingExactJsonV1 = null | boolean | number | bigint | string
+  | readonly StakingExactJsonV1[] | { readonly [key: string]: StakingExactJsonV1 };
+/** Pins and deployment prefix the signer selected independently of the endpoint. */
+export interface StakingInstructionPinsV1 {
+  networkId: NetworkId;
+  /** I105 deployment prefix; every stated account must use it. */
+  networkPrefix: number;
+  xorAssetDefinitionId: string;
+  laneId: number;
+}
+/** Nomination terms a validator registers and each nominator restates exactly. */
+export interface StakingDelegationTermsV1 {
+  /** Operator share of gross rewards in basis points, 0–10,000 inclusive. Zero accepts nominations. */
+  commissionBps: bigint | number;
+}
+export interface StakingSignedTermsV1 {
+  /** Omit for self-stake only. Nominators must match the registered commission. */
+  delegation?: StakingDelegationTermsV1 | null;
+  /** Other signed metadata; the reserved delegation fields are refused here. */
+  metadata?: { readonly [key: string]: StakingExactJsonV1 };
+}
+export interface RegisterPublicLaneValidatorTermsV1 extends StakingInstructionPinsV1, StakingSignedTermsV1 {
+  validator: string; peerId: string; initialStake: string;
+}
+export interface BondPublicLaneStakeTermsV1 extends StakingInstructionPinsV1, StakingSignedTermsV1 {
+  validator: string; staker: string; amount: string;
+}
+export interface FinalizePublicLaneUnbondTermsV1 extends StakingInstructionPinsV1 {
+  validator: string; staker: string; requestId: string;
+}
+export interface ClaimPublicLaneRewardsTermsV1 extends StakingInstructionPinsV1 { recipient: string; }
+export interface RegisterPublicLaneValidatorInstruction {
+  RegisterPublicLaneValidator: {
+    lane_id: number; validator: string; peer_id: string; stake_account: string; initial_stake: string;
+    metadata: { [key: string]: StakingExactJsonV1 }; monetary_plan: { [key: string]: StakingExactJsonV1 };
+  };
+}
+export interface BondPublicLaneStakeInstruction {
+  BondPublicLaneStake: {
+    lane_id: number; validator: string; staker: string; amount: string;
+    metadata: { [key: string]: StakingExactJsonV1 }; monetary_plan: { [key: string]: StakingExactJsonV1 };
+  };
+}
+export interface FinalizePublicLaneUnbondInstruction {
+  FinalizePublicLaneUnbond: {
+    lane_id: number; validator: string; staker: string; request_id: string;
+    monetary_plan: { [key: string]: StakingExactJsonV1 };
+  };
+}
+export interface ClaimPublicLaneRewardsInstruction {
+  ClaimPublicLaneRewards: { lane_id: number; account: string; claim_plan: { [key: string]: StakingExactJsonV1 } };
+}
+/**
+ * Turn an authenticated preparation into the instruction its request asked for. Each term
+ * is compared with the prepared request, and a mismatch throws. Payout amounts come from the
+ * preparation: review them before signing.
+ */
+export function buildRegisterPublicLaneValidatorInstruction(prepared: StakingPreparationV1, terms: RegisterPublicLaneValidatorTermsV1): RegisterPublicLaneValidatorInstruction;
+export function buildBondPublicLaneStakeInstruction(prepared: StakingPreparationV1, terms: BondPublicLaneStakeTermsV1): BondPublicLaneStakeInstruction;
+export function buildFinalizePublicLaneUnbondInstruction(prepared: StakingPreparationV1, terms: FinalizePublicLaneUnbondTermsV1): FinalizePublicLaneUnbondInstruction;
+export function buildClaimPublicLaneRewardsInstruction(prepared: StakingPreparationV1, terms: ClaimPublicLaneRewardsTermsV1): ClaimPublicLaneRewardsInstruction;
 
 /** Request-bound native syntax/key inspection; this result does not authorize signing. */
 export function inspectAccountViaNativeTransport(
@@ -15091,7 +16129,118 @@ export interface NativeAccountIdentity {
 export function inspectToriiAccountIdentityViaNativeTransport(
   input: { networkId: NetworkId; baseUrl: string; accountId: string },
   transport: (request: Readonly<{ requestId: string; body: string }>) => Promise<unknown>,
+  networkPrefix?: number,
 ): Promise<NativeAccountIdentity>;
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacy-x509.js";
 export type { PrivacyX509DirectTransactionInputV1, PrivacyX509BytesV1 } from "./privacy-x509.js";
+
+/** Native Rust workflow context. Credentials are runtime-only and never journalled. */
+export interface NativePaymentSessionOptions {
+  readonly networkId: string;
+  readonly chainId: string;
+  readonly authority: string;
+  readonly accountChainDiscriminant: number;
+  readonly toriiUrl: string;
+  readonly signingAlgorithm: string;
+  readonly privateKey: Uint8Array;
+  readonly apiToken?: string;
+  readonly journals: string;
+  /** Private root. Rust selects a dedicated subdirectory for each original request. */
+  readonly finalityCheckpoints: string;
+  /** Separate nonzero 32-byte encryption key. Supply the same key when reopening. */
+  readonly finalityKey: Uint8Array;
+  readonly retainedDecisions: number;
+}
+/** Local observation limits. Cancellation stops observation, never a possible ledger effect. */
+export interface NativePaymentRunOptions {
+  readonly observationTimeoutMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly maxFinalityProofReads?: number;
+  readonly retransmitIdenticalBytes?: boolean;
+  readonly retryRejectedStep?: boolean;
+  readonly signal?: AbortSignal;
+}
+/** Complete exact expected intent and fees are retained independently and supplied on restart. */
+export class NativePaymentSession {
+  private constructor();
+  static open(options: NativePaymentSessionOptions, signedGenesisWire: Uint8Array, independentPinsJson: string): NativePaymentSession;
+  payment(intentJson: string, feePaymentJson: string, options?: { readonly expectedWorkflowId?: string }): NativePaymentOperation;
+  /** Full reverse principal derived from an independently verified original. Expiry is canonical positive u64 decimal. */
+  fullReturn(original: VerifiedPaymentReceipt, expiryHeight: string, feePaymentJson: string, options?: { readonly expectedWorkflowId?: string }): NativePaymentOperation;
+}
+export class NativePaymentOperation {
+  private constructor();
+  readonly workflowId: string;
+  /** Exact native return intent, fee authorization and link; null for an ordinary payment. */
+  readonly returnTermsJson: string | null;
+  /** Explicitly authorize a paid attempt; existing successful business settlement is recovered first. */
+  submit(options?: NativePaymentRunOptions): Promise<NativePaymentOutcome>;
+  /** Resume exact retained signed bytes, with no replacement signing authority. */
+  resume(options?: NativePaymentRunOptions): Promise<NativePaymentOutcome>;
+  /** Read-only authentication; no signing or dispatch. */
+  recover(options?: NativePaymentRunOptions): Promise<NativePaymentOutcome>;
+}
+export interface NativePaymentOutcome {
+  /** Present only for a verified full return. The ordinary receipt is its reverse payment. */
+  readonly linkedReturn: VerifiedPaymentReturn | null;
+  readonly receipt: VerifiedPaymentReceipt | null;
+  /** Informational journal state; this is never payment verification. */
+  readonly carrierJson: string | null;
+  readonly failureKind: "new_attempt_authorization_required" | "invalid_request" | "workflow" | "observation" | "unresolved" | null;
+  readonly failureReason: string | null;
+}
+/** Opaque native capability; JSON, status and included rejected transactions cannot construct it. */
+export class VerifiedPaymentReceipt {
+  private constructor();
+  readonly transactionHash: string;
+  readonly settlementJson: string;
+  /** Null is authenticated absence of a fee receipt, distinct from an invented zero fee. */
+  readonly feeJson: string | null;
+  /** Canonical untrusted-on-import evidence; receipt verification is never serialized. */
+  evidenceNorito(): Buffer;
+}
+/** Receiver verification requires no payer signing key or writable payment journal. */
+export class NativePaymentReceiptVerifier {
+  private constructor();
+  static open(signedGenesisWire: Uint8Array, independentPinsJson: string, expectedIntentJson: string, options: {
+    readonly expectedTransactionHash?: string;
+    readonly allocationBudgetBytes: number;
+    readonly accountChainDiscriminant: number;
+  }): NativePaymentReceiptVerifier;
+  /** Await consecutive proof verification serially, through the payment's own block. */
+  verifyNext(proofNorito: Uint8Array): Promise<void>;
+  receipt(evidenceNorito: Uint8Array): Promise<VerifiedPaymentReceipt>;
+}
+export type PaymentCreditStatus = "recorded" | "already_recorded_notification_pending" | "already_recorded_notification_acknowledged";
+/** One immutable credit entry and notification in the same durable uniqueness record. */
+export class PaymentInbox {
+  private constructor();
+  static open(path: string, options: { readonly accountChainDiscriminant: number }): PaymentInbox;
+  /** Do not follow this with a separate non-idempotent balance increment. */
+  credit(receipt: VerifiedPaymentReceipt, customer: string, destination: string): PaymentCreditStatus;
+  pendingNotificationNorito(receipt: VerifiedPaymentReceipt, customer: string, destination: string): Buffer | null;
+  acknowledgeNotification(receipt: VerifiedPaymentReceipt, customer: string, destination: string): void;
+}
+
+/** Original receiver failure retained by the native owner; no raw cause or credential is logged. */
+export class NativePaymentVerificationError extends Error {
+  private constructor();
+  readonly kind: "local_unavailable" | "finality_rejected" | "receipt_verification_failed" | "no_authenticated_block";
+  readonly localUnavailable: boolean;
+}
+
+/** Native linked relationship; projections cannot construct this capability. */
+export class VerifiedPaymentReturn {
+  private constructor();
+  static verify(original: VerifiedPaymentReceipt, reverse: VerifiedPaymentReceipt, expiryHeight: string, feePaymentJson: string): VerifiedPaymentReturn;
+  readonly original: VerifiedPaymentReceipt;
+  readonly reverse: VerifiedPaymentReceipt;
+  readonly linkJson: string;
+}
+/** Original typed Rust failure remains retained by this closed projection. */
+export class NativePaymentReturnVerificationError extends Error {
+  private constructor();
+  readonly kind: NonNullable<NativePaymentOutcome["failureKind"]>;
+  readonly reason: string;
+}

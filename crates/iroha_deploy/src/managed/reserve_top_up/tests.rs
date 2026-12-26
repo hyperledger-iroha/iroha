@@ -402,8 +402,10 @@ fn generated_top_up_binds_original_roles_and_independent_revision_without_claimi
     let operator = coordinator.authority.issuer_operator_config().unwrap();
     assert_eq!(operator.account, selected.provider_account);
     assert_eq!(
-        operator.account.try_signatory(),
-        Some(operator.key_pair.public_key())
+        operator
+            .account
+            .bind_signer_key(operator.key_pair.public_key()),
+        Ok(operator.key_pair.public_key())
     );
     let mut rotated = intent.clone();
     rotated.policy.revision = 2;

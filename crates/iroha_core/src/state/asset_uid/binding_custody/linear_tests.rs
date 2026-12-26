@@ -29,8 +29,7 @@ fn read(
     pool: &AllocationBudget,
 ) -> Result<Option<[u8; 32]>, ExecutionAttemptError<Error>> {
     invocation.read(
-        &input.path,
-        present.then_some(input.bytes.as_slice()),
+        present.then_some((input.path.as_ref(), input.bytes.as_slice())),
         &input.value.asset_definition_id,
         &input.value.account_id,
         pool,
@@ -42,7 +41,7 @@ struct Physical {
     identity: (usize, usize),
     path: Option<usize>,
     row: Option<usize>,
-    key: Option<usize>,
+    complete: bool,
 }
 fn physical(original: &BindingPreparations) -> (Vec<Physical>, Vec<usize>) {
     fn payload(entry: &Entry) -> Physical {
@@ -56,17 +55,7 @@ fn physical(original: &BindingPreparations) -> (Vec<Physical>, Vec<usize>) {
                 .row
                 .as_ref()
                 .map(|value| value.as_slice().as_ptr() as usize),
-            key: entry.complete.as_ref().map(|value| {
-                value
-                    .canonical()
-                    .account_id
-                    .try_signatory()
-                    .unwrap()
-                    .try_to_bytes()
-                    .unwrap()
-                    .1
-                    .as_ptr() as usize
-            }),
+            complete: entry.complete.is_some(),
         }
     }
     let bank = original.0.lock().unwrap();
@@ -139,79 +128,6 @@ fn native_binding_zipper_traversal_is_linear_and_preserves_original_physical_own
     assert_eq!(pool.reserved_bytes(), retained_bytes);
     drop(original);
     assert_eq!(pool.reserved_bytes(), 0);
-}
-
-#[test]
-fn native_binding_zipper_moves_partial_controls_without_reallocation_or_source_replacement() {
-    for control in norito::core::PreparedDecodeWorkspace::allocation_layouts() {
-        let inputs: Vec<_> = (0..8).map(input).collect();
-        let pool = AllocationBudget::new(1 << 20);
-        let original = BindingPreparations::try_new(&pool).unwrap();
-        let mut run = original.run(&pool).unwrap();
-        let invocation = run.transaction();
-        for input in &inputs[..7] {
-            assert_eq!(
-                read(&invocation, input, true, &pool).unwrap(),
-                Some(input.value.uid)
-            );
-        }
-        let last = &inputs[7];
-        let controls: usize = norito::core::PreparedDecodeWorkspace::allocation_layouts()
-            .iter()
-            .map(std::alloc::Layout::size)
-            .sum();
-        let demand = std::alloc::Layout::array::<Entry>(1).unwrap().size()
-            + last.path.as_ref().len()
-            + last.bytes.len()
-            + controls;
-        let held = pool
-            .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes() - demand)
-            .unwrap();
-        let Err(ExecutionAttemptError::Deferred(refusal)) = read(&invocation, last, true, &pool)
-        else {
-            panic!("actual account leaf refuses after metadata, capture and both controls fit");
-        };
-        assert!(
-            matches!(refusal.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity { requested_bytes, .. }) if *requested_bytes == last.value.account_id.try_signatory().unwrap().retained_allocation_layout().size())
-        );
-        let before = physical(&original);
-        assert_eq!(before.0.last().unwrap().key, None);
-        drop(refusal);
-        drop(invocation);
-        drop(run);
-        drop(held);
-        let ((), replaced) =
-            crate::test_allocations::refuse_layout_occurrence_during(control, 0, || {
-                let mut replay = original.run(&pool).unwrap();
-                let invocation = replay.transaction();
-                for input in &inputs {
-                    assert_eq!(
-                        read(&invocation, input, true, &pool).unwrap(),
-                        Some(input.value.uid)
-                    );
-                }
-            });
-        assert!(
-            !replaced,
-            "the exact original decoder controls must survive zipper movement"
-        );
-        let after = physical(&original);
-        assert_eq!(
-            before.1, after.1,
-            "the same metadata nodes retain their physical charges"
-        );
-        for (before, after) in before.0.iter().zip(&after.0) {
-            assert_eq!(before.identity, after.identity);
-            assert_eq!(before.path, after.path);
-            assert_eq!(before.row, after.row);
-            if before.key.is_some() {
-                assert_eq!(before.key, after.key);
-            }
-        }
-        assert!(after.0.last().unwrap().key.is_some());
-        drop(original);
-        assert_eq!(pool.reserved_bytes(), 0);
-    }
 }
 
 #[test]

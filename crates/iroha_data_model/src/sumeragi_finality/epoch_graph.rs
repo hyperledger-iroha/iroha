@@ -755,6 +755,12 @@ impl ConsensusSchedule {
     pub fn entries(&self) -> &[ScheduledSlot] {
         &self.entries
     }
+    /// Actual retained slot storage, including unused capacity. Each ready
+    /// slot's committee and credentials are separate allocations.
+    pub fn retained_slot_bytes(&self) -> usize {
+        // The allocation already exists and ScheduledSlot has nonzero size.
+        self.entries.capacity() * std::mem::size_of::<ScheduledSlot>()
+    }
     /// The applied cut represented by the window.
     pub fn tip(&self) -> Option<u64> {
         self.entries.first().map(ScheduledSlot::height)

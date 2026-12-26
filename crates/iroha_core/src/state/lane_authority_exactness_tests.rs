@@ -580,11 +580,7 @@ fn exact_lane_committee_accepts_four_and_stably_samples_larger_f1_pool() {
             .all(|peer| eligible.contains(peer))
     );
 
-    let reversed_validators = larger_keys
-        .iter()
-        .rev()
-        .map(|key| AccountId::new(key.public_key().clone()))
-        .collect::<Vec<_>>();
+    let reversed_validators = larger_keys.iter().rev().cloned().collect::<Vec<_>>();
     install_lane_manifest_registry(
         &larger_state,
         &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, reversed_validators)],
@@ -685,13 +681,8 @@ fn exact_lane_committee_rejects_manifest_dataspace_mismatch() {
     ])
     .expect("two-dataspace catalog");
     install_existing_nexus_geometry_for_test(&state, nexus);
-    let validators = keys
-        .iter()
-        .map(|key| AccountId::new(key.public_key().clone()))
-        .collect();
     let retained = resolve_universal_committee(&state).expect("valid canonical manifest authority");
-    let outdated =
-        stale_lane_manifest_registry_for_test(&state, &[(LaneId::SINGLE, other, validators)]);
+    let outdated = stale_lane_manifest_registry_for_test(&state, &[(LaneId::SINGLE, other, keys)]);
     assert_eq!(
         resolve_universal_committee(&state)
             .expect("a stale process cache cannot replace canonical manifest authority")

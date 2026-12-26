@@ -95,7 +95,6 @@ jobs:
   binding-parity:
     name: Complete Norito binding parity
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -108,8 +107,14 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: gradle
-      - uses: ./.github/actions/build-sdk-test-bridge
+      - name: Build the native account validator for JVM parity
+        run: >-
+          cargo build --locked -p connect_norito_bridge --lib
+          --no-default-features --features privacy-production-enabled
+          --target-dir "$RUNNER_TEMP/norito"
       - name: Run Python, Java, and Kotlin parity with no capability skips
+        env:
+          IROHA_NATIVE_LIBRARY_PATH: ${{ runner.temp }}/norito/debug
         run: bash ci/check_norito_bindings_sync.sh
 
   metadata:
@@ -136,18 +141,19 @@ jobs:
         working-directory: tools/openapi
         run: npm audit --audit-level=low
       - name: Test OpenAPI artifact tooling
-        run: >-
-          node --test
-          tools/openapi/scripts/__tests__/sync-openapi.test.mjs
-          tools/openapi/scripts/__tests__/verify-openapi-versions.test.mjs
-          tools/openapi/scripts/__tests__/verify-musubi-v1-contract.test.mjs
-          tools/openapi/scripts/__tests__/check-openapi-signatures.test.mjs
-          tools/openapi/scripts/__tests__/openapi-manifest-v2.test.mjs
-          tools/openapi/scripts/__tests__/openapi-release-inputs.test.mjs
-          tools/openapi/scripts/__tests__/openapi-release-contract.test.mjs
-          tools/openapi/scripts/__tests__/openapi-safe-file.test.mjs
-          tools/openapi/scripts/__tests__/provision-openapi-cargo-lock.test.mjs
-          tools/openapi/scripts/__tests__/openapi-signature.test.mjs
+        # One file for each call: Node exits 0 when only some of several files exist.
+        run: |
+          node --test tools/openapi/scripts/__tests__/sync-openapi.test.mjs
+          node --test tools/openapi/scripts/__tests__/verify-openapi-versions.test.mjs
+          node --test tools/openapi/scripts/__tests__/verify-musubi-v1-contract.test.mjs
+          node --test tools/openapi/scripts/__tests__/check-openapi-signatures.test.mjs
+          node --test tools/openapi/scripts/__tests__/openapi-manifest-v2.test.mjs
+          node --test tools/openapi/scripts/__tests__/openapi-release-inputs.test.mjs
+          node --test tools/openapi/scripts/__tests__/openapi-release-contract.test.mjs
+          node --test tools/openapi/scripts/__tests__/openapi-safe-file.test.mjs
+          node --test tools/openapi/scripts/__tests__/provision-openapi-cargo-lock.test.mjs
+          node --test tools/openapi/scripts/__tests__/openapi-signature.test.mjs
+          node --test tools/openapi/scripts/__tests__/generate-unsigned-openapi.test.mjs
       - &prepare_openapi_signers
         name: Prepare the operator OpenAPI signer allowlist
         id: openapi_signers

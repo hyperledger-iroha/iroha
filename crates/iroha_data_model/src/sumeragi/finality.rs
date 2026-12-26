@@ -54,7 +54,24 @@ impl NativeFinalityLimits {
         Ok(())
     }
 
-    /// Norito allocation accounting for an entire journal operation, not a fresh per-block pool.
+    /// Decode a journal or its enclosing evidence. The length-delimited blocks
+    /// field can span the entire page. Individual block wires still have to
+    /// satisfy the smaller source and decoder bounds before authentication.
+    ///
+    /// # Errors
+    /// Rejects limits that fail [`Self::validate`].
+    pub fn journal_decode_limits(self) -> Result<norito::DecodeLimits, String> {
+        self.validate()?;
+        Ok(norito::DecodeLimits::new(
+            self.block_bytes,
+            self.journal_bytes,
+            self.journal_bytes,
+            self.allocated_bytes,
+            128,
+        ))
+    }
+
+    /// Decode individual signed blocks within the original cumulative accounting scope.
     ///
     /// # Errors
     /// Rejects limits that fail [`Self::validate`].
@@ -291,7 +308,7 @@ impl NativeFinalityJournal {
             return Err("native journal archive exceeds its configured byte bound".into());
         }
         let journal: Self =
-            norito::core::with_decode_limits_scope(limits.decode_limits()?, || {
+            norito::core::with_decode_limits_scope(limits.journal_decode_limits()?, || {
                 norito::decode_canonical_for_admission(
                     bytes,
                     norito::canonical_decode_limits(bytes.len()),
@@ -448,6 +465,25 @@ mod tests {
         };
         journal.validate_source(limits()).unwrap();
         let bytes = norito::encode_canonical(&journal).unwrap();
+        let exact = NativeFinalityLimits {
+            block_bytes: journal.blocks[0].block_wire.len(),
+            journal_bytes: bytes.len(),
+            ..limits()
+        };
+        assert_eq!(
+            NativeFinalityJournal::decode(&bytes, exact).unwrap(),
+            journal
+        );
+        assert!(
+            NativeFinalityJournal::decode(
+                &bytes,
+                NativeFinalityLimits {
+                    block_bytes: exact.block_bytes - 1,
+                    ..exact
+                }
+            )
+            .is_err()
+        );
         assert_eq!(
             NativeFinalityJournal::decode(&bytes, limits()).unwrap(),
             journal

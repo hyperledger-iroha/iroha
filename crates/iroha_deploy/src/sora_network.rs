@@ -24,7 +24,7 @@ use iroha_config::{
 };
 use iroha_core::state::derive_committee_key_id;
 use iroha_core_zk::confidential_v2;
-use iroha_crypto::{ExposedPrivateKey, Hash, HashOf, KeyPair};
+use iroha_crypto::{Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair};
 #[cfg(test)]
 use iroha_data_model::isi::UnregisterBox;
 use iroha_data_model::prelude::*;
@@ -68,6 +68,7 @@ use iroha_data_model::{
         custom::{CustomParameter, CustomParameterId},
         system::{SumeragiConsensusMode, SumeragiNposParameters},
     },
+    sccp::escrow::{SCCP_KUSD_ASSET_ID_TEXT, sccp_taira_kusd_asset_definition_id},
 };
 use iroha_executor_data_model::permission::{
     account::{
@@ -155,8 +156,6 @@ pub enum SoraProfile {
     PrivateSbp,
     /// Central Bank of the UAE restricted dataspace defaults.
     PrivateCbuae,
-    /// Bank of Papua New Guinea restricted local dataspace defaults.
-    PrivateBpng,
     /// Public dataspace (Nexus) defaults.
     Nexus,
 }
@@ -217,7 +216,7 @@ const LOCALNET_TX_GOSSIP_RESEND_TICKS_FAST: u32 = 1;
 const LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS: usize = 1_048_576;
 /// Base P2P frame cap for generated localnets.
 ///
-/// Localnets use the production 17 MiB cap because certified-body recovery can
+/// Localnets use the production cap because certified-body recovery can
 /// carry the full recommended 16 MiB payload plus its manifest, relay wrapper,
 /// and AEAD overhead. A smaller development-only cap can deadlock block sync.
 const LOCALNET_MAX_FRAME_BYTES: usize =
@@ -234,7 +233,8 @@ const LOCALNET_MAX_FRAME_BYTES_BLOCK_SYNC: usize =
 const LOCALNET_MAX_FRAME_BYTES_CONTROL: usize =
     iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONTROL.get();
 /// Peer-gossip frame cap for generated localnets.
-const LOCALNET_MAX_FRAME_BYTES_PEER_GOSSIP: usize = 65_536;
+const LOCALNET_MAX_FRAME_BYTES_PEER_GOSSIP: usize =
+    iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_PEER_GOSSIP.get();
 /// Health-check frame cap for generated localnets.
 const LOCALNET_MAX_FRAME_BYTES_HEALTH: usize = 32_768;
 /// Miscellaneous frame cap for generated localnets.
@@ -322,10 +322,10 @@ const LOCALNET_PRIVATE_SNS_LEASE_PAYMENT: &str = "0.5";
 pub(crate) const LOCALNET_NEXUS_DOMAIN: &str = "nexus.universal";
 const LOCALNET_IVM_DOMAIN: &str = "ivm.universal";
 const LOCALNET_UNIVERSAL_DOMAIN: &str = "universal.universal";
+const TAIRA_KUSD_ALIAS: &str = "kusd#universal";
+const TAIRA_KUSD_SCALE: u32 = 9;
+const TAIRA_KUSD_SUPPLY: u64 = 1_000_000_000;
 const LOCALNET_REQUESTED_ASSET_INITIAL_QUANTITY: u64 = 1_000_000_000;
-const LOCALNET_BPNG_DATASPACE_ID: u64 = 8_648_377_547_929_788_715;
-/// Isolated private-BPNG localnet placement, matching the public Taira BPNG lane.
-const LOCALNET_BPNG_LANE_INDEX: u32 = 5;
 /// Fresh SORA Taira catalog: universal lanes 0-2 plus one lane per participant dataspace.
 const TAIRA_LANE_COUNT: i64 = 8;
 /// How one fresh SORA Taira participant lane admits its validators.
@@ -382,15 +382,15 @@ const TAIRA_PARTICIPANT_LANES: [TairaParticipantLane; 5] = [
         dataspace_description: "Bank of Israel mobile-wallet restricted dataspace",
         lane_description: "Bank of Israel mobile-wallet restricted lane",
     },
-    // BPNG is public: it has no manifest or account route, and its traffic routes by target
-    // dataspace to its own stake-elected validator pool.
+    // The open test data space has its own stake-elected pool and routes by target.
+    // Existing networks keep their committed catalog and signed data space identities.
     TairaParticipantLane {
-        alias: "bpng",
-        lane_index: LOCALNET_BPNG_LANE_INDEX,
+        alias: "public",
+        lane_index: 5,
         admission: TairaLaneAdmission::Public,
         account_route: false,
-        dataspace_description: "Bank of Papua New Guinea public dataspace",
-        lane_description: "Bank of Papua New Guinea public lane",
+        dataspace_description: "Public test data space",
+        lane_description: "Public test lane",
     },
     TairaParticipantLane {
         alias: "cbsi",
@@ -409,7 +409,6 @@ const TAIRA_PARTICIPANT_LANES: [TairaParticipantLane; 5] = [
         lane_description: "External proof-of-concept restricted lane",
     },
 ];
-const LOCALNET_GAS_ACCOUNT_DOMAIN: &[u8] = b"iroha:localnet:gas-custody:v1";
 /// Default localnet client TTL (ms) to keep stress submissions from expiring prematurely.
 const LOCALNET_CLIENT_TTL_MS: u64 = 600_000;
 /// Default localnet client status timeout (ms); must stay <= TTL.
@@ -521,28 +520,7 @@ const CBUAE_TRANSFER_ROUTES: &[PrivateDataspaceRoute] = &[PrivateDataspaceRoute 
     matcher: "transfer::asset@cbuae",
     description: "Route transfer destination alias scope cbuae to the CBUAE lane",
 }];
-const BPNG_ACCOUNT_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "*@bpng",
-        description: "Route BPNG authority traffic to the BPNG lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "*@mibank.bpng",
-        description: "Route MiBank alias-scope traffic inside the BPNG dataspace to the BPNG lane",
-    },
-];
-const BPNG_TRANSFER_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@bpng",
-        description: "Route transfer destination alias scope bpng to the BPNG lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@mibank.bpng",
-        description: "Route transfer destination alias scope mibank.bpng inside the BPNG dataspace to the BPNG lane",
-    },
-];
 const SBP_BOOTSTRAP_DOMAINS: &[&str] = &["hbl.sbp", "ubl.sbp"];
-const BPNG_BOOTSTRAP_DOMAINS: &[&str] = &["mibank.bpng"];
 fn private_dataspace_spec(sora_profile: Option<SoraProfile>) -> Option<PrivateDataspaceSpec> {
     match sora_profile? {
         SoraProfile::Dataspace => Some(PrivateDataspaceSpec {
@@ -572,15 +550,6 @@ fn private_dataspace_spec(sora_profile: Option<SoraProfile>) -> Option<PrivateDa
             account_routes: CBUAE_ACCOUNT_ROUTES,
             transfer_routes: CBUAE_TRANSFER_ROUTES,
         }),
-        SoraProfile::PrivateBpng => Some(PrivateDataspaceSpec {
-            alias: "bpng",
-            id: LOCALNET_BPNG_DATASPACE_ID,
-            lane_index: LOCALNET_BPNG_LANE_INDEX,
-            dataspace_description: "Bank of Papua New Guinea dataspace",
-            lane_description: "Bank of Papua New Guinea private lane",
-            account_routes: BPNG_ACCOUNT_ROUTES,
-            transfer_routes: BPNG_TRANSFER_ROUTES,
-        }),
         SoraProfile::Nexus => None,
     }
 }
@@ -592,7 +561,6 @@ fn localnet_uses_alias_multilane_catalog(sora_profile: Option<SoraProfile>) -> b
                 | SoraProfile::Dataspace
                 | SoraProfile::PrivateSbp
                 | SoraProfile::PrivateCbuae
-                | SoraProfile::PrivateBpng
         )
     )
 }
@@ -718,7 +686,7 @@ impl Peer {
 /// Localnet peers and externally held network validators share every genesis
 /// roster, staking and permissioned-support helper through this view.
 pub(crate) trait GenesisValidator {
-    /// BLS-normal consensus key, which is also the validator's peer identity.
+    /// Native consensus key, which is also the validator's peer identity.
     fn consensus_key(&self) -> &iroha_crypto::PublicKey;
     /// Proof of possession of [`Self::consensus_key`].
     fn pop(&self) -> &[u8];
@@ -828,11 +796,10 @@ struct LocalnetTxGossipOverrides {
 }
 /// Protocol-owned custody has no signing scalar, including when genesis is public.
 pub(crate) fn localnet_gas_account_id(genesis_public_key: &iroha_crypto::PublicKey) -> AccountId {
-    let genesis_identity = genesis_public_key.to_string();
-    AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-        LOCALNET_GAS_ACCOUNT_DOMAIN,
-        &[genesis_identity.as_bytes()],
-    ))
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY,
+        &[genesis_public_key.to_string().as_bytes()],
+    )
 }
 fn account_id_raw_string(account_id: &AccountId) -> String {
     account_id.to_string()
@@ -851,7 +818,6 @@ fn account_id_runtime_literal(account_id: &AccountId, chain_discriminant: Option
 fn localnet_client_account_literal(chain_discriminant: Option<u16>) -> String {
     account_id_runtime_literal(&localnet_client_account_id(), chain_discriminant)
 }
-#[allow(clippy::too_many_lines)]
 /// Generate a localnet with an optional canonical chain identity and account-address prefix.
 /// Fixed public chain prefixes reject conflicting explicit values before any output is created.
 ///
@@ -863,17 +829,58 @@ pub fn generate_network_with_chain<T: Write>(
     chain_id: Option<&str>,
     configured_discriminant: Option<u16>,
 ) -> Result<()> {
-    generate_localnet_runtime(opts, writer, chain_id, configured_discriminant)
+    generate_network_with_faucet(
+        opts,
+        writer,
+        chain_id,
+        configured_discriminant,
+        FaucetSigner::NetworkDefault,
+        None,
+        None,
+    )
 }
 
-fn generate_localnet_runtime<T: Write>(
+/// Signing policy for the generated ledger client, which also serves as the faucet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaucetSigner {
+    /// Keep the network's default account algorithm.
+    NetworkDefault,
+    /// Use Ed25519 for disposable Nexus clients that verify Ed25519 faucet envelopes.
+    Ed25519,
+}
+
+#[allow(clippy::too_many_lines)]
+/// Generate a Sora network with an explicit client and faucet signing policy.
+///
+/// `runtime_foundation` is the genesis parameter of one compiled runtime addition. Without it
+/// the network starts on the baseline alone.
+/// `taira_max_validators` reserves room for future global elections on a fresh Taira network.
+/// The founding committee and all genesis service identities remain the four generated peers.
+///
+/// # Errors
+/// Rejects a signing override on public chains and non-Nexus profiles before creating
+/// any output. Otherwise returns the same errors as [`generate_network_with_chain`].
+pub fn generate_network_with_faucet<T: Write>(
     opts: &NetworkOptions,
     writer: &mut BufWriter<T>,
     chain_id: Option<&str>,
     configured_discriminant: Option<u16>,
+    faucet_signer: FaucetSigner,
+    runtime_foundation: Option<CustomParameter>,
+    taira_max_validators: Option<NonZeroU16>,
 ) -> Result<()> {
     init_instruction_registry();
     let chain_id = resolve_network_chain_id(chain_id)?;
+    let client_algorithm = match faucet_signer {
+        FaucetSigner::NetworkDefault => iroha_crypto::Algorithm::default(),
+        FaucetSigner::Ed25519 => {
+            ensure!(
+                opts.sora_profile == SoraProfile::Nexus && chain_id != PUBLIC_TAIRA_CHAIN_ID,
+                "`--ed25519-faucet` requires a disposable Nexus network"
+            );
+            iroha_crypto::Algorithm::Ed25519
+        }
+    };
     let chain_discriminant =
         resolve_localnet_chain_discriminant(&chain_id, configured_discriminant)?;
     let taira = chain_id == PUBLIC_TAIRA_CHAIN_ID;
@@ -885,6 +892,17 @@ fn generate_localnet_runtime<T: Write>(
             "the canonical Taira chain requires exactly four validators and the Nexus Sora profile"
         ));
     }
+    if let Some(limit) = taira_max_validators {
+        ensure!(
+            taira,
+            "`--taira-max-validators` requires the canonical Taira chain"
+        );
+        ensure!(
+            is_valid_committee_size(usize::from(limit.get())) && limit >= opts.peers,
+            "`--taira-max-validators` must be a 3f+1 committee size in 4..={MAX_VALIDATORS_PER_HEIGHT}"
+        );
+    }
+    let election_ceiling = taira_max_validators.unwrap_or(opts.peers);
     if taira {
         require_taira_private_output_outside_git(&opts.out_dir)?;
     }
@@ -918,7 +936,8 @@ fn generate_localnet_runtime<T: Write>(
         chain_discriminant,
         taira,
     )?;
-    let client_identity = localnet_ephemeral_identity(seed_bytes, b"operator-root")?;
+    let client_identity =
+        localnet_identity_with_algorithm(seed_bytes, b"operator-root", client_algorithm)?;
     let http_operator_identity = localnet_ephemeral_identity(seed_bytes, b"http-operator-root")?;
     let onboarding_identity = localnet_ephemeral_identity(seed_bytes, b"onboarding-root")?;
     let runtime_bundle = write_localnet_runtime_bundle(
@@ -946,7 +965,7 @@ fn generate_localnet_runtime<T: Write>(
         &chain_id,
         localnet_staking_policy(&genesis_public_key, Some(sora_profile), taira)?,
     )?;
-    genesis = append_localnet_private_root_admission_policy(genesis, &chain_id)?;
+    genesis = append_private_root_admission_policy(genesis)?;
     genesis = append_localnet_service_accounts(
         genesis,
         &[
@@ -960,6 +979,9 @@ fn generate_localnet_runtime<T: Write>(
         &client_identity.account_id,
         &onboarding_identity.account_id,
     )?;
+    if taira {
+        genesis = append_taira_kusd_bootstrap(genesis, &client_identity.account_id)?;
+    }
     genesis = service_authorities::append_profile(
         genesis,
         LocalnetServiceProfile::Standard,
@@ -967,7 +989,7 @@ fn generate_localnet_runtime<T: Write>(
     )?;
     genesis = apply_parameter_overrides(
         genesis,
-        opts.peers,
+        election_ceiling,
         Some(block_cadence_ms),
         LOCALNET_BLOCK_MAX_TRANSACTIONS,
         SumeragiConsensusMode::Npos,
@@ -1018,12 +1040,18 @@ fn generate_localnet_runtime<T: Write>(
     } else {
         None
     };
-    genesis = validate_localnet_crypto_policy(genesis)?;
+    if let Some(foundation) = runtime_foundation {
+        genesis = genesis
+            .into_builder()
+            .append_parameter(Parameter::Custom(foundation))
+            .build_raw()?;
+    }
+    genesis = validate_localnet_crypto_policy(genesis, Algorithm::BlsNormal)?;
     let alias_setup_request =
         localnet_alias_setup_request(&genesis_account_id, &client_identity.account_id, taira)?;
     let append_alias_setup_to_current_transaction = matches!(
         sora_profile,
-        SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng
+        SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae
     );
     genesis = append_localnet_alias_setup(
         genesis,
@@ -1143,6 +1171,8 @@ fn generate_localnet_runtime<T: Write>(
         custody::ensure_directory(&paths.state).wrap_err_with(|| {
             format!("failed to create peer state dir {}", paths.state.display())
         })?;
+        // The only authority for the peer's one `--sumeragi-assert-fresh-key` start.
+        crate::first_boot::arm(&paths.state)?;
         custody::ensure_directory(&paths.tiered_state).wrap_err_with(|| {
             format!(
                 "failed to create tiered state dir {}",
@@ -1268,6 +1298,9 @@ fn generate_localnet_runtime<T: Write>(
     writeln!(writer, "chain_id: {chain_id}")?;
     writeln!(writer, "consensus_mode: npos")?;
     writeln!(writer, "peers: {}", opts.peers.get())?;
+    if taira_max_validators.is_some() {
+        writeln!(writer, "npos_max_validators: {election_ceiling}")?;
+    }
     writeln!(writer, "torii_url: {primary_torii_url}")?;
     writeln!(writer, "genesis_json: {}", genesis_json_path.display())?;
     writeln!(writer, "genesis_signed: {}", genesis_signed_path.display())?;
@@ -1468,12 +1501,7 @@ fn localnet_dataspace_catalog(
                 "Nexus service alias dataspace",
             ),
         ],
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        )
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
         | None => Vec::new(),
     };
     if let Some(spec) = private_dataspace_spec(sora_profile) {
@@ -1603,7 +1631,7 @@ fn localnet_lane_catalog(
     }
     let private_profile = matches!(
         sora_profile,
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng)
+        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
     );
     let mut lane_specs = if private_profile {
         vec![
@@ -1699,12 +1727,7 @@ fn localnet_lane_catalog(
             ]);
             LOCALNET_NEXUS_ALIAS_LANE_COUNT
         }
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        ) => {
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae) => {
             let spec = private_dataspace_spec(sora_profile)
                 .expect("private dataspace profile must have a typed specification");
             lane_specs.push((
@@ -1837,7 +1860,7 @@ fn localnet_routing_policy(sora_profile: Option<SoraProfile>, taira: bool) -> Op
             }));
             rules
         }
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng) => {
+        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae) => {
             let spec = private_dataspace_spec(sora_profile)
                 .expect("private dataspace profile must have a typed specification");
             let mut rules = spec
@@ -1913,12 +1936,7 @@ fn localnet_public_validator_lanes(sora_profile: Option<SoraProfile>, taira: boo
             lanes.push(LaneId::new(LOCALNET_PAYNET_ALIAS_LANE_INDEX));
             lanes.push(LaneId::new(LOCALNET_CBUAE_ALIAS_LANE_INDEX));
         }
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        )
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
         | None => {}
     }
     lanes
@@ -2149,6 +2167,12 @@ fn render_peer_config(
         ),
     );
     if taira {
+        let mut nts = Table::new();
+        nts.insert(
+            "enforcement_mode".into(),
+            Value::String(actual::NtsEnforcementMode::Reject.as_str().into()),
+        );
+        root.insert("nts".into(), Value::Table(nts));
         soracloud_runtime.insert("production_mode".into(), Value::Boolean(true));
         soracloud_runtime.insert(
             "hydration_concurrency".into(),
@@ -2201,22 +2225,6 @@ fn render_peer_config(
         submission.insert("fee_payer".into(), Value::String("authority".to_owned()));
         submission.insert("signer".into(), Value::Table(signer));
         soracloud_runtime.insert("submission".into(), Value::Table(submission));
-
-        let mut egress = Table::new();
-        egress.insert("default_allow".into(), Value::Boolean(false));
-        egress.insert("allowed_hosts".into(), Value::Array(Vec::new()));
-        egress.insert(
-            "rate_per_minute".into(),
-            Value::Integer(i64::from(taira_defaults::INROU_EGRESS_RATE_PER_MINUTE)),
-        );
-        egress.insert(
-            "max_bytes_per_minute".into(),
-            Value::Integer(
-                i64::try_from(taira_defaults::INROU_EGRESS_MAX_BYTES_PER_MINUTE)
-                    .expect("Taira Inrou egress byte budget fits i64"),
-            ),
-        );
-        soracloud_runtime.insert("egress".into(), Value::Table(egress));
     }
     root.insert("soracloud_runtime".into(), Value::Table(soracloud_runtime));
     let mut tiered_state = Table::new();
@@ -2234,7 +2242,12 @@ fn render_peer_config(
     let mut keys = Table::new();
     keys.insert(
         "allowed_algorithms".into(),
-        Value::Array(vec![Value::String("bls_normal".to_owned())]),
+        Value::Array(
+            iroha_config::parameters::defaults::sumeragi::KEY_ALLOWED_ALGOS
+                .iter()
+                .map(|algorithm| Value::String(algorithm.to_string()))
+                .collect(),
+        ),
     );
     sumeragi.insert("keys".into(), Value::Table(keys));
     let mut nexus = Table::new();
@@ -2275,8 +2288,8 @@ fn render_peer_config(
         lane_manifest_directory,
     );
     root.insert("nexus".into(), Value::Table(nexus));
-    // Safety records and the key installation log live beside the peer's state, outside Kura:
-    // the start script asserts fresh keys exactly when the records directory does not exist.
+    // Safety records and the key installation log live beside the peer's state, outside Kura.
+    // The start script asserts fresh keys only by consuming the peer's first-boot token.
     sumeragi.insert(
         "records_dir".into(),
         Value::String(
@@ -2699,10 +2712,22 @@ fn render_peer_config(
                 .expect("LOCALNET_TORII_MAX_CONTENT_LEN fits i64"),
         ),
     );
-    // Generated localnet and prepared-Compose bundles do not yet project an
-    // immutable prover-key directory into every validator container.
-    // TODO: enable this profile once the key directory is captured and mounted.
-    torii.insert("zk_prover_enabled".into(), Value::Boolean(false));
+    // Native Taira can use registry keys immediately. Keep any file-backed
+    // keys under the same peer-specific root as the worker's reports.
+    // Prepared Compose has no immutable key mount for its localnet peers.
+    torii.insert("zk_prover_enabled".into(), Value::Boolean(taira));
+    if taira {
+        torii.insert(
+            "zk_prover_keys_dir".into(),
+            Value::String(
+                storage_paths
+                    .torii
+                    .join("zk_prover/keys")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        );
+    }
     if mcp_enabled {
         let mut mcp = Table::new();
         mcp.insert("enabled".into(), Value::Boolean(true));
@@ -2921,7 +2946,7 @@ fn localnet_npos_epoch_seed(chain_id: &ChainId) -> [u8; 32] {
 fn apply_localnet_npos_overrides(
     parameters: &mut Parameters,
     chain_id: &ChainId,
-    peers: NonZeroU16,
+    election_ceiling: NonZeroU16,
 ) -> Result<()> {
     let mut npos = parameters
         .custom()
@@ -2930,9 +2955,9 @@ fn apply_localnet_npos_overrides(
         .transpose()?
         .flatten()
         .unwrap_or_default();
-    // The signed election ceiling must match the roster used to size ingress capacity.
-    // A future larger committee requires an explicit capacity and parameter update.
-    npos.max_validators = u32::from(peers.get());
+    // Generated Taira peers have connection capacity for the largest legal committee.
+    // A larger signed ceiling leaves the initial topology and lane quorums unchanged.
+    npos.max_validators = u32::from(election_ceiling.get());
     // Use an explicit small self bond for disposable localnet allocations.
     npos.min_self_bond = 1_u64.into();
     npos.epoch_seed = localnet_npos_epoch_seed(chain_id);
@@ -3010,16 +3035,12 @@ pub(crate) fn localnet_npos_stake_amount(
         .map_or_else(|| requested.clone(), |params| params.min_self_bond);
     Ok(requested.max(min_self_bond).max(Quantity::from(1_u64)))
 }
-fn append_localnet_private_root_admission_policy(
+fn append_private_root_admission_policy(
     genesis: RawGenesisTransaction,
-    chain_id: &str,
 ) -> Result<RawGenesisTransaction> {
-    // Parent admission is explicitly enabled only on disposable global localnets.
-    // Public Taira requires its own qualified operator release; child roots cannot
-    // admit descendants through the global parent registry.
-    if chain_id == PUBLIC_TAIRA_CHAIN_ID
-        || genesis.sumeragi_context_parameters().root_scope != SumeragiRootScope::Global
-    {
+    // Fresh Taira and disposable global roots share the same bounded registry.
+    // Private roots cannot admit descendants.
+    if genesis.sumeragi_context_parameters().root_scope != SumeragiRootScope::Global {
         return Ok(genesis);
     }
     let policy = PrivateDataspaceAdmissionPolicy {
@@ -3034,7 +3055,7 @@ fn append_localnet_private_root_admission_policy(
 
 pub(crate) fn apply_parameter_overrides(
     genesis: RawGenesisTransaction,
-    peers: NonZeroU16,
+    election_ceiling: NonZeroU16,
     block_cadence_ms: Option<u64>,
     block_max_transactions: u64,
     consensus_mode: SumeragiConsensusMode,
@@ -3086,7 +3107,7 @@ pub(crate) fn apply_parameter_overrides(
             NonZeroU64::new(block_cadence_ms).expect("validated non-zero block cadence");
     }
     if include_npos {
-        apply_localnet_npos_overrides(&mut parameters, genesis.chain_id(), peers)?;
+        apply_localnet_npos_overrides(&mut parameters, genesis.chain_id(), election_ceiling)?;
     }
     apply_localnet_ivm_gas_limit_override(&mut parameters);
     if include_npos {
@@ -3106,17 +3127,51 @@ pub(crate) fn apply_parameter_overrides(
     }
     builder.build_raw()
 }
+/// The signed topology determines the genesis committee. Local key admission and
+/// rotation settings only assert the policy the daemon checks after replay.
+pub(crate) fn ensure_generated_key_policy(
+    manifest: &RawGenesisTransaction,
+    config: &actual::Sumeragi,
+) -> Result<()> {
+    use iroha_core::state::SumeragiPolicyConfig;
+    let committed = SumeragiPolicyConfig::from(&manifest.effective_parameters()?.sumeragi);
+    let configured = SumeragiPolicyConfig::from(config);
+    ensure!(
+        configured.key_allowed_algorithms == committed.key_allowed_algorithms
+            && configured.key_activation_lead_blocks == committed.key_activation_lead_blocks
+            && configured.key_overlap_grace_blocks == committed.key_overlap_grace_blocks
+            && configured.key_expiry_grace_blocks == committed.key_expiry_grace_blocks,
+        "generated Sumeragi key policy differs from committed genesis parameters"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_localnet_crypto_policy(
     genesis: RawGenesisTransaction,
+    validator_algorithm: Algorithm,
 ) -> Result<RawGenesisTransaction> {
-    if !genesis
-        .crypto_admission_policy()
-        .allows(iroha_crypto::Algorithm::BlsNormal)
-    {
-        return Err(eyre!(
-            "localnet genesis validator account controllers require explicitly allowing bls_normal"
-        ));
-    }
+    ensure!(
+        genesis
+            .crypto_admission_policy()
+            .allows(validator_algorithm),
+        "localnet genesis validator account controllers require explicitly allowing {validator_algorithm}"
+    );
+    ensure!(
+        genesis
+            .effective_parameters()?
+            .sumeragi
+            .key_allowed_algorithms
+            .contains(&validator_algorithm),
+        "genesis consensus policy excludes {validator_algorithm}"
+    );
+    ensure!(
+        genesis
+            .transactions()
+            .iter()
+            .flat_map(iroha_genesis::RawGenesisTx::topology)
+            .all(|entry| entry.peer.public_key().try_algorithm().ok() == Some(validator_algorithm)),
+        "genesis topology does not match the selected validator algorithm"
+    );
     Ok(genesis)
 }
 pub(crate) fn append_peer_pop(
@@ -3144,7 +3199,7 @@ pub(crate) fn append_peer_pop(
 /// Every non-zero catalog lane becomes a fixed native lane of its catalog dataspace, served by
 /// the complete genesis topology (canonical committee order, genesis `PoPs`). Only the catalog's
 /// account-matcher routes are carried over; instruction-only routes are not, and a dataspace
-/// without an account route (the Public BPNG dataspace) routes by target dataspace. Without
+/// without an account route routes by target dataspace. Without
 /// this policy a dataspace-targeted transaction has no execution route, and light clients
 /// refuse a genesis that does not set exactly one policy (`verify_genesis_dataspace_v1`).
 /// Single-lane catalogs and private roots are unchanged.
@@ -3337,6 +3392,34 @@ pub(crate) fn append_localnet_service_fee_bootstrap(
         ));
     }
     builder.build_raw()
+}
+/// Define Taira's native KUSD test asset and mint its whole supply to `holder`.
+///
+/// The SCCP KUSD route locks exactly this definition (`specs/sccp.md` §4.15), and only genesis can
+/// create it under this address. It continues the fee bootstrap's transaction: the single mint
+/// keeps that transaction within the FASTPQ bootstrap limits.
+fn append_taira_kusd_bootstrap(
+    genesis: RawGenesisTransaction,
+    holder: &AccountId,
+) -> Result<RawGenesisTransaction> {
+    let kusd = sccp_taira_kusd_asset_definition_id();
+    let definition = AssetDefinition::new(
+        kusd.clone(),
+        SCCP_KUSD_ASSET_ID_TEXT.to_owned(),
+        NumericSpec::fractional(TAIRA_KUSD_SCALE),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
+    );
+    let alias = TAIRA_KUSD_ALIAS.parse()?;
+    genesis
+        .into_builder()
+        .append_instruction(Register::asset_definition(definition))
+        .append_instruction(SetAssetDefinitionAlias::bind(kusd.clone(), alias, None))
+        .append_instruction(Mint::asset_quantity(
+            TAIRA_KUSD_SUPPLY,
+            AssetId::new(kusd, holder.clone()),
+        ))
+        .build_raw()
 }
 fn localnet_alias_setup_request(
     genesis_account_id: &AccountId,
@@ -3869,7 +3952,6 @@ fn append_private_dataspace_genesis_bootstrap_for_client(
     let domains: &[&str] = match sora_profile {
         Some(SoraProfile::PrivateSbp) => SBP_BOOTSTRAP_DOMAINS,
         Some(SoraProfile::PrivateCbuae) => &[],
-        Some(SoraProfile::PrivateBpng) => BPNG_BOOTSTRAP_DOMAINS,
         _ => return Ok(genesis),
     };
     let spec = private_dataspace_spec(sora_profile)
@@ -4118,6 +4200,7 @@ pub(crate) fn write_genesis(context: GenesisWriteContext<'_>) -> Result<HashOf<B
     // form keeps genesis.json and genesis.signed.nrt semantically and canonically aligned.
     let persisted_genesis = RawGenesisTransaction::from_path(json_path)
         .wrap_err("failed to reload persisted genesis.json before signing")?;
+    ensure_generated_key_policy(&persisted_genesis, &config.sumeragi)?;
     let genesis_key_pair =
         KeyPair::new(public_key.clone(), private_key.0).wrap_err("make genesis key pair")?;
     let (bound_manifest, block, nexus_context) =
@@ -4358,15 +4441,6 @@ fn generated_config_parameter_name(id: &iroha_config::base::ParameterId) -> Opti
             &["soracloud_runtime", "submission"],
             &["fee_payer", "signer"],
         ),
-        (
-            &["soracloud_runtime", "egress"],
-            &[
-                "default_allow",
-                "allowed_hosts",
-                "rate_per_minute",
-                "max_bytes_per_minute",
-            ],
-        ),
         (&["tiered_state"], &["cold_store_root", "da_store_root"]),
         (&["sumeragi"], &["role", "records_dir", "installation_log"]),
         (&["sumeragi", "keys"], &["allowed_algorithms"]),
@@ -4491,6 +4565,7 @@ fn generated_config_parameter_name(id: &iroha_config::base::ParameterId) -> Opti
                 "api_high_load_tx_threshold",
                 "max_content_len",
                 "zk_prover_enabled",
+                "zk_prover_keys_dir",
             ],
         ),
         (
@@ -4917,6 +4992,7 @@ fn validate_private_beacon_state(
                 .as_ref()
                 == paths.soranet_ticket_revocations.to_string_lossy()
             && config.torii.data_dir == paths.torii
+            && config.torii.zk_prover_keys_dir == paths.torii.join("zk_prover/keys")
             && config.torii.da_ingest.replay_cache_store_dir == paths.torii_da_replay_cache
             && config.torii.da_ingest.manifest_store_dir == paths.torii_da_manifests
             && config.torii.sorafs_storage.data_dir == paths.sorafs
@@ -4935,6 +5011,7 @@ fn validate_private_beacon_state(
         &paths.da_store,
         &paths.streaming_sessions,
         &paths.torii,
+        &config.torii.zk_prover_keys_dir,
         &paths.torii_da_replay_cache,
         &paths.torii_da_manifests,
         &paths.sorafs,
@@ -5399,12 +5476,16 @@ mod private_beacon_launch_tests {
             .into_owned()
             .into();
         config.torii.data_dir = paths.torii.clone();
+        config.torii.zk_prover_keys_dir = paths.torii.join("zk_prover/keys");
         config.torii.da_ingest.replay_cache_store_dir = paths.torii_da_replay_cache.clone();
         config.torii.da_ingest.manifest_store_dir = paths.torii_da_manifests.clone();
         config.torii.sorafs_storage.data_dir = paths.sorafs.clone();
         config.torii.sorafs_por.state_dir = paths.sorafs_por.clone();
         *config.snapshot.store_dir.value_mut() = paths.kura.join("snapshot");
         validate_private_beacon_state(&config, &network, 0).unwrap();
+        config.torii.zk_prover_keys_dir = paths.state.join("other-keys");
+        assert!(validate_private_beacon_state(&config, &network, 0).is_err());
+        config.torii.zk_prover_keys_dir = paths.torii.join("zk_prover/keys");
         config.sumeragi.records_dir = PathBuf::from("/var/lib/taira/serving/sumeragi-records");
         assert!(validate_private_beacon_state(&config, &network, 0).is_err());
         config.sumeragi.records_dir = paths.state.join(LOCALNET_SUMERAGI_RECORDS_DIR);
@@ -5624,22 +5705,6 @@ pub fn generate_genesis_key_pair(
         #[cfg(test)]
         None => KeyPair::from(REAL_GENESIS_ACCOUNT_KEYPAIR.private_key().clone()),
         #[cfg(not(test))]
-        None => {
-            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::default())?
-        }
-    };
-    let (public_key, private_key) = key_pair.into_parts();
-    Ok((public_key, ExposedPrivateKey(private_key)))
-}
-fn generate_account_key_pair(
-    base_seed: Option<&[u8]>,
-    extra_seed: &[u8],
-) -> Result<(iroha_crypto::PublicKey, ExposedPrivateKey)> {
-    let key_pair = match base_seed {
-        Some(seed) => iroha_crypto::KeyPair::try_from_seed(
-            seed.iter().chain(extra_seed).copied().collect::<Vec<_>>(),
-            iroha_crypto::Algorithm::default(),
-        )?,
         None => {
             iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::default())?
         }
@@ -6039,6 +6104,7 @@ import json
 import re
 import select
 import signal
+import sys
 import time
 
 _PROCESS_KEYS = {
@@ -6049,7 +6115,8 @@ _PROCESS_KEYS = {
 _RUNTIME_KEYS = _PROCESS_KEYS - {"schema_version", "peer_index"}
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
-def _proc_read(path, limit):
+def _proc_head(path, limit):
+    # At most one byte more than the limit, so that the caller can tell a longer file.
     descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         payload = bytearray()
@@ -6060,28 +6127,29 @@ def _proc_read(path, limit):
             payload.extend(chunk)
     finally:
         os.close(descriptor)
-    if len(payload) > limit:
-        raise RuntimeError("Linux procfs record exceeds its Taira safety bound: " + path)
     return bytes(payload)
 
+def _proc_read(path, limit):
+    payload = _proc_head(path, limit)
+    if len(payload) > limit:
+        raise RuntimeError("Linux procfs record exceeds its Taira safety bound: " + path)
+    return payload
+
 def _parse_stat(payload, pid):
+    # The process chooses its own name, and it may contain any byte, also ") ".
     try:
-        fields = payload.decode("ascii").rstrip("\n").rsplit(") ", 1)[1].split()
-        result = (fields[0], int(fields[2]), int(fields[3]), int(fields[19]))
-    except (IndexError, UnicodeDecodeError, ValueError):
+        fields = payload.rsplit(b") ", 1)[1].split()
+        result = (fields[0].decode("ascii"), int(fields[2]), int(fields[3]), int(fields[19]))
+    except (IndexError, ValueError):
         raise RuntimeError("malformed Linux procfs stat for Taira process {}".format(pid))
     if len(result[0]) != 1 or result[3] <= 0:
         raise RuntimeError("malformed Linux procfs stat for Taira process {}".format(pid))
     return result
 
 def _status_ids(payload, pid):
-    try:
-        text = payload.decode("ascii")
-    except UnicodeDecodeError:
-        raise RuntimeError("malformed Linux procfs status for Taira process {}".format(pid))
     result = []
-    for label in ("Uid:", "Gid:"):
-        rows = [line for line in text.splitlines() if line.startswith(label)]
+    for label in (b"Uid:", b"Gid:"):
+        rows = [line for line in payload.split(b"\n") if line.startswith(label)]
         if len(rows) != 1:
             raise RuntimeError("malformed Linux procfs status for Taira process {}".format(pid))
         try:
@@ -6119,6 +6187,12 @@ def _pidfd_wait(descriptor, timeout_seconds):
     poller.register(descriptor, select.POLLIN | select.POLLHUP)
     return bool(poller.poll(min(int(timeout_seconds * 1000), 2147483647)))
 
+def _executable_path(root):
+    # Linux marks an unlinked binary. The next build unlinks the one of a running daemon, and the
+    # device and the inode still prove it.
+    path = os.readlink(root + "/exe")
+    return path[:-len(" (deleted)")] if path.endswith(" (deleted)") else path
+
 def _observe(pid):
     root = "/proc/{}".format(pid)
     try:
@@ -6132,15 +6206,18 @@ def _observe(pid):
         if not raw_argv or any(not argument for argument in raw_argv):
             return None
         argv = [os.fsdecode(argument) for argument in raw_argv]
-        executable_path = os.readlink(root + "/exe")
+        executable_path = _executable_path(root)
         executable = os.stat(root + "/exe")
         uid, gid = _status_ids(_proc_read(root + "/status", 131072), pid)
         after = _parse_stat(_proc_read(root + "/stat", 16384), pid)
         cmdline_after = _proc_read(root + "/cmdline", 65536)
-        executable_path_after = os.readlink(root + "/exe")
+        executable_path_after = _executable_path(root)
         executable_after = os.stat(root + "/exe")
         uid_after, gid_after = _status_ids(_proc_read(root + "/status", 131072), pid)
-        if (after != before or cmdline_after != cmdline or executable_path_after != executable_path
+        if after[0] == "Z" or not cmdline_after:
+            return None
+        # The scheduler state in the first field changes all the time.
+        if (after[1:] != before[1:] or cmdline_after != cmdline or executable_path_after != executable_path
                 or (executable_after.st_dev, executable_after.st_ino) != (executable.st_dev, executable.st_ino)
                 or (uid_after, gid_after) != (uid, gid)):
             raise RuntimeError("Taira process changed while observing procfs")
@@ -6162,6 +6239,18 @@ def _observe(pid):
         "session_id": before[2],
         "process_group_id": before[1],
     }
+
+def _is_daemon_of(argv, config_path):
+    return (len(argv) >= 4 and os.path.basename(argv[0]) == "iroha3d_taira"
+            and argv[1:4] == ["--sora", "--config", config_path])
+
+def _runs_config(pid, config_path):
+    # Every process of the host is asked this. They start, rename themselves and exit at any time.
+    try:
+        cmdline = _proc_head("/proc/{}/cmdline".format(pid), 65536)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return _is_daemon_of([os.fsdecode(argument) for argument in cmdline.split(b"\0")], config_path)
 
 def _bound_observation(descriptor, pid):
     if not _pidfd_signal(descriptor, 0):
@@ -6291,28 +6380,41 @@ def _atomic_publish_record(path, record):
         os.close(directory)
 
 def _unlink_record(path, expected):
-    current = os.lstat(path)
     stable = ("st_dev", "st_ino", "st_uid", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
-    if (any(getattr(current, field) != getattr(expected, field) for field in stable)
-            or not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid()
-            or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1):
-        raise RuntimeError("Taira process record changed before removal")
-    os.unlink(path)
+    try:
+        current = os.lstat(path)
+        if (any(getattr(current, field) != getattr(expected, field) for field in stable)
+                or not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid()
+                or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1):
+            raise RuntimeError("Taira process record changed before removal")
+        os.unlink(path)
+    except FileNotFoundError:
+        # A killed caller of stop.sh leaves it running. It has waited for this process too.
+        return
     directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         os.fsync(directory)
     finally:
         os.close(directory)
 
+# A hosting validator first stops its guest: the default 10 s guest grace, then
+# at most 60 s to force and prove the stop. The wait ends when the process exits.
+_GRACEFUL_STOP_SECONDS = 90.0
+_FORCED_STOP_SECONDS = 5.0
+# stop.sh ends with this status when every peer has stopped, but not every one by itself.
+_FORCED_STOP_STATUS = 3
+
 def _terminate_pidfd(descriptor):
+    # Returns whether the process had to be killed.
     if not _pidfd_signal(descriptor, signal.SIGTERM):
-        return
-    if _pidfd_wait(descriptor, 10.0):
-        return
+        return False
+    if _pidfd_wait(descriptor, _GRACEFUL_STOP_SECONDS):
+        return False
     if not _pidfd_signal(descriptor, signal.SIGKILL):
-        return
-    if not _pidfd_wait(descriptor, 5.0):
+        return False
+    if not _pidfd_wait(descriptor, _FORCED_STOP_SECONDS):
         raise RuntimeError("exact Taira process did not exit after pidfd SIGKILL")
+    return True
 
 def preflight_taira_start(record_path, peer_index, expected_argv):
     config_path = expected_argv[3]
@@ -6334,15 +6436,15 @@ def preflight_taira_start(record_path, peer_index, expected_argv):
         if not name.isdigit() or int(name) <= 1:
             continue
         pid = int(name)
+        # Only a process with this command line has to have a readable exact identity.
+        if not _runs_config(pid, config_path):
+            continue
         descriptor = _open_pidfd(pid)
         if descriptor is None:
             continue
         try:
             observed = _bound_observation(descriptor, pid)
-            argv = None if observed is None else observed["argv"]
-            if (type(argv) is list and len(argv) >= 4
-                    and os.path.basename(argv[0]) == "iroha3d_taira"
-                    and argv[1:4] == ["--sora", "--config", config_path]):
+            if observed is not None and _is_daemon_of(observed["argv"], config_path):
                 raise RuntimeError("unrecorded Taira process already owns the exact peer config")
         finally:
             os.close(descriptor)
@@ -6380,24 +6482,58 @@ def capture_taira_start(pid, record_path, peer_index, expected_argv):
         os.close(descriptor)
 
 def stop_taira_process(record_path, peer_index, config_path):
-    record, metadata = _read_record(record_path, peer_index, config_path)
+    # Returns the exit status: 0, or _FORCED_STOP_STATUS if the process had to be killed.
+    try:
+        record, metadata = _read_record(record_path, peer_index, config_path)
+    except FileNotFoundError:
+        return 0
     descriptor = _open_pidfd(record["pid"])
     if descriptor is None:
         _unlink_record(record_path, metadata)
-        return
+        return 0
     try:
         observed = _bound_observation(descriptor, record["pid"])
         if observed is None or (observed["boot_id"], observed["start_time_ticks"]) != (record["boot_id"], record["start_time_ticks"]):
             _unlink_record(record_path, metadata)
-            return
+            return 0
         if observed != _runtime_identity(record):
             raise RuntimeError("refusing to signal a Taira process whose identity drifted")
-        _terminate_pidfd(descriptor)
+        forced = _terminate_pidfd(descriptor)
         if not _pidfd_wait(descriptor, 0.0):
             raise RuntimeError("exact Taira process remains live after pidfd termination")
         _unlink_record(record_path, metadata)
     finally:
         os.close(descriptor)
+    if not forced:
+        return 0
+    print("peer{} did not stop within {:g} s after SIGTERM and was killed".format(
+        peer_index, _GRACEFUL_STOP_SECONDS), file=sys.stderr)
+    return _FORCED_STOP_STATUS
+"#;
+
+/// Stop every selected peer, whatever happens to another one. `TAIRA_PROCESS_IDENTITY_PY` stands
+/// between this text and `TAIRA_STOP_PEERS_END_SH`.
+const TAIRA_STOP_PEERS_START_SH: &str = r#"STATUS=0
+for i in $SELECTED_PEERS; do
+  PROCESS_RECORD="$DIR/peer${i}.process.json"
+  if [ ! -e "$PROCESS_RECORD" ] && [ ! -L "$PROCESS_RECORD" ]; then continue; fi
+  PEER_STATUS=0
+  IROHA_PEER_INDEX="$i" IROHA_PEER_CONFIG="${BEACON_CONFIG:-$DIR/peer${i}.toml}" IROHA_PEER_PROCESS_RECORD="$PROCESS_RECORD" python3 - <<'PY' || PEER_STATUS=$?
+import os
+import stat
+"#;
+
+/// End with 1 if a peer could not be stopped, and with 3 if every peer stopped but one was killed.
+const TAIRA_STOP_PEERS_END_SH: &str = r#"env = os.environ
+raise SystemExit(stop_taira_process(env["IROHA_PEER_PROCESS_RECORD"], int(env["IROHA_PEER_INDEX"]), env["IROHA_PEER_CONFIG"]))
+PY
+  case "$PEER_STATUS" in
+    0) ;;
+    3) [ "$STATUS" -ne 0 ] || STATUS=3 ;;
+    *) echo "peer${i} could not be stopped" >&2; STATUS=1 ;;
+  esac
+done
+exit "$STATUS"
 "#;
 
 const TAIRA_BEACON_SELECTION_PY: &str = r#"
@@ -6690,16 +6826,11 @@ fn write_start_script(
             "command -v python3 >/dev/null 2>&1 || {{ echo \"python3 is required before starting localnet validators\" >&2; exit 1; }}"
         )?;
     }
+    start_file.write_all(crate::first_boot::start_decision_function().as_bytes())?;
     writeln!(start_file, "for i in $SELECTED_PEERS; do")?;
     writeln!(
         start_file,
         "  SNAPSHOT_STORE_DIR=\"$DIR/state/peer${{i}}/snapshot\""
-    )?;
-    // The first boot of a peer's consensus key: no safety record exists yet (Sumeragi §7.4).
-    writeln!(start_file, "  FRESH_KEY_ARG=\"\"")?;
-    writeln!(
-        start_file,
-        "  if [ ! -d \"$DIR/state/peer${{i}}/{LOCALNET_SUMERAGI_RECORDS_DIR}\" ]; then FRESH_KEY_ARG=\"--sumeragi-assert-fresh-key\"; fi"
     )?;
     if taira {
         writeln!(
@@ -6726,6 +6857,13 @@ fn write_start_script(
         writeln!(start_file, "    rm -f \"$PIDFILE\"")?;
         writeln!(start_file, "  fi")?;
     }
+    // Only the peer's consumed first-boot token asserts that its key never signed (§7.4).
+    writeln!(start_file, "  STATE_DIR=\"$DIR/state/peer${{i}}\"")?;
+    writeln!(
+        start_file,
+        "  sumeragi_start_decision \"peer$i\" \"$STATE_DIR\" \"$STATE_DIR/{LOCALNET_SUMERAGI_RECORDS_DIR}\" \"$STATE_DIR/{LOCALNET_SUMERAGI_INSTALLATION_LOG}\" || exit 1"
+    )?;
+    writeln!(start_file, "  FRESH_KEY_ARG=\"$SUMERAGI_FRESH_KEY_ARG\"")?;
     writeln!(start_file, "  mkdir -p \"$SNAPSHOT_STORE_DIR/generations\"")?;
     writeln!(start_file, "  if command -v python3 >/dev/null 2>&1; then")?;
     writeln!(
@@ -6883,29 +7021,9 @@ fn write_stop_script(stop: &Path, peers: u16, taira: bool) -> Result<()> {
     }
     if taira {
         write_taira_pidfd_preflight(&mut stop_file)?;
-        writeln!(stop_file, "for i in $SELECTED_PEERS; do")?;
-        writeln!(
-            stop_file,
-            "  PROCESS_RECORD=\"$DIR/peer${{i}}.process.json\""
-        )?;
-        writeln!(
-            stop_file,
-            "  if [ ! -e \"$PROCESS_RECORD\" ] && [ ! -L \"$PROCESS_RECORD\" ]; then continue; fi"
-        )?;
-        writeln!(
-            stop_file,
-            "  IROHA_PEER_INDEX=\"$i\" IROHA_PEER_CONFIG=\"${{BEACON_CONFIG:-$DIR/peer${{i}}.toml}}\" IROHA_PEER_PROCESS_RECORD=\"$PROCESS_RECORD\" python3 - <<'PY'"
-        )?;
-        writeln!(stop_file, "import os")?;
-        writeln!(stop_file, "import stat")?;
+        stop_file.write_all(TAIRA_STOP_PEERS_START_SH.as_bytes())?;
         stop_file.write_all(TAIRA_PROCESS_IDENTITY_PY.as_bytes())?;
-        writeln!(stop_file, "env = os.environ")?;
-        writeln!(
-            stop_file,
-            "stop_taira_process(env[\"IROHA_PEER_PROCESS_RECORD\"], int(env[\"IROHA_PEER_INDEX\"]), env[\"IROHA_PEER_CONFIG\"])"
-        )?;
-        writeln!(stop_file, "PY")?;
-        writeln!(stop_file, "done")?;
+        stop_file.write_all(TAIRA_STOP_PEERS_END_SH.as_bytes())?;
         return Ok(stop_file.flush()?);
     }
     writeln!(stop_file, "pid_matches_peer() {{")?;
@@ -7070,11 +7188,33 @@ pub(crate) fn localnet_ephemeral_identity(
     base_seed: Option<&[u8]>,
     identity_label: &[u8],
 ) -> Result<LocalnetClientIdentity> {
-    let (public_key, private_key) = generate_account_key_pair(base_seed, identity_label)?;
+    localnet_identity_with_algorithm(
+        base_seed,
+        identity_label,
+        iroha_crypto::Algorithm::default(),
+    )
+}
+
+pub(crate) fn localnet_identity_with_algorithm(
+    base_seed: Option<&[u8]>,
+    identity_label: &[u8],
+    algorithm: iroha_crypto::Algorithm,
+) -> Result<LocalnetClientIdentity> {
+    let key_pair = match base_seed {
+        Some(seed) => KeyPair::try_from_seed(
+            seed.iter()
+                .chain(identity_label)
+                .copied()
+                .collect::<Vec<_>>(),
+            algorithm,
+        )?,
+        None => KeyPair::try_random_with_algorithm(algorithm)?,
+    };
+    let (public_key, private_key) = key_pair.into_parts();
     Ok(LocalnetClientIdentity {
         account_id: AccountId::new(public_key.clone()),
         public_key,
-        private_key: Zeroizing::new(private_key.to_string()),
+        private_key: Zeroizing::new(ExposedPrivateKey(private_key).to_string()),
     })
 }
 pub(crate) fn write_private_key_sidecar(path: &Path, private_key: &str) -> Result<()> {
@@ -7383,8 +7523,11 @@ fn taira_catalog_readme_note(out_dir: &Path) -> String {
         note,
         "- Public validator lanes: `{public_validator_lanes}`\n\
          - Retain the lane manifest directory `{}` with the generated peer configs\n\
-         - Genesis registers no application assets; every asset receives a fresh id after genesis",
-        manifest_directory.display()
+         - Genesis registers one application asset: KUSD `{}` (`{TAIRA_KUSD_ALIAS}`), \
+           whose supply of {TAIRA_KUSD_SUPPLY} the client account holds; every other asset \
+           receives a fresh id after genesis",
+        manifest_directory.display(),
+        sccp_taira_kusd_asset_definition_id()
     )
     .expect("writing to a String cannot fail");
     note

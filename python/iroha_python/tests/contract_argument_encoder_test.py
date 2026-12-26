@@ -5,7 +5,10 @@ also runs in the native suite and the current-fixture installed-wheel smoke.
 """
 from __future__ import annotations
 
+import base64
 import inspect
+import json
+from pathlib import Path
 
 import pytest
 from iroha_native import load_crypto_extension
@@ -31,6 +34,32 @@ def test_public_argument_encoder_is_the_original_native_callable():
     for name in options():
         assert signature.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
         assert signature.parameters[name].default is inspect.Parameter.empty
+
+
+def test_native_encoder_admits_the_current_compiler_header_and_rejects_retired_forms():
+    root = Path(__file__).resolve().parents[3]
+    path = root / "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.json"
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    artifact = base64.b64decode(fixture["artifact_base64"], validate=True)
+    semantics = fixture["artifact_semantics"]
+    assert semantics["header_len"] == 48
+    pins = {
+        "expected_code_hash_hex": semantics["code_hash_hex"],
+        "expected_abi_hash_hex": semantics["abi_hash_hex"],
+        "chain_discriminant": 369,
+    }
+    encode = iroha_python.encode_contract_arguments_v1
+    assert encode(artifact, "run", **pins) is None
+    # Preserve the compiler's entire contract body. Admission must reject the
+    # header before the encoder compares the caller's code and ABI pins.
+    for invalid in (
+        artifact[:7] + b"\x00" + artifact[7:],  # Retired vector-length byte.
+        artifact[:6] + b"\x02" + artifact[7:],  # Retired vector mode.
+        artifact[:7] + b"\x01" + artifact[8:],  # Trace bound outside ZK mode.
+    ):
+        with pytest.raises(ValueError, match="^invalid contract artifact:"):
+            encode(invalid, "run", **pins)
+    assert encode(artifact, "run", **pins) is None
 
 
 class BytesSubclass(bytes):

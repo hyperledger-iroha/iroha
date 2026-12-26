@@ -1539,14 +1539,17 @@ mod tests {
         let guard = JdgAttestationGuard::new(schedule, None, 4096, 4, simple_signature_schemes());
         let mut attestation =
             signed_attestation_for_committee(&committee, &signers, &[0], dataspace, 2, 8, 0);
-        attestation.signer_set[0] = checked_random_keypair().public_key().clone();
+        // An outsider of the committee's own algorithm: only membership may refuse it.
+        attestation.signer_set[0] = checked_random_keypair_with_algorithm(Algorithm::Ed25519)
+            .public_key()
+            .clone();
         let err = guard
             .validate(&attestation, dataspace, 3)
             .expect_err("signer must be rejected");
-        assert!(matches!(
-            err,
-            JdgAttestationGuardError::UnknownSigner { .. }
-        ));
+        assert!(
+            matches!(err, JdgAttestationGuardError::UnknownSigner { .. }),
+            "{err:?}"
+        );
     }
     #[test]
     fn attestation_guard_rejects_all_zero_simple_threshold_signature_material() {

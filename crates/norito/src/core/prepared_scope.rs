@@ -326,6 +326,20 @@ enum PreparedRecordRoot {
     ArchiveView,
 }
 
+/// Only constructed after the original frame's checksum has been checked.
+/// The borrow expires with the decode and grants no authority over any other
+/// bytes, including a prefix of the same payload.
+pub(super) struct CheckedPayload<'a> {
+    bytes: &'a [u8],
+    checksum: u64,
+}
+
+impl CheckedPayload<'_> {
+    pub(super) fn checksum_for(&self, matched: &[u8]) -> Option<u64> {
+        std::ptr::eq(self.bytes, matched).then_some(self.checksum)
+    }
+}
+
 impl PreparedDecodeWorkspace {
     /// Decode into original leaf owners after checking the canonical header and
     /// funding both exact scope controls from their original finite pool.
@@ -493,9 +507,9 @@ impl PreparedDecodeWorkspace {
             PreparedRecordRoot::CanonicalField,
             None,
             |payload| {
-                let (value, used) = T::decode_value_fields(payload, destination)?;
-                let checked = validate_decode_consumption(payload, used)
-                    .and_then(|()| compare_prepared_frame::<T, T>(bytes, &value));
+                let (value, used) = T::decode_value_fields(payload.bytes, destination)?;
+                let checked = validate_decode_consumption(payload.bytes, used)
+                    .and_then(|()| compare_prepared_frame::<T, T>(bytes, &value, payload));
                 if let Err(error) = checked {
                     destination.restore_value(value);
                     return Err(DecodeIntoError::Codec(error));
@@ -548,9 +562,9 @@ impl PreparedDecodeWorkspace {
         D: PreparedRecordDestination<T>,
     {
         self.decode_canonical_with_root::<T, _, _>(bytes, limits, root, header, |payload| {
-            let (_, used) = T::decode_fields(payload, destination)?;
-            validate_decode_consumption(payload, used)?;
-            compare_prepared_frame::<T, D>(bytes, destination)?;
+            let (_, used) = T::decode_fields(payload.bytes, destination)?;
+            validate_decode_consumption(payload.bytes, used)?;
+            compare_prepared_frame::<T, D>(bytes, destination, payload)?;
             Ok(())
         })
     }
@@ -561,7 +575,7 @@ impl PreparedDecodeWorkspace {
         limits: DecodeLimits,
         root: PreparedRecordRoot,
         header: Option<Header>,
-        decode: impl FnOnce(&[u8]) -> Result<R, DecodeIntoError<E>>,
+        decode: impl FnOnce(CheckedPayload<'_>) -> Result<R, DecodeIntoError<E>>,
     ) -> Result<R, PreparedDecodeError<E>>
     where
         T: NoritoSerialize,
@@ -578,19 +592,14 @@ impl PreparedDecodeWorkspace {
             let archive = match root {
                 PreparedRecordRoot::CanonicalField => None,
                 PreparedRecordRoot::ArchiveView => {
-                    let view = from_bytes_view(bytes).map_err(|error| {
-                        PreparedDecodeError::Codec(decode_attempt::capture(error))
-                    })?;
-                    if view.schema() != crate::schema::identity::frame_hash::<T>() {
-                        return Err(PreparedDecodeError::Codec(decode_attempt::capture(
-                            Error::SchemaMismatch,
-                        )));
-                    }
-                    if view.padding_len != payload_alignment_padding_for::<T>() {
-                        return Err(PreparedDecodeError::Codec(decode_attempt::capture(
-                            Error::LengthMismatch,
-                        )));
-                    }
+                    let view = header
+                        .typed_archive_view::<T>(bytes, default_encode_flags())
+                        .map_err(|error| {
+                            PreparedDecodeError::Codec(decode_attempt::capture(error))
+                        })?;
+                    check_validated_archive_limit(header.length, max_archive_len()).map_err(
+                        |error| PreparedDecodeError::Codec(decode_attempt::capture(error)),
+                    )?;
                     Some(view)
                 }
             };
@@ -631,7 +640,12 @@ impl PreparedDecodeWorkspace {
                         PreparedRecordRoot::CanonicalField => FieldDecodeBoundary::Canonical,
                         PreparedRecordRoot::ArchiveView => FieldDecodeBoundary::Prefix,
                     });
-                    decode(payload)
+                    // Both typed_archive_view and checked_uncompressed_payload
+                    // verified this exact immutable slice against the header.
+                    decode(CheckedPayload {
+                        bytes: payload,
+                        checksum: header.checksum,
+                    })
                 },
             );
             match attempt {
@@ -661,15 +675,13 @@ impl PreparedDecodeWorkspace {
 fn compare_prepared_frame<T: NoritoSerialize, D: SerializePayload>(
     bytes: &[u8],
     value: &D,
+    payload: CheckedPayload<'_>,
 ) -> Result<(), Error> {
-    let (encoded, exact) =
-        encode_frames::compare_typed_frame::<T, D>(value, bytes, default_encode_flags());
-    if exact.mismatched() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    encoded?;
-    if !exact.is_complete() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    Ok(())
+    let (encoded, exact) = encode_frames::compare_typed_frame_with_payload::<T, D>(
+        value,
+        bytes,
+        default_encode_flags(),
+        Some(payload),
+    );
+    exact.finish_exact(encoded)
 }

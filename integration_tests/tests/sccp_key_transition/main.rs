@@ -5,22 +5,26 @@
 //! authority, alternate key lifecycle, synthetic block or clock is introduced.
 
 use super::*;
+use iroha::crypto::Algorithm;
 use iroha::data_model::{
     isi::sccp::InitializeSccpV1,
     parameter::{CustomParameter, governance_clock::GovernanceClockParametersV1},
     sccp::{
-        generation::SccpGenerationCauseV1,
+        generation::{
+            SccpGenerationCauseV1, SccpGenerationEndV1, SccpGenerationMemberV1,
+            next_liability_clock_v1,
+        },
         params::{SCCP_MIN_EPOCH_MS_V1, SccpParametersV1},
     },
 };
-use iroha::{client::sccp::SccpFinalityAt, crypto::Algorithm};
 use iroha_sccp::{
     api::{SccpCertificateV1, SccpGenerationV1},
     v1::{
         committee::committee_root,
-        finality::{SccpFinalityHeaderV1, verify_certificate},
+        finality::{QcFixedV1, SccpFinalityHeaderV1, verify_certificate},
     },
 };
+use iroha_torii_shared::route_catalog::sccp as routes;
 
 #[path = "../sccp_lanes/native_read.rs"]
 mod native_read;
@@ -60,19 +64,23 @@ async fn advance_in_bounded_chunks(
     network: &sandbox::SerializedNetwork,
     voters: &[PeerId],
     target: u64,
-) -> Result<()> {
+) -> Result<ProgressWindow> {
     loop {
         let current =
             committee_status::height_until(network.client().client(), Instant::now() + WAIT)
                 .await?;
         if current >= target {
-            return Ok(());
+            return Ok(ProgressWindow::default());
         }
         // Eight genuine 56.25-second blocks fit the unchanged 600-second progress
         // deadline. Each paid transaction still waits for the exact preceding cut.
         let next = current.saturating_add(8).min(target);
-        advance_to_height(network, voters, next).await?;
+        let completed = advance_to_height(network, voters, next).await?;
         progress("ordinary_progress", next)?;
+        if next == target {
+            // Every voter has applied the checkpoint. Keep this exact submission.
+            return Ok(completed);
+        }
     }
 }
 
@@ -93,7 +101,24 @@ fn ordered_keys(block: &CertifiedBlock) -> Result<Vec<[u8; 48]>> {
         .collect()
 }
 
-type NativeCut = (u64, [u8; 221], [u8; 32], [u8; 32]);
+/// Common certified history, independent of the exact quorum stored by each peer.
+struct NativeCut {
+    height: u64,
+    header: [u8; 221],
+    block_hash: [u8; 32],
+    result: [u8; 32],
+    epoch: iroha_sumeragi::types::EpochId,
+}
+
+impl NativeCut {
+    fn matches(&self, header: &[u8; 221], qc: &QcFixedV1, result: &[u8; 32]) -> bool {
+        self.epoch.epoch == qc.epoch
+            && self.epoch.context.0 == qc.epoch_context
+            && self.block_hash == qc.block_hash
+            && &self.header == header
+            && &self.result == result
+    }
+}
 
 struct SccpObservations {
     certificates: Vec<SccpCertificateV1>,
@@ -101,11 +126,138 @@ struct SccpObservations {
 }
 
 fn read_sccp_committee(client: &Client, generation: u64) -> Result<SccpGenerationV1> {
-    native_read::read(
-        client,
-        iroha_torii_shared::route_catalog::sccp::COMMITTEE.stable_route_id(),
-        |bounded| bounded.sccp().committee(generation),
-    )
+    let record = native_read::read(client, routes::COMMITTEE, |bounded| {
+        bounded.sccp().committee(generation)
+    })?;
+    ensure!(
+        record.generation == generation,
+        "SCCP committee response names another generation"
+    );
+    Ok(record)
+}
+
+/// Each committed-state GET keeps its own original deadline. A busy read may
+/// repeat only that GET on the same peer, at the same explicit height.
+fn read_sccp_handoff_certificate(client: &Client, height: NonZeroU64) -> Result<SccpCertificateV1> {
+    let capabilities = native_read::read(client, routes::CAPABILITIES, |bounded| {
+        bounded.sccp().capabilities()
+    })?;
+    ensure!(!capabilities.parliament_binding_ballot_available);
+    let pause = native_read::read(client, routes::FAST_PAUSE, |bounded| {
+        bounded.sccp().fast_pause()
+    })?;
+    ensure!(!pause.eligibility_available);
+    native_read::finality(client, height)
+}
+
+/// Bind the discovery records to the certified handoff and the original staking
+/// registrations. Agreement across all seven API responses alone cannot do this.
+fn verify_generation_handoff(
+    handoff: &SccpFinalityHeaderV1,
+    initial: &SccpGenerationV1,
+    generations: &[SccpGenerationV1],
+    registrations: &BTreeMap<[u8; 48], SccpGenerationMemberV1>,
+    mut certified_times: impl Iterator<Item = (u64, u64)>,
+) -> Result<()> {
+    let [original, next] = generations else {
+        return Err(eyre!(
+            "expected the original and successor SCCP generations"
+        ));
+    };
+    ensure!(
+        handoff.is_rotation()
+            && handoff.height() == CUTOFF
+            && handoff.generation() == 1
+            && handoff.committee_root() != handoff.next_committee_root(),
+        "missing the certified SCCP key change"
+    );
+    let policy = SccpParametersV1::taira_default();
+    let Some((1, mut parent_time)) = certified_times.next() else {
+        return Err(eyre!("missing certified SCCP genesis"));
+    };
+    ensure!(
+        initial.generation == 1
+            && initial.cause == SccpGenerationCauseV1::Genesis
+            && initial.start_height == 1
+            && initial.start_timestamp_ms == parent_time
+            && initial.start_lc == initial.start_timestamp_ms
+            && initial.end.is_none()
+            && initial.dest_cleared_lc.is_none()
+            && initial.liable,
+        "invalid initial SCCP generation"
+    );
+    // Replay the capped liability clock. Matching G1 and G2 responses could
+    // otherwise agree on a shortened liability period after the same handoff.
+    let mut clock = initial.start_lc;
+    for height in 2..=CUTOFF {
+        let Some((certified_height, time)) = certified_times.next() else {
+            return Err(eyre!("missing certified SCCP time at height {height}"));
+        };
+        ensure!(certified_height == height, "noncontiguous SCCP history");
+        clock = next_liability_clock_v1(clock, parent_time, time, policy.committee_heartbeat_ms)
+            .min(time);
+        parent_time = time;
+    }
+    ensure!(parent_time == handoff.timestamp_ms() && certified_times.next().is_none());
+    // This fixture has no destination routes. The generation closes and
+    // clears in the same block, on the liability clock that starts G2.
+    let mut ended = initial.clone();
+    ended.dest_cleared_lc = Some(clock);
+    ended.end = Some(SccpGenerationEndV1 {
+        end_height: handoff.height(),
+        end_timestamp_ms: handoff.timestamp_ms(),
+        next_committee_root: handoff.next_committee_root(),
+        successor_validity_ms: handoff.validity_ms(),
+    });
+    ensure!(
+        original == &ended,
+        "SCCP predecessor differs from its original registration or certified end"
+    );
+    ensure!(
+        next.generation == 2
+            && next.cause == SccpGenerationCauseV1::KeyChange
+            && next.start_height == TARGET_FIRST
+            && next.start_timestamp_ms == handoff.timestamp_ms()
+            && next.start_lc == clock
+            && next.validity_ms == handoff.validity_ms()
+            && next.end.is_none()
+            && next.dest_cleared_lc.is_none()
+            && next.liable,
+        "SCCP successor differs from the certified handoff"
+    );
+    ensure!(registrations.len() == 7);
+    for (record, count, root) in [
+        (original, 4, handoff.committee_root()),
+        (next, 7, handoff.next_committee_root()),
+    ] {
+        ensure!(
+            record.keys.len() == count
+                && record.members.len() == count
+                && record.keys.is_sorted_by(|a, b| a < b)
+                && record.committee_root == root
+                && committee_root(&record.keys) == Some(root)
+                && record.validity_ms == policy.committee_validity_ms
+                && record.grace_ms == policy.forgery_evidence_grace_ms
+                && record.progress_cap_ms == policy.destination_progress_cap_ms
+                && record.deadline_ms
+                    == record.start_timestamp_ms.saturating_add(record.validity_ms)
+                && record.liable_until_lc
+                    == record
+                        .start_lc
+                        .saturating_add(record.validity_ms)
+                        .saturating_add(record.grace_ms),
+            "SCCP generation {} has inconsistent keys or liability terms",
+            record.generation
+        );
+        for (key, member) in record.keys.iter().zip(&record.members) {
+            ensure!(
+                member.is_some() && member.as_ref() == registrations.get(key),
+                "SCCP generation {} misplaced a staking registration",
+                record.generation
+            );
+        }
+    }
+    Ok(())
 }
 
 fn original_sccp_observations(
@@ -125,15 +277,14 @@ fn original_sccp_observations(
         (CUTOFF, 1, old_keys, true),
         (TARGET_FIRST, 2, new_keys, false),
     ] {
+        let expected = native_cuts
+            .iter()
+            .find(|cut| cut.height == height)
+            .ok_or_else(|| eyre!("missing independent native certificate cut"))?;
         let mut first = None;
-        let mut certified = None;
         for client in clients {
-            let capabilities = client.sccp().capabilities()?;
-            ensure!(!capabilities.parliament_binding_ballot_available);
-            ensure!(!client.sccp().fast_pause()?.eligibility_available);
-            let certificate = client
-                .sccp()
-                .finality(SccpFinalityAt::Height(NonZeroU64::new(height).unwrap()))?;
+            let certificate =
+                read_sccp_handoff_certificate(client, NonZeroU64::new(height).unwrap())?;
             ensure!(certificate.height == height && certificate.committee == keys);
             let checked = verify_certificate(
                 instance,
@@ -148,41 +299,17 @@ fn original_sccp_observations(
             if rotation {
                 ensure!(checked.header.next_committee_root() == new_root);
             }
-            let cut = (certificate.header, checked.qc.block_hash, checked.result);
-            let expected = native_cuts
-                .iter()
-                .find(|cut| cut.0 == height)
-                .ok_or_else(|| eyre!("missing independent native certificate cut"))?;
             ensure!(
-                cut == (expected.1, expected.2, expected.3),
+                expected.matches(&certificate.header, &checked.qc, &checked.result),
                 "SCCP API differs from the independently genesis-anchored native journal"
             );
-            if let Some(expected) = certified {
-                ensure!(cut == expected);
-            } else {
-                certified = Some(cut);
-                first = Some(certificate);
-            }
+            first.get_or_insert(certificate);
         }
         certificates.push(first.ok_or_else(|| eyre!("missing original peer certificate"))?);
     }
     let original = read_sccp_committee(&clients[0], 1)?;
     let next = read_sccp_committee(&clients[0], 2)?;
-    ensure!(original.keys == old_keys && original.liable);
-    ensure!(original.members.len() == 4 && original.members.iter().all(Option::is_some));
-    ensure!(
-        original
-            .end
-            .as_ref()
-            .is_some_and(|end| end.end_height == CUTOFF)
-    );
-    ensure!(next.keys == new_keys && next.committee_root == new_root);
-    ensure!(next.members.len() == 7 && next.members.iter().all(Option::is_some));
-    ensure!(next.cause == SccpGenerationCauseV1::KeyChange && next.start_height == TARGET_FIRST);
-    ensure!(
-        next.start_timestamp_ms
-            == SccpFinalityHeaderV1::parse(&certificates[1].header)?.timestamp_ms()
-    );
+    ensure!(original.keys == old_keys && next.keys == new_keys);
     for client in &clients[1..] {
         ensure!(
             read_sccp_committee(client, 1)? == original && read_sccp_committee(client, 2)? == next
@@ -215,6 +342,9 @@ async fn run_key_change() -> Result<()> {
         "staking must use real genesis-pinned XOR"
     );
     npos.validate().map_err(|error| eyre!(error))?;
+    let eligibility =
+        iroha::data_model::nexus::ValidatorElectionPolicyV1::from_npos_parameters(&npos)
+            .map_err(|error| eyre!(error))?;
     let clock = GovernanceClockParametersV1 {
         due_work_max_lag_ms: DUE_WORK_LAG_MS,
         ..GovernanceClockParametersV1::default()
@@ -444,7 +574,7 @@ async fn run_key_change() -> Result<()> {
             let escrow = escrow.clone();
             let candidates = candidates.into_iter().cloned().collect::<Vec<_>>();
             move || -> Result<u64> {
-                admit_candidates(&admin, &candidates, network_id, &xor, &escrow)?;
+                admit_candidates(&admin, &candidates, false, network_id, &xor, &escrow)?;
                 committee_status::height_until_blocking(&admin, Instant::now() + WAIT)
             }
         })
@@ -470,7 +600,7 @@ async fn run_key_change() -> Result<()> {
         // must also certify an E+1 block under the preparing authorization. The
         // progress helper stops exactly at its target, so pay for that successor
         // explicitly instead of relying on an accidental boundary overshoot.
-        advance_in_bounded_chunks(&network, &initial_roster, SELECTION + 1).await?;
+        let selecting = advance_in_bounded_chunks(&network, &initial_roster, SELECTION + 1).await?;
         let before = read_validator_committee(&admin, 2).await?;
         let selected = before
             .selected
@@ -485,6 +615,7 @@ async fn run_key_change() -> Result<()> {
             .collect::<BTreeSet<_>>();
         ensure!(
             preparation.network_id == network_id
+                && preparation.eligibility == eligibility
                 && preparation.selection_epoch == 0
                 && preparation.selection_height == SELECTION
                 && preparation.target_epoch == 2
@@ -492,9 +623,9 @@ async fn run_key_change() -> Result<()> {
                 && preparation.last_height == TARGET_LAST
                 && preparation.authority_generation == 1
                 && target.len() == seats
-                && target == ranked_target(&preparation, &pool, seats)
+                && target == ranked_target(&preparation, &pool, None, seats)
                 && target.is_subset(&pool),
-            "selection must freeze the exact public rank and 3f+1 size for the full candidate pool"
+            "selection must freeze the exact stake-backed committee and 3f+1 size for the full candidate pool"
         );
         ensure!(
             target.intersection(&genesis_voters).count() >= seats.saturating_sub(supplementary),
@@ -526,7 +657,7 @@ async fn run_key_change() -> Result<()> {
         ensure!(prepared.target.len() == 7 && prepared.prepared.len() == 7);
         progress("all_seven_target_custodians_ready", SELECTION + 1)?;
         advance_in_bounded_chunks(&network, &initial_roster, CUTOFF).await?;
-        advance_to_height(&network, &prepared.target, TARGET_FIRST).await?;
+        let activation = advance_to_height(&network, &prepared.target, TARGET_FIRST).await?;
         let (_, chain) = read_on_dedicated_thread({
             let admin = admin.clone();
             move || {
@@ -540,6 +671,28 @@ async fn run_key_change() -> Result<()> {
             }
         })
         .await?;
+        let selection = chain
+            .iter()
+            .find(|block| block.height() == SELECTION)
+            .ok_or_else(|| eyre!("missing original SCCP selection"))?;
+        verify_equal_vote_context(selection, &genesis_voters)?;
+        verify_committee_observation(&chain, &before, &preparation, SELECTION + 1)?;
+        ensure!(
+            selection
+                .commitment()
+                .schedule
+                .boundary
+                .as_ref()
+                .and_then(|boundary| boundary.preparation.as_ref())
+                == Some(&preparation),
+            "SCCP preparation differs from the certified selection"
+        );
+        verify_paid_successor(
+            &chain,
+            selection,
+            &xor,
+            selecting.paid_input(SELECTION + 1)?,
+        )?;
         let boundary = chain
             .iter()
             .find(|block| block.height() == CUTOFF)
@@ -548,6 +701,7 @@ async fn run_key_change() -> Result<()> {
             .last()
             .ok_or_else(|| eyre!("missing new-committee successor"))?;
         verify_equal_vote_context(boundary, &genesis_voters)?;
+        verify_paid_successor(&chain, boundary, &xor, activation.paid_input(TARGET_FIRST)?)?;
         let next_voters = prepared.target.iter().cloned().collect::<BTreeSet<_>>();
         verify_equal_vote_context(successor, &next_voters)?;
         let next = &boundary
@@ -557,12 +711,9 @@ async fn run_key_change() -> Result<()> {
             .as_ref()
             .ok_or_else(|| eyre!("key-change boundary lacks native epoch effect"))?
             .next;
-        ensure!(next.authorization.decision == ValidatorEpochDecisionV1::Activate);
+        verify_activation(next, &preparation, &prepared)?;
         ensure!(next.authorization.epoch == 2 && next.authorization.authority_generation == 1);
-        ensure!(
-            next.authorization.transition_id
-                == preparation.transition_id().map_err(|e| eyre!(e))?
-        );
+        verify_frozen_target(&next.authorization, &preparation)?;
         ensure!(
             next.committee
                 .iter()
@@ -592,14 +743,18 @@ async fn run_key_change() -> Result<()> {
             .iter()
             .filter(|block| (CUTOFF - 1..=TARGET_FIRST).contains(&block.height()))
             .map(|block| {
-                (
-                    block.height(),
-                    *block.certified_result().header().as_bytes(),
-                    block.core_hash().0,
-                    block.result().0,
-                )
+                let qc = block.commit_qc().ok_or_else(|| {
+                    eyre!("missing native commit QC at height {}", block.height())
+                })?;
+                Ok(NativeCut {
+                    height: block.height(),
+                    header: *block.certified_result().header().as_bytes(),
+                    block_hash: block.core_hash().0,
+                    result: block.result().0,
+                    epoch: qc.epoch,
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let observations = read_on_dedicated_thread({
             let old_keys = old_keys.clone();
             let new_keys = new_keys.clone();
@@ -608,6 +763,39 @@ async fn run_key_change() -> Result<()> {
             }
         })
         .await?;
+        // The successor contains the entire pool. Incumbents retain their
+        // genesis registration, while the three candidates activate at H129.
+        let mut registrations = BTreeMap::new();
+        for (seat, key) in next.committee.iter().zip(&new_keys) {
+            let operator = operators
+                .get(&seat.validator)
+                .ok_or_else(|| eyre!("missing operator for a certified SCCP seat"))?;
+            let member = SccpGenerationMemberV1 {
+                lane_id: LaneId::SINGLE,
+                validator: operator.account.clone(),
+                activation_height: if genesis_voters.contains(&seat.validator) {
+                    1
+                } else {
+                    TARGET_FIRST
+                },
+            };
+            ensure!(registrations.insert(*key, member).is_none());
+        }
+        verify_generation_handoff(
+            boundary.certified_result().header(),
+            &initial_generation,
+            &observations.generations,
+            &registrations,
+            chain
+                .iter()
+                .take_while(|block| block.height() <= CUTOFF)
+                .map(|block| {
+                    (
+                        block.height(),
+                        block.certified_result().header().timestamp_ms(),
+                    )
+                }),
+        )?;
         let export = norito::json!({
             "version": 1,
             "chain_id": (network.chain_id().as_str()),
@@ -643,21 +831,42 @@ async fn run_key_change() -> Result<()> {
 #[cfg(unix)]
 fn actual_native_key_change_rotates_sccp_four_to_seven() -> Result<()> {
     let _descriptor_slots = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
-    const STACK: usize = 32 * 1024 * 1024;
-    let worker = std::thread::Builder::new()
-        .name(SCENARIO.to_owned())
-        .stack_size(STACK)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .thread_stack_size(STACK)
-                .enable_all()
-                .build()?
-                .block_on(run_key_change())
-        })?;
-    match worker.join() {
-        Ok(result) => result,
-        Err(panic) => std::panic::resume_unwind(panic),
+    run_on_qualification_runtime(SCENARIO, run_key_change)
+}
+
+#[test]
+fn native_cut_requires_the_same_epoch_context_and_certified_result() {
+    use iroha_sumeragi::types::{EpochId, Hash32};
+
+    let cut = NativeCut {
+        height: CUTOFF,
+        header: [1; 221],
+        block_hash: [2; 32],
+        result: [3; 32],
+        epoch: EpochId {
+            epoch: 1,
+            context: Hash32([4; 32]),
+        },
+    };
+    // Each signature and exact signer set is checked before the history join.
+    let mut qc = QcFixedV1 {
+        epoch: 1,
+        epoch_context: [4; 32],
+        block_hash: [2; 32],
+        signers: 0b0111,
+        ..QcFixedV1::default()
+    };
+    assert!(cut.matches(&cut.header, &qc, &cut.result));
+    qc.signers = 0b1110;
+    assert!(cut.matches(&cut.header, &qc, &cut.result));
+    assert!(!cut.matches(&[0; 221], &qc, &cut.result));
+    assert!(!cut.matches(&cut.header, &qc, &[0; 32]));
+    let mut changed = [qc; 3];
+    changed[0].epoch += 1;
+    changed[1].epoch_context[0] ^= 1;
+    changed[2].block_hash[0] ^= 1;
+    for other in changed {
+        assert!(!cut.matches(&cut.header, &other, &cut.result));
     }
 }
 

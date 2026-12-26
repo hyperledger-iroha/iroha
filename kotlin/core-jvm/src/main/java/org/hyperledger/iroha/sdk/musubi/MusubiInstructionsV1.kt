@@ -6,6 +6,7 @@ package org.hyperledger.iroha.sdk.musubi
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.AccountIdBytes
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 import org.hyperledger.iroha.sdk.core.model.InstructionBox
 import org.hyperledger.iroha.sdk.core.model.NetworkId
@@ -23,14 +24,30 @@ import org.hyperledger.iroha.sdk.norito.TypeAdapter
  * Every constructor produces the registered dynamic [InstructionBox] form: the exact Rust wire
  * identifier paired with a concrete, schema-bound Norito frame. Semantic values are encoded
  * directly; no JSON map participates in the mutation wire path.
- *
  */
 object MusubiInstructionsV1 {
+    /** A registered mutation supplies its payload and uses the same framing in every transaction. */
+    sealed class Mutation(
+        internal val wireId: String,
+        internal val schemaName: String,
+    ) {
+        /** Return the canonical headerless Rust payload. */
+        abstract fun barePayload(): ByteArray
+
+        /** Return the concrete schema-bound Norito frame registered by core. */
+        fun concreteFrame(): ByteArray =
+            NoritoCodec.encode(barePayload(), schemaName, RawPayloadAdapter, NoritoHeader.COMPACT_LEN)
+
+        /** Return the dynamic V1 instruction box submitted in a transaction. */
+        fun toInstructionBox(): InstructionBox =
+            InstructionBox.fromWirePayload(wireId, concreteFrame())
+    }
+
     /** Register one immutable namespace-to-home-dataspace binding. */
     class RegisterMusubiNamespaceBindingV1(
         @JvmField val binding: MusubiNamespaceBindingV1,
         @JvmField val expectedPolicyRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedPolicyRevision,
@@ -38,18 +55,10 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeNamespaceBinding(field, binding) }
             encodeField(it) { field -> encodeU64(field, expectedPolicyRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -66,7 +75,7 @@ object MusubiInstructionsV1 {
         @JvmField val commitment: MusubiArchiveCommitmentV1,
         @JvmField val stagingReceipt: MusubiSeedIngressReceiptV1,
         @JvmField val expectedPolicyRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedPolicyRevision,
@@ -85,19 +94,11 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeArchiveCommitment(field, commitment) }
             encodeField(it) { field -> encodeSeedIngressReceipt(field, stagingReceipt) }
             encodeField(it) { field -> encodeU64(field, expectedPolicyRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -117,7 +118,7 @@ object MusubiInstructionsV1 {
         @JvmField val expectedRevision: BigInteger,
         expectedInventoryDigest: ByteArray,
         inventoryDigest: ByteArray,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         private val pinAuthorityPayload = TransferWirePayloadEncoder.encodeAccountIdPayload(
             requireCanonicalI105Address(pinAuthority, "advancePinOutbox.pinAuthority"),
         )
@@ -141,8 +142,7 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> field.writeBytes(networkId.bytes()) }
             encodeField(it) { field -> field.writeBytes(pinAuthorityPayload) }
             encodeField(it) { field -> field.writeBytes(sessionId) }
@@ -150,13 +150,6 @@ object MusubiInstructionsV1 {
             encodeField(it) { field -> field.writeBytes(expectedInventoryDigest) }
             encodeField(it) { field -> field.writeBytes(inventoryDigest) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -168,7 +161,10 @@ object MusubiInstructionsV1 {
         }
     }
 
-    /** Assert an authority's complete current pin inventory under a fresh challenge and native floor. */
+    /**
+     * Assert an authority's complete current pin inventory under a fresh challenge and native floor.
+     * Only original signed execution authenticates this assertion.
+     */
     class CheckMusubiPinOutboxV1(
         @JvmField val networkId: NetworkId,
         @JvmField val pinAuthority: String,
@@ -177,7 +173,7 @@ object MusubiInstructionsV1 {
         challenge: ByteArray,
         @JvmField val floor: MusubiPinOutboxCheckFloorV1,
         @JvmField val expected: MusubiPinOutboxCheckExpectationV1,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         private val pinAuthorityPayload = TransferWirePayloadEncoder.encodeAccountIdPayload(
             requireCanonicalI105Address(pinAuthority, "checkPinOutbox.pinAuthority"),
         )
@@ -199,8 +195,7 @@ object MusubiInstructionsV1 {
             require(concreteFrame().size <= 4096) { "Musubi pin-outbox Check exceeds its frame bound" }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> field.writeBytes(networkId.bytes()) }
             encodeField(it) { field -> field.writeBytes(pinAuthorityPayload) }
             encodeField(it) { field -> field.writeBytes(sessionId) }
@@ -224,12 +219,6 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the native instruction; only original signed execution authenticates its assertion. */
-        fun toInstructionBox(): InstructionBox = InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
-
         companion object {
             /** Sole first-release native registry identifier. */
             const val WIRE_ID: String = "iroha.musubi.v1.pin_outbox.check"
@@ -243,7 +232,7 @@ object MusubiInstructionsV1 {
     class RegisterMusubiProviderBundleAttestationV1(
         @JvmField val attestation: MusubiProviderBundleVerificationAttestationV1,
         @JvmField val expectedLocationRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedLocationRevision,
@@ -254,18 +243,10 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeProviderAttestation(field, attestation) }
             encodeField(it) { field -> encodeU64(field, expectedLocationRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -288,7 +269,7 @@ object MusubiInstructionsV1 {
         @JvmField val renewAfterEpoch: BigInteger,
         @JvmField val expiresAtEpoch: BigInteger,
         @JvmField val expectedLocationRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             listOf(archiveId, locationId, pinManifest, replicationOrder).forEach {
                 MusubiValidationV1.requireNonZeroDigest(it, "Musubi archive-location identity")
@@ -308,8 +289,7 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeDigestNewtype(field, archiveId) }
             encodeField(it) { field -> encodeDigestNewtype(field, locationId) }
             encodeField(it) { field -> encodeDigestNewtype(field, pinManifest) }
@@ -321,13 +301,6 @@ object MusubiInstructionsV1 {
             encodeField(it) { field -> encodeU64(field, expiresAtEpoch) }
             encodeField(it) { field -> encodeU64(field, expectedLocationRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -347,7 +320,7 @@ object MusubiInstructionsV1 {
         @JvmField val role: MusubiPackageRoleV1,
         @JvmField val expiresAtHeight: BigInteger,
         @JvmField val expectedGovernanceRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         private val invitedAccountPayload = TransferWirePayloadEncoder.encodeAccountIdPayload(
             requireCanonicalI105Address(
                 invitedAccount,
@@ -372,8 +345,7 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodePackageId(field, packageId) }
             encodeField(it) { field -> encodeDigestNewtype(field, inviteId) }
             encodeField(it) { field -> field.writeBytes(invitedAccountPayload) }
@@ -381,13 +353,6 @@ object MusubiInstructionsV1 {
             encodeField(it) { field -> encodeU64(field, expiresAtHeight) }
             encodeField(it) { field -> encodeU64(field, expectedGovernanceRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -404,7 +369,7 @@ object MusubiInstructionsV1 {
         @JvmField val packageId: MusubiPackageIdV1,
         @JvmField val inviteId: MusubiDigest32V1,
         @JvmField val expectedGovernanceRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedGovernanceRevision,
@@ -412,19 +377,11 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodePackageId(field, packageId) }
             encodeField(it) { field -> encodeDigestNewtype(field, inviteId) }
             encodeField(it) { field -> encodeU64(field, expectedGovernanceRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -441,7 +398,7 @@ object MusubiInstructionsV1 {
         @JvmField val packageId: MusubiPackageIdV1,
         @JvmField val inviteId: MusubiDigest32V1,
         @JvmField val expectedGovernanceRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedGovernanceRevision,
@@ -449,19 +406,11 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodePackageId(field, packageId) }
             encodeField(it) { field -> encodeDigestNewtype(field, inviteId) }
             encodeField(it) { field -> encodeU64(field, expectedGovernanceRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -480,7 +429,7 @@ object MusubiInstructionsV1 {
         @JvmField val account: String,
         @JvmField val role: MusubiPackageRoleV1,
         @JvmField val expectedGovernanceRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         private val accountPayload = TransferWirePayloadEncoder.encodeAccountIdPayload(
             requireCanonicalI105Address(account, "setPackageMaintainerRole.account"),
         )
@@ -492,20 +441,12 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodePackageId(field, packageId) }
             encodeField(it) { field -> field.writeBytes(accountPayload) }
             encodeField(it) { field -> encodePackageRole(field, role) }
             encodeField(it) { field -> encodeU64(field, expectedGovernanceRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -523,7 +464,7 @@ object MusubiInstructionsV1 {
         @JvmField val locationId: MusubiDigest32V1,
         @JvmField val expectedLocationRevision: BigInteger,
         @JvmField val reason: MusubiReasonV1,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedLocationRevision,
@@ -531,20 +472,12 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeDigestNewtype(field, archiveId) }
             encodeField(it) { field -> encodeDigestNewtype(field, locationId) }
             encodeField(it) { field -> encodeU64(field, expectedLocationRevision) }
             encodeField(it) { field -> encodeReason(field, reason) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -563,7 +496,7 @@ object MusubiInstructionsV1 {
         @JvmField val namespaceDelegation: MusubiNamespaceDelegationV1?,
         @JvmField val expectedPolicyRevision: BigInteger,
         @JvmField val expectedGovernanceRevision: BigInteger?,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedPolicyRevision,
@@ -592,8 +525,7 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeNamespace(field, namespace) }
             encodeField(it) { field -> encodePublication(field, publication) }
             encodeField(it) { field ->
@@ -608,13 +540,6 @@ object MusubiInstructionsV1 {
                 }
             }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -632,7 +557,7 @@ object MusubiInstructionsV1 {
         @JvmField val yanked: Boolean,
         @JvmField val reason: MusubiReasonV1,
         @JvmField val expectedYankRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedYankRevision,
@@ -640,20 +565,12 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeReleaseId(field, release) }
             encodeField(it) { field -> encodeBool(field, yanked) }
             encodeField(it) { field -> encodeReason(field, reason) }
             encodeField(it) { field -> encodeU64(field, expectedYankRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -670,7 +587,7 @@ object MusubiInstructionsV1 {
         @JvmField val packageId: MusubiPackageIdV1,
         @JvmField val metadata: MusubiReleaseMetadataV1,
         @JvmField val expectedMetadataRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedMetadataRevision,
@@ -681,19 +598,11 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodePackageId(field, packageId) }
             encodeField(it) { field -> encodeReleaseMetadata(field, metadata) }
             encodeField(it) { field -> encodeU64(field, expectedMetadataRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -710,7 +619,7 @@ object MusubiInstructionsV1 {
         @JvmField val packageId: MusubiPackageIdV1,
         @JvmField val account: String,
         @JvmField val expectedGovernanceRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         private val accountPayload = TransferWirePayloadEncoder.encodeAccountIdPayload(
             requireCanonicalI105Address(account, "removePackageMaintainer.account"),
         )
@@ -722,19 +631,11 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodePackageId(field, packageId) }
             encodeField(it) { field -> field.writeBytes(accountPayload) }
             encodeField(it) { field -> encodeU64(field, expectedGovernanceRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -751,7 +652,7 @@ object MusubiInstructionsV1 {
         @JvmField val alias: MusubiAliasNameV1,
         @JvmField val target: MusubiPackageIdV1,
         @JvmField val expectedPricingRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedPricingRevision,
@@ -759,19 +660,11 @@ object MusubiInstructionsV1 {
             )
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeAliasName(field, alias) }
             encodeField(it) { field -> encodePackageId(field, target) }
             encodeField(it) { field -> encodeU64(field, expectedPricingRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -787,19 +680,11 @@ object MusubiInstructionsV1 {
     class AssertMusubiReleaseDigestV1(
         @JvmField val release: MusubiReleaseIdV1,
         @JvmField val expectedDigest: MusubiDigest32V1,
-    ) {
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeReleaseId(field, release) }
             encodeField(it) { field -> encodeDigestNewtype(field, expectedDigest) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -817,7 +702,7 @@ object MusubiInstructionsV1 {
         @JvmField val packageId: MusubiPackageIdV1,
         owners: List<String>,
         @JvmField val expectedGovernanceRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         /** Canonical owners in Rust [AccountId] ordering. */
         @JvmField val owners: List<String>
         private val ownerPayloads: List<ByteArray>
@@ -835,38 +720,29 @@ object MusubiInstructionsV1 {
             }
 
             val payloads = ArrayList<ByteArray>(owners.size)
-            val orderKeys = ArrayList<MusubiAccountOrderKeyV1>(owners.size)
+            val orderKeys = ArrayList<AccountIdBytes>(owners.size)
             owners.forEachIndexed { index, owner ->
                 val canonical = requireCanonicalI105Address(
                     owner,
                     "recoverPackage.owners[$index]",
                 )
                 payloads += TransferWirePayloadEncoder.encodeAccountIdPayload(canonical)
-                orderKeys += musubiAccountOrderKeyV1(canonical)
+                orderKeys += AccountAddress.parseEncoded(canonical, null).idBytes
             }
-            require(orderKeys.zipWithNext().all { (left, right) ->
-                compareMusubiAccountOrderKeysV1(left, right) < 0
-            }) {
+            // `AccountId` order is the lexicographic order of the 50 ID bytes.
+            require(orderKeys.zipWithNext().all { (left, right) -> left < right }) {
                 "Musubi package recovery owners must be sorted and distinct in AccountId wire order"
             }
             this.owners = owners.toList()
             ownerPayloads = payloads
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeGovernanceDecision(field, decision) }
             encodeField(it) { field -> encodePackageId(field, packageId) }
             encodeField(it) { field -> encodeAccountIds(field, ownerPayloads) }
             encodeField(it) { field -> encodeU64(field, expectedGovernanceRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -884,7 +760,7 @@ object MusubiInstructionsV1 {
         @JvmField val alias: MusubiAliasNameV1,
         @JvmField val target: MusubiPackageIdV1,
         @JvmField val expectedHistoryRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedHistoryRevision,
@@ -895,20 +771,12 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeGovernanceDecision(field, decision) }
             encodeField(it) { field -> encodeAliasName(field, alias) }
             encodeField(it) { field -> encodePackageId(field, target) }
             encodeField(it) { field -> encodeU64(field, expectedHistoryRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -926,7 +794,7 @@ object MusubiInstructionsV1 {
         @JvmField val release: MusubiReleaseIdV1,
         @JvmField val reason: MusubiReasonV1,
         @JvmField val expectedArtifactGovernanceRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedArtifactGovernanceRevision,
@@ -937,8 +805,7 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeGovernanceDecision(field, decision) }
             encodeField(it) { field -> encodeReleaseId(field, release) }
             encodeField(it) { field -> encodeReason(field, reason) }
@@ -946,13 +813,6 @@ object MusubiInstructionsV1 {
                 encodeU64(field, expectedArtifactGovernanceRevision)
             }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -969,7 +829,7 @@ object MusubiInstructionsV1 {
         @JvmField val decision: MusubiGovernanceDecisionV1,
         @JvmField val policy: MusubiRegistryPolicyV1,
         @JvmField val expectedPolicyRevision: BigInteger,
-    ) {
+    ) : Mutation(WIRE_ID, SCHEMA_NAME) {
         init {
             MusubiValidationV1.requireU64(
                 expectedPolicyRevision,
@@ -989,19 +849,11 @@ object MusubiInstructionsV1 {
             }
         }
 
-        /** Return the canonical headerless Rust payload. */
-        fun barePayload(): ByteArray = encodeBare {
+        override fun barePayload(): ByteArray = encodeBare {
             encodeField(it) { field -> encodeGovernanceDecision(field, decision) }
             encodeField(it) { field -> encodeRegistryPolicy(field, policy) }
             encodeField(it) { field -> encodeU64(field, expectedPolicyRevision) }
         }
-
-        /** Return the concrete schema-bound Norito frame registered by core. */
-        fun concreteFrame(): ByteArray = frame(SCHEMA_NAME, barePayload())
-
-        /** Return the dynamic V1 instruction box submitted in a transaction. */
-        fun toInstructionBox(): InstructionBox =
-            InstructionBox.fromWirePayload(WIRE_ID, concreteFrame())
 
         companion object {
             /** Stable dynamic instruction registry identifier. */
@@ -1039,14 +891,6 @@ internal fun musubiReleaseManifestDigestV1(
     RELEASE_DIGEST_DOMAIN,
     encodeBare { encodeReleaseManifest(it, manifest) },
 )
-
-private fun frame(schemaName: String, barePayload: ByteArray): ByteArray =
-    NoritoCodec.encode(
-        barePayload,
-        schemaName,
-        RawPayloadAdapter,
-        NoritoHeader.COMPACT_LEN,
-    )
 
 private fun encodeField(
     encoder: NoritoEncoder,
@@ -1235,6 +1079,23 @@ private fun encodeSeedIngressReceipt(
             encodeSeedIngressApproval(element, approval)
         }
     }
+    encodeField(encoder) { field -> encodeOption(field, receipt.signerPolicy, ::encodeSignerPolicy) }
+}
+
+/** The bare bytes every record writes for a present `signer_policy` (Rust `MultisigPolicy`). */
+internal fun musubiSignerPolicyBareV1(policy: MusubiSignerPolicyV1): ByteArray =
+    encodeBare { encodeSignerPolicy(it, policy) }
+
+/** Rust `MultisigPolicy`: version, threshold, then each member's key and weight in canonical order. */
+private fun encodeSignerPolicy(encoder: NoritoEncoder, policy: MusubiSignerPolicyV1) {
+    encodeField(encoder) { field -> field.writeByte(policy.version) }
+    encodeField(encoder) { field -> field.writeUInt(policy.threshold.toLong(), 16) }
+    encodeField(encoder) { field ->
+        encodeSequence(field, policy.members) { element, member ->
+            encodeField(element) { key -> encodeByteVector(key, member.publicKeyPayload) }
+            encodeField(element) { weight -> weight.writeUInt(member.weight.toLong(), 16) }
+        }
+    }
 }
 
 private fun encodeSeedIngressPayload(
@@ -1282,6 +1143,7 @@ private fun encodeProviderAttestation(
             encodeProviderApproval(element, approval)
         }
     }
+    encodeField(encoder) { field -> encodeOption(field, attestation.signerPolicy, ::encodeSignerPolicy) }
 }
 
 private fun encodeProviderPayload(
@@ -1527,6 +1389,7 @@ private fun encodeNamespaceDelegation(
             encodeNamespaceDelegationApproval(element, approval)
         }
     }
+    encodeField(encoder) { field -> encodeOption(field, delegation.signerPolicy, ::encodeSignerPolicy) }
 }
 
 private fun encodeNamespaceDelegationPayload(
@@ -1695,150 +1558,3 @@ private val PARLIAMENT_ACTION_DOMAIN =
 private val PROVIDER_BUNDLE_ATTESTATION_DIGEST_DOMAIN =
     "iroha.musubi.provider-bundle-attestation.digest.v1"
         .toByteArray(StandardCharsets.UTF_8)
-
-private class MusubiPublicKeyOrderKeyV1(
-    val algorithm: Int,
-    val payload: ByteArray,
-)
-
-private class MusubiMultisigMemberOrderKeyV1(
-    val publicKey: MusubiPublicKeyOrderKeyV1,
-    val weight: Int,
-    val canonicalSortKey: ByteArray,
-)
-
-private class MusubiAccountOrderKeyV1(
-    val variant: Int,
-    val publicKey: MusubiPublicKeyOrderKeyV1?,
-    val version: Int,
-    val threshold: Int,
-    val members: List<MusubiMultisigMemberOrderKeyV1>,
-)
-
-private fun musubiAccountOrderKeyV1(canonicalOwner: String): MusubiAccountOrderKeyV1 {
-    val address = AccountAddress.parseEncoded(canonicalOwner, null)
-    val single = address.singleKeyPayload()
-    if (single != null) {
-        return MusubiAccountOrderKeyV1(
-            variant = 0,
-            publicKey = MusubiPublicKeyOrderKeyV1(
-                musubiAlgorithmOrderV1(single.curveId),
-                single.publicKey,
-            ),
-            version = 0,
-            threshold = 0,
-            members = emptyList(),
-        )
-    }
-    val policy = requireNotNull(address.multisigPolicyPayload()) {
-        "Musubi package recovery owner has no canonical account controller"
-    }
-    val members = policy.members.map { member ->
-        val publicKey = MusubiPublicKeyOrderKeyV1(
-            musubiAlgorithmOrderV1(member.curveId),
-            member.publicKey,
-        )
-        MusubiMultisigMemberOrderKeyV1(
-            publicKey,
-            member.weight,
-            musubiMultisigMemberSortKeyV1(member.curveId, publicKey.payload),
-        )
-    }.sortedWith(Comparator { left, right ->
-        MusubiValidationV1.compareUnsignedBytes(
-            left.canonicalSortKey,
-            right.canonicalSortKey,
-        )
-    })
-    for (index in 1 until members.size) {
-        require(!members[index - 1].canonicalSortKey.contentEquals(members[index].canonicalSortKey)) {
-            "Musubi package recovery owner contains duplicate multisig members"
-        }
-    }
-    return MusubiAccountOrderKeyV1(
-        variant = 1,
-        publicKey = null,
-        version = policy.version,
-        threshold = policy.threshold,
-        members = members,
-    )
-}
-
-private fun musubiAlgorithmOrderV1(curveId: Int): Int = when (curveId and 0xff) {
-    0x01 -> 0
-    0x04 -> 1
-    0x03 -> 2
-    0x05 -> 3
-    0x02 -> 4
-    0x0a -> 5
-    0x0b -> 6
-    0x0c -> 7
-    0x0d -> 8
-    0x0e -> 9
-    0x0f -> 10
-    0x10 -> 11
-    0x11 -> 12
-    else -> throw IllegalArgumentException(
-        "Musubi package recovery owner uses an unsupported signing algorithm",
-    )
-}
-
-private fun musubiAlgorithmStaticNameV1(curveId: Int): String = when (curveId and 0xff) {
-    0x01 -> "ed25519"
-    0x04 -> "secp256k1"
-    0x03 -> "bls_normal"
-    0x05 -> "bls_small"
-    0x02 -> "ml-dsa"
-    0x0a -> "gost3410-2012-256-paramset-a"
-    0x0b -> "gost3410-2012-256-paramset-b"
-    0x0c -> "gost3410-2012-256-paramset-c"
-    0x0d -> "gost3410-2012-512-paramset-a"
-    0x0e -> "gost3410-2012-512-paramset-b"
-    0x0f -> "sm2"
-    0x10 -> "ml-dsa-87"
-    0x11 -> "aigis-sig2-sm3"
-    else -> throw IllegalArgumentException(
-        "Musubi package recovery owner uses an unsupported signing algorithm",
-    )
-}
-
-private fun musubiMultisigMemberSortKeyV1(curveId: Int, publicKey: ByteArray): ByteArray {
-    val algorithm = musubiAlgorithmStaticNameV1(curveId).toByteArray(StandardCharsets.UTF_8)
-    return ByteArray(algorithm.size + 1 + publicKey.size).also { key ->
-        System.arraycopy(algorithm, 0, key, 0, algorithm.size)
-        key[algorithm.size] = 0
-        System.arraycopy(publicKey, 0, key, algorithm.size + 1, publicKey.size)
-    }
-}
-
-private fun compareMusubiAccountOrderKeysV1(
-    left: MusubiAccountOrderKeyV1,
-    right: MusubiAccountOrderKeyV1,
-): Int {
-    left.variant.compareTo(right.variant).let { if (it != 0) return it }
-    if (left.variant == 0) {
-        return compareMusubiPublicKeyOrderKeysV1(
-            requireNotNull(left.publicKey),
-            requireNotNull(right.publicKey),
-        )
-    }
-    left.version.compareTo(right.version).let { if (it != 0) return it }
-    left.threshold.compareTo(right.threshold).let { if (it != 0) return it }
-    for (index in 0 until minOf(left.members.size, right.members.size)) {
-        compareMusubiPublicKeyOrderKeysV1(
-            left.members[index].publicKey,
-            right.members[index].publicKey,
-        ).let { if (it != 0) return it }
-        left.members[index].weight.compareTo(right.members[index].weight).let {
-            if (it != 0) return it
-        }
-    }
-    return left.members.size.compareTo(right.members.size)
-}
-
-private fun compareMusubiPublicKeyOrderKeysV1(
-    left: MusubiPublicKeyOrderKeyV1,
-    right: MusubiPublicKeyOrderKeyV1,
-): Int {
-    left.algorithm.compareTo(right.algorithm).let { if (it != 0) return it }
-    return MusubiValidationV1.compareUnsignedBytes(left.payload, right.payload)
-}

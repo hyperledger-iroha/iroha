@@ -94,6 +94,33 @@ fn durable_payload_signed_original_and_exposure_reopen_without_requoting_or_resi
 }
 
 #[test]
+fn slot_signatures_bind_a_direct_authority_through_its_witness() {
+    let root = tempfile::tempdir().unwrap();
+    let (key, request, payload) = fixture();
+    let slot = Slot::create(&root.path().join("control"), request).unwrap();
+    let signed = TransactionBuilder::from_payload(payload.clone())
+        .unwrap()
+        .try_sign(key.private_key())
+        .unwrap();
+    slot.verify_signed(&signed, &payload).unwrap();
+    let (_, mut multisig, _) = fixture();
+    multisig.authority = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        multisig.validate().unwrap_err().to_string(),
+        "native pin slot requires direct authority"
+    );
+}
+
+#[test]
 fn refused_signed_write_retains_original_graph_before_any_later_fallible_work() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("control");

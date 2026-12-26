@@ -30,10 +30,30 @@ use iroha_core::state::{
 use iroha_core::sumeragi::native_journal::{NativeJournalCursor, authenticate_signed_genesis};
 use iroha_core::validator_committee_evidence::{
     COMMITTEE_PROVISIONING_EVIDENCE_MAX_BYTES_V1, ValidatorCommitteeSelectionEvidenceV1,
-    VerifiedValidatorCommitteeSelectionV1, verify_validator_committee_selection_evidence_v1,
+    VerifiedValidatorCommitteeSelectionV1, verify_paged_validator_committee_selection_evidence_v1,
+    verify_validator_committee_selection_evidence_v1,
 };
 use iroha_crypto::{Algorithm, ExposedPrivateKey, Hash, KeyPair, PublicKey, Signature};
-use iroha_data_model::{NetworkId, consensus::{GlobalThresholdBeaconDkgSessionV1, GlobalThresholdBeaconKeySessionV1}, isi::{InstructionBox, consensus_keys::{ApplyThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleActionV1, ThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleSignatureV1}}, nexus::ValidatorCommitteePreparationV1, sumeragi::finality::{NATIVE_FINALITY_MAX_BLOCK_BYTES, NATIVE_FINALITY_MAX_BLOCK_COUNT, NATIVE_FINALITY_MAX_JOURNAL_BYTES, NativeFinalityJournal, NativeFinalityLimits}};
+use iroha_data_model::{
+    NetworkId,
+    consensus::{GlobalThresholdBeaconDkgSessionV1, GlobalThresholdBeaconKeySessionV1},
+    isi::{
+        InstructionBox,
+        consensus_keys::{
+            ApplyThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleActionV1,
+            ThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleSignatureV1,
+        },
+    },
+    nexus::{
+        PrepareValidatorCommitteeCredentialsV1, ValidatorCommitteeCredentialsV1,
+        ValidatorCommitteeOperationV1, ValidatorCommitteePreparationV1,
+    },
+    sumeragi::epoch::InstalledBeaconEpochBindingV1,
+    sumeragi::finality::{
+        NATIVE_FINALITY_MAX_BLOCK_BYTES, NATIVE_FINALITY_MAX_BLOCK_COUNT,
+        NATIVE_FINALITY_MAX_JOURNAL_BYTES, NativeFinalityJournal, NativeFinalityLimits,
+    },
+};
 use iroha_model_base::topology::is_valid_committee_size;
 use iroha_model_base::{chain::ChainId, peer::PeerId};
 use norito::derive::{JsonDeserialize, JsonSerialize};
@@ -49,12 +69,15 @@ use std::{
 use zeroize::{Zeroize as _, Zeroizing};
 
 mod genesis_seat;
+mod history_pages;
 mod rotation_seat;
 mod seat_attempt;
 mod seat_export;
+pub(crate) use history_pages::HistoryPageArgs;
 use rotation_seat::provision_rotation_seat_command;
 
 const MAX_PUBLIC_BYTES: usize = 32 * 1024 * 1024;
+use iroha_core::beacon::ceremony::MAX_GLOBAL_BEACON_CEREMONY_JSON_BYTES_V1;
 const MAX_ROTATION_PHASE_PROOF_BYTES: usize = NATIVE_FINALITY_MAX_JOURNAL_BYTES;
 const MAX_TIMEOUT_MS: u64 = 3_600_000;
 const ROTATION_PENDING_SHARE_NAME: &str = "pending-share.bin";
@@ -338,7 +361,8 @@ enum Command {
         proof: RotationProofArgs,
         #[arg(long)]
         public_session: PathBuf,
-        /// Canonical finality proofs for every height after selection through DKG finalization.
+        /// Three cumulative journals, one per DKG phase. With --history-page each starts
+        /// immediately after selection. Otherwise each starts at signed genesis.
         #[arg(long, required = true, num_args = 1..)]
         phase_proof: Vec<PathBuf>,
         #[arg(long, required = true, num_args = 1..)]
@@ -367,7 +391,7 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Verify the current exact quorum and emit only the native finalization instruction.
+    /// Verify the current exact quorum and emit the native finalization instruction.
     AssembleRotation {
         #[command(flatten)]
         proof: RotationProofArgs,
@@ -377,6 +401,9 @@ enum Command {
         signature: Vec<PathBuf>,
         #[arg(long)]
         output: PathBuf,
+        /// Separate public operation for a target owner to submit after finalization.
+        #[arg(long)]
+        credentials_output: Option<PathBuf>,
     },
 }
 
@@ -429,6 +456,8 @@ struct GenesisProofArgs {
 struct RotationProofArgs {
     #[arg(long)]
     selection_evidence: PathBuf,
+    #[command(flatten)]
+    history: HistoryPageArgs,
     #[arg(long)]
     network_id: NetworkId,
     #[arg(long)]
@@ -629,7 +658,15 @@ pub(crate) fn dispatch_if_requested() -> bool {
             bundle,
             signature,
             output,
-        } => assemble_rotation_command(&proof, &bundle, &signature, &output, budget),
+            credentials_output,
+        } => assemble_rotation_command(
+            &proof,
+            &bundle,
+            &signature,
+            &output,
+            credentials_output.as_deref(),
+            budget,
+        ),
     };
     if let Err(error) = result {
         eprintln!("{error}");
@@ -795,9 +832,24 @@ impl Directory {
         bytes: &[u8],
         private: bool,
     ) -> Result<()> {
+        let limit = if private {
+            iroha_core::beacon::credential::MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1
+        } else {
+            MAX_PUBLIC_BYTES
+        };
+        self.write_new_bounded(name, bytes, private, limit)
+    }
+
+    fn write_new_bounded(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+        private: bool,
+        limit: usize,
+    ) -> Result<()> {
         use rustix::fs::{Mode, OFlags};
         single_name(name)?;
-        if bytes.is_empty() || bytes.len() > MAX_PUBLIC_BYTES {
+        if bytes.is_empty() || bytes.len() > limit {
             return Err(Error::InvalidInput);
         }
         self.revalidate()?;
@@ -892,6 +944,23 @@ pub(crate) fn read_public_bytes_bounded(path: &Path, maximum: usize) -> Result<V
     parent.revalidate()?;
     Ok(bytes)
 }
+// Only completed public bundles and install instructions duplicate a full
+// transcript. Phase input files, manifests and signature files keep their caps.
+fn read_ceremony_bundle<T: norito::json::JsonDeserialize>(path: &Path) -> Result<T> {
+    let bytes = read_public_bytes_bounded(path, MAX_GLOBAL_BEACON_CEREMONY_JSON_BYTES_V1)?;
+    norito::json::from_slice(&bytes).map_err(|_| Error::InvalidInput)
+}
+
+fn write_ceremony_json<T: norito::json::JsonSerialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = norito::json::to_vec(value).map_err(|_| Error::InvalidInput)?;
+    Directory::open(path.parent().ok_or(Error::InvalidCustody)?)?.write_new_bounded(
+        path.file_name().ok_or(Error::InvalidCustody)?,
+        &bytes,
+        false,
+        MAX_GLOBAL_BEACON_CEREMONY_JSON_BYTES_V1,
+    )
+}
+
 fn read_json<T: norito::json::JsonDeserialize>(path: &Path) -> Result<T> {
     norito::json::from_slice(&read_public_bytes(path)?).map_err(|_| Error::InvalidInput)
 }
@@ -929,7 +998,7 @@ fn advance_phase_journal(
     last_height: &mut u64,
     cutoff_height: u64,
 ) -> Result<u64> {
-    let height = u64::try_from(journal.blocks.len()).map_err(|_| Error::Height)?;
+    let height = verifier.journal_height(journal.blocks.len())?;
     check_rotation_phase_height(*last_height, height, cutoff_height)?;
     if verifier.tip().map_or(
         1,
@@ -962,13 +1031,11 @@ fn rotation_phase_verifier(
 }
 
 fn validate_rotation_phase_chain(
-    proof: &RotationProofArgs,
-    evidence: &ValidatorCommitteeSelectionEvidenceV1,
+    mut verifier: NativeJournalCursor,
     start_height: u64,
     final_height: u64,
     cutoff_height: u64,
     chain: &[NativeFinalityJournal],
-    budget: &iroha_allocation::AllocationBudget,
 ) -> Result<()> {
     let expected_count = usize::try_from(
         final_height
@@ -979,7 +1046,6 @@ fn validate_rotation_phase_chain(
     if chain.len() != expected_count {
         return Err(Error::Height);
     }
-    let mut verifier = rotation_phase_verifier(proof, evidence, budget)?;
     let mut last_height = start_height;
     for phase in chain {
         advance_phase_journal(&mut verifier, phase, &mut last_height, cutoff_height)?;
@@ -1024,13 +1090,16 @@ fn draft_rotation_certificate(
     })
 }
 
+struct RotationSelection {
+    selected: VerifiedValidatorCommitteeSelectionV1,
+    verifier: NativeJournalCursor,
+    ready_for_dkg: bool,
+}
+
 fn read_verified_rotation_selection(
     proof: &RotationProofArgs,
     budget: &iroha_allocation::AllocationBudget,
-) -> Result<(
-    ValidatorCommitteeSelectionEvidenceV1,
-    VerifiedValidatorCommitteeSelectionV1,
-)> {
+) -> Result<RotationSelection> {
     let limits = proof.finality_limits.checked()?;
     let bytes = read_public_bytes_bounded(
         &proof.selection_evidence,
@@ -1038,8 +1107,13 @@ fn read_verified_rotation_selection(
             .journal_bytes
             .min(COMMITTEE_PROVISIONING_EVIDENCE_MAX_BYTES_V1),
     )?;
+    // Offline commands run before node startup. Signed genesis and successor
+    // blocks may contain dynamically decoded instructions on every rotation path.
+    iroha_genesis::init_instruction_registry();
     let evidence: ValidatorCommitteeSelectionEvidenceV1 = norito::core::with_decode_limits_scope(
-        limits.decode_limits().map_err(|_| Error::InvalidInput)?,
+        limits
+            .journal_decode_limits()
+            .map_err(|_| Error::InvalidInput)?,
         || {
             norito::decode_canonical_for_admission(
                 &bytes,
@@ -1048,22 +1122,48 @@ fn read_verified_rotation_selection(
         },
     )
     .map_err(iroha_data_model::sumeragi::finality::NativeFinalityDecodeError::from)?;
-    let selected = verify_validator_committee_selection_evidence_v1(
-        &evidence,
-        &proof.chain_id,
-        proof.network_id,
-        proof.target_epoch,
-        proof.transition_id.into(),
-        limits,
-        budget,
-    )?;
-    Ok((evidence, selected))
+    drop(bytes);
+    let (selected, verifier) =
+        if let Some(history) = proof.history.pages(&evidence.finality_journal, limits)? {
+            verify_paged_validator_committee_selection_evidence_v1(
+                &evidence,
+                &proof.chain_id,
+                proof.network_id,
+                proof.target_epoch,
+                proof.transition_id.into(),
+                limits,
+                budget,
+                history,
+            )?
+        } else {
+            let selected = verify_validator_committee_selection_evidence_v1(
+                &evidence,
+                &proof.chain_id,
+                proof.network_id,
+                proof.target_epoch,
+                proof.transition_id.into(),
+                limits,
+                budget,
+            )?;
+            (selected, rotation_phase_verifier(proof, &evidence, budget)?)
+        };
+    let ready_for_dkg = evidence.status.pending_beacon_session.is_none()
+        && evidence.status.selected.as_ref().is_some_and(|row| {
+            let transition = &row.transition;
+            transition.credentials.is_none()
+                && transition.readiness.is_empty()
+                && transition.outcome.is_none()
+        });
+    Ok(RotationSelection {
+        selected,
+        verifier,
+        ready_for_dkg,
+    })
 }
 
 fn validate_rotation_bundle(
     bundle: &RotationPublicBundle,
-    proof: &RotationProofArgs,
-    evidence: &ValidatorCommitteeSelectionEvidenceV1,
+    verifier: NativeJournalCursor,
     selected: &VerifiedValidatorCommitteeSelectionV1,
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<Vec<PeerId>> {
@@ -1126,8 +1226,7 @@ fn validate_rotation_bundle(
         return Err(Error::InvalidInput);
     }
     validate_rotation_phase_chain(
-        proof,
-        evidence,
+        verifier,
         selected.observed_height(),
         bundle.finalized_observed_height,
         preparation
@@ -1135,7 +1234,6 @@ fn validate_rotation_bundle(
             .checked_sub(1)
             .ok_or(Error::Height)?,
         &bundle.phase_proofs,
-        budget,
     )?;
     let mut handles = BTreeSet::new();
     let revision = bundle
@@ -1178,7 +1276,13 @@ fn load_lifecycle_key(file: File) -> Result<KeyPair> {
     use crate::taira_runtime_signer::{
         TairaRuntimeSignerErrorV1 as KeyError, load_private_record_from_file,
     };
-    load_private_record_from_file(file, 71, |bytes| {
+    // Read only a bounded canonical key record. The descriptor reader holds the
+    // inode and checks the exact size and owner before and after the read.
+    let length = file.metadata().map_err(|_| Error::InvalidCustody)?.len();
+    if length == 0 || length > iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES as u64 {
+        return Err(Error::InvalidCustody);
+    }
+    load_private_record_from_file(file, length, |bytes| {
         let literal = std::str::from_utf8(bytes.strip_suffix(b"\n").ok_or(KeyError::InvalidKey)?)
             .map_err(|_| KeyError::InvalidKey)?;
         let exposed = literal
@@ -1189,7 +1293,11 @@ fn load_lifecycle_key(file: File) -> Result<KeyPair> {
                 .try_to_multihash_string()
                 .map_err(|_| KeyError::InvalidKey)?,
         );
-        if exposed.0.algorithm() != Algorithm::BlsNormal || canonical.as_str() != literal {
+        if !matches!(
+            exposed.0.algorithm(),
+            Algorithm::BlsNormal | Algorithm::MlDsa
+        ) || canonical.as_str() != literal
+        {
             return Err(KeyError::InvalidKey);
         }
         KeyPair::from_private_key(exposed.0).map_err(|_| KeyError::InvalidKey)
@@ -1267,8 +1375,11 @@ fn lifecycle_key_from_config(
     if identity.chain.to_string() != "fc56984b-2be7-431d-840e-21514d1883f0"
         || identity.chain_discriminant != 369
         || &identity.genesis.expected_hash != network
-        || identity.public_key.try_algorithm() != Ok(Algorithm::BlsNormal)
-        || identity.private_key.algorithm() != Algorithm::BlsNormal
+        || !matches!(
+            identity.public_key.try_algorithm(),
+            Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+        )
+        || identity.public_key.try_algorithm() != Ok(identity.private_key.algorithm())
     {
         return Err(Error::InvalidCustody);
     }
@@ -1301,10 +1412,11 @@ fn sign_rotation_command(
         (None, Some(198)) => (198, true),
         _ => return Err(Error::InvalidInput),
     };
-    iroha_genesis::init_instruction_registry();
-    let (evidence, selected) = read_verified_rotation_selection(proof, budget)?;
-    let bundle: RotationPublicBundle = read_json(bundle_path)?;
-    let roster = validate_rotation_bundle(&bundle, proof, &evidence, &selected, budget)?;
+    let RotationSelection {
+        verifier, selected, ..
+    } = read_verified_rotation_selection(proof, budget)?;
+    let bundle: RotationPublicBundle = read_ceremony_bundle(bundle_path)?;
+    let roster = validate_rotation_bundle(&bundle, verifier, &selected, budget)?;
     let file = crate::taira_runtime_signer::take_inherited_private_file(fd)
         .map_err(|_| Error::InvalidCustody)?;
     let key = if config {
@@ -1368,21 +1480,53 @@ fn assemble_rotation_command(
     bundle_path: &Path,
     signatures: &[PathBuf],
     output: &Path,
+    credentials_output: Option<&Path>,
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<()> {
-    iroha_genesis::init_instruction_registry();
-    let (evidence, selected) = read_verified_rotation_selection(proof, budget)?;
-    let bundle: RotationPublicBundle = read_json(bundle_path)?;
-    let roster = validate_rotation_bundle(&bundle, proof, &evidence, &selected, budget)?;
-    let signatures = signatures
+    if credentials_output == Some(output) {
+        return Err(Error::InvalidInput);
+    }
+    let RotationSelection {
+        verifier, selected, ..
+    } = read_verified_rotation_selection(proof, budget)?;
+    let bundle: RotationPublicBundle = read_ceremony_bundle(bundle_path)?;
+    validate_rotation_bundle(&bundle, verifier, &selected, budget)?;
+    // Validation above required the exact unsigned draft. Preserve its
+    // authenticated target when checking the incumbent quorum.
+    let mut certificate = bundle.finalization_draft;
+    certificate.signatures = signatures
         .iter()
         .map(|path| read_json(path))
         .collect::<Result<Vec<_>>>()?;
-    let certificate = assemble_rotation_draft(&bundle.finalization_draft, &roster, signatures)?;
+    selected
+        .verify_beacon_quorum(&certificate)
+        .map_err(|_| Error::Crypto)?;
+    if let Some(path) = credentials_output {
+        // Only the independently verified selection and quorum-certified
+        // transcript may determine the next operation. It still needs its
+        // own target owner's transaction after finalization is committed.
+        let preparation = selected.preparation();
+        let session = &bundle.record.session;
+        let operation = ValidatorCommitteeOperationV1::PrepareCredentials(
+            PrepareValidatorCommitteeCredentialsV1 {
+                transition_id: preparation
+                    .transition_id()
+                    .map_err(|_| Error::InvalidInput)?,
+                target_epoch: preparation.target_epoch,
+                credentials: ValidatorCommitteeCredentialsV1 {
+                    beacon: InstalledBeaconEpochBindingV1 {
+                        session_id: session.session_id,
+                        transcript_hash: session.transcript_hash,
+                    },
+                },
+            },
+        );
+        write_ceremony_json(path, &operation)?;
+    }
     let instructions = vec![InstructionBox::from(
         ApplyThresholdKeyLifecycleCertificateV1 { certificate },
     )];
-    write_new(output, &json_bytes(&instructions)?, false)
+    write_ceremony_json(output, &instructions)
 }
 
 #[cfg(test)]

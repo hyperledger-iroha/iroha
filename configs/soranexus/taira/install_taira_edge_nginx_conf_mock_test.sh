@@ -377,6 +377,11 @@ test_install_reload_copies_and_reloads() {
     --output "${root}/dist/taira-edge/taira.sora.org.conf" \
     --target-conf "${root}/nginx/servers/taira.sora.org.conf" \
     --soracloud-alias-route solswap-indexer.sora=127.0.0.1:8788 \
+    --sorafs-site cid-one:digest=taira-validator-1 \
+    --sorafs-site cid-two:digest=taira-validator-2 \
+    --taira-mlkem-loopback-port 18971 \
+    --explorer-root /srv/taira/explorer \
+    --public-upstream-validator taira-validator-2 \
     --require-alias solswap-indexer.sora \
     --install \
     --reload \
@@ -386,6 +391,18 @@ test_install_reload_copies_and_reloads() {
     exit 1
   fi
 
+  python3 - "${root}/state/renderer.args" <<'PYTHON'
+import sys
+from pathlib import Path
+
+args = Path(sys.argv[1]).read_text().splitlines()
+sites = [args[i + 1] for i, arg in enumerate(args) if arg == "--sorafs-site"]
+assert sites == ["cid-one:digest=taira-validator-1", "cid-two:digest=taira-validator-2"]
+for option, value in (("--explorer-root", "/srv/taira/explorer"),
+                      ("--taira-mlkem-loopback-port", "18971"),
+                      ("--public-upstream-validator", "taira-validator-2")):
+    assert args.count(option) == 1 and args[args.index(option) + 1] == value
+PYTHON
   assert_contains "${root}/state/stdout" "installed nginx config"
   assert_contains "${root}/state/stdout" "nginx reloaded"
   assert_contains "${root}/nginx/servers/taira.sora.org.conf" "solswap-indexer.sora.mon.taira.sora.net"
@@ -420,7 +437,7 @@ test_install_normalizes_metadata_and_leaves_no_candidate() {
     echo "installed nginx config did not have the pinned owner/group" >&2
     exit 1
   }
-  if find "${root}/nginx/servers" -maxdepth 1 -name '.taira-edge-install.??????' -print -quit | grep -q .; then
+  if [[ -n "$(find "${root}/nginx/servers" -maxdepth 1 -name '.taira-edge-install.??????' -print -quit)" ]]; then
     echo "atomic publication left an install candidate behind" >&2
     exit 1
   fi
@@ -479,13 +496,20 @@ test_install_serializes_target_mutation() {
   assert_contains "${root}/state/first.stdout" "installed nginx config"
 }
 
+write_installed_config() {
+  local target="$1/nginx/servers/taira.sora.org.conf"
+  # Model the installer's published mode independently of the caller's umask.
+  printf '# %s\n' "$2" >"$target"
+  chmod 0644 "$target"
+}
+
 test_install_validation_failure_restores_existing_target() {
   local root
   root="$(canonical_test_root)"
   cleanup_paths+=("$root")
   make_fake_repo "$root"
   mkdir -p "${root}/nginx/servers"
-  printf '# previous live config\n' >"${root}/nginx/servers/taira.sora.org.conf"
+  write_installed_config "$root" "previous live config"
 
   if MOCK_LIVE_NGINX_TEST_FAIL=1 run_fake_script "$root" \
     --output "${root}/dist/taira-edge/taira.sora.org.conf" \
@@ -577,7 +601,7 @@ test_reload_failure_restores_existing_target() {
   cleanup_paths+=("$root")
   make_fake_repo "$root"
   mkdir -p "${root}/nginx/servers"
-  printf '# previous live config\n' >"${root}/nginx/servers/taira.sora.org.conf"
+  write_installed_config "$root" "previous live config"
 
   if MOCK_NGINX_RELOAD_FAIL=1 run_fake_script "$root" \
     --output "${root}/dist/taira-edge/taira.sora.org.conf" \
@@ -601,7 +625,7 @@ test_live_validation_detects_content_change_and_preserves_target() {
   cleanup_paths+=("$root")
   make_fake_repo "$root"
   mkdir -p "${root}/nginx/servers" "${root}/state/tmp"
-  printf '# previous live config\n' >"${root}/nginx/servers/taira.sora.org.conf"
+  write_installed_config "$root" "previous live config"
 
   if TMPDIR="${root}/state/tmp" MOCK_MUTATE_TARGET_ON_LIVE_TEST=1 run_fake_script "$root" \
     --output "${root}/dist/taira-edge/taira.sora.org.conf" \
@@ -622,7 +646,7 @@ test_live_validation_detects_mode_change_and_preserves_target() {
   cleanup_paths+=("$root")
   make_fake_repo "$root"
   mkdir -p "${root}/nginx/servers" "${root}/state/tmp"
-  printf '# previous live config\n' >"${root}/nginx/servers/taira.sora.org.conf"
+  write_installed_config "$root" "previous live config"
 
   if TMPDIR="${root}/state/tmp" MOCK_MUTATE_TARGET_MODE_ON_LIVE_TEST=1 run_fake_script "$root" \
     --output "${root}/dist/taira-edge/taira.sora.org.conf" \
@@ -646,7 +670,7 @@ test_reload_detects_content_change_and_preserves_target() {
   cleanup_paths+=("$root")
   make_fake_repo "$root"
   mkdir -p "${root}/nginx/servers" "${root}/state/tmp"
-  printf '# previous live config\n' >"${root}/nginx/servers/taira.sora.org.conf"
+  write_installed_config "$root" "previous live config"
 
   if TMPDIR="${root}/state/tmp" MOCK_MUTATE_TARGET_ON_RELOAD=1 run_fake_script "$root" \
     --output "${root}/dist/taira-edge/taira.sora.org.conf" \
@@ -668,7 +692,7 @@ test_failed_rollback_preserves_replaced_regular_target() {
   cleanup_paths+=("$root")
   make_fake_repo "$root"
   mkdir -p "${root}/nginx/servers" "${root}/state/tmp"
-  printf '# previous live config\n' >"${root}/nginx/servers/taira.sora.org.conf"
+  write_installed_config "$root" "previous live config"
 
   if TMPDIR="${root}/state/tmp" MOCK_REPLACE_TARGET_WITH_REGULAR_ON_LIVE_TEST=1 run_fake_script "$root" \
     --output "${root}/dist/taira-edge/taira.sora.org.conf" \
@@ -689,7 +713,7 @@ test_failed_rollback_retains_recovery_copy() {
   cleanup_paths+=("$root")
   make_fake_repo "$root"
   mkdir -p "${root}/nginx/servers" "${root}/state/tmp"
-  printf '# previous live config\n' >"${root}/nginx/servers/taira.sora.org.conf"
+  write_installed_config "$root" "previous live config"
   printf '# foreign config\n' >"${root}/state/foreign.conf"
 
   if TMPDIR="${root}/state/tmp" MOCK_REPLACE_TARGET_WITH_SYMLINK_ON_LIVE_TEST=1 run_fake_script "$root" \
@@ -736,7 +760,7 @@ test_install_rejects_symlink_and_hardlinked_targets() {
   assert_contains "${root}/state/foreign.conf" "# foreign config"
 
   rm "${root}/nginx/servers/taira.sora.org.conf"
-  printf '# hardlinked config\n' >"${root}/nginx/servers/taira.sora.org.conf"
+  write_installed_config "$root" "hardlinked config"
   ln "${root}/nginx/servers/taira.sora.org.conf" "${root}/state/hardlink.conf"
   if run_fake_script "$root" \
     --output "${root}/dist/taira-edge/taira.sora.org.conf" \

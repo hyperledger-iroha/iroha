@@ -1,15 +1,49 @@
 // Verified payload recovery for metadata-authenticated, unavailable manifests.
 
-fn payload_integrity_error(error: &StorageError) -> bool {
+/// Whether a chunk read shows that the stored payload is damaged or unreadable. Host
+/// conditions that say nothing about the stored bytes leave the payload available, so
+/// the caller can retry once they pass.
+fn chunk_damaged(error: &ChunkStoreError) -> bool {
+    match error {
+        ChunkStoreError::Io(error) => !transient_read_error(error),
+        ChunkStoreError::UnexpectedEof { .. }
+        | ChunkStoreError::DigestMismatch { .. }
+        | ChunkStoreError::LengthMismatch { .. } => true,
+        _ => false,
+    }
+}
+
+fn transient_read_error(error: &io::Error) -> bool {
+    use io::ErrorKind as Kind;
+    // Descriptor exhaustion has no stable `ErrorKind`. Linux and macOS share these
+    // values. Windows adds the sharing and lock violations of concurrent scanners.
+    #[cfg(unix)]
+    const BUSY: &[i32] = &[23, 24]; // ENFILE, EMFILE
+    #[cfg(windows)]
+    const BUSY: &[i32] = &[4, 32, 33]; // too many open files, sharing, lock
+    #[cfg(not(any(unix, windows)))]
+    const BUSY: &[i32] = &[];
     matches!(
-        error,
-        StorageError::ChunkStore(
-            ChunkStoreError::Io(_)
-                | ChunkStoreError::UnexpectedEof { .. }
-                | ChunkStoreError::DigestMismatch { .. }
-                | ChunkStoreError::LengthMismatch { .. }
-        )
-    )
+        error.kind(),
+        Kind::Interrupted
+            | Kind::WouldBlock
+            | Kind::TimedOut
+            | Kind::OutOfMemory
+            | Kind::ResourceBusy
+            | Kind::StaleNetworkFileHandle
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| BUSY.contains(&code))
+}
+
+impl StoredManifest {
+    /// Stop serving and proving this payload once a read shows damage. Only a verified
+    /// repair or a restart that rereads every byte makes it available again.
+    fn quarantine_damaged(&self, error: &ChunkStoreError) {
+        if chunk_damaged(error) {
+            self.payload_available.store(false, Ordering::Release);
+        }
+    }
 }
 
 fn rebuild_verified_runtime_trees(

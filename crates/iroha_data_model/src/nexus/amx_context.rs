@@ -992,12 +992,12 @@ mod tests {
             layout,
             &[
                 lane(0, "core", DataSpaceId::UNIVERSAL),
-                lane(5, "bpng", DataSpaceId::new(9)),
+                lane(5, "bank", DataSpaceId::new(9)),
             ],
-            &[(0, "universal"), (9, "bpng")],
+            &[(0, "universal"), (9, "bank")],
             &[
                 (0, Some(0), None, Some("governance")),
-                (5, Some(9), Some("*@bpng"), None),
+                (5, Some(9), Some("*@bank"), None),
             ],
             (true, 6, 8),
         )
@@ -1218,13 +1218,13 @@ mod tests {
         );
     }
 
-    /// Taira's live context preimage (taira-reset-20261022 `nexus-amx-context.v1.bin`). Its
+    /// Taira's historical context preimage (taira-reset-20261022 `nexus-amx-context.v1.bin`). Its
     /// signed genesis predates genesis-authored policy.
     const TAIRA_PRE_POLICY_PREIMAGE: &[u8] =
         include_bytes!("../../tests/fixtures/taira_20261022_nexus_amx_context_v1.bin");
 
     #[test]
-    fn taira_pre_policy_context_decodes_its_public_bpng_lane() {
+    fn taira_pre_policy_context_decodes_its_original_public_lane() {
         let commitment: [u8; 32] = iroha_crypto::Hash::new(TAIRA_PRE_POLICY_PREIMAGE).into();
         assert_eq!(
             hex::encode(commitment),
@@ -1233,9 +1233,13 @@ mod tests {
         let (layout, catalog) =
             decode_nexus_amx_context_any_layout_v1(TAIRA_PRE_POLICY_PREIMAGE).unwrap();
         assert_eq!(layout, NexusAmxContextLayoutV1::PrePolicy);
-        let bpng = catalog.lane(LaneId::new(5)).unwrap();
+        let original = catalog.lane(LaneId::new(5)).unwrap();
         assert_eq!(
-            (bpng.alias(), bpng.dataspace_id(), bpng.visibility()),
+            (
+                original.alias(),
+                original.dataspace_id(),
+                original.visibility()
+            ),
             (
                 "bpng",
                 DataSpaceId::new(8_648_377_547_929_788_715),
@@ -1256,14 +1260,14 @@ mod tests {
         let catalog = decode_nexus_amx_context_v1(&sample()).unwrap();
         assert_eq!(catalog.lane_count(), 8);
         assert_eq!(catalog.lanes().len(), 2);
-        let bpng = catalog.lane(LaneId::new(5)).unwrap();
+        let bank = catalog.lane(LaneId::new(5)).unwrap();
         assert_eq!(
-            (bpng.alias(), bpng.dataspace_id(), bpng.visibility()),
-            ("bpng", DataSpaceId::new(9), LaneVisibility::Public)
+            (bank.alias(), bank.dataspace_id(), bank.visibility()),
+            ("bank", DataSpaceId::new(9), LaneVisibility::Public)
         );
-        assert_eq!(catalog.dataspaces()[1].alias(), "bpng");
+        assert_eq!(catalog.dataspaces()[1].alias(), "bank");
         assert_eq!(catalog.dataspaces()[1].fault_tolerance(), 1);
-        assert_eq!(catalog.rules()[1].account(), Some("*@bpng"));
+        assert_eq!(catalog.rules()[1].account(), Some("*@bank"));
         assert_eq!(catalog.rules()[0].instruction(), Some("governance"));
         assert!(catalog.autoscale().contains(LaneId::new(6)));
         assert!(!catalog.autoscale().contains(LaneId::new(5)));
@@ -1379,8 +1383,8 @@ mod tests {
     #[test]
     fn structure_rejects_duplicates_unknown_dataspaces_and_mismatched_rules() {
         let universal = DataSpaceId::UNIVERSAL;
-        let bpng = DataSpaceId::new(9);
-        let lanes = [lane(0, "core", universal), lane(5, "bpng", bpng)];
+        let bank = DataSpaceId::new(9);
+        let lanes = [lane(0, "core", universal), lane(5, "bank", bank)];
         for (dataspaces, rules, label) in [
             (
                 vec![(0, "universal")],
@@ -1393,13 +1397,13 @@ mod tests {
                 "duplicate dataspace alias",
             ),
             (
-                vec![(0, "universal"), (9, "bpng")],
-                vec![(4, Some(9), Some("*@bpng"), None)],
+                vec![(0, "universal"), (9, "bank")],
+                vec![(4, Some(9), Some("*@bank"), None)],
                 "rule names an unknown lane",
             ),
             (
-                vec![(0, "universal"), (9, "bpng")],
-                vec![(5, Some(0), Some("*@bpng"), None)],
+                vec![(0, "universal"), (9, "bank")],
+                vec![(5, Some(0), Some("*@bank"), None)],
                 "rule pairs a lane with a foreign dataspace",
             ),
         ] {
@@ -1416,7 +1420,7 @@ mod tests {
         let catalog = LaneCatalog::new(NonZeroU32::new(8).unwrap(), lanes.to_vec()).unwrap();
         let (_, mut projected) = catalog.consensus_projection();
         projected.push(projected[1].clone());
-        let good = preimage_with(&lanes, &[(0, "universal"), (9, "bpng")], &[], (false, 1, 8));
+        let good = preimage_with(&lanes, &[(0, "universal"), (9, "bank")], &[], (false, 1, 8));
         let mut tokens: Vec<(&str, Vec<u8>)> = Fields::tokenize(&good)
             .unwrap()
             .fields

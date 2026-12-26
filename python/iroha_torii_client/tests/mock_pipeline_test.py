@@ -1,4 +1,4 @@
-"""HTTP pipeline status absence contracts shared by SDK and CLI mock consumers."""
+"""HTTP pipeline receipt and status contracts shared by SDK and CLI mock consumers."""
 
 from __future__ import annotations
 
@@ -50,6 +50,80 @@ def _assert_absence(response, hash_value: str, scope: str | None) -> None:
     }
 
 
+def test_pipeline_handshake_advertises_the_mock_signing_curve_and_policy() -> None:
+    state = MOCK._MockState()
+    response = state.handle_request("GET", "/v1/node/capabilities", {}, b"", {})
+    assert response.status == 200
+    crypto = json.loads(response.body)["crypto"]
+    assert crypto["sm"]["allowed_signing"] == ["ed25519"]
+    assert crypto["sm"]["acceleration"] == {
+        "scalar": True, "neon_sm3": False, "neon_sm4": False, "policy": "scalar-only"
+    }
+    assert crypto["curves"]["registry_version"] == 1
+    assert crypto["curves"]["allowed_curve_ids"] == [1]
+    assert crypto["curves"]["allowed_curve_bitmap"] == [1 << 1]
+
+
+def test_minimal_submission_has_matching_marked_identity_headers() -> None:
+    state = MOCK._MockState()
+    identities = set()
+    for _ in range(2):
+        response = state.handle_request(
+            "POST", "/v1/pipeline/transactions", {}, b"signed", {"Prefer": "return=minimal"}
+        )
+        assert response.status == 202
+        assert response.body == b""
+        assert response.headers["Preference-Applied"] == "return=minimal"
+        identity = response.headers["x-iroha-entrypoint-hash"]
+        assert response.headers["x-iroha-signed-transaction-hash"] == identity
+        assert len(identity) == 64 and int(identity, 16) & 1
+        identities.add(identity)
+    assert len(identities) == 2
+
+
+def test_configured_submission_uses_the_sdk_fixture_identity_once() -> None:
+    fixture_path = MODULE_PATH.parents[2] / "fixtures/sdk/transaction_submission_receipt_v1.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    identity = fixture["signed_transaction_hash_hex"]
+    state = MOCK._MockState()
+    configured = state.handle_request(
+        "POST", "/__mock__/pipeline/config", {}, json.dumps({"hash": identity}).encode(), {}
+    )
+    assert configured.status == 200
+    submitted = state.handle_request(
+        "POST", "/v1/pipeline/transactions", {},
+        bytes.fromhex(fixture["signed_transaction_versioned_hex"]), {},
+    )
+    assert submitted.status == 202
+    assert submitted.headers["x-iroha-entrypoint-hash"] == identity
+    assert submitted.headers["x-iroha-signed-transaction-hash"] == identity
+    payload = json.loads(submitted.body)["payload"]
+    for field in ("entrypoint_hash", "signed_transaction_hash"):
+        assert payload[field] == fixture["receipt"]["payload"][field]
+    following = state.handle_request("POST", "/v1/pipeline/transactions", {}, b"other", {})
+    assert following.headers["x-iroha-signed-transaction-hash"] != identity
+
+
+def test_default_submission_reaches_applied_and_preserves_request_scope() -> None:
+    state = MOCK._MockState()
+    response = state.handle_request("POST", "/v1/pipeline/transactions", {}, b"signed", {})
+    identity = response.headers["x-iroha-entrypoint-hash"]
+    for expected in ("Queued", "Approved", "Committed", "Applied", "Applied"):
+        observation = state.handle_request(
+            "GET", STATUS_PATH, {"hash": [identity], "scope": ["global"]}, b"", {}
+        )
+        payload = json.loads(observation.body)
+        assert payload["status"]["kind"] == expected
+        assert payload["scope"] == "global"
+        if expected == "Applied":
+            assert payload["resolved_from"] == "state"
+            assert payload["status"]["block_height"] == 1
+    local = state.handle_request(
+        "GET", STATUS_PATH, {"hash": [identity], "scope": ["local"]}, b"", {}
+    )
+    assert json.loads(local.body)["scope"] == "local"
+
+
 class MockPipelineTests(unittest.TestCase):
     def test_stdio_mock_terminates_after_signal(self) -> None:
         process = subprocess.Popen(
@@ -78,6 +152,21 @@ class MockPipelineTests(unittest.TestCase):
         parsed = urlparse(server.base_url)
         self.connection = HTTPConnection(parsed.hostname, parsed.port, timeout=5)
         self.addCleanup(self.connection.close)
+
+    def test_generated_receipts_use_marked_hash_literals_and_poll_by_hex(self) -> None:
+        for digit, checksum in [("1", "C50E"), ("3", "E54C")]:
+            hash_hex = "0" * 63 + digit
+            self.connection.request("POST", "/v1/pipeline/transactions", body=b"signed-transaction")
+            response = self.connection.getresponse()
+            self.assertEqual(response.status, 202)
+            payload = json.loads(response.read())["payload"]
+            self.assertEqual(payload["entrypoint_hash"], f"hash:{hash_hex}#{checksum}")
+            self.assertEqual(payload["signed_transaction_hash"], payload["entrypoint_hash"])
+
+            self.connection.request("GET", _status_path(hash_hex, "global"))
+            status = self.connection.getresponse()
+            self.assertEqual(status.status, 200)
+            self.assertEqual(json.loads(status.read())["hash"], hash_hex)
 
     def test_missing_status_returns_exact_scoped_json_absence(self) -> None:
         for hash_value in HASHES:

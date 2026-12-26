@@ -4,6 +4,7 @@ This static census binds test declarations to registered Rust source owners.
 It is not release evidence; executable --list verification and actual execution remain required.
 Signed RS16 payload transport qualification remains open (specs/sumeragi_goals.md, question 8).
 """
+from functools import lru_cache
 from pathlib import Path
 import re
 
@@ -11,35 +12,41 @@ import re
 NATIVE_CORE_TEST_OWNERS = (
     ('native execution prefix original physical construction', 'sumeragi/certified_chain/execution_read.rs', 'sumeragi/certified_chain/execution_read/prefix_construction_tests.rs', 'prefix_construction_tests', 'sumeragi::certified_chain::execution_read::prefix_construction_tests', ('prefix_physical_refusal_retains_original_charge_and_retries_without_credit', 'prefix_physical_abandonment_refunds_original_pool_after_storage_guards_retire', 'prefix_constructor_preserves_capacity_and_keeps_layout_invariants_terminal')),
     ('native execution reader original acquisition continuation', 'sumeragi/certified_chain/execution_read.rs', 'sumeragi/certified_chain/execution_read/continuation_tests.rs', 'continuation_tests', 'sumeragi::certified_chain::execution_read::continuation_tests', ('execution_shell_physical_refusal_keeps_original_charge_and_single_wire_delivery', 'execution_late_certificate_refusal_retains_prepared_children_and_exact_cause', 'execution_retry_rejects_replacement_pool_backend_and_expected_hash', 'durable_execution_retry_preserves_original_genesis_wire_through_h2_authentication', 'durable_execution_prefix_refusal_keeps_completed_original_body_and_wire')),
-    ('native original raw frame construction continuation', 'kura/native_execution_reads.rs', 'kura/native_frame_continuation_tests.rs', 'native_frame_continuation_tests', 'kura::native_frame_continuation_tests', ('original_raw_frame_physical_refusal_retains_charge_and_retries_without_credit', 'original_raw_frame_retry_refuses_replaced_sidecar_before_backing_allocation', 'original_raw_frame_narrower_scope_replay_retains_physical_charge_and_source', 'original_raw_frame_partial_backing_survives_narrower_replay_and_abandonment', 'original_raw_frame_capacity_and_slot_refusal_preserve_fixed_pool_retry', 'original_raw_frame_abandonment_refunds_after_all_storage_guards_retire')),
-    ('native original canonical block acquisition continuation', 'sumeragi/certified_chain/native_acquisition.rs', 'sumeragi/certified_chain/native_acquisition/tests.rs', 'tests', 'sumeragi::certified_chain::native_acquisition::tests', ('original_prepaid_native_body_delivers_once_without_repeat_allocation_or_decode', 'native_storage_mapper_retains_actual_scoped_and_physical_causes_without_allocating', 'unavailable_native_source_remains_missing_instead_of_malformed_codec', 'native_shell_actual_physical_refusal_keeps_original_charge_source_and_retry', 'native_late_certificate_capacity_retains_same_decoder_children_and_original_retry', 'native_counter_actual_physical_refusal_retains_source_and_maps_original_typed_cause')),
+    ('native original raw frame construction continuation', 'kura/native_execution_reads.rs', 'kura/native_frame_continuation_tests.rs', 'native_frame_continuation_tests', 'kura::native_frame_continuation_tests', ('each_native_frame_boundary_validates_the_durable_marker_once', 'original_raw_frame_physical_refusal_retains_charge_and_retries_without_credit', 'original_raw_frame_retry_refuses_replaced_sidecar_before_backing_allocation', 'original_raw_frame_narrower_scope_replay_retains_physical_charge_and_source', 'original_raw_frame_partial_backing_survives_narrower_replay_and_abandonment', 'original_raw_frame_capacity_and_slot_refusal_preserve_fixed_pool_retry', 'original_raw_frame_abandonment_refunds_after_all_storage_guards_retire')),
+    ('native original canonical block acquisition continuation', 'sumeragi/certified_chain/native_acquisition.rs', 'sumeragi/certified_chain/native_acquisition/tests.rs', 'tests', 'sumeragi::certified_chain::native_acquisition::tests', ('delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding', 'original_prepaid_native_body_delivers_once_without_repeat_allocation_or_decode', 'native_storage_mapper_retains_actual_scoped_and_physical_causes_without_allocating', 'unavailable_native_source_remains_missing_instead_of_malformed_codec', 'native_shell_actual_physical_refusal_keeps_original_charge_source_and_retry', 'native_late_certificate_capacity_retains_same_decoder_children_and_original_retry', 'native_counter_actual_physical_refusal_retains_source_and_maps_original_typed_cause', 'parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_read')),
 
     ('native retained producer parent-QC destination and original source custody', 'sumeragi/certified_chain/state_certificate/parent_service_copy.rs', 'sumeragi/certified_chain/state_certificate/parent_service_copy/tests.rs', 'tests', 'sumeragi::certified_chain::state_certificate::parent_service_copy::tests', ('producer_copy_physical_byte_and_root_refusals_keep_original_charges_and_retry', 'producer_copy_lending_reauthenticates_native_cut_and_rejects_equal_wire_source', 'producer_copy_original_logical_refusal_precedes_destination_and_physical_retry_does_not_recharge')),
 
     ('native retained parent-service signer output and original retry custody', 'sumeragi/certified_chain/state_certificate/parent_service_signers.rs', 'sumeragi/certified_chain/state_certificate/parent_service_signers/tests.rs', 'tests', 'sumeragi::certified_chain::state_certificate::parent_service_signers::tests', ('original_signer_late_capacity_retains_prefix_waiter_and_same_pool_retry', 'original_signer_physical_array_root_and_later_key_refusals_keep_exact_charges', 'original_signer_lend_refuses_same_wire_source_pool_cut_and_selection_substitution')),
-    ('native retained parent-service Worker source and semantic QC custody', 'sumeragi/executor.rs', 'sumeragi/executor_parent_service_custody_tests.rs', 'parent_service_custody_tests', 'sumeragi::executor::parent_service_custody_tests', ('parent_service_validation_retains_original_receipts_without_waking_its_own_retry', 'parent_service_assembly_retains_original_parent_and_queue_before_capacity_retry', 'parent_service_worker_cancellation_retires_the_same_original_partial_graph', 'parent_service_preparation_refuses_foreign_original_owner_without_replacing_receipts', 'parent_service_errors_keep_original_waiter_and_permanent_source_classification', 'parent_service_worker_replacement_retires_only_the_superseded_original_attempt', 'parent_service_busy_view_keeps_completed_payload_and_original_preparation', 'parent_service_completed_payload_rechecks_actual_predecessor_slot_before_lending', 'parent_service_missing_predecessor_retries_original_tip_and_refuses_nontip_preparation', 'parent_service_validation_busy_view_retains_original_receipts_before_parent_lookup', 'parent_service_semantic_qc_worker_keeps_partial_owner_and_exact_refusal_until_retry', 'parent_service_signer_worker_keeps_paid_prefix_before_overlay_and_external_release', 'parent_service_producer_copy_refusal_precedes_queue_lease_and_retries_same_input')),
+    ('native retained parent-service Worker source and semantic QC custody', 'sumeragi/executor.rs', 'sumeragi/executor_parent_service_custody_tests.rs', 'parent_service_custody_tests', 'sumeragi::executor::parent_service_custody_tests', ('sccp_worker_keeps_late_rollback_credit_until_external_release', 'leader_execution_continues_its_assembly_parent_service_without_new_reads', 'prepared_publication_keeps_its_original_owner_and_credits_on_execution_refusal', 'parent_service_validation_retains_original_receipts_without_waking_its_own_retry', 'parent_service_assembly_retains_original_parent_and_queue_before_capacity_retry', 'parent_service_worker_cancellation_retires_the_same_original_partial_graph', 'parent_service_preparation_refuses_foreign_original_owner_without_replacing_receipts', 'parent_service_errors_keep_original_waiter_and_permanent_source_classification', 'parent_service_worker_replacement_retires_only_the_superseded_original_attempt', 'parent_service_busy_view_keeps_completed_payload_and_original_preparation', 'parent_service_completed_payload_rechecks_actual_predecessor_slot_before_lending', 'parent_service_missing_predecessor_retries_original_tip_and_refuses_nontip_preparation', 'parent_service_validation_busy_view_retains_original_receipts_before_parent_lookup', 'parent_service_semantic_qc_worker_keeps_partial_owner_and_exact_refusal_until_retry', 'parent_service_signer_worker_keeps_paid_prefix_before_overlay_and_external_release', 'parent_service_producer_copy_refusal_precedes_queue_lease_and_retries_same_input', 'worker_refuses_merged_entrypoints_in_a_received_proposal_before_projecting_its_header')),
     ('native retained parent-service semantic QC source and typed refusal', 'sumeragi/certified_chain/state_certificate/parent_service_qc.rs', 'sumeragi/certified_chain/state_certificate/parent_service_qc/tests.rs', 'tests', 'sumeragi::certified_chain::state_certificate::parent_service_qc::tests', ('semantic_qc_requires_original_admitted_source_and_rejects_same_wire_substitution', 'semantic_qc_error_transport_retains_exact_original_capacity_and_allocator_fields', 'semantic_qc_projected_lend_preserves_original_source_pool_and_proposal_checks', 'semantic_qc_projection_refusal_retains_first_input_before_any_rebinding')),
-    ('native AMX typed multisig semantic rejection', 'sumeragi/amx/native/tests.rs', 'sumeragi/amx/native/tests/multisig_semantic.rs', 'multisig_semantic', 'sumeragi::amx::native::tests::multisig_semantic', ('native_multisig_semantic_cause_is_terminal_and_preserves_exact_diagnostic',)),
     ('native original AMX Worker partial and completed retry custody', 'sumeragi/executor.rs', 'sumeragi/executor_amx_retry_tests.rs', 'amx_retry_tests', 'sumeragi::executor::amx_retry_tests', (
         'original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry',
+        'original_paid_amx_delivery_precheck_refusal_retains_leg_without_a_no_vote',
         'completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool',
         'completed_amx_worker_bank_preserves_equal_occurrences_and_metadata_refusal',
         'original_paid_amx_worker_retry_reauthenticates_changed_native_parent',
         'partial_amx_worker_leg_refusal_retains_original_controls_and_release_wait',
         'partial_amx_worker_leg_refusal_retains_completed_source_prefix_without_reallocation',
-        'partial_amx_worker_leg_refusal_retains_original_multisig_member_prefix_without_reallocation',
         'rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later_partial_occurrence',
     )),
     ('native original JSON attempt refusal and instruction bridge diagnostics', 'execution_attempt.rs', 'execution_attempt/json_scoped_tests.rs', 'tests', 'execution_attempt::tests', (
         'json_scoped_refusal_preserves_original_context_source_and_retry',
         'json_stale_scoped_refusal_keeps_its_original_tag_without_retry_authority',
         'instruction_bridges_keep_original_refusal_without_discarded_diagnostic_allocations',
+        'json_limit_of_a_retired_nested_decode_is_a_verdict_not_a_deferral',
+        'json_refusal_of_a_live_local_scope_or_the_allocator_still_defers',
+        'short_json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict',
+        'i105_resource_limit_defers_at_both_canonical_readers',
+        'account_address_refusal_follows_the_norito_rule',
+        'two_archive_ceilings_complete_a_short_frame_without_deferral',
     )),
     ('native fallible World constructor custody', 'state.rs', 'state/world_construction_tests.rs', 'world_construction_tests', 'state::world_construction_tests', (
         'world_constructor_registration_refusal_is_fallible_and_retries_original_source',
         'world_constructor_record_refusal_is_fallible_and_retries_original_source',
         'world_constructor_storage_refusal_preserves_release_before_entity_consumption_and_retries',
         'world_constructor_rejects_malformed_kaigi_without_panicking',
+        'world_constructor_records_no_controller_and_tests_record_them_explicitly',
     )),
     ('native Kaigi relay instruction and allowlist deferral', 'smartcontracts/isi/kaigi.rs', 'smartcontracts/isi/kaigi/relay_typed_deferral_tests.rs', 'relay_typed_deferral_tests', 'smartcontracts::isi::kaigi::relay_typed_deferral_tests', (
         'live_manifest_dependency_refusal_preserves_original_route_and_retry',
@@ -69,7 +76,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'governance_locks_dto_keeps_exact_json_layout_and_rejects_duplicate_account_keys',
         'governance_slash_dto_keeps_exact_json_layout_and_rejects_duplicate_account_keys',
     )),
-    ('native KAGEMUSHA wallet State and verifier-pack routing', 'kagemusha_wallet_v1/tests.rs', 'kagemusha_wallet_v1/tests/wsv_tests.rs', 'wsv_tests', 'kagemusha_wallet_v1::tests::wsv_tests', ('registration_requires_dedicated_asset_permission_and_reserve_consent', 'registration_rejects_a_foreign_network_before_creating_reserve_rows', 'registered_reserve_rejects_ordinary_transfer_burn_and_teardown', 'native_rejection_and_missing_source_anchor_cannot_activate', 'real_asset_batch_loads_once_and_failed_debit_rolls_back_ordinal', 'committed_reader_requires_an_original_cut_and_finite_limits', 'routing_uses_permanent_scope_and_refuses_missing_wallet_records', 'verifier_pack_routing_requires_the_exact_registered_asset_and_permanent_scope', 'verifier_install_routing_requires_the_registered_authorizing_asset_and_scheme', 'package_quota_charges_exact_native_calls_and_one_operation_at_the_boundary', 'package_quota_refusal_is_atomic_for_sigma_and_lineage_limits_and_overflow', 'lineage_call_quota_refuses_before_native_verifier_or_payout', 'unavailable_production_artifacts_retain_local_deferral_and_no_activation', 'verifier_install_requires_actual_reserve_owner_before_artifact_parsing', 'genuine_verifier_install_is_immutable_exact_retry_and_same_overlay_native_owner', 'verifier_install_rechecks_live_asset_permission_and_registered_scope', 'authorized_install_cannot_turn_missing_originals_into_a_verifier', 'package_quota_refuses_before_native_verifier_and_ledger_activation', 'real_reserve_pays_unload_once_and_online_controls_defer_without_consuming_it', 'real_fee_payout_requires_retained_history_and_never_requires_receive', 'retained_request_normalizes_distinct_payer_completions_without_replacing_signed_terms', 'corrupted_reserve_owner_and_mutated_registration_are_rejected', 'snapshot_requires_exact_reserve_indexes_and_reference_counts', 'private_root_load_rejects_before_debit_or_receipt_creation', 'ordinary_load_receipt_is_recovered_after_growth_and_local_qc_loss', 'compact_fee_claim_routes_by_the_validated_send_asset_and_permanent_scope', 'ordinary_unload_still_requires_native_proof_artifacts', 'production_suffix_actions_are_refused_without_wallet_effects_or_proof_work', 'suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve')),
+    ('native KAGEMUSHA wallet State and verifier-pack routing', 'kagemusha_wallet_v1/tests.rs', 'kagemusha_wallet_v1/tests/wsv_tests.rs', 'wsv_tests', 'kagemusha_wallet_v1::tests::wsv_tests', ('registration_requires_dedicated_asset_permission_and_reserve_consent', 'registration_rejects_a_foreign_network_before_creating_reserve_rows', 'registered_reserve_rejects_ordinary_transfer_burn_and_teardown', 'native_rejection_and_missing_source_anchor_cannot_activate', 'real_asset_batch_loads_once_and_failed_debit_rolls_back_ordinal', 'committed_reader_requires_an_original_cut_and_finite_limits', 'routing_uses_permanent_scope_and_refuses_missing_wallet_records', 'verifier_pack_routing_requires_the_exact_registered_asset_and_permanent_scope', 'verifier_install_routing_requires_the_registered_authorizing_asset_and_scheme', 'package_quota_charges_exact_native_calls_and_one_operation_at_the_boundary', 'package_quota_refusal_is_atomic_for_sigma_and_lineage_limits_and_overflow', 'lineage_call_quota_refuses_before_native_verifier_or_payout', 'unavailable_production_artifacts_retain_local_deferral_and_no_activation', 'verifier_install_requires_actual_reserve_owner_before_artifact_parsing', 'genuine_verifier_install_is_immutable_exact_retry_and_same_overlay_native_owner', 'verifier_install_rechecks_live_asset_permission_and_registered_scope', 'authorized_install_cannot_turn_missing_originals_into_a_verifier', 'package_quota_refuses_before_native_verifier_and_ledger_activation', 'real_reserve_pays_unload_once_and_online_controls_defer_without_consuming_it', 'real_fee_payout_requires_retained_history_and_never_requires_receive', 'indexed_fee_preserves_principal_across_retry_and_snapshot', 'retained_request_normalizes_distinct_payer_completions_without_replacing_signed_terms', 'corrupted_reserve_owner_and_mutated_registration_are_rejected', 'snapshot_requires_exact_reserve_indexes_and_reference_counts', 'private_root_load_rejects_before_debit_or_receipt_creation', 'ordinary_load_receipt_is_recovered_after_growth_and_local_qc_loss', 'compact_fee_claim_routes_by_the_validated_send_asset_and_permanent_scope', 'ordinary_unload_still_requires_native_proof_artifacts', 'production_suffix_actions_are_refused_without_wallet_effects_or_proof_work', 'indexed_ledger_keeps_the_production_suffix_refusal', 'suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve', 'indexed_suffix_discharge_requires_a_complete_actual_payout')),
     ('native State preverify backend and key admission', 'state.rs', 'state/state_preverify_backend_admission_tests.rs', 'state_preverify_backend_admission_tests', 'state::state_preverify_backend_admission_tests', (
         'unsupported_retired_and_claimed_backends_fail_state_admission',
         'stark_fri_profile_labels_require_enveloped_state_preverify_metadata',
@@ -92,7 +99,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'pending_payload_lease_accepts_shared_queue_handles_and_their_copies',
         'pending_payload_admission_exhaustion_refuses_before_input_publication',
     )),
-    ('native original Queue resident custody', 'queue.rs', 'queue/resident_owner_tests.rs', 'resident_owner_tests', 'queue::tests::resident_owner_tests', ('removed_pending_owner_retains_original_resident_credit_until_last_reader', 'original_queue_shell_refusal_preserves_graph_and_exact_release_then_retries', 'first_queue_resident_ledger_refusal_keeps_original_input_and_retry_pool', 'every_queue_retirement_defers_original_refund_until_its_mutation_fence_releases', 'equal_limit_foreign_state_cannot_replace_original_queue_resident_pool', 'queue_drop_keeps_original_shell_and_ledger_charges_until_detached_last_owner', 'cold_queue_retirement_holds_original_fence_until_first_admission_can_publish')),
+    ('native original Queue resident custody', 'queue.rs', 'queue/resident_owner_tests.rs', 'resident_owner_tests', 'queue::tests::resident_owner_tests', ('single_admission_publishes_one_event_and_gossip_position_only_on_success', 'ingress_capacity_uses_resident_counters_while_selection_holds_the_fifo', 'ingress_capacity_matches_full_pressure_on_count_and_byte_boundaries', 'removed_pending_owner_retains_original_resident_credit_until_last_reader', 'original_queue_shell_refusal_preserves_graph_and_exact_release_then_retries', 'first_queue_resident_ledger_refusal_keeps_original_input_and_retry_pool', 'every_queue_retirement_defers_original_refund_until_its_mutation_fence_releases', 'local_keepalive_refresh_releases_writer_before_original_shell_refund', 'equal_limit_foreign_state_cannot_replace_original_queue_resident_pool', 'queue_drop_keeps_original_shell_and_ledger_charges_until_detached_last_owner', 'cold_queue_retirement_holds_original_fence_until_first_admission_can_publish')),
     ('native returned AMX context custody', 'sumeragi/amx/native/tests.rs', 'sumeragi/amx/native/tests/returned_context.rs', 'returned_context', 'sumeragi::amx::native::tests::returned_context', (
         'native_amx_returned_global_context_keeps_every_original_graph_charge_until_retirement',
         'native_amx_returned_context_final_registration_refusal_keeps_original_graph_and_retry_pool',
@@ -201,6 +208,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'initial_successor_reserves_batch_identity_and_cursor_before_work',
         'capacity_retry_keeps_original_batch_identity_and_private_predecessor',
         'frozen_reader_clone_keeps_earlier_values_after_duplicate_promotions',
+        'ingress_admission_misses_use_the_pinned_membership_until_it_changes',
         'replacement_preserves_original_history_and_old_readers',
         'original_reader_and_journal_credits_refund_only_after_last_custody',
         'restored_equal_bytes_are_a_foreign_original_family_and_identity',
@@ -217,6 +225,11 @@ NATIVE_CORE_TEST_OWNERS = (
         'attached_publication_busy_retry_retains_original_cursor_charge_and_release_sources',
     )),
     ('native publication custody', 'sumeragi/executor.rs', 'sumeragi/executor_publication_tests.rs', 'publication_tests', 'sumeragi::executor::publication_tests', (
+        'published_state_releases_only_its_certified_fees_before_archive_completion',
+        'publication_refuses_durable_substitution_with_identical_header_and_certificate',
+        'kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope',
+        'prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append',
+        'restaging_cannot_create_or_resurrect_an_append_measurement',
         'published_execution_result_binds_the_original_header_and_body_digest',
         'beacon_startup_retains_original_capacity_through_worker_channel_and_node',
         'prepared_block_moves_original_graph_and_rejects_replaced_shared_control',
@@ -272,6 +285,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'original_local_payload_wire_refusal_retains_completed_leaf_without_repreparation',
     )),
     ('native completed decoded custody', 'sumeragi/executor.rs', 'sumeragi/executor_decoded_custody_tests.rs', 'decoded_custody_tests', 'sumeragi::executor::decoded_custody_tests', (
+        'original_evidence_owner_required_at_lend_and_validation_return',
         'completed_decoded_retry_borrows_original_graph_without_canonical_reentry',
         'completed_decoded_foreign_pool_refusal_retains_exact_original_graph',
         'completed_decoded_same_bytes_new_physical_source_cannot_replace_original',
@@ -330,6 +344,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'g3_codec_and_storage_refusals_keep_their_original_publication_owners',
     )),
     ('native publication refusal identity', 'sumeragi/executor/publication.rs', 'sumeragi/executor/publication/tests.rs', 'tests', 'sumeragi::executor::publication::tests', (
+        'terminal_state_publication_preserves_the_diagnostic_on_first_return_and_retry',
         'state_publication_lock_refusals_reach_scheduler_with_original_execution_and_release',
         'state_execution_and_membership_refusals_preserve_actual_release_owners',
         'nonretryable_state_publication_error_requires_recovery',
@@ -343,7 +358,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'below_quorum_current_frame_cannot_finish_pending_archive_capture',
         'restart_binds_archives_after_replay_and_captures_the_missing_tip_once',
         'binding_refuses_unpublished_execution_and_captures_the_published_tip',
-        'provider_archive_bound_holds_the_commit_until_retention_frees_capacity',
+        'provider_archive_bound_suspends_ingest_without_holding_commit',
         'provider_archive_retention_runs_beside_commit_capture_across_many_bounds',
     )),
     ('native original execution and undo', 'state/native_execution_tip.rs', 'state/native_execution_tip/tests.rs', 'tests', 'state::native_execution_tip::tests', (
@@ -403,6 +418,8 @@ NATIVE_CORE_TEST_OWNERS = (
         'npos_epoch_schedule_uses_committed_epoch_length',
     )),
     ('native certified prefix authority', 'sumeragi/certified_chain/tests.rs', 'sumeragi/certified_chain/prefix_tests.rs', 'prefix_tests', 'sumeragi::certified_chain::tests::prefix_tests', (
+        'shared_prefix_test_owns_cache_order_for_the_entire_opt_in',
+        'measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate',
         'streamed_prefix_emits_genesis_execution_anchor_only_after_real_successor',
         'unsigned_changed_genesis_result_cannot_be_exported_by_streamed_reader',
         'streamed_prefix_checks_exact_native_quorum_at_retained_empty_epoch_boundary',
@@ -445,6 +462,9 @@ NATIVE_CORE_TEST_OWNERS = (
         'publication_requires_the_original_nonempty_captured_witness',
         'original_signed_genesis_refuses_foreign_validator_custody',
         'missing_genesis_authority_is_created_by_its_original_signed_registration',
+        'keyed_genesis_refuses_local_tle_policy_drift_before_publication',
+        'keyed_genesis_binds_the_configured_chain_id',
+        'keyed_genesis_ignores_local_lane_presentation',
     )),
     ('native witness admission', 'sumeragi/driver/mod.rs', 'sumeragi/driver/tests/witness_admission.rs', 'witness_admission_tests', 'sumeragi::driver::witness_admission_tests', (
         'pending_remote_frame_preserves_original_backing_and_never_enters_core_early',
@@ -460,6 +480,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'admitted_ingress_eviction_refunds_only_after_pending_and_ingress_mutexes_release',
     )),
     ('native lane merge authority', 'sumeragi/lanes/merge.rs', 'sumeragi/lanes/merge_tests.rs', 'tests', 'sumeragi::lanes::merge::tests', (
+        'native_lane_queue_splits_at_global_input_capacity_and_merges_both_frames',
         'global_blocks_merge_fresh_lane_blocks_and_drop_what_they_must_not_execute',
         'malformed_merges_are_invalid_and_missing_blocks_pending',
         'expansion_consumes_only_the_exact_original_proposal',
@@ -468,13 +489,22 @@ NATIVE_CORE_TEST_OWNERS = (
         'leader_proposal_preserves_local_storage_error_instead_of_omitting_lane_work',
         'admissibility_retains_original_committed_policy_and_limits_across_publication',
         'admissibility_defers_missing_original_policy_after_later_policy_publication',
+        'merge_metadata_depth_one_short_defers_then_includes_the_same_candidate',
+        'merge_never_hashes_a_refused_global_input',
+        'merge_never_hashes_a_lane_candidate_before_its_own_checks',
+        'merge_never_routes_a_refused_own_input',
+        'a_proposal_carrying_merged_entrypoints_is_refused_before_its_prefix_is_hashed',
+        'merge_cannot_replace_a_foreign_original_root',
+        'merge_retries_the_original_alignment_fault_after_a_local_refusal',
     )),
     ('native lane signer custody', 'sumeragi/lanes/custody.rs', 'sumeragi/lanes/custody/tests.rs', 'tests', 'sumeragi::lanes::custody::tests', (
+        'stake_compaction_uses_last_retained_cut_of_original_registration',
         'lane_obligation_never_moves_to_a_later_registration_sharing_key_and_account',
         'every_original_incarnation_must_finish_its_delay_before_custody_releases',
         'malformed_original_deadline_cannot_release_retained_custody',
         'original_signer_binding_requires_positive_custody_and_survives_policy_member_order',
         'retirement_marks_exact_boundary_and_policy_extension_precedes_withdrawal',
+        'settlement_hold_defers_custody_clocks_until_actual_removal',
         'creation_pins_once_and_capacity_is_reclaimed_only_after_retirement_delay',
         'pending_original_evidence_delays_reclamation_without_native_height_arithmetic',
         'retirement_keeps_the_final_same_carrier_merge_after_the_live_record_is_removed',
@@ -501,6 +531,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'restore_lane_custody_refusal_keeps_original_typed_local_error',
     )),
     ('native beacon custody', 'sumeragi/epoch_beacon/producer.rs', 'sumeragi/epoch_beacon/producer/tests.rs', 'tests', 'sumeragi::epoch_beacon::producer::tests', (
+        'every_partial_requires_the_exact_sender_in_the_original_epoch',
         'all_seats_drive_real_shares_once_and_followers_use_only_transported_pulse',
         'wrong_source_sender_and_proof_never_change_the_owned_round',
         'explicitly_anchored_no_demand_needs_neither_session_nor_fake_observer_key',
@@ -523,6 +554,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'pending_parliament_slots_create_no_native_control_demand_and_never_block_unrelated_work',
         'npos_boundary_pulse_stays_mandatory_with_or_without_pending_parliament_slots',
         'sccp_panel_draw_reads_the_original_pulse_at_its_actual_carrying_height',
+        'sccp_native_g0_seats_the_parent_electorate_only_at_term_without_due_work',
     )),
     ('native frozen epoch schedule', 'sumeragi/schedule.rs', 'sumeragi/schedule/tests.rs', 'tests', 'sumeragi::schedule::tests', (
         'chain_params_record_round_trips_the_core_and_on_chain_forms',
@@ -590,6 +622,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'checkpoint_durability_deferral_keeps_original_execution_and_append',
     )),
     ('native driver kernel', 'sumeragi/driver/tests/mod.rs', 'sumeragi/driver/tests/kernel.rs', 'kernel', 'sumeragi::driver::tests::kernel', (
+        'pending_custody_coalesces_acquire_only_for_a_wanted_body_in_the_original_pool',
         'kernel_refuses_unfunded_waiter_before_constructing_consensus',
         'tick_first_then_local_then_messages',
         'own_and_foreign_messages_are_dropped',
@@ -600,6 +633,15 @@ NATIVE_CORE_TEST_OWNERS = (
         'publication_recovery_halts_before_poll_and_preserves_safety_persistence',
         'frame_limits_cover_both_atomic_boundary_configs_without_pending_fallback',
         'core_discard_routes_the_same_authorized_keep_set_to_payload_lifetime',
+        'release_follows_its_lock_record',
+        'sole_verified_record_bounds_restored_body_views',
+        'retired_installation_disables_ceiling_and_retains_restart_checks',
+        'restart_prunes_applied_files_before_spending_their_capacity',
+        'full_store_refuses_body_before_core',
+        'next_applied_body_admitted_beyond_full_store',
+        'applied_original_does_not_block_a_body_already_ahead_of_prune',
+        'contradiction_refuses_restart_until_quarantine',
+        'startup_retains_only_the_verified_prepare_with_its_stored_body',
     )),
     ('native driver fault conformance', 'sumeragi/driver/tests/mod.rs', 'sumeragi/driver/tests/conformance.rs', 'conformance', 'sumeragi::driver::tests::conformance', (
         'f09_loss_duplication_reordering',
@@ -611,6 +653,17 @@ NATIVE_CORE_TEST_OWNERS = (
         'exact_quorum_adversary_commits_through_driver',
         'o2_kill_at_each_write_completion',
         'long_write_failure_keeps_queues_bounded',
+        'lock_race_bodies_released_through_driver',
+        'body_store_full_replica_rejoins',
+        'f40_signed_prefix_recovers_with_quorum_under_pressure',
+        'f40_all_holders_restart_after_the_last_signed_view',
+        'f40_two_restarted_and_two_live_holders_recover_the_last_signed_view',
+        'f40_restarts_recover_the_first_prepare_after_a_two_two_split',
+        'f40_restarts_recover_the_first_prepare_after_four_distinct_last_views',
+        'f40_disjoint_restart_requires_room_for_the_exact_prepare_body',
+        'f40_disjoint_pair_retains_custody_until_a_third_store_reopens_in_view',
+        'f40_full_disjoint_stores_recover_when_the_third_original_signer_returns',
+        'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum',
     )),
     ('native lane sample finalizer', 'sumeragi/lanes/step.rs', 'sumeragi/lanes/step/sample_owner_tests.rs', 'sample_owner_tests', 'sumeragi::lanes::step::sample_owner_tests', (
         'sample_finalizer_refusal_preserves_exact_source_and_retry_funds_only_suffix',
@@ -699,11 +752,13 @@ NATIVE_CORE_TEST_OWNERS = (
         'an_anchor_the_node_has_not_applied_is_never_a_verdict',
     )),
     ('native lane original execution and first Prepare custody', 'sumeragi/lanes/executor.rs', 'sumeragi/lanes/executor/native_decode_tests.rs', 'native_decode_tests', 'sumeragi::lanes::executor::native_decode_tests', (
+        'live_and_recovered_lane_admission_agree_at_committed_closing_anchor',
         'signed_four_validator_lane_execution_refusal_never_caches_invalid_or_publishes',
         'anchor_read_refusal_retains_original_lane_body_until_capacity_returns',
         'signed_four_validator_lane_recovery_keeps_available_phase_and_exact_original_owners',
         'signed_lane_clock_retains_original_admission_until_exact_boundary_and_certified_replay',
         'signed_lane_clock_wait_cannot_reuse_a_foreign_anchor_identity',
+        'cached_lane_verdict_requires_its_original_anchor_before_execution_or_preparation',
         'native_lane_first_prepare_rechecks_pinned_clock_after_execution',
         'native_lane_first_prepare_admission_binds_original_source_and_retains_its_charge',
         'native_lane_first_prepare_owner_refusal_preserves_original_decoded_admission',
@@ -712,6 +767,7 @@ NATIVE_CORE_TEST_OWNERS = (
     ('native original proposal work and captured time', 'sumeragi/payload.rs', 'sumeragi/payload/work_tests.rs', 'work_tests', 'sumeragi::payload::work_tests', (
         'native_lane_merge_is_work_without_a_direct_network_execution_leaf',
         'outputs_and_empty_context_cannot_create_proposal_work',
+        'reserved_proposal_keeps_canonical_bytes_and_exact_backing_across_retry',
         'fresh_proposal_progress_recheck_uses_captured_time_with_original_signed_input',
         'merge_floor_avoids_duplicate_original_parent_build_with_exact_wire_parity',
         'empty_work_and_cadence_overflow_refuse_before_any_parent_build',
@@ -753,6 +809,9 @@ def validate_native_source_inventory(root, *, owners=NATIVE_CORE_TEST_OWNERS,
                                      windows_only=NATIVE_WINDOWS_ONLY_TESTS):
     """Require the complete reviewed native declaration census and parent registration."""
     mask = rust_source_masker(root)
+    # Several suites share a large parent module. Read it on each visit but
+    # only rescan identical Rust text once within this inventory check.
+    mask_parent = lru_cache(maxsize=16)(mask)
     package = Path(root) / "crates/iroha_core/src"
     # Attribute blocks before and after #[test] are captured to find an attached #[cfg(windows)].
     declarations = re.compile(r"((?:#\[[^\]]*\]\s*)*)#\[(?:tokio::)?test(?:\([^\]]*\))?\]\s*((?:#\[[^\]]*\]\s*)*)(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*\(")
@@ -768,7 +827,7 @@ def validate_native_source_inventory(root, *, owners=NATIVE_CORE_TEST_OWNERS,
             raise ValueError("native owners repeat exact test selectors")
         seen.update(selected)
         parent_text = (package / parent).read_text()
-        parent_mask = mask(parent_text)
+        parent_mask = mask_parent(parent_text)
         registrations = list(re.finditer(r"\bmod\s+" + re.escape(module) + r"\s*([;{])", parent_mask))
         target = (package / source).resolve()
         bound = []

@@ -224,35 +224,62 @@ fn source(state: &State, count: u32) -> SignedBlock {
     builder.build_with_signature(0, ALICE_KEYPAIR.private_key())
 }
 
-#[test]
-fn checked_proposal_input_root_matches_every_shape_and_charges_the_original_metered_read() {
+// Sealed commitments hash their full frame on each visit. A skipped traversal
+// is observable in Norito's cumulative work counters even on a warm input.
+fn sealed_input_block(state: &State, count: u32) -> SignedBlock {
     use iroha_data_model::transaction::signed::{
         SealedTransactionCommitmentPayload, SignedSealedTransactionCommitment,
     };
+
+    let mut builder = BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0));
+    for index in 0..count {
+        let payload = SealedTransactionCommitmentPayload::new(
+            state.network_id,
+            ALICE_ID.clone(),
+            Hash::new(index.to_le_bytes()),
+            4,
+            10,
+            None,
+        );
+        builder.push_sealed_transaction_commitment(SignedSealedTransactionCommitment::sign(
+            payload,
+            ALICE_KEYPAIR.private_key(),
+        ));
+    }
+    builder.build_with_signature(0, ALICE_KEYPAIR.private_key())
+}
+
+fn measured_encode_work<T>(read: impl FnOnce() -> T) -> (T, usize, usize) {
     use norito::core::{
         EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
     };
 
+    let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+    let limits = EncodeWorkLimits {
+        max_frame_bytes: 1 << 20,
+        max_byte_visits: usize::MAX,
+        max_operations: usize::MAX,
+        max_depth: 128,
+    };
+    let result = with_cumulative_encode_work(&mut budget, || {
+        with_bounded_encode_work(limits, || Ok(read()))
+    })
+    .unwrap()
+    .unwrap();
+    (
+        result,
+        budget.remaining_byte_visits(),
+        budget.remaining_operations(),
+    )
+}
+
+#[test]
+fn checked_proposal_input_root_matches_every_shape_and_charges_the_original_metered_read() {
+    use iroha_crypto::MerkleTree;
+
     let state = state(16_384);
     for count in [0_u32, 1, 3, 4] {
-        // A sealed entrypoint hashes its full frame on each visit, making a
-        // skipped traversal observable in Norito's cumulative work counters.
-        let mut builder = BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0));
-        for index in 0..count {
-            let payload = SealedTransactionCommitmentPayload::new(
-                state.network_id,
-                ALICE_ID.clone(),
-                Hash::new(index.to_le_bytes()),
-                4,
-                10,
-                None,
-            );
-            builder.push_sealed_transaction_commitment(SignedSealedTransactionCommitment::sign(
-                payload,
-                ALICE_KEYPAIR.private_key(),
-            ));
-        }
-        let block = builder.build_with_signature(0, ALICE_KEYPAIR.private_key());
+        let block = sealed_input_block(&state, count);
         let independent = || {
             MerkleTree::root_from_typed_leaves(
                 block.network_entrypoints().map(TransactionEntrypoint::hash),
@@ -260,44 +287,24 @@ fn checked_proposal_input_root_matches_every_shape_and_charges_the_original_mete
             .map(Hash::from)
         };
         let expected = independent();
-        assert_eq!(checked_proposal_input_root(&block).unwrap()(), expected);
+        let checked = ExecutionSource::checked(&block).unwrap();
+        assert!(std::ptr::eq(checked.block(), &block));
+        assert_eq!(checked.input_root(), expected);
         norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
-            assert_eq!(checked_proposal_input_root(&block).unwrap()(), expected);
+            assert_eq!(
+                ExecutionSource::checked(&block).unwrap().input_root(),
+                expected
+            );
+            assert_eq!(checked.input_root(), expected);
         });
 
-        // The caller may enter a meter after validating the proposal. The
-        // conditional read must charge exactly the same work as a fresh root.
-        let read_and_charge = |original: bool| {
-            let checked_root = checked_proposal_input_root(&block).unwrap();
-            let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
-            let limits = EncodeWorkLimits {
-                max_frame_bytes: 1 << 20,
-                max_byte_visits: usize::MAX,
-                max_operations: usize::MAX,
-                max_depth: 128,
-            };
-            let root = with_cumulative_encode_work(&mut budget, || {
-                with_bounded_encode_work(limits, || {
-                    Ok(if original {
-                        independent()
-                    } else {
-                        checked_root()
-                    })
-                })
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(root, expected);
-            (
-                budget.remaining_byte_visits(),
-                budget.remaining_operations(),
-            )
-        };
-        let spent = read_and_charge(true);
+        // Retention may enter a meter after the original comparison.
+        let original = measured_encode_work(independent);
+        assert_eq!(original.0, expected);
         if count > 0 {
-            assert!(spent.1 < usize::MAX);
+            assert!(original.2 < usize::MAX);
         }
-        assert_eq!(read_and_charge(false), spent);
+        assert_eq!(measured_encode_work(|| checked.input_root()), original);
     }
 }
 
@@ -320,6 +327,57 @@ fn row(index: u32, trace_bytes: usize) -> NetworkExecutionOutputV1 {
         input_index: index,
         result: TransactionResult::new(Ok(steps)),
         completions: vec![],
+    }
+}
+
+#[test]
+fn retained_row_census_matches_ordered_measurement_across_worker_and_codec_scopes() {
+    use super::seal::{MEASURED_ROWS, recount_during_inventory, retained_row_bytes};
+
+    let rows: Vec<_> = (0..513)
+        .map(|i| ExecutionOutputV1::Network(row(i, 0)))
+        .collect();
+    let mixed: Vec<_> = (0..513)
+        .map(|i| match i % 4 {
+            0 => ExecutionOutputV1::network_output_limit_rejection(i),
+            n => ExecutionOutputV1::Network(row(i, [0, 0, 127, 128][n as usize])),
+        })
+        .collect();
+    for threads in [1, 3] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let check = |n: usize, dispatched: bool| {
+            let expected = retained_row_bytes(&rows[..n]).unwrap();
+            let before = MEASURED_ROWS.get();
+            // The State owner is thread-bound and may return non-Send data.
+            let owner = std::rc::Rc::new(());
+            let (returned, measured) =
+                recount_during_inventory(&rows[..n], Some(&pool), || Ok::<_, ()>(owner.clone()))
+                    .unwrap();
+            assert!(std::rc::Rc::ptr_eq(&owner, &returned));
+            assert_eq!(measured, Ok(expected));
+            assert_eq!(MEASURED_ROWS.get() - before, if dispatched { 0 } else { n });
+        };
+        let expected = retained_row_bytes(&mixed).unwrap();
+        let before = MEASURED_ROWS.get();
+        let (_, measured) =
+            recount_during_inventory(&mixed, Some(&pool), || Ok::<_, ()>(())).unwrap();
+        assert_eq!(measured, Ok(expected));
+        assert_eq!(MEASURED_ROWS.get() - before, mixed.len());
+        let refusal = recount_during_inventory(&rows, Some(&pool), || Err::<(), _>("inventory"));
+        assert_eq!(refusal, Err("inventory"));
+        for n in [0, 1, 255, 256, 257, rows.len()] {
+            check(n, threads > 1 && n >= 256);
+        }
+        {
+            let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            check(rows.len(), false);
+        }
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 22), || {
+            check(rows.len(), false);
+        });
     }
 }
 
@@ -357,6 +415,111 @@ fn retained<'a>(block: &'a StateBlock<'_>) -> &'a RetainedExecutionOutputs {
         ExecutionOutputPlanState::Retained(outputs) => outputs,
         _ => panic!("producer did not retain its completed rows"),
     }
+}
+
+#[test]
+fn output_children_borrow_frozen_contexts_and_leave_counter_storage_in_place() {
+    let state = state(16_384);
+    let (mut block, _recording) = recorded_component_block(&state, source(&state, 1).header());
+    let space = iroha_model_base::topology::DataSpaceId::UNIVERSAL;
+    block.axt_next_handle_counters.insert(space, 97);
+    let original = std::ptr::from_ref(&block.axt_next_handle_counters[&space]);
+    let frozen = std::ptr::from_ref(block.axt_block_start_snapshot());
+    let context = block.fastpq_source_context.as_ref().unwrap().clone();
+    let owners = std::sync::Arc::strong_count(&context);
+    for apply in [false, true, false] {
+        let attempt = OutputTransaction::new(&mut block).unwrap();
+        let tx = &attempt.transaction;
+        assert_eq!(std::ptr::from_ref(tx.axt_block_start_snapshot), frozen);
+        assert_eq!(
+            std::ptr::from_ref(&tx.axt_next_handle_counters[&space]),
+            original
+        );
+        assert!(std::sync::Arc::ptr_eq(tx.fastpq_source_context, &context));
+        assert_eq!(std::sync::Arc::strong_count(&context), owners);
+        if apply {
+            attempt.apply().unwrap();
+        } else {
+            drop(attempt);
+        }
+        assert_eq!(block.axt_next_handle_counters[&space], 97);
+        assert_eq!(
+            std::ptr::from_ref(&block.axt_next_handle_counters[&space]),
+            original
+        );
+    }
+}
+
+#[cfg(feature = "zk-preverify")]
+#[test]
+fn output_dedup_forks_on_first_edit_and_rolls_back_on_unwind() {
+    let state = state(16_384);
+    let (mut block, _recording) = recorded_component_block(&state, source(&state, 1).header());
+    let earlier = iroha_data_model::proof::ProofBox::new("output-fixture".into(), vec![1]);
+    // Ordinary preverification retains its original immediate block scope.
+    assert!(block.transaction().zk_dedup.check_and_insert(&earlier));
+    let cache = std::ptr::from_ref(&block.zk_dedup);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut attempt = OutputTransaction::new(&mut block).unwrap();
+        let child = &mut attempt.transaction.zk_dedup;
+        assert_eq!(std::ptr::from_ref(&**child), cache);
+        assert!(child.check_and_insert(&proof()));
+        assert_ne!(std::ptr::from_ref(&**child), cache);
+        assert!(!child.check_and_insert(&earlier));
+        panic!("discard output after preverification");
+    }));
+    assert_eq!(
+        unwound.unwrap_err().downcast_ref::<&str>().copied(),
+        Some("discard output after preverification")
+    );
+    let mut next = OutputTransaction::new(&mut block).unwrap();
+    assert_eq!(std::ptr::from_ref(&*next.transaction.zk_dedup), cache);
+    assert!(next.transaction.zk_dedup.check_and_insert(&proof()));
+    assert!(!next.transaction.zk_dedup.check_and_insert(&proof()));
+    next.apply().unwrap();
+    assert!(!block.zk_dedup.check_and_insert(&proof()));
+    assert!(!block.zk_dedup.check_and_insert(&earlier));
+}
+
+#[test]
+fn output_child_slot_rolls_back_before_an_ordinary_sibling_opens() {
+    let state = state(16_384);
+    let source = source(&state, 1);
+    let (mut block, _recording) = recorded_component_block(&state, source.header());
+    let original = block.world.parameters.get().block().max_transactions();
+    let fragments = block.committed_fragment_count();
+    {
+        let mut attempt = OutputTransaction::new(&mut block).unwrap();
+        let child = &mut attempt.transaction;
+        assert!(std::ptr::eq(
+            child.world.payment_keys.unwrap(),
+            child.prepared_transfer_digests
+        ));
+        write_state(child, 7);
+    }
+    assert_eq!(block.committed_fragment_count(), fragments);
+    assert!(exec_witness::snapshot_exec_witness().writes.is_empty());
+    let mut sibling = block.try_transaction().unwrap();
+    assert!(std::ptr::eq(
+        sibling.world.payment_keys.unwrap(),
+        sibling.prepared_transfer_digests
+    ));
+    assert_eq!(
+        sibling.world.parameters.get().block().max_transactions(),
+        original
+    );
+    write_state(&mut sibling, 9);
+    sibling.apply();
+    assert_eq!(
+        block
+            .world
+            .parameters
+            .get()
+            .block()
+            .max_transactions()
+            .get(),
+        9
+    );
 }
 
 #[test]
@@ -483,6 +646,63 @@ fn canonical_exact_row_limit_accepts_and_one_byte_less_rolls_back() {
 }
 
 #[test]
+fn network_row_slots_append_or_fill_only_skipped_positions_in_reserved_storage() {
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [0, 2, 1, 3], [2, 3, 0, 1]] {
+        let mut rows = Vec::with_capacity(order.len());
+        let backing = (rows.as_ptr(), rows.capacity());
+        let mut resolved = [false; 4];
+        let mut expected = [false; 4];
+        let mut prefix = 0_usize;
+        for index in order {
+            let slot = NetworkRowSlot::prepare(&mut rows, &mut resolved, index).unwrap();
+            assert_eq!(slot.rows.len(), prefix.max(index));
+            slot.retain(ExecutionOutputV1::Network(row(
+                u32::try_from(index).unwrap(),
+                0,
+            )));
+            expected[index] = true;
+            prefix = prefix.max(index + 1);
+            assert_eq!(resolved, expected);
+            assert_eq!(rows.len(), prefix);
+            assert_eq!((rows.as_ptr(), rows.capacity()), backing);
+            for (position, output) in rows.iter().enumerate() {
+                assert_eq!(
+                    output.network_index(),
+                    Some(u32::try_from(position).unwrap())
+                );
+                assert_eq!(output.is_output_limit_rejection(), !expected[position]);
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    let mut resolved = [false; 2];
+    assert!(NetworkRowSlot::prepare(&mut rows, &mut resolved, 1).is_err());
+    assert_eq!(rows.capacity(), 0);
+    assert_eq!(resolved, [false; 2]);
+}
+
+#[test]
+fn unresolved_network_row_gaps_cannot_be_sealed_as_real_terminals() {
+    let state = state(16_384);
+    let source = source(&state, 3);
+    let (mut block, _recording) = recorded_component_block(&state, source.header());
+    block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let result = block.produce_ordinary_execution_outputs(&source, |producer| {
+        assert!(producer.rows.is_empty());
+        assert!(producer.rows.capacity() >= 3);
+        producer.try_apply_network_success(2, |_, _| Ok(row(2, 0)))?;
+        assert_eq!(producer.rows.len(), 3);
+        assert_eq!(producer.network_resolved, [false, false, true]);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(matches!(
+        block.execution_output_plan,
+        Some(ExecutionOutputPlanState::Poisoned)
+    ));
+}
+
+#[test]
 fn actual_execution_order_preserves_canonical_network_output_positions() {
     let state = state(16_384);
     let source = source(&state, 3);
@@ -490,15 +710,22 @@ fn actual_execution_order_preserves_canonical_network_output_positions() {
     block.reserve_ordinary_execution_outputs(&source).unwrap();
     block
         .produce_ordinary_execution_outputs(&source, |producer| {
+            let backing = (producer.rows.as_ptr(), producer.rows.capacity());
+            assert!(producer.rows.is_empty());
             for index in [2, 0, 1] {
                 assert_eq!(
                     producer.try_apply_network_success(index, |_, _| Ok(row(index, 0)))?,
                     NetworkSuccessDisposition::Applied
                 );
+                assert_eq!((producer.rows.as_ptr(), producer.rows.capacity()), backing);
             }
             finish_empty_internal(producer)
         })
         .unwrap();
+    assert_eq!(
+        retained(&block).input_root,
+        source.network_input_merkle_tree().root().map(Hash::from)
+    );
     assert_eq!(
         retained(&block).rows,
         (0..3)
@@ -547,8 +774,30 @@ fn changed_source_cannot_take_reserved_plan_or_run_body() {
     let state = state(16_384);
     let source = source(&state, 1);
     let foreign = super::tests::source(&state, 2);
+    let stale = SignedBlock::presigned(
+        source.signatures().next().unwrap().clone(),
+        source.header(),
+        foreign.external_transactions().skip(1).cloned().collect(),
+    );
+    assert_eq!(stale.header(), source.header());
+    assert_eq!(
+        stale.network_entrypoint_count(),
+        source.network_entrypoint_count()
+    );
+    assert_ne!(
+        stale.network_input_merkle_commitment(),
+        source.network_input_merkle_commitment()
+    );
     let (mut block, _recording) = recorded_component_block(&state, source.header());
+    assert!(block.reserve_ordinary_execution_outputs(&stale).is_err());
     block.reserve_ordinary_execution_outputs(&source).unwrap();
+    assert!(
+        block
+            .produce_ordinary_execution_outputs(&stale, |_| panic!(
+                "changed input under original header"
+            ))
+            .is_err()
+    );
     assert!(
         block
             .produce_ordinary_execution_outputs(&foreign, |_| panic!("foreign source"))
@@ -1246,7 +1495,7 @@ fn refused_output_apply_keeps_state_witness_and_auxiliary_rollback_armed() {
         let events = block.world.external_event_buf.len();
         let fragments = block.committed_fragment_count();
         let mut attempt = OutputTransaction::new(&mut block).unwrap();
-        let tx = attempt.transaction.as_mut().unwrap();
+        let tx = &mut attempt.transaction;
         write_state(tx, 7);
         let expected = match refusal {
             0 => {

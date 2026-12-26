@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{G_HASH, G_RESULT, I, W, initial_record, result_of};
+use super::{G_HASH, G_RESULT, I, W, result_of};
 use crate::{
     api::{Action, CommittedTip, Event, HaltReason, Init, LocalParams},
     availability::{
@@ -38,8 +38,30 @@ pub(super) struct Node {
     pub evidence: usize,
 }
 
-pub(super) struct Cluster {
-    pub v: FakeValidators,
+/// Allow the same cluster driver to exercise detached production signatures.
+pub(super) trait ClusterRoster {
+    type Scheme: crate::crypto::Crypto + Clone + 'static;
+    type Validator: Signer + Clone + 'static;
+    fn crypto(&self) -> &Self::Scheme;
+    fn member(&self, index: usize) -> &Self::Validator;
+    fn committee(&self) -> &crate::types::Committee;
+}
+impl ClusterRoster for FakeValidators {
+    type Scheme = crate::testing::FakeCrypto;
+    type Validator = crate::testing::FakeSigner;
+    fn crypto(&self) -> &Self::Scheme {
+        &self.crypto
+    }
+    fn member(&self, index: usize) -> &Self::Validator {
+        self.signer(u32::try_from(index).unwrap())
+    }
+    fn committee(&self) -> &crate::types::Committee {
+        &self.committee
+    }
+}
+
+pub(super) struct Cluster<V = FakeValidators> {
+    pub v: V,
     pub nodes: Vec<Node>,
     pub now: Millis,
     queue: BTreeMap<(Millis, u64), (usize, Event)>,
@@ -77,21 +99,17 @@ impl Cluster {
     pub fn with(n: usize, local: LocalParams, params: ChainParams, idle: bool) -> Self {
         Self::with_validators(FakeValidators::new(n, 7, None), local, params, idle)
     }
-
-    pub fn with_validators(
-        v: FakeValidators,
-        local: LocalParams,
-        params: ChainParams,
-        idle: bool,
-    ) -> Self {
-        let n = v.committee.n();
+}
+impl<V: ClusterRoster> Cluster<V> {
+    pub fn with_validators(v: V, local: LocalParams, params: ChainParams, idle: bool) -> Self {
+        let n = v.committee().n();
         let mut cluster = Self {
             nodes: (0..n)
                 .map(|i| Node {
                     core: None,
                     budget: iroha_allocation::AllocationBudget::new(1 << 30),
                     acquisitions: BTreeMap::new(),
-                    key: v.key(u32::try_from(i).unwrap()),
+                    key: v.member(i).public_key().clone(),
                     record: None,
                     bodies: BTreeMap::new(),
                     store: Vec::new(),
@@ -120,7 +138,11 @@ impl Cluster {
         };
         for i in 0..n {
             let key = cluster.nodes[i].key.clone();
-            cluster.nodes[i].record = Some(initial_record(&cluster.v, &key));
+            cluster.nodes[i].record = Some(
+                crate::safety::SafetyRecord::fresh(I, crate::testing::TEST_EPOCH.id, key, 0, None)
+                    .encode(cluster.v.crypto())
+                    .expect("encode initial record"),
+            );
         }
         for i in 0..n {
             cluster.start(i);
@@ -131,7 +153,7 @@ impl Cluster {
     fn config(&self) -> HeightConfig {
         HeightConfig {
             epoch: Box::new(crate::testing::TEST_EPOCH),
-            committee: self.v.committee.clone(),
+            committee: self.v.committee().clone(),
             params: self.params,
         }
     }
@@ -178,15 +200,15 @@ impl Cluster {
             configs,
             recent_headers: node.store.iter().map(|(b, _)| b.header().clone()).collect(),
         };
-        let signer: std::sync::Arc<dyn Signer> =
-            std::sync::Arc::new(self.v.signer(u32::try_from(i).unwrap()).clone());
+        let signer: std::sync::Arc<dyn Signer> = std::sync::Arc::new(self.v.member(i).clone());
         let (core, actions) = Core::new(
             self.local,
             init,
             vec![signer],
-            Box::new(self.v.crypto.clone()),
+            Box::new(self.v.crypto().clone()),
             node.budget.clone(),
             self.now,
+            &[],
         )
         .expect("valid configuration");
         self.nodes[i].core = Some(core);
@@ -246,10 +268,10 @@ impl Cluster {
             }
             match action {
                 Action::PersistSafety(record) => {
-                    self.nodes[i].record = Some(record.encode(&self.v.crypto).unwrap());
+                    self.nodes[i].record = Some(record.encode(self.v.crypto()).unwrap());
                 }
                 Action::StoreBody { block } => {
-                    let bh = block.hash(&self.v.crypto);
+                    let bh = block.hash(self.v.crypto());
                     self.nodes[i].bodies.insert(bh, block);
                 }
                 Action::Send { to, msg } => self.send(i, &to, &msg),
@@ -291,7 +313,7 @@ impl Cluster {
                     self.schedule(self.now + 1, i, Event::PayloadBuilt { req, payload });
                 }
                 Action::Execute { block, req, .. } => {
-                    let bh = block.hash(&self.v.crypto);
+                    let bh = block.hash(self.v.crypto());
                     self.schedule(
                         self.now + self.exec_delay,
                         i,
@@ -352,8 +374,8 @@ impl Cluster {
                             I,
                             &config,
                             &self.nodes[i].budget,
-                            &self.v.crypto,
-                            self.v.signer(u32::try_from(i).unwrap()),
+                            self.v.crypto(),
+                            self.v.member(i),
                         )
                         .unwrap_or_else(|(_, e)| panic!("author: {e:?}"))
                         .body;
@@ -362,7 +384,7 @@ impl Cluster {
                 Action::AcquirePayload { source, manifest } => {
                     let bh = source.block_hash();
                     let mut job = PayloadAcquisition::new(source, manifest);
-                    match job.prepare(&self.nodes[i].budget, &self.v.crypto) {
+                    match job.prepare(&self.nodes[i].budget, self.v.crypto()) {
                         Ok(()) => {
                             self.nodes[i].acquisitions.entry(bh).or_insert(job);
                         }
@@ -379,8 +401,8 @@ impl Cluster {
                 Action::ReceivePayloadChunk { chunk, .. } => {
                     let bh = chunk.block_hash;
                     if let Some(mut job) = self.nodes[i].acquisitions.remove(&bh) {
-                        let _ = job.push(chunk, &self.nodes[i].budget, &self.v.crypto);
-                        match job.complete(&self.nodes[i].budget, &self.v.crypto) {
+                        let _ = job.push(chunk, &self.nodes[i].budget, self.v.crypto());
+                        match job.complete(&self.nodes[i].budget, self.v.crypto()) {
                             Ok(block) => {
                                 self.schedule(self.now + 1, i, Event::BodyAvailable { block })
                             }
@@ -411,7 +433,7 @@ impl Cluster {
                                 .unwrap(),
                         );
                         let block = job
-                            .complete(&self.nodes[i].budget, &self.v.crypto)
+                            .complete(&self.nodes[i].budget, self.v.crypto())
                             .unwrap_or_else(|(_, e)| panic!("restoration: {e:?}"));
                         self.schedule(self.now + 1, i, Event::BodyAvailable { block });
                     } else {
@@ -507,7 +529,7 @@ impl Cluster {
         for peer in peers {
             self.send(i, peer, &manifest);
         }
-        for index in 0..shape.chunk_count() {
+        for index in std::iter::successors(Some(0), |&i| shape.next_interleaved_chunk(i)) {
             let mut bytes = RowBytes::from_untrusted(
                 encoded.codeword()[shape.chunk_range(index).unwrap()].to_vec(),
             )
@@ -516,7 +538,7 @@ impl Cluster {
             let chunk = WireMessage::PayloadChunk(PayloadChunk {
                 instance: I,
                 height: body.header().height,
-                block_hash: body.hash(&self.v.crypto),
+                block_hash: body.hash(self.v.crypto()),
                 index: u32::try_from(index).unwrap(),
                 bytes,
             });
@@ -1093,4 +1115,62 @@ fn det_l24_lost_proposal_copy() {
     assert_eq!(received, request_time + c.latency, "A replies immediately");
     assert!(seen.c_prepared, "C Prepared at ({target}, 0)");
     assert_eq!(c.commit_views.get(&target), Some(&0), "view 0 commits");
+}
+
+#[test]
+fn four_mldsa_validators_commit_through_wire_custody_and_restart() {
+    use crate::crypto::{
+        Verifier,
+        mldsa::tests::{Native, Validator, roster},
+    };
+    use crate::types::{Committee, ML_DSA_SIGNATURE_LEN};
+    struct Validators(Committee, Vec<Validator>);
+    impl ClusterRoster for Validators {
+        type Scheme = Native;
+        type Validator = Validator;
+        fn crypto(&self) -> &Native {
+            &Native
+        }
+        fn member(&self, i: usize) -> &Validator {
+            &self.1[i]
+        }
+        fn committee(&self) -> &Committee {
+            &self.0
+        }
+    }
+    let (committee, validators) = roster();
+    let mut cluster = Cluster::with_validators(
+        Validators(committee, validators),
+        LocalParams::default(),
+        ChainParams::default(),
+        false,
+    );
+    let all = [0, 1, 2, 3];
+    for first in [true, false] {
+        let start = cluster.min_height(&all);
+        if !first {
+            cluster.crash(2);
+            cluster.start(2);
+        }
+        let deadline = cluster.now + 15_000;
+        while cluster.min_height(&all) == start && cluster.now < deadline {
+            cluster.run_until(cluster.now + 100);
+        }
+        assert!(
+            cluster.min_height(&all) > start,
+            "all native cores must make progress"
+        );
+        let verifier = Verifier::new(
+            &Native,
+            &I,
+            &crate::testing::TEST_EPOCH.id,
+            cluster.v.committee(),
+        );
+        for node in &cluster.nodes {
+            assert!(node.halted.is_none());
+            let (body, qc) = node.store.last().unwrap();
+            assert_eq!(qc.agg_sig.as_bytes().len(), 3 * ML_DSA_SIGNATURE_LEN);
+            assert!(verifier.verify_commit_qc(qc, Some(body.header())));
+        }
+    }
 }

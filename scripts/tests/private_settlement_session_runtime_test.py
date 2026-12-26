@@ -196,9 +196,7 @@ class RunnerCallbackControls(unittest.TestCase):
         economic = self.semantic_fixture.economics
         for patch in (mock.patch.object(economic, 'prepare_verification', return_value=self.fixture.fixture.bound),
                       mock.patch.object(economic, 'NativeVectorInvocation'),
-                      mock.patch.object(self.semantic, '_window', return_value=(
-                          {'cpu_time_ns': 1_000_000, 'sampled_peak_rss_bytes': 4096},
-                          {'window_ip_bytes': 125, 'counting_unit': 'ipv4_packet_bytes_including_ip_tcp_headers'}))):
+                      mock.patch.object(self.semantic, '_window', return_value=self.fixture.synthetic_window())):
             value = patch.start(); self.addCleanup(patch.stop)
             if patch.attribute == 'NativeVectorInvocation':
                 value.return_value.finish.return_value = verified

@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets
 /** Minimal JSON parser for Sora VPN Torii responses. */
 object VpnJsonParser {
 
-    private const val VPN_HELPER_TICKET_HEX_LENGTH = 1_576
+    private const val VPN_HELPER_TICKET_HEX_LENGTH = 1_578
     private const val RELAY_MLDSA65_PUBLIC_KEY_HEX_LENGTH = 3_904
     private const val U32_MAX = 4_294_967_295L
     private val EXIT_CLASSES = setOf("standard", "low-latency", "high-security")

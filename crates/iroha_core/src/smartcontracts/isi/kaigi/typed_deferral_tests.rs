@@ -30,7 +30,10 @@ fn assert_captured_scope(owner: &crate::execution_attempt::ExecutionDeferred) {
 
 fn create_instruction(record: &KaigiRecord, host: &AccountId) -> CreateKaigi {
     CreateKaigi {
-        call: iroha_data_model::kaigi::NewKaigi::with_defaults(record.id.clone(), host.clone()),
+        call: iroha_data_model::kaigi::NewKaigi {
+            room_policy: iroha_data_model::kaigi::KaigiRoomPolicy::Public,
+            ..iroha_data_model::kaigi::NewKaigi::with_defaults(record.id.clone(), host.clone())
+        },
         commitment: None,
         nullifier: None,
         roster_root: None,
@@ -110,8 +113,8 @@ fn stored_record_refusal_is_sticky_and_retries_original_json_without_publication
         .world
         .kaigi_account_dependencies
         .iter()
-        .map(|(id, dependencies)| (id.clone(), dependencies.clone()))
-        .collect::<BTreeMap<_, _>>();
+        .map(|(row, ())| row.clone())
+        .collect::<BTreeSet<_>>();
     let measurement = norito::core::DecodeBudgetContext::new(unlimited_decode_limits());
     {
         let mut transaction = block.transaction();
@@ -196,10 +199,8 @@ fn stored_record_refusal_is_sticky_and_retries_original_json_without_publication
             .world
             .kaigi_account_dependencies
             .iter()
-            .map(|(id, dependencies)| (id.clone(), dependencies.clone()))
-            .eq(dependencies
-                .iter()
-                .map(|(id, dependencies)| (id.clone(), dependencies.clone())))
+            .map(|(row, ())| row)
+            .eq(&dependencies)
     );
     // A refused apply poisons its carrier. Retire that carrier, then retry over
     // the same committed source, pool and finite decode owner in a fresh block.
@@ -225,10 +226,8 @@ fn stored_record_refusal_is_sticky_and_retries_original_json_without_publication
             .world
             .kaigi_account_dependencies
             .iter()
-            .map(|(id, dependencies)| (id.clone(), dependencies.clone()))
-            .eq(dependencies
-                .iter()
-                .map(|(id, dependencies)| (id.clone(), dependencies.clone())))
+            .map(|(row, ())| row)
+            .eq(&dependencies)
     );
     let before_retry = original_context.consumed_allocated_bytes();
     assert!(before_retry > 0 && before_retry <= u64::try_from(demand).unwrap());
@@ -259,12 +258,15 @@ fn stored_record_refusal_is_sticky_and_retries_original_json_without_publication
         block
             .world
             .kaigi_account_dependencies
-            .get(&participant)
-            .is_some_and(|rows| rows.contains(&(
-                KAIGI_DEPENDENCY_ACTIVE_CALL,
-                record.id.domain_id.clone(),
-                key
-            )))
+            .get(&(
+                participant.clone(),
+                (
+                    KAIGI_DEPENDENCY_ACTIVE_CALL,
+                    record.id.domain_id.clone(),
+                    key
+                )
+            ))
+            .is_some()
     );
     // The original counter backing is charged until its owner retires. No graph funding is inferred.
     let with_counter = pool.reserved_bytes();
@@ -367,5 +369,5 @@ fn indexed_record_refusal_preserves_unregister_guard_and_original_retry() {
         .unwrap();
     assert_eq!(stored, &original);
     assert_eq!(stored.get().as_ptr(), original_pointer);
-    assert!(block.world.kaigi_account_dependencies.get(&host).is_some());
+    assert!(!dependencies_of(&block.world.kaigi_account_dependencies, &host).is_empty());
 }

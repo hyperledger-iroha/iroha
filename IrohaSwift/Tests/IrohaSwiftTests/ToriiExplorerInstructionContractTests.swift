@@ -46,7 +46,9 @@ func explorerTransferBoxFixture(sourceAssetId: String, destination: String, quan
     var scope = CompactNoritoWriter()
     if parts.count == 3 {
         scope.writeUInt32LE(1)
-        scope.writeField(CompactNorito.encodeUInt64(UInt64(parts[2].dropFirst("dataspace:".count))!))
+        var id = CompactNoritoWriter()
+        id.writeField(CompactNorito.encodeUInt64(UInt64(parts[2].dropFirst("dataspace:".count))!))
+        scope.writeField(id.data)
     } else {
         scope.writeUInt32LE(0)
     }
@@ -94,14 +96,34 @@ func explorerBatchBoxFixture(quantities entries: [(String, String, String, Data)
 }
 
 final class ToriiExplorerInstructionContractTests: XCTestCase {
-    // Rust producer: crates/iroha_data_model/src/isi/generated_box_identity_tests.rs,
-    // checked-in instruction_box_generated_identity_frames.json / TransferBox.Asset.
-    private let rustAssetFrame = "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQAbAQAAAAAAAGjXJ8w0uSkIAg8OaXJvaGEudHJhbnNmZXKJAgEBAAAAAAAATlJUMAAApBdMeNY0H4+Y/Cra6O1nuQDZAAAAAAAAAIt6iOS5q/eOAgIAAADTAXZPAAAAAEohAAAAAAAAAAEAAZMB2wGfAS4B4AH3AeMBngGUAS8BtQGUAUEBGQELAfIBCwGcAUMBzwHMAYoBBQEaARUBJAGZAc8BOQErAXoBNyABlAH4AeUBWgF2AX0BTAG8AYQB/QHAAdkBRgG9AXgBegQAAAAACwUBAAAABwQAAAAATwAAAABKIQAAAAAAAAABAAGTAdsBnwEuAeAB9wHjAZ4BlAEvAbUBlAFBARkBCwHyAQsBnAFDAc8BzAGKAQUBGgEVASQBmQHPATkBKwF6ATc="
+    /// Read the frame emitted by the Rust data model so the Swift probe exercises
+    /// the same commitment encoding as the explorer route.
+    private func rustAssetFrame() throws -> Data {
+        struct Box: Decodable {
+            struct Variant: Decodable {
+                let variant: String
+                let instructionFrame: String
+            }
+            let nominal: String
+            let cases: [Variant]
+        }
+
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("crates/iroha_data_model/tests/fixtures/instruction_box_generated_identity_frames.json")
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let boxes = try decoder.decode([Box].self, from: Data(contentsOf: url))
+        let transfers = try XCTUnwrap(boxes.first { $0.nominal == "iroha_data_model::isi::transfer::TransferBox" })
+        let asset = try XCTUnwrap(transfers.cases.first { $0.variant == "Asset" })
+        return try XCTUnwrap(Data(hexString: asset.instructionFrame))
+    }
 
     func testRustAssetFrameDecodesCurrentBoxWithoutJSON() throws {
         let box = try decodeBox()
         XCTAssertEqual(box.wireId, "iroha.transfer")
-        XCTAssertEqual(box.instruction, rustAssetFrame)
+        XCTAssertEqual(box.instruction, try rustAssetFrame().base64EncodedString())
         XCTAssertEqual(box.framedSha256.count, 64)
     }
 
@@ -115,6 +137,22 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
         XCTAssertEqual(asset.destinationAccountId, authority)
         XCTAssertEqual(asset.assetDefinitionId,
             AssetDefinitionAddress.encode(uuidBytes: Data(hexString: "94f8e55a767d4cbc84fdc0d946bd787a")!))
+    }
+
+    func testScopedTransferProjectsTheOriginalAssetAndAccounts() throws {
+        let owner = try explorerAccountFixture(seed: 1)
+        let recipient = try explorerAccountFixture(seed: 2)
+        let definition = "6pEP9RjNoZ7beWkT3pLfKoM1dyfi"
+        let fixture = try explorerTransferBoxFixture(
+            sourceAssetId: "\(definition)#\(owner)#dataspace:42", destination: recipient, amount: "100"
+        )
+        let box = try JSONDecoder().decode([String: String].self, from: Data(fixture.utf8))
+        let item = try decodeItem(box: box, authority: owner)
+        guard case let .asset(asset)? = item.transferDetails() else { return XCTFail("Missing scoped transfer") }
+        XCTAssertEqual(asset.assetDefinitionId, definition)
+        XCTAssertEqual(asset.senderAccountId, owner)
+        XCTAssertEqual(asset.destinationAccountId, recipient)
+        XCTAssertEqual(asset.amount, "100")
     }
 
     func testRetiredAndUnknownBoxFieldsAreRejected() throws {
@@ -135,7 +173,8 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
             var box = try boxObject(); box["framed_sha256"] = digest
             XCTAssertThrowsError(try decodeBox(box))
         }
-        for value in [rustAssetFrame + "\n", String(rustAssetFrame.dropLast()), "*"] {
+        let frame = try rustAssetFrame().base64EncodedString()
+        for value in [frame + "\n", String(frame.dropLast()), "*"] {
             var box = try boxObject(); box["instruction"] = value
             XCTAssertThrowsError(try decodeBox(box))
         }
@@ -149,7 +188,7 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
     }
 
     func testWrongOuterSchemaChecksumPaddingAndTrailingBytesAreRejectedEvenWithCorrectDigest() throws {
-        let original = Data(base64Encoded: rustAssetFrame)!
+        let original = try rustAssetFrame()
         var checksum = original; checksum[40] ^= 1
         var flags = original; flags[39] = 0
         var schema = original; schema[6] ^= 1
@@ -185,7 +224,7 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
     }
 
     private func boxObject() throws -> [String: String] {
-        try fixtureObject(frame: Data(base64Encoded: rustAssetFrame)!)
+        try fixtureObject(frame: rustAssetFrame())
     }
     private func fixtureObject(frame: Data) throws -> [String: String] {
         try JSONDecoder().decode([String: String].self, from: Data(explorerInstructionBoxFixture(frame: frame, wireId: "iroha.transfer").utf8))

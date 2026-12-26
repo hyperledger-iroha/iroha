@@ -131,6 +131,7 @@ from sccp_reference.payload import (  # noqa: E402
     TAIRA,
     TON,
     TON_TESTNET,
+    TON_TESTNET_KUSD,
     decode_payload,
     identity_word,
     lane_bytes,
@@ -398,6 +399,11 @@ def test_identity_words():
     # ton-testnet: two's-complement int256(−3), under its own tag and domain
     assert identity_word(TON_TESTNET, rep(0x11)).hex() == "ff" * 31 + "fd"
     assert (TON_TESTNET.tag, TON_TESTNET.domain, TON_TESTNET.route_id) == (0x45, 6, "taira_ton_testnet_xor")
+    # its KUSD route: the same chain and word under a tag, domain and route id of its own
+    assert identity_word(TON_TESTNET_KUSD, rep(0x11)) == identity_word(TON_TESTNET, rep(0x11))
+    assert (TON_TESTNET_KUSD.tag, TON_TESTNET_KUSD.domain, TON_TESTNET_KUSD.route_id) == (
+        0x46, 7, "taira_ton_testnet_kusd")
+    assert BY_DOMAIN[7] is TON_TESTNET_KUSD
     assert BY_DOMAIN[6] is TON_TESTNET and BY_DOMAIN[4] is TON and 3 not in BY_DOMAIN and 5 not in BY_DOMAIN
     assert identity_word(TAIRA, rep(0x11)) == rep(0x11)
 
@@ -405,12 +411,13 @@ def test_identity_words():
 def test_payloads_and_message_ids_match_rust_payload_fixture():
     data = json.loads((FIXTURES / "payload_v1.json").read_text())
     network_id = unhex(data["taira_network_id"])
-    assert len(data["networks"]) == 5 and len(data["directions"]) == 8
+    assert len(data["networks"]) == 6 and len(data["directions"]) == 10
     for network in data["networks"]:
         profile = BY_DOMAIN[network["domain"]]
         assert (profile.name, profile.tag, profile.route_id, profile.account_codec) == (
             network["profile"], network["tag"], network["route_id"], network["account_codec"]
         )
+        assert network["asset_id"] == (None if profile is TAIRA else profile.asset_id)
         assert identity_word(profile, network_id) == unhex(network["identity_word"])
         assert network_bytes(profile, network_id) == unhex(network["network_bytes"])
     labels = set()
@@ -419,16 +426,24 @@ def test_payloads_and_message_ids_match_rust_payload_fixture():
         decoded = decode_payload(payload)
         assert payload_hash(payload) == unhex(direction["payload_hash"])
         source, dest = BY_DOMAIN[decoded.source_domain], BY_DOMAIN[decoded.dest_domain]
+        # Positive directions use real Ed25519 commitments. The envelope alone
+        # also accepts opaque codec-3 bytes, including retired account layouts.
+        account = decoded.sender if source is TAIRA else decoded.recipient
+        assert len(account) == 50 and account[:2] == b"\x04\x01", direction["label"]
         assert direction["label"] == f"{source.name}->{dest.name}"
         assert lane_bytes(source, dest, network_id) == unhex(direction["lane_bytes"])
         assert message_id(source, dest, network_id, payload) == unhex(direction["message_id"])
         labels.add(direction["label"])
-    # both TON profiles in both directions; a payload of one is not a payload of the other's route
-    assert {"sora-taira->ton-testnet", "ton-testnet->sora-taira", "sora-taira->ton-mainnet"} <= labels
+    # every TON profile in both directions; a payload of one is not a payload of another's route
+    assert {f"sora-taira->{name}" for name in ("ton-mainnet", "ton-testnet", "ton-testnet-kusd")} <= labels
+    assert {f"{name}->sora-taira" for name in ("ton-mainnet", "ton-testnet", "ton-testnet-kusd")} <= labels
     by_label = {row["label"]: row for row in data["directions"]}
-    for label, other_domain in (("sora-taira->ton-mainnet", 6), ("sora-taira->ton-testnet", 4)):
+    for label, other_domain in (
+        ("sora-taira->ton-mainnet", 6), ("sora-taira->ton-testnet", 4),
+        ("sora-taira->ton-testnet", 7), ("sora-taira->ton-testnet-kusd", 6),
+    ):
         crossed = bytearray(unhex(by_label[label]["payload"]))
-        crossed[6:10] = other_domain.to_bytes(4, "big")  # the other TON profile's domain under this route id
+        crossed[6:10] = other_domain.to_bytes(4, "big")  # another TON profile's domain under this route id
         with pytest.raises(SccpError):
             decode_payload(bytes(crossed))
     # Every payload the Rust codec refuses is refused here too, the retired domain 5 and codec 5 included.
@@ -837,6 +852,45 @@ def test_rotation_deadline_is_anchored_at_t_eff():
     x = _x(k0, 1100, flags=FLAG_ACTIVE | FLAG_ROTATION, validity_ms=1000, next_committee_root=k1.root).with_(timestamp_ms=T0 + 50)
     assert dest.submit_checkpoints([sim.certify(x, k0)], T0 + 10)["outcome"] == "ok"
     assert (dest.state.generation, dest.state.start, dest.state.until_ms) == (6, 1101, T0 + 10 + 1000)
+
+
+@pytest.mark.parametrize("flavor", ["evm", "ton"])
+@pytest.mark.parametrize("rotation", ["heartbeat", "key"])
+def test_cached_rotation_repeats_only_its_authenticated_checkpoint(flavor, rotation):
+    """Both installation paths must carry the same adjacent X and successor (§5.1.2)."""
+    sim, k0, dest = _destination(flavor)
+    successor = k0 if rotation == "heartbeat" else Committee("K1", (44, 45, 46, 47))
+    block = sim.block(
+        1060, T0, [sim.control(1, 2, 0, T0 + 500, rep(1), rep(2))],
+        rotate=rotation, next_committee=successor,
+    )
+    cert = sim.certify(block.header, k0)
+    checkpoint = {"event": "SccpCheckpointed", "height": 1060, "header": "0x" + keccak256(cert.header).hex()}
+    keys = [successor.keys] if rotation == "key" else [None]
+    fresh = copy.deepcopy(dest).submit_checkpoints([cert], T0 + 100, keys)
+    assert fresh["outcome"] == "ok" and fresh["events"][-2] == checkpoint
+    assert fresh["events"][-1]["event"] == "SccpCommitteeRotated"
+    assert fresh["events"].count(checkpoint) == 1
+
+    inline = dest.apply_control(("inline", cert), sim.control_proof(1060, 0, block.header), T0)
+    assert inline["outcome"] == "ok" and inline["events"].count(checkpoint) == 1
+    assert (dest.state.generation, dest.state.high) == (5, 1060)
+    checkpoints = dict(dest.state.checkpoints)
+    assert checkpoints == {1060: keccak256(cert.header)}
+    pause = dest.pause_state(T0)
+    before = list(dest.events)
+    if flavor == "ton" and rotation == "key":
+        assert dest.submit_checkpoints([cert], T0 + 100, [k0.keys])["outcome"] == "BadCommittee"
+        assert dest.events == before and dest.state.checkpoints == checkpoints
+
+    cached = dest.submit_checkpoints([cert], T0 + 100, keys)
+    assert cached["outcome"] == "ok" and cached["events"] == fresh["events"][-2:]
+    assert dest.state.checkpoints == checkpoints and dest.pause_state(T0) == pause
+    assert (dest.state.generation, dest.state.root) == (6, successor.root)
+    installed = copy.deepcopy(dest.state)
+    before = list(dest.events)
+    assert dest.submit_checkpoints([cert], T0 + 200, keys)["outcome"] == "CommitteeNotAccepted"
+    assert dest.state == installed and dest.events == before
 
 
 def test_ton_rotation_needs_next_keys():
@@ -2510,10 +2564,11 @@ def test_ethereum_hex_and_ton_prefix_model():
 def test_governance_subject_sets_frames_and_heads():
     """Pin complete proposal and automatic-subject coverage, not only file presence."""
     doc = json.loads((FIXTURES / "governance_v1.json").read_text())
-    assert len(doc["subject_encodings"]) == 25
-    assert {row["subject"]["kind"] for row in doc["subject_encodings"]
-            if row["subject"].get("network") == "ton-testnet"} == {
-        "route", "route_control", "light_client", "forgery_hold", "fast_hold", "fast_pause_control"}
+    assert len(doc["subject_encodings"]) == 31
+    for name in ("ton-testnet", "ton-testnet-kusd"):
+        assert {row["subject"]["kind"] for row in doc["subject_encodings"]
+                if row["subject"].get("network") == name} == {
+            "route", "route_control", "light_client", "forgery_hold", "fast_hold", "fast_pause_control"}
     rows = {row["label"]: row for row in doc["rows"]}
     assert len(rows) == len(doc["rows"]) == 10
     pause = rows["fixed_route_head"]["expected"]

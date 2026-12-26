@@ -29,7 +29,7 @@ fn select_deferred_consent_for_multisig_test(tx: &mut StateTransaction<'_, '_>) 
 
 #[test]
 fn multisig_deferred_consent_mismatch_requires_authorized_cancellation_and_new_occurrence() {
-    with_occurrence_fixture(|tx, first, second, account, _| {
+    with_occurrence_fixture(|tx, first, second, account, _, _| {
         select_deferred_consent_for_multisig_test(tx);
         let instructions = vec![InstructionBox::from(Log::new(
             Level::INFO,
@@ -155,7 +155,7 @@ fn multisig_deferred_consent_mismatch_requires_authorized_cancellation_and_new_o
 
 #[test]
 fn multisig_current_bindings_consent_preserves_authorization_and_normal_restrictions() {
-    with_occurrence_fixture(|tx, first, second, account, _| {
+    with_occurrence_fixture(|tx, first, second, account, _, _| {
         use iroha_data_model::{
             isi::runtime_deferred::ProposeCurrentBindingMultisigV1,
             runtime::{

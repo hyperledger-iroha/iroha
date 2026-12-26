@@ -211,9 +211,12 @@ fn sse_smoke_scenarios() -> Result<()> {
     Ok(())
 }
 fn signed_sse_headers(client: &iroha::blocking::Client) -> Result<String> {
+    use iroha::client::{
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
+    };
     use iroha_torii::{
-        HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-        canonical_network_request_signature_message, signature_header_value,
+        HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+        Method, Uri, canonical_network_request_signature_message, signature_header_value,
     };
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let timestamp = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
@@ -230,11 +233,45 @@ fn signed_sse_headers(client: &iroha::blocking::Client) -> Result<String> {
     let signature =
         iroha_crypto::Signature::try_new(client.client().key_pair().private_key(), &message)?;
     Ok(format!(
-        "{HEADER_ACCOUNT}: {}\r\n{HEADER_SIGNATURE}: {}\r\n{HEADER_TIMESTAMP_MS}: {timestamp}\r\n{HEADER_NONCE}: {nonce}\r\n",
-        client.account_client().authority().to_canonical_hex()?,
+        "{HEADER_ACCOUNT}: {}\r\n{HEADER_PUBLIC_KEY}: {}\r\n{HEADER_SIGNATURE}: {}\r\n{HEADER_TIMESTAMP_MS}: {timestamp}\r\n{HEADER_NONCE}: {nonce}\r\n",
+        canonical_request_account_header_value(client.account_client().authority())?,
+        canonical_request_public_key_header_value(client.client().key_pair().public_key())?,
         signature_header_value(&signature)?
     ))
 }
+#[test]
+fn sse_request_identifies_the_signer_once_per_connection() -> Result<()> {
+    use iroha_test_samples::{BOB_ID, BOB_KEYPAIR};
+    let network = NetworkBuilder::new().with_peers(4).build();
+    let client = network
+        .peer()
+        .client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
+    let expected = iroha_torii::canonical_public_key_header_value(BOB_KEYPAIR.public_key())?;
+    let first = signed_sse_headers(&client)?;
+    let retry = signed_sse_headers(&client)?;
+    assert_ne!(first, retry);
+    for request in [first, retry] {
+        let fields: Vec<_> = request
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .collect();
+        assert_eq!(fields.len(), 5);
+        assert_eq!(
+            fields
+                .iter()
+                .filter(|(name, _)| *name == iroha_torii::HEADER_PUBLIC_KEY)
+                .count(),
+            1
+        );
+        assert!(fields.contains(&(iroha_torii::HEADER_PUBLIC_KEY, expected.as_str())));
+        assert!(fields.contains(&(
+            iroha_torii::HEADER_ACCOUNT,
+            BOB_ID.to_canonical_hex()?.as_str()
+        )));
+    }
+    Ok(())
+}
+
 fn validate_sse_status(line: &str) -> Result<()> {
     eyre::ensure!(
         line.trim_end() == "HTTP/1.1 200 OK",

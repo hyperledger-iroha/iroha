@@ -33,6 +33,19 @@ aliases and must match all three authority/network/chain pins. The account must
 already hold the assets authorized by its exact signature-bound fee intent.
 There is no validator-key fallback, automatic minting or inferred sponsor.
 
+For complete delivery, provision these routes across the participating nodes.
+Each row describes the source ledger observed by the relay and the destination
+on which its account pays for a carrier.
+
+| Source | Destination | Work |
+| --- | --- | --- |
+| Global | Global | Expire |
+| Global | Each participating data space | Prepare, Settle and Global handoffs |
+| Each participating data space | Global | Prepared and participant handoffs |
+
+An empty route list starts no signing workers. Each data space also needs its
+authenticated parent registration and its own registration on Global.
+
 The current debit-approval proof carries the complete World hash inventory. Its Torii
 transport requires an independently granted `CanReadAllLedgerData` permission, checked
 before projection and again after projection/egress awaits. An exact `CanPrepareAmx`
@@ -43,6 +56,17 @@ Revocation withholds a buffered response, and local capacity refusal remains una
 rather than evidence of missing consent. TODO: replace this complete-snapshot transport
 with a genuinely scoped authenticated State proof under G3; this containment does not
 establish selective disclosure.
+
+The owner grants `CanPrepareAmx` over the transaction ID containing the full
+`AmxTransferLegV1`. Its required `retail_assessment` is the exact reviewed
+customer quote for the governed payment asset, including a zero charge. Other
+assets carry `null`. The carrier cannot supply or replace a quote through its
+own fee metadata. Prepare validates the original parties and their DAY limits,
+then funds principal plus the assessed fee in the same restricted balance
+partition. Commit pays principal to the beneficiary and any fee to the original
+policy treasury. Abort returns the full funded amount. The owner's monthly
+payment counter and receipt advance on Commit only. A late decision belongs
+to the original billing month and leaves the new month's allowance intact.
 
 Signed genesis bytes must match the independently configured digest and signer.
 The existing genesis authenticator checks the exact lineage, signed authority,
@@ -83,7 +107,28 @@ accepts an already successful exact source delivery under its original signed fe
 intent. A pending carrier with incompatible current fees remains unresolved until
 its authenticated outcome is known or the operator restores its authorization.
 
-A status response selects a destination height only. Each pending obligation's
+When the last pending checkpoint was published before the workflow recorded its
+outcome, recovery first reopens it under the original genesis and rechecks the exact
+external input and its execution. A certified success or rejection takes precedence
+over a missing or changed status response and suppresses another dispatch. A tip
+that lacks this identity permits a corrected locator. A matching input with an
+invalid payload or execution proof fails closed.
+
+A pruned status can also precede the first proof read or interrupt a partial walk.
+On canonical absence the relay reads one header from `/v1/ledger/headers?limit=1`
+for the destination's applied height. This scan bound works without telemetry.
+The relay inspects the unexamined suffix through that tip within the same proof budget. This caps a
+previously inflated target on an idle root. When an unusable locator leaves no
+unfinished target, the relay can inspect through the applied tip for a positive
+result. A missing or stale locator cannot turn an unsuccessful search into
+canonical absence. Neither a lower hint nor an interrupted
+read discards the verified prefix. An exact miss permits only retransmission of
+the retained bytes, and only after canonical absence. A transport failure alone
+cannot authorize that retry. Read-only recovery uses the same evidence rules.
+
+A status response supplies a destination height hint only. If the walk finds
+the exact input earlier, the same publication saves its proof and actual height,
+including on the last permitted read. Each pending obligation's
 genesis-rooted verifier authenticates the certified block and exact transaction input/output.
 The signed authority and original instruction digest must also match the freshly
 authenticated source intent. Membership with rejected execution never confirms
@@ -99,6 +144,21 @@ Before calling the signer, retained custody must be identity-free or authenticat
 the exact prior carrier's rejection. Resetting a decoded journal cannot obtain a
 new signature for an unknown or successful original. Retransmission continues to
 use the existing signed bytes; current source, fees and debit consent still apply.
+If an outage outlasts the signed carrier's transaction lifetime before inclusion,
+admission can refuse those bytes without a certified execution. The journal then
+remains unresolved. Elapsed time cannot authorize a replacement signature or
+release a bank's escrow. This carrier lifetime is distinct from the signed AMX
+deadline that authorizes Global expiry work.
+
+The SDK's validated queue backpressure releases the current dispatch ordinal
+only when no earlier dispatch may have been admitted. The signed bytes and
+native custody remain unchanged. A malformed response or a lost reply leaves
+the submission ambiguous. A later capacity refusal cannot erase that ambiguity.
+When a reopened Settle's first lookup leaves the same ambiguous identity and
+dispatch ordinal, the relay can use the remaining poll interval for one more
+lookup under the same proof budget and observation lease. Only fresh canonical
+absence permits resending those exact bytes. This lookup cannot replace a
+carrier or extend the dispatch limit.
 
 Restart rescans original authenticated heights and resumes the same workflows.
 The source scan repeats without requiring an additional payment or successor
@@ -119,6 +179,16 @@ with fixed zero-length locks. The maximum payload reservation is therefore
 defers fresh carriers before signing, while admitted updates remain possible.
 The dedicated handoff carrier and effect scan are admitted together, so a cold
 route with full ordinary custody can still verify the authority needed to resume it.
+The cold-restart test fills all 64 ordinary slots and both handoff slots, then
+advances the approval floor. After reopening it checks each original signed
+identity, checkpoint digest and authenticated height, including the handoff
+inspection frontier. Neither the newer approval floor nor a fresh carrier can
+replace an outstanding walk.
+On a cold sweep an older boundary can encounter the pair already reserved for a
+later handoff. Only the handoff matching that authenticated reservation may resume
+through this capacity barrier. It still requires the original certified source,
+route and workflow checks. A verified success proves the preceding authority
+chain. A refusal keeps fresh work blocked and preserves the pair for retry.
 The relay signs the canonical custody body, including the original checkpoint bytes.
 For larger records it can store that body and its signature in a compressed Norito
 envelope when the envelope saves bytes and fits the reader's limits. Compare-and-swap
@@ -126,8 +196,8 @@ uses the digest of the exact stored envelope. Recovery bounds decompression befo
 verifying the local signature and importing the checkpoint.
 Publication precedes installing progress;
 restart reauthenticates the signed record and imports its native checkpoint under
-the original independently selected genesis. A corrected locator can restart only
-that pending walk; it cannot lower the separately retained live approval floor.
+the original independently selected genesis. A corrected locator advances only
+that pending walk and cannot lower the separately retained live approval floor.
 Terminal retirement requires the exact carrier's authenticated outcome (or an
 identity-free reservation), even if another carrier already delivered the business
 effect. This is pending-obligation restart custody, with no historical restoration,
@@ -136,7 +206,14 @@ alternate decoder or repair of lost keys or malicious filesystem rollback.
 Fresh admission keeps one finite source frontier and an exact `(height, ordinal,
 source-plan)` cursor across capacity refusals. Completed early work cannot repeatedly
 take a released slot ahead of a waiting original. Existing authenticated pending
-reservations continue independently of that cursor. A signed expiry wake is checked
+reservations continue independently of that cursor. If the source catches up after
+restart, each complete traversal can reach already admitted carriers up to its own
+fixed source tip. Beyond the fresh frontier an ordinary scan cannot reserve a new
+group. It rechecks pending presence under the original observation lease so a
+concurrent retirement cannot authorize readmission. The separate handoff pass
+retains priority. Missing handoffs still block later dispatch, and the existing
+per-pass height and proof budgets apply to the extended traversal.
+A signed expiry wake is checked
 before fresh reservation; ready expiry work reserves its original slot before Decision
 observation. Scheduling state grants no completion or replacement authority and is
 discarded on restart. The native pending records supply the retained obligations.
@@ -173,20 +250,64 @@ permission to the configured relay (an explicit self-grant is also valid). The p
 binds parent and child genesis, child instance, dataspace, exact debited asset, and the
 canonical transaction digest including every leg, height deadline and signed expiry.
 Role grants, holder redelegation and implicit consent from the carrier's key are refused.
+The private root checks the executing account against the debit owner on Grant
+and Revoke, including native boxed execution and installed executors. Deferred
+multisig instructions use the account of the proposal. A Global or genesis
+permission cannot bootstrap private debit consent.
 Native Prepare rechecks the current grant before escrow; later revocation does not block
 settlement or release of an existing Yes escrow.
 
-Before a fresh signature and before dispatching retained signed bytes, the service verifies
-the exact grant in a complete authenticated private World cut. Its account-authenticated
-bounded proof route and async SDK reader bind the requested relay, terms, schema and
+Before voting Yes the bank checks the original scoped payment to the recipient.
+Closed incoming transfers, insufficient holding capacity and missing or stale
+customer quotes produce No without posting a debit. A failed read or resource admission
+cannot be converted to No. Funding must still pass the ordinary debit controls.
+For each capped balance, ordinary credits and further Prepares include the
+outstanding Yes amounts that could pay it on Commit or refund it on Abort.
+The beneficiary reserves principal, the payer reserves the total refund and
+the policy treasury reserves every outstanding assessed fee. An enrolled
+payer's monthly position stays reserved until decision or rollover. The DAY
+debit counts funding once even if a later Abort refunds the escrow. Open
+assessments keep the earning policy and its reward month available.
+The bank derives these reservations from the bounded participant entries and
+their original escrow records, including on restart. A decision held before
+Prepare creates no reservation. The monetary table has one row per retained
+Yes, bounded by `MAX_AMX_PENDING`. Authenticated pruning removes a closed
+record together with its expired prepared entry. An open Yes and all required
+decision verifiers survive. When a delayed decision closes an already expired
+Yes, that same transition can retire its record. Signed block history still
+proves the effect, and custody remains a protected account.
+
+Only a verified Decision consuming that exact unsettled Yes authorizes the
+custody movement. A subsequent reduction of the holding limit, closure or
+change in ordinary usage policy cannot prevent the original delivery or
+refund. The new policy still governs subsequent payments. The custody source,
+protected destinations, balance scope, accounts, conserved amount, transcript
+and certified execution remain mandatory.
+
+Before a fresh signature and again after the SDK's asynchronous transport preflight,
+the service verifies the exact grant in a complete authenticated private World cut.
+The prepared request remains unsent through this check and the durable publication
+of dispatch intent. A transport preflight, grant or proof refusal before publication
+consumes no dispatch ordinal. Earlier ambiguous submissions remain unresolved, and retry
+still requires fresh exact absence, the same signed bytes and current consent.
+The account-authenticated bounded proof route and async SDK reader bind the
+requested relay, terms, schema and
 independently verified block. The selected height cannot move below the route's separately
 retained live approval prefix. An earlier pending carrier's replay cannot lower that
 floor. A historical proof, including one fetched after restart,
 cannot establish that no later revoke exists; the native use-time check remains decisive.
-Evidence unavailability or original memory refusal preserves the unsigned reservation or
-exact signed identity for retry. Read-only recovery of an already finalized carrier does
-not require a still-live grant. Permission comparison streams canonical original payloads
-with exact funded I105 scratch, without constructing another permission or parsed JSON graph.
+Evidence unavailability or original memory refusal preserves the unsigned workflow
+reservation or exact signed identity for retry. If debit authorization fails before
+the first signature, the runner returns only the unused ordinary finality slot under
+the original observation lease and a digest comparison. Even a one-slot destination
+can then admit a Settle for an earlier Yes. The original journal and live approval
+floor survive. A retry must reacquire capacity and verify the grant again. Signed
+or proven custody, including a rejected predecessor, cannot yield through this path.
+Read-only recovery of an already finalized carrier does
+not require a still-live grant. Grant admission, relay proof verification and native
+Prepare use the same exact comparison. It streams the expected canonical payload,
+including the inline account identifier, against the stored bytes without allocating
+another permission or parsing the stored JSON. Alternate spellings do not confer consent.
 
 The same source scan discovers each authenticated final-epoch boundary before taking the
 zero-record fast path. Its original complete certified scheduling result determines the
@@ -196,12 +317,25 @@ Global boundary targets every immutable registered participant, bounded by the e
 The original header, quorum certificate and result bytes enter the source pool before
 materialization, then move through a retryable funded action into the existing
 `RelayGlobalAmxHandoffV1` or `RelayAmxHandoffV1`. Final source checks precede graph release.
+Before each ordinary sweep a route captures an applied tip and probes H2 or
+the first height after its latest confirmed handoff. The certified carrier supplies
+the inclusive epoch interval. The route offers the last height if already applied,
+then probes the next epoch. Each probe and each offer consumes one unit of
+`max_source_heights_per_pass`. The cursor keeps only the captured tip and the next
+action across polls. It retains no State view, proof, lease or growing height list.
+A refused probe, a discontinuous interval or an unavailable offer leaves the
+remaining work to ordinary discovery from H2. Restart reconstructs the cursor
+from authenticated history. These scheduling hints grant no authority to deliver,
+confirm a result, replace a carrier or release escrow.
+
 Ascending source-height discovery and destination verification preserve sequential
 handoffs. Each finite source sweep pins its original authenticated end height; continuous
 new source traffic cannot postpone a historical retry forever. If a handoff has no
 authenticated successful outcome, a bounded ephemeral
 route barrier defers later deliveries for that route; other destinations continue.
-The barrier retains the unresolved source position across passes, so an earlier handoff
+The barrier retains the earliest unresolved source position across passes. A later
+refusal to classify pending custody cannot displace it. A new pass admits earlier
+ordinary work and retries that exact boundary before later deliveries. An earlier handoff
 already authenticated during this process cannot reset a later bounded recovery scan.
 It also remembers only the latest authenticated successful boundary within the process.
 An earlier pending carrier still receives read-only outcome recovery across this barrier;
@@ -219,17 +353,51 @@ verifier authenticates its exact signed input and successful execution. An inter
 valid quorum witness may differ, but rejected inclusion or a reported destination epoch
 never closes the barrier. An exhausted local workflow does not block this read-only recovery.
 
+On restart the handoff slots can already contain a later reservation that still
+needs dispatch. If capacity prevents an earlier boundary from reserving the pair,
+the route first checks that the earlier original has no pending slot under its
+exclusive observation lock. It then verifies the earlier effect directly from
+destination genesis, using the same native proof and successful execution checks.
+Only a positive match advances that route's scheduling barrier. This read cannot
+create, retire or modify a reservation, a workflow, a fee identity or a checkpoint.
+An existing carrier continues through its ordinary custody owner.
+
+One route can retain one volatile historical prefix, bound to the exact plan,
+instruction, effect and destination instance. It shares the signed genesis and
+retains at most three decisions between proof checks. Each visit reads at most
+`max_finality_proof_reads` proofs, one at a time, under the existing route worker
+permit during verification. No transport body or proof remains in the cursor.
+Shutdown drops this progress. A failed verification requires a fresh walk. No
+absence, capacity result or unverified tip authorizes a handoff.
+
 Each observation has the existing proof-read bound. An unfinished effect scan retains
 its authenticated prefix, contiguous inspected height and finite captured destination
 tip in its original pending slot. A generic later prefix cannot replace inspection of
 earlier blocks for this exact effect. The captured tip advances only after that finite
 scan completes. A local refusal is neither absence nor delivery. A retained positive
 checkpoint is reauthenticated under the original genesis and its exact successful
-effect is checked before recovery reports success. Another carrier's successful effect still requires independent recovery of
-any original local signed carrier before pending slots retire. Restart reconstructs
-the same source deliveries and reauthenticates their bounded progress.
+effect is checked before recovery reports success. Under the matching observation
+lease, an independently verified success advances the authority barrier even if
+the original local signed carrier remains unresolved. Its workflow, fee identity
+and pending slots still require independent outcome recovery before retirement.
+Restart reconstructs the same source deliveries and reauthenticates their bounded
+progress.
 
-TODO: qualify the complete two-bank loop on the current node candidate.
+If status overstated the tip, a later hint equal to the inspected height lets the
+ordinary workflow checks resume at that verified prefix. This leaves the stored
+target and proof intact. A missing successor, a lower hint or a failed proof
+cannot establish a miss. Neither a hint nor a miss proves an execution or grants
+permission to retry.
+
+When a completed negative scan sees a higher tip and an original signed carrier
+exists, the relay first publishes the new finite target under the original
+checkpoint digest. It then checks the exact local identity read-only, sharing
+the same proof budget. With one read per visit, the next visit resumes the
+unfinished effect scan even across restart and continued destination growth.
+
+The two-bank acceptance cases run one four-validator Global root and two
+independent four-validator bank roots. Run the [network checks](../integration_tests/README.md#autonomous-two-bank-amx-acceptance)
+on the same source as the daemons and their audited fee policy.
 Consensus deadline progress must be carried by real committed obligation work;
 local polling is never permission to release escrow or produce empty blocks.
 
@@ -244,8 +412,13 @@ Before dispatch, a bounded local reader searches authenticated Decision history 
 the original Begin through `min(deadline + 1, captured_tip)`. Its one continuation per
 configured route retains the original paid source through partial acquisition. A borrower
 which has not issued its owned source stays with the same State view through refusal.
-Other historical Begins cannot reset the active cursor, and ordinary delivery continues
-between bounded passes once original source issuance permits yielding. Discovery verifies
+Other historical Begins cannot reset the active cursor. A second observer can
+retire that exact reservation between turns. When custody reports its absence,
+the worker discards only the corresponding local Decision scan before filtering
+by the fresh frontier. A failed read preserves the scan. Absence establishes no
+carrier or business outcome and cannot authorize a new admission.
+Ordinary delivery continues between bounded passes once original source issuance
+permits yielding. Discovery verifies
 the complete common source before selecting the configured destination, then acquires only
 that destination's target proof and instruction. A pre-issuance refusal retains its worker's
 original State view and graph while other destination workers continue independently.
@@ -260,9 +433,14 @@ an existing exact carrier journal then receives only read-only outcome recovery.
 unknown or rejected carrier is never relabelled Applied because another carrier decided
 the obligation. Restart reconstructs authority from history without an extra journal.
 
-TODO: qualify this native idle path on the current whole-node candidate, including a
-carrier delayed beyond the first-Prepare freshness limit, resource refusal, partitions
-and restart. Fresh proposals retain the same signed input while choosing an authenticated
+The independent-root tests cover an idle deadline across a pre-expiry relay
+restart with one bank offline and a separate delayed deciding vote. The latter
+limits the Global ingress queue, requires more definite refusals than the
+ambiguous dispatch bound, then takes the route and a second voter offline.
+It checks cold recovery of the original signed No and a certified Abort after
+the signed genesis freshness interval. CT5 applies to the candidate block.
+The stale candidate and first-signature refusal controls run in the simulator
+and native executor. Fresh proposals retain the same signed input while choosing an authenticated
 timestamp above the deterministic floors; retained same-view output and certified replay
 keep the original timestamp. A local stale-time refusal is neither rejection nor absence
 and cannot authorize a replacement identity. A valid pre-expiry PrepareQC can finalize
@@ -273,16 +451,43 @@ synthetic execution outputs, including rejected execution, substituted history,
 source-intent and resumed-payload substitution before signing or dispatch,
 proof-read refusal, no successor block, and durable
 ambiguous-submit restart with one signature and identical retransmission.
+The file-backed interruption test covers ten publication boundaries, from
+planning through the last outcome write. At each boundary it exercises both
+an uncertain write and a test process exiting without running destructors.
+The next runner reopens the journal and pending custody. Separate signer and
+transport receipts detect a second signature or admission. The checkpoint controls
+cover a pruned locator, an incorrect target and both terminal execution results.
 The handoff catch-up control additionally executes real native Global boundaries, delivers
 them through different funded participant accounts, replays the participant from signed
 genesis, and recovers both effects with a fresh verifier at the final tip. Its DKG sessions
 are explicitly proved component prestate. These tests do not establish whole-network
 payment qualification.
 
+The Unix `native_amx_network::crashes::` cases exercise those ten publication
+boundaries on a validator of the Global root. Each starts with fresh roots and a
+certified Begin. The disposable launcher exits during the first Prepare workflow
+for the selected bank. The exit receipt identifies one local workflow and proves
+no execution result. The ordinary daemon resumes from its own State and original
+journal. The test compares the surviving identity and retained wire to the
+independently certified Prepare, requires exactly one finalized attempt, audits
+principal and fees on the three roots and checks that the tips remain idle.
+The ordinary daemon has no crash selector.
+
+The silent-bank case checks that Global returns from restart at the first Yes
+while the signed deadline is still in the future. It requires the funded Expire
+to be the only input at the next Global height. It checks the escrow refund against that
+certified Abort before restarting the other bank. The returning bank still has
+an authorized Prepare in flight. A prior Settle holds Abort and the subsequent
+Prepare records No without a debit. If Prepare executes first, the funded leg
+records Yes and Settle refunds it. Global ignores votes on a decided exchange,
+so the test independently verifies the late vote against the bank's signed
+genesis, exact Prepare block, result and execution order. Only then does it
+compare the complete receipts across the final restart.
 
 ### AMX approval read observations
 
-The first-release approval SDK performs one signed read per invocation. Only the
+Every Torii build exposes the signed AMX approval route, including builds without
+`app_api`. The first-release approval SDK performs one signed read per invocation. Only the
 closed `amx_approval_read_failure` Norito envelope permits bounded read scheduling:
 `CutChanged` (409) follows validation of the original stable native publication,
 including a valid genesis peer behind the selected tip; `Capacity` (429) retains a

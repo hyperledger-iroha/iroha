@@ -8,7 +8,7 @@
 //! the installation event of every `(instance, key)`.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -30,6 +30,13 @@ pub enum Write {
     Body(Box<AvailableBody>),
     /// Drop the stored bodies at or below a height after its apply.
     Prune(u64),
+    /// The lock-superseded release (§7.4 body durability) of stored bodies at an unapplied height.
+    Release {
+        /// Their height.
+        height: u64,
+        /// Their block hashes.
+        hashes: Vec<Hash32>,
+    },
 }
 
 /// Retry delays after consecutive failures: `initial`, doubling, at most `max`.
@@ -224,6 +231,7 @@ where
     R: RecordStore + ?Sized,
     B: BodyStore + ?Sized,
 {
+    let timing = super::audit::PersistenceTiming::start(&write);
     let result = catch_unwind(AssertUnwindSafe(|| match &write {
         Write::Record(record) => record
             .encode(crypto)
@@ -231,8 +239,12 @@ where
             .and_then(|bytes| records.write(&record.instance, &record.key, &bytes)),
         Write::Body(block) => bodies.put(&block.header().hash(crypto), block),
         Write::Prune(height) => bodies.prune_through(*height),
+        Write::Release { height, hashes } => bodies.release(*height, hashes),
     }))
     .unwrap_or_else(|_| Err(std::io::Error::other("store panicked")));
+    if let Some(timing) = timing {
+        timing.finish(&write, result.is_ok());
+    }
     match result {
         Ok(()) => {
             if let Write::Record(record) = &write {
@@ -313,6 +325,8 @@ pub fn reconcile_store_id<R: RecordStore + ?Sized>(
 ///    `{instance, epoch: genesis_epoch, key, height: genesis_height}` is written first — only for a key generated on
 ///    this node or when the operator asserts it never signed for the instance
 ///    (`assert_fresh`), and never over an existing record file — then the entry.
+/// 4. read any omitted installation for this instance as a retired key,
+///    including an absent record. A historical entry never requests a seed.
 ///
 /// # Errors
 /// A store failure; the driver does not start.
@@ -325,6 +339,31 @@ pub fn install_records<R: RecordStore + ?Sized>(
     keys: &[(PublicKey, bool)],
     genesis_height: u64,
     assert_fresh: bool,
+    fresh_id: &mut dyn FnMut() -> u128,
+) -> std::io::Result<Vec<(PublicKey, RecordState, bool)>> {
+    install_records_with(
+        store,
+        crypto,
+        instance,
+        genesis_epoch,
+        keys,
+        genesis_height,
+        |_, _, generated| generated || assert_fresh,
+        fresh_id,
+    )
+}
+
+/// Decide initial-record authority inside the same installation as the id check and append.
+/// Lane startup must be able to deny even a generated key after a missing installation.
+#[allow(clippy::too_many_arguments)] // same authenticated inputs as install_records
+pub(in crate::sumeragi) fn install_records_with<R: RecordStore + ?Sized>(
+    store: &R,
+    crypto: &dyn Crypto,
+    instance: &Hash32,
+    genesis_epoch: iroha_sumeragi::types::EpochId,
+    keys: &[(PublicKey, bool)],
+    genesis_height: u64,
+    may_seed: impl Fn(&[LogEntry], &PublicKey, bool) -> bool,
     fresh_id: &mut dyn FnMut() -> u128,
 ) -> std::io::Result<Vec<(PublicKey, RecordState, bool)>> {
     let _installation = store.installation();
@@ -363,7 +402,7 @@ pub fn install_records<R: RecordStore + ?Sized>(
         );
         if !started {
             let absent = store.load(instance, key)? == RecordState::Absent;
-            if absent && (generated || assert_fresh) {
+            if absent && may_seed(&log, key, generated) {
                 let record = SafetyRecord::fresh(
                     *instance,
                     genesis_epoch,
@@ -389,6 +428,25 @@ pub fn install_records<R: RecordStore + ?Sized>(
             )?;
         }
         out.push((key.clone(), store.load(instance, key)?, *retired));
+    }
+    // §7.4 Keys. Preserve the configured order and let Core reject
+    // duplicate input. Discover only additional same-instance keys, in
+    // log order, while the installation lock still covers both reads.
+    // One borrowed index entry per distinct key, regardless of retries
+    // or the number of unrelated lane incarnations in the shared log.
+    let mut seen: BTreeSet<_> = keys.iter().map(|(key, _)| key).collect();
+    for entry in &log {
+        if let LogEntry::Instance {
+            instance: owner,
+            key,
+            ..
+        } = entry
+            && owner == instance
+            && seen.insert(key)
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1008"))
+        {
+            out.push((key.clone(), store.load(instance, key)?, true));
+        }
     }
     Ok(out)
 }
@@ -455,6 +513,68 @@ mod tests {
         assert_eq!(record.epoch, epoch);
         assert_eq!(record.height, 20);
         assert_eq!(record.instance, instance);
+    }
+
+    /// HC1008: a configuration change cannot turn an installed two-key
+    /// history into an apparently single-key restart.
+    #[test]
+    fn omitted_installations_restore_only_same_instance_retired_keys() {
+        let store = FakeRecords::default();
+        let crypto = FakeCrypto::new();
+        let instance = Hash32([0x41; 32]);
+        let other = Hash32([0x42; 32]);
+        let a = PublicKey::new(vec![1; 32]).unwrap();
+        let b = PublicKey::new(vec![2; 32]).unwrap();
+        let c = PublicKey::new(vec![3; 32]).unwrap();
+        let mut id = 0;
+        let mut install = |instance: &Hash32, keys: &[(PublicKey, bool)]| {
+            install_records(
+                &store,
+                &crypto,
+                instance,
+                iroha_sumeragi::testing::TEST_EPOCH.id,
+                keys,
+                0,
+                true,
+                &mut || {
+                    id += 1;
+                    id
+                },
+            )
+            .unwrap()
+        };
+        let prior = install(&instance, &[(a.clone(), false)]);
+        // A repeated log entry is still one historical key.
+        store
+            .append_log(store.log().unwrap().last().unwrap())
+            .unwrap();
+        install(&other, &[(c, false)]);
+        let active = [(b.clone(), false)];
+        install(&instance, &active);
+        let before = (
+            store.snapshot_log(),
+            store.store_id().unwrap(),
+            store.writes(),
+        );
+        let found = install(&instance, &active);
+        assert!(
+            found.len() == 2,
+            "an omitted installation must survive as a retired key"
+        );
+        let expected = vec![
+            (b.clone(), store.load(&instance, &b).unwrap(), false),
+            (a.clone(), prior[0].1.clone(), true),
+        ];
+        assert_eq!(found, expected);
+        assert_eq!(install(&instance, &[(b, false), (a, true)]), expected);
+        assert_eq!(
+            (
+                store.snapshot_log(),
+                store.store_id().unwrap(),
+                store.writes()
+            ),
+            before
+        );
     }
 
     #[test]
@@ -577,6 +697,81 @@ mod tests {
         assert_eq!(queue.failed(seq, write, 10), None, "nothing newer: retried");
         assert_eq!(queue.queued_records(), 1);
         assert_eq!(queue.next(30).map(|(s, _)| s), Some(2));
+    }
+
+    /// The persistence queue over the production body store: a body whose publication failed
+    /// waits for its retry, the height applies meanwhile, and the `Prune` drops the queued body,
+    /// so it is never written again. The next height's body must still become durable; a pending
+    /// original kept by the store would refuse it with `WouldBlock` on every retry, at the head
+    /// of the queue, so that no later record or body would ever become durable.
+    #[test]
+    fn pruned_failed_body_does_not_wedge_the_persistence_queue() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use crate::sumeragi::{
+            bodies::{BodyLimits, FileBodyStore},
+            body_record::tests::fixture_in,
+            crypto::BlsCrypto,
+            records::{Faults, FsStep},
+        };
+
+        /// Refuses every directory sync while set (the body's publication cannot complete).
+        #[derive(Default)]
+        struct RefuseDirSync(AtomicBool);
+        impl Faults for RefuseDirSync {
+            fn before(&self, step: FsStep, _path: &std::path::Path) -> std::io::Result<()> {
+                if step == FsStep::SyncDir && self.0.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::other("directory sync refused"));
+                }
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let budget = iroha_allocation::AllocationBudget::new(1 << 25);
+        let (failed, failed_source) = fixture_in(1025, 1, &budget);
+        let (next, next_source) = fixture_in(2048, 2, &budget);
+        let faults = Arc::new(RefuseDirSync::default());
+        let crypto = BlsCrypto::new();
+        let records = FakeRecords::default();
+        let bodies = FileBodyStore::open_with_faults(
+            root.path(),
+            &failed_source.instance(),
+            Arc::new(BlsCrypto::new()),
+            BodyLimits::default(),
+            budget,
+            faults.clone(),
+        )
+        .unwrap();
+        let mut queue = PersistQueue::new(Backoff::default());
+        queue.push(Write::Body(Box::new(failed)));
+        faults.0.store(true, Ordering::SeqCst);
+        let (seq, write) = queue.next(0).unwrap();
+        let back = perform(&records, &bodies, &crypto, write).unwrap_err();
+        assert_eq!(queue.failed(seq, back, 0), None, "waits for its retry");
+        faults.0.store(false, Ordering::SeqCst);
+        // Height 1 applies before the retry is due: the prune drops the queued body.
+        queue.push(Write::Prune(failed_source.height()));
+        assert!(queue.queued_bodies().is_empty());
+        let (seq, write) = queue.next(10).unwrap();
+        assert_eq!(write, Write::Prune(failed_source.height()));
+        perform(&records, &bodies, &crypto, write).unwrap();
+        queue.done(seq);
+        queue.push(Write::Body(Box::new(next.clone())));
+        let (seq, write) = queue.next(10).unwrap();
+        if perform(&records, &bodies, &crypto, write).is_err() {
+            panic!("the next height's body is refused behind the abandoned original");
+        }
+        assert_eq!(queue.done(seq), seq);
+        assert!(queue.is_empty());
+        assert!(
+            bodies
+                .body_path(next_source.height(), &next_source.block_hash())
+                .exists()
+        );
     }
 
     /// A store that panics fails the write, which comes back to be retried.

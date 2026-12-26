@@ -87,7 +87,7 @@ pub struct SccpForgedMintProofV1 {
 pub struct SccpReconciliationRatioV1 {
     /// Backing remaining after reserving pending refunds (`B`).
     pub backing: u128,
-    /// Total priced supply (`B + F`), or one when both are zero.
+    /// Face amount of the closed claim population, or one when empty.
     pub denominator: u128,
 }
 
@@ -115,14 +115,14 @@ pub struct SccpReconciliationRatioV1 {
 pub struct SccpReconciliationStateV1 {
     /// Executing ledger time at Parliament enactment.
     pub opened_at_ms: u64,
-    /// First ledger time at which further forged-mint proofs are refused.
+    /// Next due time for the source-progress check or final registration close.
     pub closes_at_ms: u64,
     /// Checked sum of distinct authenticated forged mint amounts (`F`).
     pub forged_supply: u128,
-    /// Fixed backing and denominator (`B`, `B + F`), or `(0, 1)` for empty backing/supply.
+    /// Fixed rate for registered burns. The backing is capped at registered face.
     #[norito(required)]
     pub rho: Option<SccpReconciliationRatioV1>,
-    /// Saturating face amount of claims that actually left Pending (`S`).
+    /// Exact face amount of registered burns that actually left Pending.
     pub settled_face: u128,
 }
 

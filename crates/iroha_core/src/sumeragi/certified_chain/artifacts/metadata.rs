@@ -85,10 +85,31 @@ impl<T> FundedMetadata<T> {
     }
 
     #[cfg(test)]
-    /// Exact live backing, ownership ledger and sharing-control bytes retained by this graph.
-    pub(in crate::sumeragi::certified_chain) fn allocation_bytes(&self) -> usize {
+    fn ledger_bytes(&self) -> usize {
         self.0.allocation_bytes().expect("checked original layouts")
             + ChargedShared::<RetainedPayload<T>>::allocation_layout().size()
+    }
+}
+
+#[cfg(test)]
+impl FundedMetadata<BlockHeader> {
+    pub(in crate::sumeragi::certified_chain) fn allocation_bytes(&self) -> usize {
+        self.ledger_bytes()
+    }
+}
+
+#[cfg(test)]
+impl FundedMetadata<Qc> {
+    pub(in crate::sumeragi::certified_chain) fn allocation_bytes(&self) -> usize {
+        // The detached bundle has independent custody, including its own
+        // sharing control. Inline BLS bytes are already in the root.
+        self.ledger_bytes()
+            + if self.agg_sig.bls().is_some() {
+                0
+            } else {
+                self.agg_sig.as_bytes().len()
+                    + ChargedShared::<ChargedBuffer<u8>>::allocation_layout().size()
+            }
     }
 }
 
@@ -309,16 +330,6 @@ impl InlineLeaf for u32 {
     }
 }
 impl InlineLeaf for Hash32 {
-    fn decode(bytes: &[u8]) -> Result<Self, norito::Error> {
-        let ((value,), _) = <Self as ncore::DecodeRecordFields<InlineFields>>::decode_fields(
-            bytes,
-            &mut InlineFields,
-        )
-        .map_err(ncore::DecodeIntoError::into_codec)?;
-        Ok(Self(value))
-    }
-}
-impl InlineLeaf for AggregateSignature {
     fn decode(bytes: &[u8]) -> Result<Self, norito::Error> {
         let ((value,), _) = <Self as ncore::DecodeRecordFields<InlineFields>>::decode_fields(
             bytes,

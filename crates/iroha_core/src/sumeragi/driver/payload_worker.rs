@@ -145,7 +145,9 @@ pub struct PayloadProgress {
 }
 
 struct Author {
-    source: AvailabilitySource,
+    // The block hash exists only once the job has filled the availability digest.
+    // Keep the cancellation height here and the original authority in the job.
+    height: u64,
     signer: Arc<dyn Signer>,
     job: AuthorJob,
 }
@@ -379,10 +381,19 @@ impl PayloadWorker {
                 header,
                 payload,
             } => {
+                // AuthorJob takes its signing instance from the template. Bind it to
+                // this worker before the first manifest or row can reach the key.
+                #[cfg(not(all(test, sumeragi_core_mutation = "HC1068")))]
+                if header.instance != self.instance {
+                    return Err(fault("foreign author instance"));
+                }
                 if header.height <= self.applied
                     || self.author.as_ref().is_some_and(|a| a.job.req == req)
                 {
                     return Ok(());
+                }
+                if header.epoch != config.epoch.id || !config.epoch.contains(header.height) {
+                    return Err(fault("author outside selected epoch"));
                 }
                 let signer_key = config
                     .committee
@@ -394,15 +405,8 @@ impl PayloadWorker {
                     .find(|s| s.public_key() == signer_key)
                     .cloned()
                     .ok_or_else(|| fault("missing selected author key"))?;
-                let source = AvailabilitySource::new(
-                    self.instance,
-                    header.height,
-                    header.hash(&*self.crypto),
-                    config.clone(),
-                )
-                .map_err(fault)?;
                 self.author = Some(Author {
-                    source,
+                    height: header.height,
                     signer,
                     job: AuthorJob::new(req, config, header, payload),
                 });
@@ -640,7 +644,7 @@ impl PayloadWorker {
                 if self
                     .author
                     .as_ref()
-                    .is_some_and(|j| j.source.height() <= self.applied)
+                    .is_some_and(|j| j.height <= self.applied)
                 {
                     self.author = None;
                 }
@@ -687,7 +691,10 @@ impl PayloadWorker {
             Ok(authored) => {
                 // Authoring fills the availability digest; bind the final signed identity.
                 let source = authored.body().source();
-                if source.config() != author.source.config() || source.instance() != self.instance {
+                if source.instance() != self.instance
+                    || source.height() != author.height
+                    || source.config() != author.job.config()
+                {
                     return Err(fault("author changed original authority"));
                 }
                 available_audit(authored.body(), "author", (0, 0));

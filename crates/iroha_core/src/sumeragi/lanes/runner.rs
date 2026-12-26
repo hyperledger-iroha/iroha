@@ -1,18 +1,16 @@
 //! The node's lane instances (`specs/sumeragi_lanes.md` §4.1): one driver per lane incarnation,
-//! as a member when the node's key is in the pinned committee and as an observer otherwise. An
-//! instance starts once the global chain has applied its `active_from` height and stops after
-//! the global chain retires it.
+//! as a member when the node enables signing and its key is in the pinned committee, and as an
+//! observer otherwise. An instance starts once the global chain has applied its `active_from`
+//! height and stops after the global chain retires it.
 //!
 //! Every instance shares the node's transport, ingress (frames carry their instance id), safety
 //! record store, key and driver limits with the global instance; its blocks go to the lane
 //! store the global executor merges from.
 //!
-//! **Record provenance.** A lane instance exists only from the global block that creates its
-//! incarnation, and the node signs for it only through this record store. When the store's
-//! installation log shows that the global instance started with the key, every lane signature
-//! of that key is in this store, so a lane instance without a record starts from a fresh one;
-//! otherwise the global instance's provenance rules (§7.4 of `specs/sumeragi.md`) apply
-//! unchanged and the node follows the lane without signing.
+//! **Record provenance.** A global installation alone cannot distinguish a new lane from
+//! one omitted by a restored log. Freeze the authenticated global height before any live
+//! turn and only seed an incarnation that could not yet have started at that height.
+//! Missing records for earlier activations take §7.4 R2 of `specs/sumeragi.md`.
 
 use std::{
     collections::BTreeMap,
@@ -25,19 +23,25 @@ use std::{
     time::Duration,
 };
 
-use iroha_config::parameters::actual::SumeragiLocalOverrides;
+use iroha_config::parameters::actual::{NodeRole, SumeragiLocalOverrides};
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
     NetworkId,
     sumeragi_lanes::{SumeragiLaneRecord, SumeragiLaneStatus},
 };
 use iroha_model_base::topology::LaneId;
-use iroha_sumeragi::types::Hash32;
+use iroha_sumeragi::{
+    safety::{RecordState, SafetyRecord},
+    types::{Hash32, PublicKey},
+};
 use parking_lot::Mutex;
 
 use super::{
     executor::LaneExecutor,
-    global::{AppliedWatch, GlobalAnchors, QueueLaneTransactions, StatelessChecks},
+    global::{
+        AppliedWatch, GlobalAnchors, QueueLaneTransactions, StatelessChecks, merge_rotation_width,
+        proposal_ceiling,
+    },
     lane_genesis_result, lane_height_config, lane_instance,
     registry::LaneStores,
 };
@@ -49,7 +53,7 @@ use crate::{
         crypto::{BlsCrypto, KeyPairSigner, core_key},
         driver::{
             Driver, DriverConfig, DriverStart, RunningDriver, SharedCrypto,
-            persist::install_records,
+            persist::install_records_with,
             traits::{
                 BlockStore as _, Frame, LogEntry, Net, Observer, RecordStore as _, SendOutcome,
                 SystemClock,
@@ -78,6 +82,8 @@ impl Net for SharedNet {
 
 /// What lane instances share with the node's global instance.
 pub struct LaneRunnerInputs {
+    /// The node's local signing policy, applying to every lane incarnation.
+    pub role: NodeRole,
     /// The node's state.
     pub state: Arc<State>,
     /// The transaction queue.
@@ -94,7 +100,7 @@ pub struct LaneRunnerInputs {
     pub ingress: Option<Arc<SumeragiIngress>>,
     /// The node's safety record store.
     pub records: Arc<FileRecordStore>,
-    /// The global instance id (its installation proves the store's custody of the key).
+    /// The global instance whose installation and safety record belong to this node.
     pub global_instance: Hash32,
     /// Root of the body stores.
     pub bodies_dir: PathBuf,
@@ -113,17 +119,24 @@ pub struct LaneRunnerInputs {
 struct RunningLane {
     instance: Hash32,
     driver: RunningDriver,
+    // An advisory wake edge for this incarnation only. The executor rechecks
+    // the current committed anchor and Queue on every fresh selection.
+    last_proposal_ceiling: Option<u64>,
     // The original entry owns all shutdown handles until they physically finish.
     // Retirement removes delivery/status membership immediately, not join custody.
     retiring: bool,
 }
 
+mod history;
 mod startup;
 use startup::PendingLane;
 
 type LaneKey = (LaneId, [u8; 32]);
 
 struct Inner {
+    /// Applied global height at boot, raised by any surviving signing history ahead of it.
+    /// A missing or invalid G record at boot grants no lane installation authority.
+    boot_height: Option<u64>,
     inputs: LaneRunnerInputs,
     net: Arc<SharedNet>,
     running: Mutex<BTreeMap<(LaneId, [u8; 32]), RunningLane>>,
@@ -136,6 +149,7 @@ struct Inner {
 pub struct LaneRunner {
     inner: Arc<Inner>,
     thread: Option<JoinHandle<()>>,
+    history: Option<JoinHandle<()>>,
 }
 
 impl core::fmt::Debug for LaneRunner {
@@ -262,9 +276,11 @@ impl LaneRunner {
     /// chain.
     ///
     /// # Errors
-    /// The thread cannot be spawned.
+    /// The configured key is invalid, the global record cannot be read, or the
+    /// thread cannot be spawned.
     pub fn spawn(inputs: LaneRunnerInputs) -> std::io::Result<Self> {
-        let mut runner = Self::new(inputs);
+        let mut runner = Self::new(inputs)?;
+        runner.history = history::spawn(&runner.inner)?;
         runner.inner.reconcile();
         let thread = {
             let inner = Arc::clone(&runner.inner);
@@ -293,9 +309,21 @@ impl LaneRunner {
         Ok(runner)
     }
 
-    fn new(inputs: LaneRunnerInputs) -> Self {
-        Self {
+    fn new(inputs: LaneRunnerInputs) -> std::io::Result<Self> {
+        // Prepared::start has replayed G and installed its records. Neither G nor the
+        // lanes have started. Never let later R2 recovery manufacture boot evidence.
+        let key = core_key(inputs.key_pair.public_key()).map_err(std::io::Error::other)?;
+        let applied = u64::try_from(inputs.state.view().height()).unwrap_or(u64::MAX);
+        let boot_height = match inputs.records.load(&inputs.global_instance, &key)? {
+            RecordState::Absent => None,
+            RecordState::Present(bytes) => SafetyRecord::decode(&*inputs.crypto, &bytes)
+                .ok()
+                .filter(|record| record.instance == inputs.global_instance && record.key == key)
+                .map(|record| applied.max(record.height)),
+        };
+        Ok(Self {
             inner: Arc::new(Inner {
+                boot_height,
                 net: Arc::new(SharedNet(Arc::clone(&inputs.net))),
                 inputs,
                 running: Mutex::new(BTreeMap::new()),
@@ -304,7 +332,8 @@ impl LaneRunner {
                 transactions_pending: AtomicBool::new(false),
             }),
             thread: None,
-        }
+            history: None,
+        })
     }
 
     /// The running lane instances.
@@ -361,6 +390,9 @@ impl LaneRunner {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        if let Some(thread) = self.history.take() {
+            let _ = thread.join();
+        }
         // The coordinator may have held one original outside the map when stop
         // was set. Signal every final owner before joining or refunding any one.
         let last_starting = std::mem::take(&mut *self.inner.starting.lock());
@@ -414,14 +446,9 @@ impl Inner {
         // Cancellation and completion remain observable even after the native
         // storage latch closes; no pending original is stranded by an early return.
         self.poll_startups();
-        if self
-            .inputs
-            .state
-            .view()
-            .kura()
-            .native_consensus_gate()
-            .is_closed()
-        {
+        // Kura and its gate belong to State across all publication generations.
+        // Only the applied height and lane set below require a coherent view.
+        if self.inputs.state.kura().native_consensus_gate().is_closed() {
             return;
         }
         let (applied, lanes) = {
@@ -498,25 +525,41 @@ impl Inner {
         } else {
             self.inputs.stores.release_retired(&lanes);
         }
+        let rotation = merge_rotation_width(&lanes, applied);
         for record in &lanes.lanes {
             let key = (record.lane, record.incarnation);
-            let already_running = if cfg!(all(test, sumeragi_core_mutation = "HC394")) {
-                self.running.lock().contains_key(&key)
-            } else {
-                self.running
-                    .lock()
-                    .keys()
-                    .any(|(lane, _)| *lane == record.lane)
-            };
+            {
+                let mut running = self.running.lock();
+                if let Some(lane) = running.get_mut(&key) {
+                    // Ready already wakes a new owner. A later merge or shorter
+                    // rotation may admit previously queued work without a new
+                    // admission. Never lend that wake to a retiring driver.
+                    if !lane.retiring && record.admits_anchor(applied) {
+                        let ceiling = proposal_ceiling(record, rotation);
+                        let previous = lane.last_proposal_ceiling.replace(ceiling);
+                        if previous.is_some_and(|old| old < ceiling)
+                            && !self.stop.load(Ordering::Acquire)
+                            && !cfg!(all(test, sumeragi_core_mutation = "HC1066"))
+                        {
+                            let handle = lane.driver.handle();
+                            drop(running);
+                            handle.transactions_available();
+                        }
+                    }
+                    continue;
+                }
+                if !cfg!(all(test, sumeragi_core_mutation = "HC394"))
+                    && running.keys().any(|(lane, _)| *lane == record.lane)
+                {
+                    continue;
+                }
+            }
             let already_starting = self
                 .starting
                 .lock()
                 .keys()
                 .any(|(lane, _)| *lane == record.lane);
-            if record.active_from > applied
-                || already_running
-                || already_starting
-                || self.stop.load(Ordering::Acquire)
+            if record.active_from > applied || already_starting || self.stop.load(Ordering::Acquire)
             {
                 continue;
             }
@@ -597,7 +640,7 @@ impl RetirementControl {
     /// Bind the real reconciler to its original test inputs without starting a thread.
     pub(super) fn new(inputs: LaneRunnerInputs) -> Self {
         Self {
-            runner: LaneRunner::new(inputs),
+            runner: LaneRunner::new(inputs).expect("read the global safety record"),
         }
     }
 
@@ -634,7 +677,7 @@ impl RetirementControl {
 impl LaneRunner {
     /// Own the actual lane coordinator without its automatic polling thread.
     pub(in crate::sumeragi) fn for_retirement_test(inputs: LaneRunnerInputs) -> Self {
-        Self::new(inputs)
+        Self::new(inputs).expect("read the global safety record")
     }
 
     /// Install an already running original driver at the actual topology owner boundary.
@@ -650,6 +693,7 @@ impl LaneRunner {
                 RunningLane {
                     instance,
                     driver,
+                    last_proposal_ceiling: None,
                     retiring: false,
                 },
             )

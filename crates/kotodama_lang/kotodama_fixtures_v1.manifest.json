@@ -2,11 +2,11 @@
   "fixtures": [
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 43146,
+      "content_sha256": "9d8243f87c9bb3d244d6cd19de54125ceffe6703ae9f0c7c8ad317bd799e5f13",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1210,
       "ordinal": 1,
       "owner_function": "canonical_dlmm_dead_operands_measure_actual_frame_and_byte_savings",
       "owner_is_test": true,
@@ -15,11 +15,11 @@
     },
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 43146,
+      "content_sha256": "9d8243f87c9bb3d244d6cd19de54125ceffe6703ae9f0c7c8ad317bd799e5f13",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1210,
       "ordinal": 2,
       "owner_function": "canonical_dlmm_literal_folding_measures_same_compiler_artifacts_and_public_metadata",
       "owner_is_test": true,
@@ -28,11 +28,11 @@
     },
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 43146,
+      "content_sha256": "9d8243f87c9bb3d244d6cd19de54125ceffe6703ae9f0c7c8ad317bd799e5f13",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1210,
       "ordinal": 3,
       "owner_function": "canonical_dlmm_borrowed_numeric_operands_measure_material_byte_reduction",
       "owner_is_test": true,
@@ -54,11 +54,11 @@
     },
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 43146,
+      "content_sha256": "9d8243f87c9bb3d244d6cd19de54125ceffe6703ae9f0c7c8ad317bd799e5f13",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1210,
       "ordinal": 5,
       "owner_function": "canonical_dlmm_rematerialization_measures_same_compiler_artifacts_and_metadata",
       "owner_is_test": true,
@@ -67,11 +67,11 @@
     },
     {
       "asset": "crates/iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "byte_len": 46333,
-      "content_sha256": "bc4c5d01375432e5a5d2e7b72c2cba002569f4d6d37596aabdeb32347efe6dc2",
+      "byte_len": 43146,
+      "content_sha256": "9d8243f87c9bb3d244d6cd19de54125ceffe6703ae9f0c7c8ad317bd799e5f13",
       "ends_with_lf": true,
       "include_path": "../../iroha_core/src/validation_fee/fixtures/dlmm_pool.ko",
-      "newline_count": 1231,
+      "newline_count": 1210,
       "ordinal": 6,
       "owner_function": "canonical_dlmm_borrowed_state_operands_measure_material_byte_reduction",
       "owner_is_test": true,
@@ -1588,8 +1588,8 @@
     },
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c110.ko",
-      "byte_len": 1493,
-      "content_sha256": "88015de0ca14f03fecb4332e5b3a2b29d6feb5c3b252407f1f863f1145ed74f2",
+      "byte_len": 1489,
+      "content_sha256": "4491264a6abe34b92e5ac9a3addd9b56c709b6f93c239f9ea7b3d8dbf90cab0a",
       "ends_with_lf": true,
       "include_path": "compiler/fixtures/v1/c110.ko",
       "newline_count": 17,
@@ -1640,8 +1640,8 @@
     },
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c114.ko",
-      "byte_len": 186,
-      "content_sha256": "207b7cd0de32496b8105ac4d4498a1e880aa34a2f6a82657a78df1aae3ca9106",
+      "byte_len": 182,
+      "content_sha256": "7443d9dd71f14c16b54bbed38a351b6156c045b9f464466ffacc8da542ebfd77",
       "ends_with_lf": true,
       "include_path": "compiler/fixtures/v1/c114.ko",
       "newline_count": 6,
@@ -3460,8 +3460,8 @@
     },
     {
       "asset": "crates/kotodama_lang/src/ir/test_sources/recovery_syscalls_lower_generation_as_checked_unsigned_scalar_1.ko",
-      "byte_len": 556,
-      "content_sha256": "496d49ebbad21d2b4a23b47afab8337627d2d0a6ee8b929197c36853ad7f8bfb",
+      "byte_len": 552,
+      "content_sha256": "ec3e22715030509f234721cb45b0f377b7a7be4e4bc37e0f6cf0c61b449d4344",
       "ends_with_lf": true,
       "include_path": "ir/test_sources/recovery_syscalls_lower_generation_as_checked_unsigned_scalar_1.ko",
       "newline_count": 8,
@@ -3928,8 +3928,8 @@
     },
     {
       "asset": "crates/kotodama_lang/src/ir/fixtures/v1/i041.ko",
-      "byte_len": 654,
-      "content_sha256": "06084bf9e149c0d61a47c807c4f59e63534173a73604ab324ed2ea4e42a2b608",
+      "byte_len": 683,
+      "content_sha256": "06a589689c610b859f15ed5c41480f5e2df3e4baa693cda980a1001f03a907bb",
       "ends_with_lf": false,
       "include_path": "ir/fixtures/v1/i041.ko",
       "newline_count": 15,
@@ -4122,7 +4122,7 @@
       "starts_with_lf": false
     }
   ],
-  "fixtures_sha256": "c597479b1796552a1afe5e7354788e80122b5874d129ecf98c29e6cc929c2e0f",
+  "fixtures_sha256": "e8f369eb446574bdd695fce744507d69cfb7a3b3c1ee35dc3d6ee16665484372",
   "format": "iroha.kotodama.test-sources",
   "schema_version": 1,
   "source_files": [
@@ -4237,7 +4237,7 @@
         "emit_store64_uses_bounded_indexed_offset",
         "stack_slot_offsets_do_not_truncate_large_offsets",
         "stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes",
-        "scalar_literals_load_exact_signed_bytes_on_both_engines",
+        "scalar_literals_load_exact_signed_bytes",
         "indexed_literal_loads_follow_first_use_before_constructor_only_keys",
         "far_jump_fixup_uses_one_word_signed24_transfer",
         "trampoline_jump_is_always_non_linking_and_range_checked",
@@ -4493,8 +4493,9 @@
         "each_settlement_accepts_full_u64_and_refuses_overflowing_literals",
         "each_settlement_is_effectful_and_keeps_revision_types_nominal",
         "runtime_obligation_named_host_requires_explicit_policy_and_binds_artifact_manifest",
-        "target_profile_is_the_engine_profile_of_the_host_policy",
-        "baseline_target_header_and_contract_interface_follow_the_anchor",
+        "generic_carrier_rejects_contract_and_test_compilation_before_emission",
+        "target_profile_follows_the_host_policy",
+        "default_compiler_writes_the_c10_header_and_zk_trace_bound",
         "production_mode_rejects_test_functions_instead_of_stripping_them",
         "test_and_production_entrypoints_use_the_same_argument_boundary",
         "production_rejects_tests_before_resolving_test_only_helpers",
@@ -4523,7 +4524,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "a4880d8cb145a308add8864374760518b9d9c860e3f3022397e5c26cc9968b9f"
+      "test_names_sha256": "5c271d0205b21b66c2058d65a65fa453825a0f7a6c17b43349ae5761112a23cf"
     },
     {
       "external_fixtures": [],
@@ -4941,5 +4942,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "bef91af74f1a9be47ee28a49db7d18811ee7ee0291468ba8bd7bea18ee2f09ff"
+  "test_inventory_sha256": "d48d61cee5d1f73e21560decaccc8fbce98109c0f78bbf9516457ef4c7642bbe"
 }

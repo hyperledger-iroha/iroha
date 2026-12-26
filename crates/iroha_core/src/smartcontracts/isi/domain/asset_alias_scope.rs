@@ -109,7 +109,7 @@ fn ensure_home_admissible(
     if cfg!(all(test, sumeragi_core_mutation = "HC209")) {
         return Ok(());
     }
-    if state_transaction.world.dataspace_catalog != state_transaction.nexus.dataspace_catalog {
+    if *state_transaction.world.dataspace_catalog != state_transaction.nexus.dataspace_catalog {
         return Err(refusal());
     }
     state_transaction
@@ -348,8 +348,11 @@ pub(crate) fn ensure_alias_can_change_recovery_binding(
         .is_some_and(iroha_data_model::account::AccountRecoveryRequest::is_pending)
     {
         return Err(InstructionExecutionError::InvariantViolation(
-            format!("cannot change primary account alias {label:?}: a recovery request is pending")
-                .into(),
+            format!(
+                "cannot change primary account alias {label:?}: a recovery request is pending",
+                label = crate::stable_debug::Ascii(&label)
+            )
+            .into(),
         ));
     }
     if state_transaction
@@ -360,7 +363,8 @@ pub(crate) fn ensure_alias_can_change_recovery_binding(
     {
         return Err(InstructionExecutionError::InvariantViolation(
                 format!(
-                    "cannot change primary account alias {label:?}: clear the account recovery policy first"
+                    "cannot change primary account alias {label:?}: clear the account recovery policy first",
+                    label = crate::stable_debug::Ascii(&label),
                 )
                 .into(),
             ));
@@ -1151,6 +1155,41 @@ fn ensure_account_not_retained_by_monetary_policy(
     Ok(())
 }
 
+/// A rekey retires the old account ID, but committed policies keep naming it. A due consensus
+/// slash whose sink is gone fails on every proposer, and no fee can reach a missing sink, so the
+/// policy must name another account before this one is rekeyed. Both cuts are bound: a pending
+/// replacement does not release the account that this block still pays.
+pub(crate) fn ensure_account_rekey_preserves_monetary_policy(
+    transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Result<(), Error> {
+    let cuts = &transaction.world.parameters;
+    for (cut, parameters) in [
+        ("original", cuts.get_before_block()),
+        ("pending/current", cuts.get()),
+    ] {
+        let fees = parameters.root_fees();
+        let staking = parameters.staking_policy();
+        let reference = if fees.is_some_and(|fees| &fees.fee_sink_account_id == account) {
+            Some("committed root fee sink")
+        } else if fees.is_some_and(|fees| &fees.sponsor_vault_custody_account_id == account) {
+            Some("committed sponsor vault custody")
+        } else if staking.is_some_and(|staking| &staking.stake_escrow_account_id == account) {
+            Some("committed staking escrow account")
+        } else if staking.is_some_and(|staking| &staking.slash_sink_account_id == account) {
+            Some("committed staking slash sink account")
+        } else {
+            None
+        };
+        if let Some(reference) = reference {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!("cannot rekey account {account}: it is the {reference} in the {cut} parameter cut").into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Preserve original and pending monetary currencies before individual or domain retirement.
 /// This borrowed preflight performs no alias resolution, JSON decode or policy cloning.
 pub(crate) fn ensure_asset_definition_not_retained_by_monetary_policy(
@@ -1194,6 +1233,7 @@ pub(crate) fn ensure_asset_definition_not_retained_by_monetary_policy(
 pub(crate) fn precheck_register_account(
     state_transaction: &StateTransaction<'_, '_>,
     account: &Account,
+    controller: Option<&AccountController>,
 ) -> Result<(), Error> {
     if let Some(reserved_key) = [
         ASSET_TRANSFER_CONTROL_METADATA_KEY,
@@ -1210,17 +1250,9 @@ pub(crate) fn precheck_register_account(
                 .into(),
             ));
     }
-    ensure_controller_policy(
-        account.controller(),
-        state_transaction
-            .crypto_admission_policy()
-            .map_err(|message| {
-                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
-                    message.into(),
-                )
-            })?,
-    )?;
     let account_id = account.id();
+    // A registered destination keeps the duplicate refusal, whatever controller is supplied
+    // (`specs/account_id_commitment.md` section 7.3).
     if state_transaction.world.account(account_id).is_ok() {
         return Err(RepetitionError {
             instruction: InstructionType::Register,
@@ -1228,6 +1260,15 @@ pub(crate) fn precheck_register_account(
         }
         .into());
     }
+    ensure_registration_controller(state_transaction, account_id, controller)?;
+    precheck_account_bindings(state_transaction, account)
+}
+/// Apply the same identity exclusions to public registrations and native contract subjects.
+fn precheck_account_bindings(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: &Account,
+) -> Result<(), Error> {
+    let account_id = account.id();
     crate::retail_fee::ensure_not_rekeyed(&state_transaction.world, account_id)?;
     crate::smartcontracts::isi::kaigi::ensure_account_id_is_not_retired_rekey_predecessor(
         state_transaction,
@@ -1265,6 +1306,28 @@ pub(crate) fn precheck_register_account(
     }
     Ok(())
 }
+/// Materialize the controllerless subject of a validated deployment. Only the
+/// address determines the account. Public registration remains genesis-only for
+/// protocol IDs, and a deployment supplies no metadata, aliases or controller.
+pub(in crate::smartcontracts::isi) fn create_contract_subject(
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+    address: &iroha_data_model::smart_contract::ContractAddress,
+) -> Result<(), Error> {
+    let subject = address.subject_id();
+    if state_transaction.world.accounts.get(&subject).is_some() {
+        return Ok(());
+    }
+    let account = Account::new(subject.clone()).build(authority);
+    precheck_account_bindings(state_transaction, &account)?;
+    let (id, value) = account.clone().into_key_value();
+    state_transaction.world.accounts.insert(id, value);
+    crate::retail_fee::reopen_account(state_transaction, &subject)?;
+    state_transaction
+        .world
+        .emit_events(Some(AccountEvent::Created(AccountCreated::new(account))));
+    Ok(())
+}
 impl Execute for Register<Account> {
     #[metrics(+"register_account")]
     fn execute(
@@ -1272,8 +1335,71 @@ impl Execute for Register<Account> {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let account: Account = self.object().clone().build(authority);
-        precheck_register_account(state_transaction, &account)?;
+        register_account(
+            &self,
+            authority,
+            state_transaction,
+            RegistrationRecordGas::Instruction,
+        )
+    }
+}
+/// Who pays for a registration (`specs/account_id_commitment.md` section 7.1, open item
+/// 21): the controller record it writes and, for a multisig account, the limits of implicit
+/// creation (`apply_multisig_registration_limits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationRecordGas {
+    /// `Register<Account>`: instruction gas, priced from the `NewAccount` payload.
+    Instruction,
+    /// `MultisigRegister`, whose write depends on State: a transaction-level charge,
+    /// reserved after every other registration check and before the record is inserted.
+    Reserved,
+    /// The SCCP refund of an absent multisig sender, re-registered from its kept record
+    /// (`specs/sccp.md` section 4.16, `sccp::recipients::ensure_refund_sender_registered`).
+    /// The identical record exists, so nothing is written or charged, and the SCCP rule, not
+    /// a user, authorizes the registration, so it pays no implicit-creation fee and counts
+    /// toward no creation quota. Every other check is the same.
+    SccpRefund,
+}
+/// Execute `register` for `authority`; `record_gas` says who pays its controller record.
+pub(crate) fn register_account(
+    register: &Register<Account>,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+    record_gas: RegistrationRecordGas,
+) -> Result<(), Error> {
+    {
+        // The account row stores no controller: the one the registration reveals is
+        // written to the controller record (write 2 of `specs/account_id_commitment.md`
+        // section 7.1).
+        let controller = register.object().controller();
+        let account: Account = register.object().clone().build(authority);
+        if record_gas == RegistrationRecordGas::SccpRefund {
+            // A refund can restore only this sender from its retained record. Borrow it
+            // for all binding, canonical size, key, admission and backend checks. The
+            // account row stores no controller and there is no record write below.
+            if controller.is_some()
+                || account.id() != authority
+                || account.id().class() != iroha_data_model::account::AccountClass::Multisig
+            {
+                return Err(
+                    iroha_data_model::isi::error::AccountAdmissionError::AccountControllerMismatch
+                        .into(),
+                );
+            }
+            let retained = state_transaction.world.account_controller(account.id());
+            precheck_register_account(state_transaction, &account, retained)?;
+        } else {
+            precheck_register_account(state_transaction, &account, controller)?;
+        }
+        if account.id().class() == iroha_data_model::account::AccountClass::Multisig
+            && record_gas != RegistrationRecordGas::SccpRefund
+        {
+            crate::smartcontracts::isi::account_admission::apply_multisig_registration_limits(
+                authority,
+                account.id(),
+                state_transaction,
+            )?;
+        }
         crate::smartcontracts::limits::enforce_metadata_value_sizes(
             state_transaction,
             account.metadata(),
@@ -1398,6 +1524,24 @@ impl Execute for Register<Account> {
             return Err(InstructionExecutionError::InvariantViolation(
                 "Account label already registered".to_owned().into(),
             ));
+        }
+        if let Some(controller) = controller {
+            // Records persist, so only a missing record is written and charged.
+            if record_gas == RegistrationRecordGas::Reserved
+                && state_transaction
+                    .world
+                    .account_controller(&account_id)
+                    .is_none()
+            {
+                state_transaction
+                    .reserve_controller_record_gas(crate::gas::account_controller_record_gas(
+                        controller,
+                    ))
+                    .map_err(crate::smartcontracts::isi::multisig::map_validation_fail)?;
+            }
+            state_transaction
+                .world
+                .record_account_controller(&account_id, controller)?;
         }
         let created = AccountEvent::Created(AccountCreated::new(account));
         crate::retail_fee::reopen_account(state_transaction, &account_id)?;
@@ -1556,7 +1700,7 @@ impl Execute for Unregister<Account> {
         ) {
             return Err(InstructionExecutionError::InvariantViolation(
                     format!(
-                        "cannot unregister account {account_id}: it is retained native escrow or VPN lease custody"
+                        "cannot unregister account {account_id}: it is retained Kaigi, native escrow or VPN lease custody"
                     )
                     .into(),
                 ));
@@ -1933,7 +2077,8 @@ impl Execute for Unregister<Account> {
         {
             return Err(InstructionExecutionError::InvariantViolation(
                     format!(
-                        "cannot unregister account {account_id}: it has active oracle observation window state ({observation_key:?}); clear observation state first"
+                        "cannot unregister account {account_id}: it has active oracle observation window state ({observation_key:?}); clear observation state first",
+                        observation_key = crate::stable_debug::Ascii(&observation_key),
                     )
                     .into(),
                 ));
@@ -2014,6 +2159,18 @@ impl Execute for Unregister<Account> {
                     format!(
                         "cannot unregister account {account_id}: it has active governance proposal state (proposal {}); retain proposer account for governance audit references",
                         hex::encode(*proposal_id)
+                    )
+                    .into(),
+                ));
+        }
+        if let Some(referendum_id) = state_transaction
+            .world
+            .citizen_referendum_proposers
+            .get(&account_id)
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                    format!(
+                        "cannot unregister account {account_id}: it created citizen referendum `{referendum_id}`; retain proposer account for governance audit references"
                     )
                     .into(),
                 ));
@@ -3190,6 +3347,109 @@ pub(crate) fn ensure_controller_policy(
         return Err(InstructionExecutionError::InvariantViolation(
             format!("account controller uses signing algorithm {disallowed} which is not permitted by the committed crypto admission policy").into(),
         ));
+    }
+    Ok(())
+}
+/// The controller checks of `Register<Account>` (`specs/account_id_commitment.md`
+/// section 7.3), in order and before any state change. They read no record:
+///
+/// - a protocol ID is registered only by the initial genesis
+///   (`ProtocolAccountRegistration`), and no controller binds to it
+///   (`AccountControllerMismatch`);
+/// - a single-key ID without a controller passes the clear-curve check;
+/// - a multisig ID requires its controller (`AccountControllerRequired`);
+/// - a supplied controller must bind to the ID (`AccountControllerMismatch`), then
+///   passes [`ensure_revealed_controller_admitted`].
+fn ensure_registration_controller(
+    state_transaction: &StateTransaction<'_, '_>,
+    account_id: &AccountId,
+    controller: Option<&AccountController>,
+) -> Result<(), Error> {
+    use iroha_data_model::{account::AccountClass, isi::error::AccountAdmissionError};
+    let policy = state_transaction
+        .crypto_admission_policy()
+        .map_err(|message| InstructionExecutionError::InvariantViolation(message.into()))?;
+    match (account_id.class(), controller) {
+        (AccountClass::Protocol, _)
+            if !crate::executor::is_initial_genesis_context(state_transaction) =>
+        {
+            Err(AccountAdmissionError::ProtocolAccountRegistration.into())
+        }
+        (AccountClass::Protocol, Some(_)) => {
+            Err(AccountAdmissionError::AccountControllerMismatch.into())
+        }
+        (AccountClass::Protocol, None) => Ok(()),
+        (AccountClass::SingleKey, None) => {
+            crate::smartcontracts::isi::account_admission::ensure_clear_curve_admitted(
+                account_id, policy,
+            )
+            .map_err(Into::into)
+        }
+        (AccountClass::Multisig, None) => {
+            Err(AccountAdmissionError::AccountControllerRequired.into())
+        }
+        (_, Some(controller)) => {
+            if !account_id.is_bound_to(controller) {
+                return Err(AccountAdmissionError::AccountControllerMismatch.into());
+            }
+            ensure_revealed_controller_admitted(state_transaction, controller, policy)
+        }
+    }
+}
+/// Admit a controller a registration reveals and that binds to its ID
+/// (`specs/account_id_commitment.md` section 7.3): full validation of the policy and
+/// every key (`InvalidAccountController`), then every algorithm in the committed
+/// `policy` (`AlgorithmNotAllowed`), then every algorithm implemented by this build,
+/// whose absence defers the transaction locally and never rejects it.
+fn ensure_revealed_controller_admitted(
+    state_transaction: &StateTransaction<'_, '_>,
+    controller: &AccountController,
+    policy: &CryptoAdmissionPolicyV1,
+) -> Result<(), Error> {
+    use iroha_data_model::isi::error::AccountAdmissionError;
+    let invalid = |reason: String| -> Error {
+        AccountAdmissionError::InvalidAccountController(reason).into()
+    };
+    let members = match controller {
+        AccountController::Single(_) => &[][..],
+        AccountController::Multisig(multisig) => {
+            multisig
+                .validate_canonical()
+                .map_err(|error| invalid(error.to_string()))?;
+            multisig.members()
+        }
+    };
+    // Read the immutable compact tags in place. Preserve validation before policy
+    // and policy before local availability without collecting keys or algorithms.
+    let algorithms = controller
+        .single_signatory()
+        .into_iter()
+        .chain(members.iter().map(|member| member.public_key()))
+        .map(|key| {
+            key.try_algorithm().map_err(|error| {
+                invalid(format!(
+                    "account controller public key is malformed: {error}"
+                ))
+            })
+        });
+    for algorithm in algorithms.clone() {
+        algorithm?;
+    }
+    for algorithm in algorithms.clone() {
+        if let Some(disallowed) = algorithm_if_disallowed(algorithm?, policy.allowed_algorithms()) {
+            return Err(AccountAdmissionError::AlgorithmNotAllowed(disallowed).into());
+        }
+    }
+    for algorithm in algorithms {
+        if let Err(original) =
+            algorithm?.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey)
+        {
+            return Err(state_transaction.world.attempt_error_to_instruction_error(
+                crate::execution_attempt::ExecutionAttemptError::Deferred(
+                    ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+                ),
+            ));
+        }
     }
     Ok(())
 }

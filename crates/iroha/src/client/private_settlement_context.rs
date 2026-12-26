@@ -9,10 +9,14 @@ impl Client {
     /// The server requires current `CanReadAllLedgerData`: the complete World hash snapshot
     /// discloses unrelated row identities and low-entropy values. Selected-dataspace grants
     /// are insufficient. Persist authenticated original context before proving; this route
-    /// does not archive older cuts.
+    /// does not archive older cuts. A verified capacity or context refusal can trigger
+    /// up to two shared admission retries under the original deadline. Each
+    /// request signs the same height and selector bytes with a fresh nonce.
     /// # Errors
     /// Noncanonical selector/response, unavailable exact cut, authorization failure, original
     /// request deadline/response cap or local decoding resource refusal.
+    /// After admission handling, a non-200 reply returns [`NativeReadHttpError`]
+    /// with the HTTP status only. It cannot authorize another read.
     pub async fn get_private_settlement_context_async(
         &self,
         height: std::num::NonZeroU64,
@@ -40,16 +44,22 @@ impl Client {
             .path()
             .replace("{height}", &height.to_string());
         let url = join_torii_url(&self.torii_url, &path);
+        let mut admission = private_settlement::admission::AdmissionBudget::new(self)?;
+        let bounded = admission
+            .deadline
+            .map(|end| self.with_request_deadline(end));
+        let reader = bounded.as_ref().unwrap_or(self);
+        let mut capacity_refusals = 0_u8;
         loop {
-            self.ensure_activation_evidence_deadline()?;
-            let mut headers = self.account_signed_headers(&HttpMethod::POST, &url, &body)?;
+            reader.ensure_activation_evidence_deadline()?;
+            let mut headers = reader.account_signed_headers(&HttpMethod::POST, &url, &body)?;
             headers.retain(|name, _| {
                 !name.eq_ignore_ascii_case("accept")
                     && !name.eq_ignore_ascii_case("content-type")
                     && !name.eq_ignore_ascii_case("x-iroha-finality-challenge")
             });
             let mut request = DefaultRequestBuilder::new(HttpMethod::POST, url.clone())
-                .with_transport(self.http_transport.clone())
+                .with_transport(reader.http_transport.clone())
                 .headers(headers)
                 .header("Accept", APPLICATION_NORITO)
                 .header("Content-Type", APPLICATION_NORITO)
@@ -58,10 +68,29 @@ impl Client {
             if self.torii_request_timeout != Duration::ZERO {
                 request = request.timeout(self.torii_request_timeout);
             }
-            let response = self.dispatch_request(request.build()?).await?;
-            if let Some(delay) = self.activation_evidence_retry_delay(&response)? {
+            let response = reader.dispatch_request(request.build()?).await?;
+            // The activation-evidence loop accepts generic 429s. Here only
+            // an explicit typed refusal may authorize another signed read.
+            if let Some(delay) = admission.context_delay(&response) {
+                drop(response);
                 tokio::time::sleep(delay).await;
                 continue;
+            }
+            if let Some(delay) = admission.delay(&response)? {
+                drop(response);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if let Some(delay) = admission.context_capacity_delay(&response) {
+                capacity_refusals += 1;
+                drop(response);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if response.status() != StatusCode::OK {
+                // Do not retain a provider's error body or diagnostic headers
+                // in a wallet report. Preserve the typed admission errors above.
+                return Err(NativeReadHttpError::new(response.status()).into());
             }
             let body = Self::bounded_norito_response_body(
                 &response,
@@ -70,7 +99,14 @@ impl Client {
                 "Failed to read private context",
             )?;
             let proof = PrivateSettlementContextsProofV1::decode_frame(body)?;
-            self.ensure_activation_evidence_deadline()?;
+            reader.ensure_activation_evidence_deadline()?;
+            if capacity_refusals > 0 {
+                // Only the caller can authenticate this cut against finality.
+                tracing::warn!(
+                    refusals = capacity_refusals,
+                    "Private settlement context read decoded after HTTP 429 query_capacity_exceeded"
+                );
+            }
             return Ok(proof);
         }
     }

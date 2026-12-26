@@ -1,17 +1,18 @@
 package org.hyperledger.iroha.android.sorafs;
 
 /**
- * Staged anonymity roll-out policy for SoraNet fetches.
+ * Staged preference over the post-quantum capabilities that providers advertise.
  *
- * <p>This mirrors {@code iroha_service_model::soranet::AnonymityPolicy} and is used when serialising gateway
- * fetch requests or telemetry overrides.
+ * <p>This mirrors {@code iroha_service_model::soranet::AnonymityPolicy}. The labels establish
+ * neither anonymity nor a SoraNet route, and they never prohibit direct transport. Use {@link
+ * TransportPolicy#SORANET_STRICT} to prohibit it.
  */
 public enum AnonymityPolicy {
-  /** Require at least one PQ-capable guard in the pinned relay set. */
+  /** Prefer at least one provider that advertises a PQ-capable guard. */
   ANON_GUARD_PQ("anon-guard-pq"),
-  /** Require PQ coverage on the majority of SoraNet hops. */
+  /** Prefer PQ support on a majority of the selected SoraNet providers. */
   ANON_MAJORITY_PQ("anon-majority-pq"),
-  /** Enforce PQ-only SoraNet paths and reject direct transport substitution. */
+  /** Prefer providers that advertise strict PQ support. Transport policy controls fallback. */
   ANON_STRICT_PQ("anon-strict-pq");
 
   private final String label;

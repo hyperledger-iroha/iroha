@@ -1,8 +1,8 @@
 //! End-to-end stream simulation: a screen animating Petal frames, a phone
 //! camera watching it (frame blending and rolling-shutter tearing included).
 //!
-//! `cargo run --release -p iroha_petal --example stream_sim -- [trials] [payload bytes] [display fps] [cameras]
-//! [--camera-fps N] [--exposure-ms N] [--readout-ms N] [--any-rotation] [--hide-bands] [--threads N]`
+//! `cargo run --release -p iroha_petal --example stream_sim -- [trials] [payload bytes] [display fps or auto] [cameras]
+//! [--camera-fps N] [--exposure-ms N] [--readout-ms N] [--any-rotation] [--hide-bands] [--hide-rings] [--first-frame N] [--threads N]`
 //!
 //! `cameras` is a comma-separated list of camera names (default: all). `--camera-fps` models a
 //! decoder that keeps up with only that many camera frames a second (default 30), `--readout-ms`
@@ -72,6 +72,8 @@ fn main() {
     let mut threads = None;
     let mut upright = true;
     let mut hide_bands = false;
+    let mut hide_rings = false;
+    let mut first_frame = 0;
     let mut decoder: Option<DecoderCost> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -82,6 +84,17 @@ fn main() {
             }
             "--hide-bands" => {
                 hide_bands = true;
+                continue;
+            }
+            "--hide-rings" => {
+                hide_rings = true;
+                continue;
+            }
+            "--first-frame" => {
+                first_frame = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .expect("--first-frame needs a 16-bit counter");
                 continue;
             }
             "--phone" => {
@@ -132,16 +145,19 @@ fn main() {
         .next()
         .and_then(|a| a.parse().ok())
         .unwrap_or(2048);
-    let fps: f64 = positional
-        .next()
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(12.0);
+    let fps = positional.next().filter(|s| s != "auto").map(|s| {
+        s.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .expect("positive display rate or auto")
+    });
+    let display = fps.map_or_else(|| "automatic".to_owned(), |value| format!("{value} fps"));
     let filter = positional.next();
     if let Some(last) = trials.checked_sub(1) {
         trial_seeds(last).expect("requested trial range exceeds deterministic seed arithmetic");
     }
     println!(
-        "payload {payload_len} B, display {fps} fps, camera {} fps, exposure {:.1} ms, readout {} ms, {}{}",
+        "payload {payload_len} B, display {display}, camera {} fps, exposure {:.1} ms, readout {} ms, {}{}",
         camera_fps.unwrap_or(30.0),
         exposure_ms.unwrap_or(1000.0 / 60.0),
         readout_ms.unwrap_or(0.0),
@@ -152,6 +168,7 @@ fn main() {
         },
         if hide_bands { ", bands hidden" } else { "" }
     );
+    println!("first frame {first_frame}, rings hidden: {hide_rings}");
     if let Some(cost) = decoder {
         println!(
             "decoder costs (ms): full search {}, tracked {}, turn lanes {}, a band {}, merge {}; newest frame when free",
@@ -190,6 +207,8 @@ fn main() {
                             readout_s: readout_ms.map_or(typical.readout_s, |ms| ms / 1000.0),
                             upright,
                             hide_bands,
+                            hide_rings,
+                            first_frame,
                             decoder,
                             ..typical
                         };

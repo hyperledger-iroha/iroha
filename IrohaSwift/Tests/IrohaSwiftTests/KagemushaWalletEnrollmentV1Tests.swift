@@ -32,7 +32,8 @@ final class KagemushaWalletEnrollmentV1Tests: XCTestCase {
   }
   func testEnrollmentInputsAreBoundedAndKeepOnlyOriginals() throws {
     for selector:UInt32 in [0,1,2,4,5,6,7,8,9,10,11,12] {
-      XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(selector,Data(count:262145)))
+      let key = KagemushaWalletEnrollmentInputV1.takesAccountKey(selector) ? Data(count:32) : Data()
+      XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(selector,Data(count:262145),accountPublicKey:key))
     }
     XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(3))
     XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(4,Data(count:32),Data(count:65536),Data(count:4097)))
@@ -50,21 +51,52 @@ final class KagemushaWalletEnrollmentV1Tests: XCTestCase {
   func testPersistedResultIntakeRetainsOnlyExactResultAndAccountFrames() throws {
     let result = Data(repeating: 9, count: KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES)
     let account = Data(repeating: 7, count: 4096)
-    let input = try KagemushaWalletEnrollmentInputV1(12, result, account)
+    let key = Data(repeating: 4, count: 32)
+    let input = try KagemushaWalletEnrollmentInputV1(12, result, account, accountPublicKey: key)
     input.withRequest { request in
       XCTAssertEqual(request.pointee.selector, 12)
       XCTAssertEqual(request.pointee.first_length, result.count)
       XCTAssertEqual(request.pointee.second_length, account.count)
+      XCTAssertEqual(request.pointee.account_public_key_length, 32)
+      XCTAssertEqual(request.pointee.account_public_key!.pointee, 4)
       XCTAssertEqual(request.pointee.third_length, 0)
       XCTAssertEqual(request.pointee.certificate_count, 0)
     }
-    XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(12, result, Data(count: 4097)))
-    XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(12, result, account, Data([1])))
+    XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(12, result, Data(count: 4097), accountPublicKey: key))
+    XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(12, result, account, Data([1]), accountPublicKey: key))
+    XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(12, result, account))
+  }
+  func testAccountKeyRidesExactlyWithTheSelectorsThatReachAccountAuthorization() throws {
+    let key = Data(repeating: 9, count: 32)
+    let originals: [UInt32: [Data]] = [0: [Data(count: 32), Data([1]), Data([2])], 1: [Data(count: 64), Data(), Data()],
+      5: [Data(count: 64), Data(), Data()], 8: [Data(), Data(), Data()], 12: [Data([1]), Data([2]), Data()]]
+    for (selector, frames) in originals {
+      XCTAssertTrue(KagemushaWalletEnrollmentInputV1.takesAccountKey(selector))
+      let input = try KagemushaWalletEnrollmentInputV1(selector, frames[0], frames[1], frames[2], accountPublicKey: key)
+      input.withRequest { request in
+        XCTAssertEqual(request.pointee.account_public_key_length, 32)
+        XCTAssertEqual(request.pointee.account_public_key!.pointee, 9)
+      }
+      // A key of any other length is refused before Native is called.
+      for count in [0, 31, 33] {
+        XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(selector, frames[0], frames[1], frames[2],
+          accountPublicKey: Data(repeating: 9, count: count)))
+      }
+    }
+    // Every other selector carries no key: null with length zero.
+    for selector: UInt32 in [2, 7, 10, 13, 16, 17, 18, 20] {
+      XCTAssertFalse(KagemushaWalletEnrollmentInputV1.takesAccountKey(selector))
+      try KagemushaWalletEnrollmentInputV1(selector).withRequest { request in
+        XCTAssertNil(request.pointee.account_public_key)
+        XCTAssertEqual(request.pointee.account_public_key_length, 0)
+      }
+      XCTAssertThrowsError(try KagemushaWalletEnrollmentInputV1(selector, accountPublicKey: key))
+    }
   }
   func testSessionTransportAllowsEmptyProofWithoutWeakeningTokenOrRootBounds() throws {
     let token = Data(repeating: 1, count: 16_384), root = Data(repeating: 2, count: 16_384)
-    let bpng = try KagemushaWalletEnrollmentSessionOriginalsV1(accessToken: token, dpopProof: Data(), attestationRootDER: root)
-    XCTAssertEqual(bpng.originals, [token, Data(), root])
+    let boi = try KagemushaWalletEnrollmentSessionOriginalsV1(accessToken: token, dpopProof: Data(), attestationRootDER: root)
+    XCTAssertEqual(boi.originals, [token, Data(), root])
     let proof = Data(repeating: 3, count: 4096)
     XCTAssertEqual(try KagemushaWalletEnrollmentSessionOriginalsV1(accessToken: token, dpopProof: proof, attestationRootDER: root).originals[1], proof)
     for values in [[Data(),Data(),root],[token,Data(),Data()],[token + Data([1]),Data(),root],[token,proof + Data([1]),root],[token,Data(),root + Data([1])]] {

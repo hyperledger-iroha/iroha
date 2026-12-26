@@ -197,6 +197,11 @@ public final class KagemushaWalletV1: KagemushaWalletCleanupResourceV1, @uncheck
     if retained.status == 32 { return nil }
     return try setup(retained.feeClaimInput(beneficiary: beneficiary)).feeClaimOriginal()
   }
+  /// Convert an already held Payment and completed Request for the historical beneficiary.
+  /// Native checks their exact bindings. This reads no retained fee claim and submits nothing.
+  public func heldFeeClaimTransport(payment: Data, request: Data, beneficiary: Data) throws -> Data {
+    try setup(.init(selector: 60, first: payment, second: request, third: beneficiary)).feeClaimOriginal()
+  }
   /// Read durably retained native Load epoch authority, never an HTTP cursor.
   public func epochProgress() throws -> KagemushaWalletEpochProgressV1 {
     try .init(setup(.init(selector: 52)))
@@ -305,7 +310,7 @@ struct KagemushaWalletOperationInputV1 {
        first: Data = Data(), second: Data = Data(), third: Data = Data()) throws {
     let limits: [Int]
     switch selector {
-    case 0: limits = [512, 256 * 1024, 0]
+    case 0: limits = [512, ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes, 0]
     case 2: limits = [10_034, 1_024, 10_034]
     case 3, 4: limits = [1_024, 10_034, 0]
     case 5: limits = [65_536 * 34 + 512, 10_034, 0]
@@ -347,13 +352,14 @@ final class KagemushaWalletNativeDriverV1: @unchecked Sendable {
   typealias AccountDisplay = @convention(c) (UnsafePointer<UInt8>?, Int, UInt16, UnsafeMutablePointer<Output>?) -> Int32
   typealias AccountOriginal = @convention(c) (UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<Output>?) -> Int32
   typealias Observe = @convention(c) (UInt64, UInt32, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<Output>?) -> Int32
-  typealias OpenBegin = @convention(c) (UInt64, UnsafePointer<connect_norito_kagemusha_wallet_open_request_v1>?, UnsafeMutablePointer<Output>?) -> Int32
-  typealias OpenFinish = @convention(c) (UInt64, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<Output>?) -> Int32
+  typealias OpenBegin = @convention(c) (UInt64, UnsafePointer<connect_norito_kagemusha_wallet_open_request_with_account_key_v1>?, UnsafeMutablePointer<Output>?) -> Int32
+  /// Runtime, the account's 32-byte key, then the signature (spec 6.5).
+  typealias OpenFinish = @convention(c) (UInt64, UnsafePointer<UInt8>?, Int, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<Output>?) -> Int32
   typealias Close = @convention(c) (UInt64) -> Int32
   typealias Activity = @convention(c) (UInt64, UInt8, UInt8) -> Int32
   typealias Execute =
     @convention(c) (UInt64, UInt64, UnsafePointer<connect_norito_kagemusha_wallet_operation_request_v1>?, UnsafeMutablePointer<Output>?) -> Int32
-  typealias Enrollment = @convention(c) (UInt64, UnsafePointer<connect_norito_kagemusha_wallet_enrollment_request_v1>?, UnsafeMutablePointer<Output>?) -> Int32
+  typealias Enrollment = @convention(c) (UInt64, UnsafePointer<connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1>?, UnsafeMutablePointer<Output>?) -> Int32
   typealias Review = @convention(c) (UInt64, UInt64, UnsafePointer<connect_norito_kagemusha_wallet_review_request_v1>?, UnsafeMutablePointer<Output>?) -> Int32
   typealias ExecuteReviewed = @convention(c) (UInt64, UInt64, UInt64, UnsafeMutablePointer<Output>?) -> Int32
   typealias DiscardReview = @convention(c) (UInt64, UInt64, UInt64) -> Int32
@@ -413,6 +419,11 @@ final class KagemushaWalletNativeDriverV1: @unchecked Sendable {
       else { throw KagemushaWalletErrorV1.bridgeUnavailable }
       return value
     }
+    /// Resolves export `name` with the type of `header`: the header's own declaration of that
+    /// export, coerced to the binding's alias. A coercion of an imported C function to a
+    /// `@convention(c)` type compiles only when the alias has the declaration's arity and
+    /// parameter types, so a stale alias is a compile error, not a mis-call.
+    func symbol<T>(_ name: String, header _: T) throws -> T { try symbol(name, T.self) }
     let revision = try symbol(
       "connect_norito_kagemusha_wallet_revision_v1", (@convention(c) () -> UInt32).self)
     guard revision() == 1 else { throw KagemushaWalletErrorV1.bridgeUnavailable }
@@ -427,14 +438,17 @@ final class KagemushaWalletNativeDriverV1: @unchecked Sendable {
     accountDisplay = try symbol("connect_norito_kagemusha_wallet_account_display_v1", AccountDisplay.self)
     accountOriginal = try symbol("connect_norito_kagemusha_wallet_account_original_v1", AccountOriginal.self)
     observe = try symbol("connect_norito_kagemusha_wallet_observe_v1", Observe.self)
-    openBegin = try symbol("connect_norito_kagemusha_wallet_open_begin_v1", OpenBegin.self)
-    openFinish = try symbol("connect_norito_kagemusha_wallet_open_finish_v1", OpenFinish.self)
+    openBegin = try symbol("connect_norito_kagemusha_wallet_open_begin_with_account_key_v1",
+      header: connect_norito_kagemusha_wallet_open_begin_with_account_key_v1 as OpenBegin)
+    openFinish = try symbol("connect_norito_kagemusha_wallet_open_finish_with_account_key_v1",
+      header: connect_norito_kagemusha_wallet_open_finish_with_account_key_v1 as OpenFinish)
     openCancel = try symbol("connect_norito_kagemusha_wallet_open_cancel_v1", Close.self)
     close = try symbol("connect_norito_kagemusha_wallet_close_v1", Close.self)
     activity = try symbol("connect_norito_kagemusha_wallet_activity_v1", Activity.self)
     beginExchange = try symbol("connect_norito_kagemusha_wallet_begin_exchange_v1", Simple.self)
     endExchange = try symbol("connect_norito_kagemusha_wallet_end_exchange_v1", EndExchange.self)
-    enrollment = try symbol("connect_norito_kagemusha_wallet_enrollment_v1", Enrollment.self)
+    enrollment = try symbol("connect_norito_kagemusha_wallet_enrollment_with_account_key_v1",
+      header: connect_norito_kagemusha_wallet_enrollment_with_account_key_v1 as Enrollment)
     execute = try symbol("connect_norito_kagemusha_wallet_execute_v1", Execute.self)
     setup = try symbol("connect_norito_kagemusha_wallet_setup_v1", Setup.self)
     review = try symbol("connect_norito_kagemusha_wallet_review_v1", Review.self)

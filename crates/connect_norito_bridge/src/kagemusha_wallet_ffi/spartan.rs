@@ -1,6 +1,8 @@
 //! Authenticated experimental backend on the installed runtime's exclusive provider.
 use super::*;
-use iroha_core_zk::kagemusha_spartan_native::{FutureRuntime, native};
+use iroha_core_zk::kagemusha_spartan_native::{
+    FutureRuntime, PreparedReview, ReviewCapsule, native,
+};
 
 #[cfg(any(test, target_os = "ios"))]
 mod apple_confirmation;
@@ -23,6 +25,14 @@ use session_state::{InstalledOriginals, ReviewCache};
 pub(crate) struct SelectedEnrollment<'a> {
     pub(super) asset: &'a [u8],
     pub(super) issuer: &'a iroha_data_model::kagemusha::KagemushaWalletSignerCertificateV1,
+}
+
+pub(crate) enum PqTransfer<'a> {
+    Send,
+    Receive {
+        id: [u8; 32],
+        payment: (&'a [u8], &'a [u8]),
+    },
 }
 
 pub(crate) enum Action<'a> {
@@ -79,16 +89,21 @@ pub(crate) enum Action<'a> {
         first: &'a [u8],
         second: &'a [u8],
     },
-    BeginAccount([&'a [u8]; 4]),
+    /// Split credential, certificate, account and asset originals, then the account's
+    /// 32-byte key (`specs/account_id_commitment.md` section 6.5).
+    BeginAccount([&'a [u8]; 4], &'a [u8; 32]),
     /// Account admission from one complete E6 delivery and the existing account original.
     /// A foreign boundary always leaves `selected` empty: only the signed selected owner
     /// supplies its canonical asset original and Enrollment certificate.
     BeginAccountResult {
         result: &'a [u8],
         account: &'a [u8],
+        /// The account's 32-byte key, checked against `account` before any use.
+        account_public_key: &'a [u8; 32],
         selected: Option<SelectedEnrollment<'a>>,
     },
-    AuthorizeAccount(&'a [u8]),
+    /// The account's 32-byte key, then its signature over the retained challenge.
+    AuthorizeAccount(&'a [u8; 32], &'a [u8]),
     Confirm {
         token: u64,
         message: &'a [u8],
@@ -106,7 +121,25 @@ pub(crate) enum Action<'a> {
         operation: [u8; 32],
         part: u32,
     },
+    /// Additional signatures are a precondition for this explicit entry, never
+    /// an interpretation of an existing wallet command.
+    PreparePq {
+        slot: [u8; 32],
+        policy: [u8; 32],
+        issuer: &'a [u8],
+        receiver: (&'a [u8], &'a [u8], &'a [u8]),
+        payer: (&'a [u8], &'a [u8], &'a [u8]),
+        request: (&'a [u8], &'a [u8]),
+        transfer: PqTransfer<'a>,
+    },
     VerifyPayment(&'a [u8]),
+    VerifyPqPayment {
+        slot: [u8; 32],
+        origin: iroha_core_zk::kagemusha_spartan_native::pq::PaymentOrigin,
+        request: &'a [u8],
+        payment: &'a [u8],
+        payer: &'a [u8],
+    },
     CreditStatus {
         slot: [u8; 32],
         selector: u32,
@@ -133,7 +166,7 @@ pub(super) trait FutureSession: Send {
 }
 struct Review {
     slot: advance::KagemushaWalletSlotIdV1,
-    capsule: native::RecoveryCapsule,
+    capsule: ReviewCapsule,
     digest: [u8; 32],
     bytes: Vec<u8>,
     last_confirmation: Option<([u8; 32], Vec<u8>)>,
@@ -147,6 +180,40 @@ pub(super) struct Session<P, S> {
     apple_prompt: Option<apple_confirmation::Prompt>,
 }
 impl<P: advance::KagemushaWalletPlatformV1 + 'static, S> Session<P, S> {
+    // The two entry points share one review cache, confirmation gate and
+    // execution path. A PQ retry cannot create another monetary operation.
+    fn hold_review(
+        &mut self,
+        slot: advance::KagemushaWalletSlotIdV1,
+        prepared: PreparedReview,
+    ) -> Result<Response> {
+        if let Some((token, old)) = self
+            .reviews
+            .find(|r| r.slot == slot && &r.digest == prepared.capsule_digest())
+        {
+            return Ok(Response {
+                kind: 82,
+                sequence: u128::from(token),
+                bytes: old.bytes.clone(),
+                ..Response::default()
+            });
+        }
+        let bytes = prepared.review_bytes()?;
+        let token = self.reviews.insert(Review {
+            slot,
+            digest: *prepared.capsule_digest(),
+            capsule: prepared.into_review_capsule(),
+            bytes: bytes.clone(),
+            last_confirmation: None,
+        })?;
+        Ok(Response {
+            kind: 82,
+            sequence: u128::from(token),
+            bytes,
+            ..Response::default()
+        })
+    }
+
     pub(super) fn new(
         runtime: FutureRuntime<advance::KagemushaWalletStdFsV1, P, S>,
         bundle: &[u8],
@@ -191,31 +258,32 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
             } => {
                 let slot = advance::KagemushaWalletSlotIdV1(slot);
                 let prepared = self.runtime.prepare(&slot, witness, head)?;
-                if let Some((token, old)) = self
-                    .reviews
-                    .find(|r| r.slot == slot && &r.digest == prepared.capsule_digest())
-                {
-                    return Ok(Response {
-                        kind: 82,
-                        sequence: u128::from(token),
-                        bytes: old.bytes.clone(),
-                        ..Response::default()
-                    });
-                }
-                let bytes = prepared.review_bytes()?;
-                let token = self.reviews.insert(Review {
-                    slot,
-                    capsule: prepared.capsule().clone(),
-                    digest: *prepared.capsule_digest(),
-                    bytes: bytes.clone(),
-                    last_confirmation: None,
-                })?;
-                Ok(Response {
-                    kind: 82,
-                    sequence: u128::from(token),
-                    bytes,
-                    ..Response::default()
-                })
+                self.hold_review(slot, prepared)
+            }
+            Action::PreparePq {
+                slot,
+                policy,
+                issuer,
+                receiver,
+                payer,
+                request,
+                transfer,
+            } => {
+                let slot = advance::KagemushaWalletSlotIdV1(slot);
+                let id = *self.runtime.parameter_id();
+                let pins = iroha_core_zk::kagemusha_spartan_native::pq::Pins::new(
+                    &id, &policy, issuer, receiver.0, receiver.1, receiver.2, payer.0, payer.1,
+                    payer.2,
+                )?;
+                let prepared = match transfer {
+                    PqTransfer::Send => self
+                        .runtime
+                        .prepare_pq_send(&slot, &pins, request.0, request.1)?,
+                    PqTransfer::Receive { id, payment } => self
+                        .runtime
+                        .prepare_pq_receive(&slot, &pins, &id, request, payment)?,
+                };
+                self.hold_review(slot, prepared)
             }
             Action::CreditStatus {
                 slot,
@@ -350,15 +418,20 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
                 first,
                 second,
             ),
-            Action::BeginAccount([credential, certificate, account, asset]) => {
-                let challenge =
-                    self.runtime
-                        .begin_account(credential, certificate, account, asset)?;
+            Action::BeginAccount([credential, certificate, account, asset], account_public_key) => {
+                let challenge = self.runtime.begin_account(
+                    credential,
+                    certificate,
+                    account,
+                    account_public_key,
+                    asset,
+                )?;
                 Ok(response(15, challenge.to_vec()))
             }
             Action::BeginAccountResult {
                 result,
                 account,
+                account_public_key,
                 selected,
             } => {
                 // Without a signed selection there is no asset or issuer to verify against;
@@ -367,13 +440,16 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
                 let challenge = self.runtime.begin_account_result(
                     result,
                     account,
+                    account_public_key,
                     selected.asset,
                     selected.issuer,
                 )?;
                 Ok(response(15, challenge.to_vec()))
             }
-            Action::AuthorizeAccount(signature) => {
-                let slot = self.runtime.authorize_account(signature)?;
+            Action::AuthorizeAccount(account_public_key, signature) => {
+                let slot = self
+                    .runtime
+                    .authorize_account(account_public_key, signature)?;
                 let mut bytes = self.runtime.parameter_id().to_vec();
                 bytes.extend_from_slice(&slot);
                 let restricted = self
@@ -533,12 +609,21 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
                 )
             }
             Action::VerifyPayment(bytes) => {
-                let payment = self.runtime.verify_payment(bytes)?;
-                let mut projection = Vec::with_capacity(514);
-                projection.extend_from_slice(&payment.digest_bytes());
-                projection.extend_from_slice(&payment.request().body);
-                projection.extend_from_slice(&payment.request().signature);
-                Ok(response(83, projection))
+                Ok(verified_payment_reply(&self.runtime.verify_payment(bytes)?))
+            }
+            Action::VerifyPqPayment {
+                slot,
+                origin,
+                request,
+                payment,
+                payer,
+            } => {
+                let slot = advance::KagemushaWalletSlotIdV1(slot);
+                let verified = self
+                    .runtime
+                    .verify_pq_payment_origin(&slot, origin, request, payment)?;
+                require_pq_payer(payer, verified.payer())?;
+                Ok(verified_payment_reply(&verified))
             }
             Action::Discard(token) => {
                 #[cfg(target_os = "ios")]
@@ -565,6 +650,41 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
         }
     }
 }
+fn verified_payment_reply(payment: &native::VerifiedIncomingPayment) -> Response {
+    let mut projection = Vec::with_capacity(514);
+    projection.extend_from_slice(&payment.digest_bytes());
+    projection.extend_from_slice(&payment.request().body);
+    projection.extend_from_slice(&payment.request().signature);
+    response(83, projection)
+}
+
+// Check the exact credential, including the enrollment signature. A renewal
+// with the same wallet/account identifiers must not re-endorse an old Send.
+fn require_pq_payer(original: &[u8], payer: &native::Credential) -> Result<()> {
+    if original.strip_prefix(payer.body.as_slice()) != Some(payer.signature.as_slice()) {
+        return Err(Failure::code(INVALID));
+    }
+    Ok(())
+}
+
+#[test]
+fn pq_transfer_endorsement_requires_the_unmodified_payer_credential() {
+    let payer = native::Credential {
+        body: [1; 532],
+        signature: [2; 64],
+    };
+    let mut bytes = [&payer.body[..], &payer.signature[..]].concat();
+    assert!(require_pq_payer(&bytes, &payer).is_ok());
+    for i in [0, 130, 531, 532, 595] {
+        bytes[i] ^= 1;
+        assert!(require_pq_payer(&bytes, &payer).is_err());
+        bytes[i] ^= 1;
+    }
+    assert!(require_pq_payer(&bytes[..595], &payer).is_err());
+    bytes.push(0);
+    assert!(require_pq_payer(&bytes, &payer).is_err());
+}
+
 pub(crate) fn call(handle: u64, action: Action<'_>) -> Result<Response> {
     let owner = open::runtime(handle)?;
     let mut guard = owner
@@ -865,13 +985,18 @@ pub(crate) fn begin_account_first_bound(certificate_len: usize, asset_len: usize
 /// original and an account with certificate and asset both absent are one complete E6
 /// delivery plus the existing account: the signed selected owner then supplies its own asset
 /// and Enrollment certificate. Every other tuple is refused before any owner is looked up.
-pub(crate) fn begin_account_action(originals: [&[u8]; 4]) -> Result<Action<'_>> {
+/// Both forms carry the account's 32-byte key, which Native checks against the account.
+pub(crate) fn begin_account_action<'a>(
+    originals: [&'a [u8]; 4],
+    account_public_key: &'a [u8; 32],
+) -> Result<Action<'a>> {
     let [result, _, account, _] = originals;
     match originals.map(<[u8]>::is_empty) {
-        [false, false, false, false] => Ok(Action::BeginAccount(originals)),
+        [false, false, false, false] => Ok(Action::BeginAccount(originals, account_public_key)),
         [false, true, false, true] => Ok(Action::BeginAccountResult {
             result,
             account,
+            account_public_key,
             selected: None,
         }),
         _ => Err(Failure::code(INVALID)),
@@ -888,13 +1013,16 @@ pub(crate) fn begin_account_action(originals: [&[u8]; 4]) -> Result<Action<'_>> 
 /// Enrollment certificate, verifies that the delivered certificate set holds that issuer and
 /// that the result binds the retained E5, hardware key and evidence, and only then retains
 /// the admission. Both forms answer 15 with the fresh Ed25519 challenge; an exact retry
-/// returns the retained challenge. Every other tuple is `INVALID`.
+/// returns the retained challenge. Every other tuple is `INVALID`. Both forms require
+/// `account_public_key`, the account's 32-byte Ed25519 key (`INVALID` when null or of any
+/// other length); Native runs the `specs/account_id_commitment.md` section 6.5 checks on it
+/// against the account before it selects a source, and a retry must present the same key.
 /// # Safety
 /// Inputs address stated lengths and `out` is writable and aligned.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn connect_norito_kagemusha_spartan_begin_account_v1(
+pub unsafe extern "C" fn connect_norito_kagemusha_spartan_begin_account_with_account_key_v1(
     handle: u64,
-    request: *const WalletOpenRequest,
+    request: *const WalletOpenRequestWithAccountKey,
     out: *mut WalletResult,
 ) -> i32 {
     unsafe {
@@ -915,19 +1043,25 @@ pub unsafe extern "C" fn connect_norito_kagemusha_spartan_begin_account_v1(
             }
             call(
                 handle,
-                begin_account_action([
-                    exports::input(
-                        request.credential,
-                        request.credential_length,
-                        begin_account_first_bound(
-                            request.certificates_length,
-                            request.asset_length,
-                        ),
+                begin_account_action(
+                    [
+                        exports::input(
+                            request.credential,
+                            request.credential_length,
+                            begin_account_first_bound(
+                                request.certificates_length,
+                                request.asset_length,
+                            ),
+                        )?,
+                        exports::input(request.certificates, request.certificates_length, 172)?,
+                        exports::input(request.account, request.account_length, open::BOUNDS[2])?,
+                        exports::input(request.asset, request.asset_length, open::BOUNDS[3])?,
+                    ],
+                    exports::account_public_key(
+                        request.account_public_key,
+                        request.account_public_key_length,
                     )?,
-                    exports::input(request.certificates, request.certificates_length, 172)?,
-                    exports::input(request.account, request.account_length, open::BOUNDS[2])?,
-                    exports::input(request.asset, request.asset_length, open::BOUNDS[3])?,
-                ])?,
+                )?,
             )
         })
     }
@@ -942,18 +1076,21 @@ mod begin_account_form_tests {
     fn begin_account_entry_has_exactly_the_split_and_the_complete_result_forms() {
         let credential = [1_u8; 596];
         let certificate = [2_u8; 172];
+        let key = [3_u8; 32];
         assert!(matches!(
-            begin_account_action([&credential, &certificate, b"account", b"asset"]),
-            Ok(Action::BeginAccount([held, _, b"account", b"asset"])) if held == credential
+            begin_account_action([&credential, &certificate, b"account", b"asset"], &key),
+            Ok(Action::BeginAccount([held, _, b"account", b"asset"], carried))
+                if held == credential && *carried == key
         ));
         // A complete E6 with the account alone: no asset, issuer or selection is offered.
         assert!(matches!(
-            begin_account_action([b"complete result", &[], b"account", &[]]),
+            begin_account_action([b"complete result", &[], b"account", &[]], &key),
             Ok(Action::BeginAccountResult {
                 result: b"complete result",
                 account: b"account",
+                account_public_key,
                 selected: None,
-            })
+            }) if *account_public_key == key
         ));
         let refused: [[&[u8]; 4]; 8] = [
             [&[], &[], &[], &[]],
@@ -967,7 +1104,7 @@ mod begin_account_form_tests {
         ];
         for originals in refused {
             assert_eq!(
-                begin_account_action(originals).err(),
+                begin_account_action(originals, &key).err(),
                 Some(Failure::code(INVALID))
             );
         }
@@ -987,26 +1124,44 @@ mod begin_account_form_tests {
         let bytes = [7_u8; 596];
         let present = |length: usize| -> (*const u8, usize) { (bytes.as_ptr(), length) };
         let absent: (*const u8, usize) = (std::ptr::null(), 0);
-        let begin = |originals: [(*const u8, usize); 4]| {
+        let begin_with_key = |originals: [(*const u8, usize); 4], key: (*const u8, usize)| {
             let [credential, certificates, account, asset] = originals;
-            let request = WalletOpenRequest {
+            let request = WalletOpenRequestWithAccountKey {
                 credential: credential.0,
                 credential_length: credential.1,
                 certificates: certificates.0,
                 certificates_length: certificates.1,
                 account: account.0,
                 account_length: account.1,
+                account_public_key: key.0,
+                account_public_key_length: key.1,
                 asset: asset.0,
                 asset_length: asset.1,
             };
             let mut out = WalletResult::default();
             let status = unsafe {
-                connect_norito_kagemusha_spartan_begin_account_v1(u64::MAX, &request, &mut out)
+                connect_norito_kagemusha_spartan_begin_account_with_account_key_v1(
+                    u64::MAX,
+                    &request,
+                    &mut out,
+                )
             };
             assert_eq!(status, out.status);
             assert!(out.bytes.is_null() && out.length == 0);
             status
         };
+        let begin = |originals: [(*const u8, usize); 4]| begin_with_key(originals, present(32));
+        // Both forms require exactly a 32-byte key before any owner is looked up.
+        for key in [absent, present(31), present(33), (std::ptr::null(), 32)] {
+            assert_eq!(
+                begin_with_key([present(596), present(172), present(8), present(8)], key),
+                INVALID
+            );
+            assert_eq!(
+                begin_with_key([present(64), absent, present(8), absent], key),
+                INVALID
+            );
+        }
         // Both complete forms pass the boundary and then find no such owner.
         assert_eq!(
             begin([present(596), present(172), present(8), present(8)]),
@@ -1034,11 +1189,16 @@ mod begin_account_form_tests {
 }
 
 /// Complete the same retained account challenge; no caller acceptance flag.
+/// `account_public_key` is the account's 32-byte Ed25519 key (`INVALID` when null or of any
+/// other length): Native runs the `specs/account_id_commitment.md` section 6.5 checks on it
+/// and refuses any key but the one begin retained, before the signature is read.
 /// # Safety
-/// Signature addresses its stated length; `out` is writable and aligned.
+/// Key and signature address their stated lengths; `out` is writable and aligned.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn connect_norito_kagemusha_spartan_authorize_account_v1(
+pub unsafe extern "C" fn connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1(
     handle: u64,
+    account_public_key: *const u8,
+    account_public_key_length: usize,
     signature: *const u8,
     length: usize,
     out: *mut WalletResult,
@@ -1047,9 +1207,52 @@ pub unsafe extern "C" fn connect_norito_kagemusha_spartan_authorize_account_v1(
         exports::output(out, || {
             call(
                 handle,
-                Action::AuthorizeAccount(exports::input(signature, length, 4096)?),
+                Action::AuthorizeAccount(
+                    exports::account_public_key(account_public_key, account_public_key_length)?,
+                    exports::input(signature, length, 4096)?,
+                ),
             )
         })
+    }
+}
+
+// Key boundary only: no owner exists for the handle, so a well-formed call ends at the lookup.
+#[cfg(test)]
+mod authorize_account_form_tests {
+    use super::*;
+
+    #[test]
+    fn c_authorize_account_requires_exactly_a_32_byte_key_before_any_owner() {
+        let key = [3_u8; 32];
+        let long = [3_u8; 33];
+        let signature = [1_u8; 64];
+        let authorize = |key: (*const u8, usize)| {
+            let mut out = WalletResult::default();
+            let status = unsafe {
+                connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1(
+                    u64::MAX,
+                    key.0,
+                    key.1,
+                    signature.as_ptr(),
+                    signature.len(),
+                    &mut out,
+                )
+            };
+            assert_eq!(status, out.status);
+            assert!(out.bytes.is_null() && out.length == 0);
+            status
+        };
+        for malformed in [
+            (std::ptr::null(), 0),
+            (key.as_ptr(), 0),
+            (key.as_ptr(), 31),
+            (long.as_ptr(), 33),
+            (std::ptr::null(), 32),
+        ] {
+            assert_eq!(authorize(malformed), INVALID, "length {}", malformed.1);
+        }
+        // The positive control passes the key boundary and then finds no such owner.
+        assert_eq!(authorize((key.as_ptr(), 32)), ARTIFACTS_UNAVAILABLE);
     }
 }
 

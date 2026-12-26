@@ -44,16 +44,12 @@ internal object HttpErrorMessageExtractor {
         val text = String(body, StandardCharsets.UTF_8).trim()
         if (text.isEmpty()) return null
 
-        try {
+        return try {
             val parsed = JsonParser.parse(text)
-            val extracted = extractStructuredMessage(parsed)
-            if (extracted != null) return truncate(extracted)
-            val compact = compactJsonSorted(parsed)
-            if (compact != null) return truncate(compact)
+            truncate(extractStructuredMessage(parsed) ?: JsonEncoder.encode(parsed))
         } catch (_: RuntimeException) {
+            truncate(text)
         }
-
-        return truncate(text)
     }
 
     /** `(code, message, rejectCode)` of a Norito-framed error envelope, or `null`. */
@@ -139,73 +135,6 @@ internal object HttpErrorMessageExtractor {
             if (rawKey is String && rawKey.equals(candidateKey, ignoreCase = true)) return v
         }
         return null
-    }
-
-    private fun compactJsonSorted(value: Any?): String? {
-        val builder = StringBuilder()
-        appendJsonValueSorted(value, builder)
-        val text = builder.toString().trim()
-        return if (text.isEmpty()) null else text
-    }
-
-    private fun appendJsonValueSorted(value: Any?, builder: StringBuilder) {
-        when {
-            value == null -> builder.append("null")
-            value is String -> appendJsonString(value, builder)
-            value is Boolean || value is Int || value is Long -> builder.append(value)
-            value is Number -> builder.append(value.toString())
-            value is List<*> -> {
-                builder.append('[')
-                var first = true
-                for (entry in value) {
-                    if (!first) builder.append(',')
-                    first = false
-                    appendJsonValueSorted(entry, builder)
-                }
-                builder.append(']')
-            }
-            value is Map<*, *> -> {
-                val keys = ArrayList<String>()
-                for (rawKey in value.keys) {
-                    if (rawKey != null) keys.add(rawKey.toString())
-                }
-                keys.sort()
-                builder.append('{')
-                var first = true
-                for (key in keys) {
-                    if (!first) builder.append(',')
-                    first = false
-                    appendJsonString(key, builder)
-                    builder.append(':')
-                    appendJsonValueSorted(value[key], builder)
-                }
-                builder.append('}')
-            }
-            else -> appendJsonString(value.toString(), builder)
-        }
-    }
-
-    private fun appendJsonString(text: String, builder: StringBuilder) {
-        builder.append('"')
-        for (ch in text) {
-            when (ch) {
-                '"' -> builder.append("\\\"")
-                '\\' -> builder.append("\\\\")
-                '\b' -> builder.append("\\b")
-                '\u000C' -> builder.append("\\f")
-                '\n' -> builder.append("\\n")
-                '\r' -> builder.append("\\r")
-                '\t' -> builder.append("\\t")
-                else -> {
-                    if (ch < '\u0020') {
-                        builder.append(String.format("\\u%04x", ch.code))
-                    } else {
-                        builder.append(ch)
-                    }
-                }
-            }
-        }
-        builder.append('"')
     }
 
     private fun truncate(text: String?): String? {

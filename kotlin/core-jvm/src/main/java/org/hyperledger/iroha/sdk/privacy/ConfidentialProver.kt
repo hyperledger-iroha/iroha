@@ -302,22 +302,33 @@ class ConfidentialProver internal constructor(
     override fun toString(): String = "ConfidentialProver([REDACTED])"
     companion object {
         /** Copy a wallet key once into the native clearing owner; callers retain their original array. */
-        @JvmStatic fun create(networkId: NetworkId, assetDefinitionId: String, spendKey: ByteArray): ConfidentialProver {
+        @JvmStatic fun create(networkId: NetworkId, assetDefinitionId: String, spendKey: ByteArray): ConfidentialProver =
+            createWithBackend(networkId, assetDefinitionId, spendKey, JniConfidentialProverBackend)
+
+        internal fun createWithBackend(
+            networkId: NetworkId, assetDefinitionId: String, spendKey: ByteArray, backend: ConfidentialProverBackend,
+        ): ConfidentialProver {
             validateWord(spendKey)
             require(assetDefinitionId.length <= 512 && AssetDefinitionIdEncoder.isCanonicalAddress(assetDefinitionId)) { "assetDefinitionId must be canonical" }
             val asset = assetDefinitionId.toByteArray(StandardCharsets.UTF_8)
             require(asset.size <= 512) { "assetDefinitionId exceeds its byte limit" }
-            val key = spendKey.copyOf()
-            return try {
-                val backend = JniConfidentialProverBackend
+            return withClearedCopy(spendKey) { key ->
                 backend.requireAvailable()
                 ConfidentialProver(walletHandle(backend.create(networkId.bytes(), asset, key)), backend)
-            } finally { key.fill(0) }
+            }
         }
     }
 }
 
+/** Lend [use] a private copy of [secret] and clear that copy on every exit; the caller keeps its array. */
+internal inline fun <T> withClearedCopy(secret: ByteArray, use: (ByteArray) -> T): T {
+    val copy = secret.copyOf()
+    return try { use(copy) } finally { copy.fill(0) }
+}
+
 internal interface ConfidentialProverBackend {
+    /** Fail with the wrapper-only code when the delivered native code is missing or mismatched. */
+    fun requireAvailable()
     fun create(network: ByteArray, asset: ByteArray, key: ByteArray): Long
     fun close(handle: Long): Int
     fun jobCreate(handle: Long, operation: Int, root: ByteArray, low: Long, high: Long): Long
@@ -341,7 +352,7 @@ internal object ConfidentialProverNative {
     @JvmStatic external fun jobClose(job: Long): Int
 }
 internal object JniConfidentialProverBackend : ConfidentialProverBackend {
-    fun requireAvailable() {
+    override fun requireAvailable() {
         requireConfidentialNativeContract(PrivacyNativeBridge.isNativeAvailable()) { ConfidentialProverNative.revision() }
     }
     override fun create(network: ByteArray, asset: ByteArray, key: ByteArray) = ConfidentialProverNative.create(network, asset, key)

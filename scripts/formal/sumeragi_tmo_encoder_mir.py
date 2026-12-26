@@ -139,7 +139,11 @@ def hash_bytes(mir):
     pattern = (r"fn types::<impl at " + re.escape(SRC) + r"types\.rs:\d+:\d+: \d+:\d+>::as_bytes\(_1: &Hash32\) "
                r"-> &\[u8; 32\] \{")
     lines = sites._lines(mir)
-    hits = [i for i, line in enumerate(lines, 1) if line.startswith("fn ") and re.fullmatch(pattern, line)]
+    # Keep the pinned scan inside this function on Python 3.11 and later.
+    hits = []
+    for i, line in enumerate(lines, 1):
+        if line.startswith("fn ") and re.fullmatch(pattern, line):
+            hits.append(i)
     runtime = [i for i in hits if i < 2 or lines[i - 2] != "// MIR FOR CTFE"]
     require(len(runtime) == 1, f"{len(runtime)} runtime definitions of Hash32::as_bytes")
     _, _, _, body = sites._body(mir, runtime[0])
@@ -394,11 +398,10 @@ def call_rows(mir):
     current = None
     for lineno, line in enumerate(sites._lines(mir), 1):
         if line.startswith("fn "):
-            m = sites._HEADER.fullmatch(line)
-            require(m, f"function header at line {lineno}")
-            current = (sites.display(m[1]), lineno)
+            name, _, _ = reader.function_header(line)
+            current = (sites.display(name), lineno)
             if "tmo_preimage" in line:
-                require(m[1] == "tmo_preimage", f"unexpected definition mentioning tmo_preimage at line {lineno}")
+                require(name == "tmo_preimage", f"unexpected definition mentioning tmo_preimage at line {lineno}")
             continue
         if line == "}" or line.startswith(("const ", "static ", "alloc", "// ")):
             current = None
@@ -445,8 +448,8 @@ def link_verify_groups(mir):
     name, params, ret, blocks, row = _caller_blocks(mir, CALLERS[0])
     require(re.fullmatch(r"crypto::<impl at " + re.escape(SRC) + r"crypto\.rs:\d+:\d+: \d+:\d+>::verify_tc_inner::"
                          r"\{closure#2\}", name), f"{what} owner {name}")
-    require(params.endswith(", _2: (std::option::Option<u64>, std::vec::Vec<&PublicKey>)")
-            and ret == "(std::vec::Vec<&PublicKey>, std::vec::Vec<u8>)", f"{what} signature")
+    require(params.endswith(", _2: (std::option::Option<u64>, std::vec::Vec<&types::PublicKey>)")
+            and ret == "(std::vec::Vec<&types::PublicKey>, std::vec::Vec<u8>)", f"{what} signature")
     out, args, nxt = _args(what, row)
     tc = r"_\d+"
     fields = []

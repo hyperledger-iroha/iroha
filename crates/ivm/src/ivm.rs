@@ -1,15 +1,14 @@
-//! Core IVM struct implementing the complete Iroha VM v1.1 specification.
+//! Interpreter for IVM program version 1.1 and ABI V1.
 //!
-//! The VM handles instruction decoding, gas accounting, memory safety and
-//! optional zero-knowledge padding exactly as defined by the spec. Every admitted
-//! opcode is a scalar, memory, control-flow or syscall instruction, and `MAXCYCLES`
-//! is enforced when a cycle limit is set.
+//! The VM decodes instructions, meters gas and checks memory accesses.
+//! The caller supplies gas in all modes. In ZK mode, the program header's
+//! `max_cycles` also bounds the trace and sets its padding target.
 //!
 //! The machine has 32 tagged registers. Hardware feature detection selects only
 //! throughput implementations of host-side helpers, behind byte-identical fallbacks.
 use crate::error::VmTrap;
 use crate::{
-    IvmEngine, IvmProfileId, SyscallPolicy,
+    IvmProfileId, SyscallPolicy,
     contract_return_stack::ContractReturnStack,
     decoder,
     error::{Perm, VMError, VmTrapKind},
@@ -29,6 +28,7 @@ use crate::{
     prepared::PreparedContract,
     private_memory_ranges::PrivateMemoryRanges,
     registers::Registers,
+    runtime::AuthorizedSyscall,
     stack_policy::IvmStackPolicy,
     syscall_metering::{
         STAGED_SYSCALL_ENTRY_GAS, StagedSyscallContext, SyscallCompletion, SyscallMetering,
@@ -56,11 +56,8 @@ mod run_observers;
 use run_observers::{ObservationSlot, RunObservers};
 mod trace_logging;
 pub(crate) use literal_table::{DecodedLiteral, DecodedLiteralTable, decode_literal_table};
-mod baseline;
-pub use baseline::{BaselineConstraint, VmCycleBudget};
 mod diagnostic;
 mod engine;
-pub(crate) use engine::metering_schedule_hash;
 #[cfg(test)]
 mod snapshot;
 use crate::branch_hint::unlikely;
@@ -95,27 +92,21 @@ fn require_registered_syscall_metering(
 ) -> Result<SyscallMetering, VMError> {
     metering.ok_or(VMError::Trap(VmTrap::UnknownSyscall(number)))
 }
-fn host_allows_syscall_masked(host: &dyn IVMHost, policy: SyscallPolicy, number: u32) -> bool {
-    let _host_logger_mask = zk::RegLoggerGuard::mask();
-    host.allows_syscall(policy, number)
-}
 fn resolve_syscall_metering(
-    host: &dyn IVMHost,
     policy: SyscallPolicy,
     number: u32,
 ) -> Result<SyscallMetering, VMError> {
     let registered = host_syscall_metering_spec(policy, number).map(|spec| spec.metering);
-    if registered.is_some() || crate::syscalls::is_syscall_allowed(policy, number) {
+    // A host cannot reclassify a public syscall omitted by a narrower profile
+    // as a private tooling extension.
+    if registered.is_some()
+        || crate::syscalls::is_syscall_allowed(policy, number)
+        || crate::syscalls::is_syscall_allowed(SyscallPolicy::AbiV1, number)
+    {
         return require_registered_syscall_metering(number, registered);
     }
-    // Tooling hosts may explicitly opt in to host-private syscalls without
-    // publishing them in the consensus ABI registry. Keep those calls on the
-    // reserved path so the host must provide a deterministic quote before it
-    // can perform work. Public ABI calls still fail closed above when their
-    // mandatory registry entry is missing.
-    host_allows_syscall_masked(host, policy, number)
-        .then_some(SyscallMetering::Reserved)
-        .ok_or(VMError::Trap(VmTrap::UnknownSyscall(number)))
+    // Only a host-authorized private tooling call can reach this point.
+    Ok(SyscallMetering::Reserved)
 }
 const SYSCALL_ARGS_0: &[usize] = &[];
 const SYSCALL_ARGS_1: &[usize] = &[10];
@@ -252,7 +243,7 @@ fn hardware_capabilities_snapshot() -> &'static HardwareCapabilities {
 }
 // Integration with the parallel execution module providing a persistent
 // scheduler and deterministic commit of transaction results.
-/// Hardware-acceleration policy applied when constructing an [`IVM`].
+/// Hardware-acceleration policy stored on an [`IVM`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccelerationPolicy {
     allow_cuda: bool,
@@ -294,7 +285,11 @@ impl AccelerationPolicy {
         self.allow_metal = allow;
         self
     }
-    /// Override SIMD backend selection. Unsupported choices fall back to scalar.
+    /// Override SIMD selection during each invocation, including host callbacks.
+    ///
+    /// `None` uses process policy and hardware detection, even inside another VM's
+    /// invocation. Unsupported choices fall back to scalar. Returning or unwinding
+    /// restores the calling thread's previous override.
     pub const fn with_forced_simd(mut self, choice: Option<SimdChoice>) -> Self {
         self.forced_simd = choice;
         self
@@ -698,36 +693,17 @@ struct PreparedOp {
     base_gas: Option<u64>,
 }
 impl PreparedOp {
-    /// Validate and price one decoded word with the rules of `engine`.
-    fn from_decoded(op: &crate::ivm_cache::DecodedOp, engine: IvmEngine) -> Result<Self, VMError> {
+    /// Validate and price one decoded C10 word.
+    fn from_decoded(op: &crate::ivm_cache::DecodedOp) -> Result<Self, VMError> {
         if !op.pc.is_multiple_of(WIDE_INSTRUCTION_LEN) {
             return Err(VMError::Trap(VmTrap::DecodeError));
         }
-        match engine {
-            IvmEngine::C10 => {
-                validate_instruction_word(op.inst)?;
-                Ok(Self {
-                    inst: op.inst,
-                    wide_op: instruction::wide::opcode(op.inst),
-                    base_gas: gas::cost_of(op.inst),
-                })
-            }
-            // The baseline admits every assigned opcode byte and reports a rejected word by its
-            // low 16 bits; it has no reserved-bit rule.
-            IvmEngine::Baseline => {
-                let wide_op = ivm_abi::baseline::instruction::wide::opcode(op.inst);
-                if !ivm_abi::baseline::instruction::wide::is_valid_opcode(wide_op) {
-                    return Err(VMError::Trap(VmTrap::InvalidOpcode(
-                        (op.inst & 0xFFFF) as u16,
-                    )));
-                }
-                Ok(Self {
-                    inst: op.inst,
-                    wide_op,
-                    base_gas: gas::baseline::cost_of(op.inst),
-                })
-            }
-        }
+        validate_instruction_word(op.inst)?;
+        Ok(Self {
+            inst: op.inst,
+            wide_op: instruction::wide::opcode(op.inst),
+            base_gas: gas::cost_of(op.inst),
+        })
     }
     fn fetched(&self) -> FetchedOp {
         FetchedOp {
@@ -748,7 +724,6 @@ impl PreparedProgram {
         decoded: &[crate::ivm_cache::DecodedOp],
         instruction_len: usize,
         budget: Option<&AllocationBudget>,
-        engine: IvmEngine,
     ) -> Result<crate::cache_memory::SharedAllocation<PreparedOp>, VMError> {
         let expected_len = decoded.len().saturating_mul(WIDE_INSTRUCTION_LEN as usize);
         if instruction_len != expected_len {
@@ -758,7 +733,7 @@ impl PreparedProgram {
             if op.pc != (idx as u64).saturating_mul(WIDE_INSTRUCTION_LEN) {
                 return Err(VMError::Trap(VmTrap::DecodeError));
             }
-            PreparedOp::from_decoded(op, engine)
+            PreparedOp::from_decoded(op)
         });
         match budget {
             Some(budget) => {
@@ -809,9 +784,9 @@ impl PreparedProgram {
         self.ops.belongs_to(budget)
     }
 }
-/// Engine whose rules validated and priced the stream, and the SHA-256 of its code bytes.
-/// The same bytes prepared by two engines are distinct entries.
-type PreparedProgramCacheKey = (IvmEngine, [u8; 32]);
+/// SHA-256 of the instruction bytes. Each caller checks its own syscall policy
+/// and literal bindings before using the shared, identically priced operations.
+type PreparedProgramCacheKey = [u8; 32];
 struct PreparedProgramCache {
     map: HashMap<PreparedProgramCacheKey, crate::cache_memory::SharedAllocation<PreparedOp>>,
     order: VecDeque<PreparedProgramCacheKey>,
@@ -827,32 +802,23 @@ impl PreparedProgramCache {
             bytes: 0,
         }
     }
-    fn key_for(code: &[u8], engine: IvmEngine) -> PreparedProgramCacheKey {
-        let mut hasher = Sha256::new();
-        hasher.update(code);
-        let hash = hasher.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&hash);
-        (engine, out)
-    }
     fn get_or_prepare(
         &mut self,
         code: &[u8],
         decoded: &[crate::ivm_cache::DecodedOp],
-        engine: IvmEngine,
     ) -> Result<crate::cache_memory::SharedAllocation<PreparedOp>, VMError> {
         if crate::ivm_cache::cache_limits().capacity == 0
             || crate::cache_memory::memory_stats().limit_bytes == 0
         {
             self.clear_storage();
-            return PreparedProgram::prepare_ops(decoded, code.len(), None, engine);
+            return PreparedProgram::prepare_ops(decoded, code.len(), None);
         }
-        let key = Self::key_for(code, engine);
+        let key: PreparedProgramCacheKey = Sha256::digest(code).into();
         if let Some(hit) = self.map.get(&key).cloned() {
             self.touch(key);
             return Ok(hit);
         }
-        let prepared = PreparedProgram::prepare_ops(decoded, code.len(), None, engine)?;
+        let prepared = PreparedProgram::prepare_ops(decoded, code.len(), None)?;
         // Both instruction caches share one allocation-owned byte budget.
         // Evicted borrowers can keep it full; never wait for their execution.
         while !prepared.try_retain() {
@@ -958,17 +924,17 @@ pub(crate) fn validate_indexed_literal_instructions(
 }
 fn validate_generic_program_syscalls(
     decoded: &[crate::ivm_cache::DecodedOp],
-    engine: IvmEngine,
+    profile: IvmProfileId,
 ) -> Result<(), VMError> {
+    let policy = profile.policy();
     for op in decoded {
-        // The baseline also reaches syscalls through its 8-bit `SCALL` and 24-bit `SYSTEM`.
-        let Some(number) = engine.syscall_number(op.inst) else {
+        let Some(number) = instruction::wide::decoded_syscall_number(op.inst) else {
             continue;
         };
-        if !crate::syscalls::is_syscall_allowed(SyscallPolicy::AbiV1, number) {
+        if !crate::syscalls::is_syscall_allowed(policy, number) {
             return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
-        if !crate::syscalls::is_generic_program_syscall_allowed(SyscallPolicy::AbiV1, number) {
+        if !crate::syscalls::is_generic_program_syscall_allowed(policy, number) {
             return Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: number,
             }));
@@ -1003,7 +969,6 @@ pub(crate) fn prepare_instruction_stream(
     first_pc: u64,
     literals: &[DecodedLiteral],
     budget: Option<&AllocationBudget>,
-    engine: IvmEngine,
 ) -> Result<PreparedProgram, VMError> {
     // A prepared-cache hit is keyed by code bytes, so validate the caller's
     // decoded stream against those bytes before looking up or sharing any ops.
@@ -1011,12 +976,12 @@ pub(crate) fn prepare_instruction_stream(
     validate_indexed_literal_instructions(decoded, literals)?;
     let prepared_ops = if let Some(budget) = budget {
         // Original State custody never enters the code-only global cache.
-        PreparedProgram::prepare_ops(decoded, code.len(), Some(budget), engine)?
+        PreparedProgram::prepare_ops(decoded, code.len(), Some(budget))?
     } else {
         let mut guard = prepared_program_cache()
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        guard.get_or_prepare(code, decoded, engine)?
+        guard.get_or_prepare(code, decoded)?
     };
     PreparedProgram::from_prepared_ops(prepared_ops, first_pc, code.len())
 }
@@ -1024,8 +989,6 @@ struct ProgramLoadImage<'a> {
     code_region: &'a [u8],
     metadata: ProgramMetadata,
     profile: IvmProfileId,
-    /// Logical vector length a baseline header declared; zero for C10 images.
-    vector_length: u8,
     contract_interface:
         Option<crate::cache_memory::SharedValue<crate::metadata::EmbeddedContractInterfaceV1>>,
     contract_debug: Option<EmbeddedContractDebugInfoV1>,
@@ -1243,10 +1206,8 @@ pub struct IVM {
     max_vector_lanes: usize,
     max_cycles: u64,
     metadata: ProgramMetadata,
-    /// Profile (engine and named policy) of the installed image.
+    /// Authenticated host profile of the installed image.
     profile: IvmProfileId,
-    /// Machine state only the baseline engine reads.
-    baseline: baseline::BaselineMachine,
     /// A partially installed image must never run with mismatched code and policy.
     /// Only a complete successful load can clear this quarantine; reset cannot.
     program_image_valid: bool,
@@ -1265,7 +1226,7 @@ pub struct IVM {
     strict_return_integrity: bool,
     /// Host-protected return PCs for direct contract calls.
     contract_return_stack: ContractReturnStack,
-    /// Aligned outer-return sentinel captured from r1 at invocation start.
+    /// End-of-code sentinel installed in r1 by the interpreter at root entry.
     contract_outer_return_pc: Option<u64>,
     /// Bounded optional native producer; only a fresh sealed component run installs it.
     native_packets: Option<native_packets::Recorder>,
@@ -1328,23 +1289,23 @@ impl IVM {
     ///
     /// This funds the fixed image, dirty-leaf bitmaps and register Merkle backing.
     /// The first memory root or path request admits its leaf and node storage
-    /// from this same pool.
-    /// Root and nested frame initialization bitmaps are admitted before call
-    /// entry. Runtime templates, frame-vector growth, and host scratch still
-    /// require separate admission.
+    /// from this same pool. Runtime templates ([`Self::try_runtime_template`]),
+    /// frame initialization bitmaps, call-frame and return-stack growth and
+    /// explicitly attached access logs are admitted from it as well.
     /// Capacity refusal is an operational deferral and never consumes guest gas.
-    /// TODO: Extend one parent plan across those remaining allocation owners.
+    /// TODO: Host scratch (Core TLV copies, decoded values, ISI and query
+    /// containers) is bounded by committed limits but not yet admitted here.
     pub fn try_new_with_memory_budget(
         gas_limit: u64,
         budget: &AllocationBudget,
     ) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_memory_budget(IvmConfig::adaptive(gas_limit), Some(budget))
+        Self::try_new_funded(gas_limit, budget, true)
     }
     /// Construct a funded VM for an explicitly borrowed execution host.
     ///
     /// Guest memory, registers and later program storage use the original `budget`,
     /// exactly as in [`Self::try_new_with_memory_budget`]. This constructor creates
-    /// no default host or owned syscall dispatcher. Execute through
+    /// no default host. Execute through
     /// [`Self::run_with_host`]; [`Self::run`] refuses with
     /// [`crate::error::VmDeferral::HostUnavailable`] unless the caller explicitly
     /// installs an owned host. No host is created on demand.
@@ -1358,7 +1319,15 @@ impl IVM {
         gas_limit: u64,
         budget: &AllocationBudget,
     ) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_host(IvmConfig::adaptive(gas_limit), Some(budget), false)
+        Self::try_new_funded(gas_limit, budget, false)
+    }
+
+    /// Observe subsequent guest-memory reads and writes for tests or diagnostics.
+    ///
+    /// See [`Memory::attach_access_logs`]. The histories can grow with each
+    /// access, so observed runtimes cannot return to a production cache.
+    pub fn attach_access_logs(&mut self) {
+        self.memory.attach_access_logs();
     }
 
     /// Borrow the original allocation pool for host scratch associated with this VM.
@@ -1377,10 +1346,10 @@ impl IVM {
     /// # Errors
     /// Returns the original local allocation refusal before publishing the new VM.
     pub fn try_new_in_same_memory_pool(&self, gas_limit: u64) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_memory_budget(
-            IvmConfig::adaptive(gas_limit),
-            self.memory.allocation_budget(),
-        )
+        match self.memory.allocation_budget() {
+            Some(budget) => Self::try_new_with_memory_budget(gas_limit, budget),
+            None => Self::try_new(gas_limit),
+        }
     }
 
     /// Create a new VM using the provided configuration.
@@ -1461,34 +1430,33 @@ impl IVM {
     }
     /// Construct a VM with a fallible, allocation-charged memory image.
     fn try_new_from_config(config: IvmConfig) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_memory_budget(config, None)
+        let memory = Memory::new_with_stack_limit(config.stack_limit_for_gas())?;
+        Self::try_new_from_memory(config, memory, true)
     }
 
-    fn try_new_from_config_with_memory_budget(
-        config: IvmConfig,
-        memory_budget: Option<&AllocationBudget>,
-    ) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_host(config, memory_budget, true)
-    }
-
-    fn try_new_from_config_with_host(
-        config: IvmConfig,
-        memory_budget: Option<&AllocationBudget>,
+    fn try_new_funded(
+        gas_limit: u64,
+        budget: &AllocationBudget,
         install_default_host: bool,
     ) -> Result<Self, VMError> {
-        // Initially allocate memory for a reasonable code size (can be adjusted upon loading).
+        // Derive the ABI stack without consulting developer accelerator settings.
+        // Even looking up an absent environment key allocates UTF-16 on Windows.
+        let stack_limit = IvmStackPolicy::V1.stack_limit_for_gas(gas_limit);
+        let memory = Memory::new_with_stack_limit_funded(stack_limit, budget)?;
+        Self::try_new_from_memory(IvmConfig::adaptive(gas_limit), memory, install_default_host)
+    }
+
+    fn try_new_from_memory(
+        config: IvmConfig,
+        memory: Memory,
+        install_default_host: bool,
+    ) -> Result<Self, VMError> {
         let gas_limit = config.gas_limit();
-        let mem = match memory_budget {
-            Some(budget) => {
-                Memory::new_with_stack_limit_funded(config.stack_limit_for_gas(), budget)?
-            }
-            None => Memory::new_with_stack_limit(config.stack_limit_for_gas())?,
-        };
+        let memory_budget = memory.allocation_budget();
         let registers = match memory_budget {
             Some(budget) => Registers::try_new_with_memory_budget(budget)?,
             None => Registers::try_new()?,
         };
-        vector::set_thread_forced_simd(config.acceleration().forced_simd());
         let max_vector_lanes = {
             #[cfg(target_arch = "x86_64")]
             {
@@ -1515,10 +1483,9 @@ impl IVM {
         // based on configuration. Avoid initializing a large global pool here to
         // reduce oversubscription when multiple thread pools coexist.
         let scheduler_limits = crate::parallel::default_scheduler_limits();
-        let mut vm = IVM {
+        Ok(IVM {
             cache_reservation: crate::cache_memory::MemoryReservation::active_unmeasured(0),
             registers,
-            memory: mem,
             private_memory_bytes: memory_budget.map_or_else(
                 PrivateMemoryRanges::default,
                 PrivateMemoryRanges::with_memory_budget,
@@ -1527,9 +1494,7 @@ impl IVM {
             // Keep ordinary construction at its original point in the field order.
             // External-host VMs never construct, drop or lazily replace this graph.
             host: if install_default_host {
-                Some(Box::new(crate::runtime::SyscallDispatcher::new(
-                    DefaultHost::new(),
-                )))
+                Some(Box::new(DefaultHost::new()))
             } else {
                 None
             },
@@ -1557,7 +1522,6 @@ impl IVM {
             max_cycles: 0,
             metadata: ProgramMetadata::default(),
             profile: IvmProfileId::C10_ABI_V1,
-            baseline: baseline::BaselineMachine::default(),
             program_image_valid: true,
             code_hash: [0u8; 32],
             contract_interface: None,
@@ -1589,15 +1553,10 @@ impl IVM {
             last_diagnostic: None,
             pc_alignment: 0,
             input_bump_next: 0,
-            acceleration_policy: AccelerationPolicy::deterministic(),
+            acceleration_policy: config.acceleration(),
             hardware_capabilities: config.capabilities,
-        };
-        vm.set_acceleration_policy(config.acceleration());
-        Ok(vm)
-    }
-    fn apply_acceleration_policy(&mut self, policy: AccelerationPolicy) {
-        self.acceleration_policy = policy;
-        vector::set_thread_forced_simd(policy.forced_simd());
+            memory,
+        })
     }
     /// Enable or disable zero-knowledge features.
     ///
@@ -1656,7 +1615,7 @@ impl IVM {
     pub fn set_max_cycles(&mut self, max: u64) {
         self.max_cycles = max;
     }
-    /// Load raw code bytes under the default non-ZK, non-vector execution profile.
+    /// Load raw code bytes under the default non-ZK execution profile.
     ///
     /// Any profile and per-program execution state from a previously loaded artifact is discarded.
     /// Guest registers and the INPUT/STACK memory regions remain available to preload arguments.
@@ -1668,9 +1627,9 @@ impl IVM {
         }
         self.program_image_valid = false;
         self.scrub_private_state()?;
+        self.clear_invocation_metering();
         self.metadata = ProgramMetadata::default();
         self.profile = IvmProfileId::C10_ABI_V1;
-        self.baseline.install(self.profile, 0, 0);
         self.max_cycles = 0;
         self.zk_mode = false;
         // Preserve INPUT/STACK contents but reset HEAP/OUTPUT for a clean run.
@@ -1701,10 +1660,7 @@ impl IVM {
         self.clear_zk_trace_logs();
         self.reset_trace_storage()?;
         self.cycles = 0;
-        self.memory.commit();
-        self.memory.mark_template_clean();
-        self.program_image_valid = true;
-        Ok(())
+        self.finish_program_load()
     }
     /// Validate the canonical program and its complete static execution policy.
     ///
@@ -1738,21 +1694,20 @@ impl IVM {
         }
         program_load::prepare(program, Some(self))
     }
-    /// Validate under one explicitly resolved profile, including the frozen baseline profile.
+    /// Validate under the explicitly resolved host profile.
     ///
     /// # Errors
-    /// Preserves the profile engine's exact protocol rejection or local resource refusal.
+    /// Preserves the selected profile's exact protocol rejection or local resource refusal.
     pub fn validate_program_for_profile(
         program: &[u8],
         profile: IvmProfileId,
     ) -> Result<(), VMError> {
         program_load::prepare_for_profile(program, None, profile)
     }
-    /// Load a program under one explicitly resolved profile, including the frozen baseline
-    /// profile ([`IvmProfileId::BASELINE_ABI_V1`]).
+    /// Load a program under the explicitly resolved host profile.
     ///
     /// # Errors
-    /// Preserves the profile engine's exact protocol rejection or local resource refusal.
+    /// Preserves the selected profile's exact protocol rejection or local resource refusal.
     pub fn load_program_for_profile(
         &mut self,
         program: &[u8],
@@ -1827,7 +1782,6 @@ impl IVM {
             code_region: contract.code_region(),
             metadata: contract.metadata().clone(),
             profile: contract.profile_id(),
-            vector_length: contract.vector_length(),
             contract_interface: Some(contract.shared_contract_interface()),
             contract_debug: None,
             literal_table,
@@ -1861,22 +1815,16 @@ impl IVM {
         self.program_image_valid = false;
         self.scrub_private_state()?;
         self.memory.call_frames.clear();
-        self.captured_root_tables = None;
+        self.clear_invocation_metering();
         self.call_layouts = call_layouts;
         self.metadata = image.metadata.clone();
         self.profile = image.profile;
-        self.baseline
-            .install(image.profile, image.metadata.mode, image.vector_length);
         self.contract_interface = image.contract_interface;
         self.contract_debug = image.contract_debug;
         self.literal_table = image.literal_table;
-        // The C10 header parser requires a nonzero trace bound exactly for ZK programs; a baseline
-        // ZK image without one pads to the default trace length.
+        // A nonzero trace bound is required exactly for ZK programs.
         self.max_cycles = image.metadata.max_cycles;
         self.zk_mode = image.metadata.mode & crate::metadata::mode::ZK != 0;
-        if image.profile.engine() == IvmEngine::Baseline && self.zk_mode && self.max_cycles == 0 {
-            self.max_cycles = zk::MAX_CYCLES;
-        }
         // Overlay code while preserving INPUT/STACK contents that may have
         // been preloaded by the host/tests. HEAP/OUTPUT are cleared per load.
         self.predecoded = image.predecoded;
@@ -1910,8 +1858,11 @@ impl IVM {
         self.reset_trace_storage()?;
         self.step_log.reset();
         self.cycles = 0;
-        // Recompute the INPUT bump allocator based on any preloaded TLVs so that
-        // host allocations append instead of overwriting existing entries.
+        self.finish_program_load()
+    }
+    /// Every loader preserves preloaded INPUT. Publish the new baseline only after
+    /// host allocations can safely append to the complete aligned TLV prefix.
+    fn finish_program_load(&mut self) -> Result<(), VMError> {
         self.recompute_input_bump_from_memory()?;
         self.memory.commit();
         self.memory.mark_template_clean();
@@ -1929,6 +1880,11 @@ impl IVM {
     pub fn set_gas_limit(&mut self, limit: u64) {
         self.gas_limit = limit;
         self.gas_remaining = limit;
+        self.clear_invocation_metering();
+    }
+    /// Retire one-shot call authorization and syscall accounting without refunding
+    /// the previous invocation's argument preparation or other completed work.
+    fn clear_invocation_metering(&mut self) {
         self.syscall_gas_reserve = 0;
         self.staged_syscall = None;
         self.last_staged_syscall = None;
@@ -2228,9 +2184,10 @@ impl IVM {
     pub fn set_hardware_capabilities(&mut self, capabilities: HardwareCapabilities) {
         self.hardware_capabilities = Some(capabilities);
     }
-    /// Update the acceleration policy without discovering optional accelerators.
+    /// Update the VM's policy without discovering hardware or modifying this thread.
+    /// The next invocation uses the updated SIMD override.
     pub fn set_acceleration_policy(&mut self, policy: AccelerationPolicy) {
-        self.apply_acceleration_policy(policy);
+        self.acceleration_policy = policy;
     }
     /// Query whether policy enables Metal in the diagnostic capability snapshot.
     /// A disabled policy returns immediately; actual dispatch independently qualifies hardware.
@@ -2566,7 +2523,7 @@ impl IVM {
         }
         self.validate_tlv(ptr)
     }
-    /// Clone a validated TLV from any readable region into an owned buffer.
+    /// Clone a validated TLV from an owned public pointer region into an owned buffer.
     pub fn clone_tlv(&self, ptr: u64) -> Result<Vec<u8>, VMError> {
         let tlv = self.validate_tlv(ptr)?;
         let mut out = Vec::with_capacity(7 + tlv.payload.len() + iroha_crypto::Hash::LENGTH);
@@ -2598,8 +2555,8 @@ impl IVM {
     }
     /// Effective syscall policy for the currently loaded program.
     ///
-    /// Both named policies use ABI V1. The admitted header's exact identity survives
-    /// warm prepared loads and snapshots; no current-root or cache heuristic selects it.
+    /// Every supported policy uses ABI V1. Warm prepared loads and snapshots
+    /// preserve the exact identity from the admitted header.
     pub fn syscall_policy(&self) -> SyscallPolicy {
         debug_assert_eq!(self.metadata.abi_version, 1);
         self.profile.policy()
@@ -2649,12 +2606,7 @@ impl IVM {
         self.memory.call_frames.clear();
         // Gas remaining is not reset here; set_gas_limit should be called if needed.
         self.gas_remaining = self.remaining_gas();
-        self.syscall_gas_reserve = 0;
-        self.staged_syscall = None;
-        self.last_staged_syscall = None;
-        self.argument_decode_prepaid_gas = None;
-        self.captured_root_tables = None;
-        self.baseline.reset();
+        self.clear_invocation_metering();
         Ok(())
     }
     /// Capture the current post-load state as a reusable execution baseline.
@@ -2805,19 +2757,18 @@ impl IVM {
     /// removed before measuring idle storage. Failure means the caller must
     /// discard this runtime; it never changes a completed execution's outcome.
     pub fn try_retain_cache_allocations(&mut self) -> bool {
-        if self.contract_debug.is_some()
+        if self.memory.has_access_logs()
+            || self.contract_debug.is_some()
             || self.last_diagnostic.is_some()
             || !matches!(self.mem_log.allocated_bytes(), Ok(0))
             || !matches!(self.trace_log.allocated_bytes(), Ok(0))
             || !matches!(self.step_log.allocated_bytes(), Ok(0))
             || !matches!(self.delta_trace.allocated_bytes(), Ok(0))
             || !matches!(self.pc_trace.allocated_bytes(), Ok(0))
-            || self.baseline.constraints.capacity() != 0
         {
             return false;
         }
         self.host = None;
-        self.baseline.active_cycle_budget = None;
         self.contract_return_stack.compact_for_cache();
         let Some(log) = self.reg_log.as_ref() else {
             return false;
@@ -2955,7 +2906,7 @@ impl IVM {
     }
     /// Replace the host environment used for syscalls.
     pub fn set_host<H: IVMHost + Send + Sync + 'static>(&mut self, host: H) {
-        self.host = Some(Box::new(crate::runtime::SyscallDispatcher::new(host)));
+        self.host = Some(Box::new(host));
     }
     /// Get the remaining gas after execution.
     pub fn remaining_gas(&self) -> u64 {
@@ -3282,13 +3233,8 @@ impl IVM {
         })
     }
     /// Get the Merkle root of the register file.
-    ///
-    /// A baseline image commits all 256 registers; a C10 image commits its 32.
     pub fn register_root(&self) -> [u8; 32] {
-        match self.engine() {
-            IvmEngine::C10 => *self.registers.merkle_root().as_ref(),
-            IvmEngine::Baseline => *self.registers.baseline_merkle_root().as_ref(),
-        }
+        *self.registers.merkle_root().as_ref()
     }
     pub fn trace_mode(&self) -> TraceMode {
         self.trace_mode
@@ -3418,16 +3364,18 @@ impl IVM {
         host: &mut dyn IVMHost,
         number: u32,
     ) -> Result<(), VMError> {
-        self.execute_syscall_with_register_log(host, number, None)
+        self.ensure_complete_program_image()?;
+        let call = AuthorizedSyscall::require(host, self.syscall_policy(), number)?;
+        self.execute_syscall_with_register_log(call, None)
     }
 
     pub(crate) fn execute_syscall_with_register_log(
         &mut self,
-        host: &mut dyn IVMHost,
-        number: u32,
+        call: AuthorizedSyscall<'_>,
         prepared_log: Option<&register_logging::PreparedHostRegisterLog>,
     ) -> Result<(), VMError> {
         self.ensure_complete_program_image()?;
+        let (host, number) = call.into_parts();
         if crate::syscalls::is_koto_test_syscall(number) && !self.allow_koto_test_syscalls {
             return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
@@ -3441,7 +3389,7 @@ impl IVM {
                 }));
             }
         }
-        let metering = resolve_syscall_metering(host, self.syscall_policy(), number)?;
+        let metering = resolve_syscall_metering(self.syscall_policy(), number)?;
         let _register_batch = self.prepare_syscall_register_events(number)?;
         let admitted_log;
         let prepared_log = match prepared_log {
@@ -3702,12 +3650,35 @@ impl IVM {
     pub fn run(&mut self) -> Result<(), VMError> {
         self.last_diagnostic = None;
         self.ensure_complete_program_image()?;
+        self.with_owned_host(None, |vm, host| engine::run(vm, host, None))
+    }
+    /// Return the same host on both ordinary errors and unwinds, including for
+    /// metered proof requests made outside an interpreter run.
+    fn with_owned_host(
+        &mut self,
+        temporary_args: Option<[u64; 4]>,
+        invoke: impl FnOnce(&mut Self, &mut dyn IVMHost) -> Result<(), VMError>,
+    ) -> Result<(), VMError> {
         let Some(mut host) = self.host.take() else {
             return Err(crate::error::VmDeferral::HostUnavailable.into());
         };
-        let outcome =
-            std::panic::catch_unwind(AssertUnwindSafe(|| engine::run(self, host.as_mut(), None)));
+        // Out-of-band proof requests borrow the argument registers. Leave an
+        // interpreter run's own register writes and rollback rules untouched.
+        let saved = temporary_args.map(|args| {
+            let saved = [10, 11, 12, 13].map(|i| (self.registers.get(i), self.registers.tag(i)));
+            for (i, value) in args.into_iter().enumerate() {
+                self.set_register(10 + i, value);
+            }
+            saved
+        });
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| invoke(self, host.as_mut())));
         self.host = Some(host);
+        if let Some(saved) = saved {
+            for (i, (value, tag)) in saved.into_iter().enumerate() {
+                self.set_register(10 + i, value);
+                self.registers.set_tag(10 + i, tag);
+            }
+        }
         match outcome {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -3859,9 +3830,8 @@ impl IVM {
                 if O::ENABLED {
                     self.publish_trace_cycles(&invocation_trace, &mut last_logged_cycle)?;
                 }
-                // Stop the loop if HALT was executed. When a cycle limit is set we
-                // continue executing even after a failed assertion so the trace
-                // length is independent of witness values.
+                // HALT always ends instruction execution. A failed assertion stops
+                // ordinary execution here. ZK mode continues to preserve trace length.
                 if unlikely(self.halted || (!self.zk_mode && self.constraint_failed)) {
                     break;
                 }
@@ -3931,14 +3901,12 @@ impl IVM {
                 match wide_op {
                     instruction::wide::system::SCALL => {
                         let number = instruction::wide::syscall_number(instr);
-                        if !host_allows_syscall_masked(host, self.syscall_policy(), number) {
+                        let Some(call) =
+                            AuthorizedSyscall::probe(host, self.syscall_policy(), number)
+                        else {
                             return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
-                        }
-                        self.execute_syscall_with_register_log(
-                            host,
-                            number,
-                            prepared_host_log.as_ref(),
-                        )?;
+                        };
+                        self.execute_syscall_with_register_log(call, prepared_host_log.as_ref())?;
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
                         continue;
@@ -5095,49 +5063,12 @@ impl IVM {
         addr: u64,
         depth_cap: Option<usize>,
     ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
-        let out_ptr = Memory::OUTPUT_START;
-        let root_out = out_ptr + 8192;
-        // Set syscall arguments in registers
-        self.set_register(10, addr);
-        self.set_register(11, out_ptr);
-        self.set_register(12, depth_cap.unwrap_or(0) as u64);
-        self.set_register(13, root_out);
-        // Gate by policy and invoke host handler directly
-        let num = crate::syscalls::SYSCALL_GET_MERKLE_COMPACT;
-        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), num) {
-            return Err(VMError::Trap(VmTrap::UnknownSyscall(num)));
-        }
-        let mut host = self
-            .host
-            .take()
-            .ok_or(VMError::Deferred(crate::error::VmDeferral::HostUnavailable))?;
-        let syscall_result = self.execute_syscall(host.as_mut(), num);
-        self.host = Some(host);
-        syscall_result?;
-        // Parse header and decode typed compact proof
-        let mut hdr = [0u8; 1 + 4 + 4];
-        self.memory.load_bytes(out_ptr, &mut hdr)?;
-        let depth = hdr[0] as usize;
-        let total = 1 + 4 + 4 + depth * 32;
-        let mut buf = vec![0u8; total];
-        self.memory.load_bytes(out_ptr, &mut buf)?;
-        let (cp, _) = crate::merkle_utils::decode_compact_proof_bytes(&buf)
-            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-        // Read root
-        let mut root = [0u8; 32];
-        self.memory.load_bytes(root_out, &mut root)?;
-        // Build bundle
-        let siblings: Vec<[u8; 32]> = cp
-            .siblings()
-            .iter()
-            .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-            .collect();
-        Ok(crate::merkle_utils::CompactProofBundle {
-            depth: cp.depth(),
-            dirs: cp.dirs(),
-            siblings,
-            root,
-        })
+        self.request_compact_bundle(
+            crate::syscalls::SYSCALL_GET_MERKLE_COMPACT,
+            addr,
+            depth_cap,
+            Memory::OUTPUT_START + 8192,
+        )
     }
     /// Produce a CompactProofBundle for the register leaf at `idx` by invoking
     /// the metered GET_REGISTER_MERKLE_COMPACT host path. This helper writes
@@ -5151,25 +5082,27 @@ impl IVM {
             return Err(VMError::Trap(VmTrap::RegisterOutOfBounds));
         }
         let idx = u64::try_from(idx).map_err(|_| VMError::Trap(VmTrap::RegisterOutOfBounds))?;
-        let out_ptr = Memory::OUTPUT_START;
-        let root_out = out_ptr + 12288;
-        // Set syscall arguments in registers
-        self.set_register(10, idx);
-        self.set_register(11, out_ptr);
-        self.set_register(12, depth_cap.unwrap_or(0) as u64);
-        self.set_register(13, root_out);
-        // Gate by policy and invoke host handler directly
-        let num = crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT;
-        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), num) {
-            return Err(VMError::Trap(VmTrap::UnknownSyscall(num)));
+        self.request_compact_bundle(
+            crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT,
+            idx,
+            depth_cap,
+            Memory::OUTPUT_START + 12288,
+        )
+    }
+
+    fn request_compact_bundle(
+        &mut self,
+        number: u32,
+        key: u64,
+        depth_cap: Option<usize>,
+        root_out: u64,
+    ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
+        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), number) {
+            return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
-        let mut host = self
-            .host
-            .take()
-            .ok_or(VMError::Deferred(crate::error::VmDeferral::HostUnavailable))?;
-        let syscall_result = self.execute_syscall(host.as_mut(), num);
-        self.host = Some(host);
-        syscall_result?;
+        let out_ptr = Memory::OUTPUT_START;
+        let args = [key, out_ptr, depth_cap.unwrap_or(0) as u64, root_out];
+        self.with_owned_host(Some(args), |vm, host| vm.execute_syscall(host, number))?;
         // Parse header and decode typed compact proof
         let mut hdr = [0u8; 1 + 4 + 4];
         self.memory.load_bytes(out_ptr, &mut hdr)?;
@@ -5676,6 +5609,16 @@ mod tests {
         }
     }
     #[test]
+    fn query_name_keys_and_results_use_only_r10() {
+        for number in [
+            crate::syscalls::SYSCALL_QUERY_GET_PARAMETER,
+            crate::syscalls::SYSCALL_QUERY_GET_CONTRACT_INSTANCE,
+        ] {
+            assert_eq!(syscall_public_input_registers(number), &[10]);
+            assert_eq!(syscall_public_output_registers(number), &[10]);
+        }
+    }
+    #[test]
     fn transfer_availability_syscall_stays_inside_the_abi_v1_public_window() {
         let inputs = syscall_public_input_registers(
             crate::syscalls::SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY,
@@ -5803,9 +5746,7 @@ mod tests {
         let mut first = IVM::new_with_config(config);
         first.load_program(&program).expect("first program loads");
         let mut second = first.try_clone_snapshot().expect("fund VM snapshot");
-        second.host = Some(Box::new(crate::runtime::SyscallDispatcher::new(
-            DefaultHost::new(),
-        )));
+        second.set_host(DefaultHost::new());
         first.run().expect("first program runs");
         let first_summary = first.execution_summary().unwrap();
         second.run().expect("second program runs");
@@ -6124,18 +6065,18 @@ mod tests {
         // Reject inconsistency both before preparation and after a valid call
         // may have warmed the code-keyed prepared cache.
         assert!(matches!(
-            prepare_instruction_stream(&code, &wrong_word, 0, &[], None, IvmEngine::C10),
+            prepare_instruction_stream(&code, &wrong_word, 0, &[], None),
             Err(VMError::Trap(VmTrap::DecodeError))
         ));
-        assert!(prepare_instruction_stream(&code, &valid, 0, &[], None, IvmEngine::C10).is_ok());
+        assert!(prepare_instruction_stream(&code, &valid, 0, &[], None).is_ok());
         for decoded in [&wrong_word[..], &wrong_pc[..], &[][..]] {
             assert!(matches!(
-                prepare_instruction_stream(&code, decoded, 0, &[], None, IvmEngine::C10),
+                prepare_instruction_stream(&code, decoded, 0, &[], None),
                 Err(VMError::Trap(VmTrap::DecodeError))
             ));
         }
         assert!(matches!(
-            prepare_instruction_stream(&code[..3], &[], 0, &[], None, IvmEngine::C10),
+            prepare_instruction_stream(&code[..3], &[], 0, &[], None),
             Err(VMError::Trap(VmTrap::DecodeError))
         ));
     }
@@ -6655,6 +6596,40 @@ mod tests {
         ));
     }
     #[test]
+    fn program_replacement_retires_invocation_credit_without_refunding_spent_gas() {
+        let program = program_with_imm(1);
+        for raw in [false, true] {
+            let replace = |vm: &mut IVM| {
+                if raw {
+                    vm.load_code(&program[crate::HEADER_SIZE..])
+                } else {
+                    vm.load_program(&program)
+                }
+            };
+            let mut vm = quiet_vm(100);
+            vm.load_program(&program).unwrap();
+            vm.prepay_argument_decode(40).unwrap();
+            vm.staged_syscall = Some(StagedSyscallContext::new(
+                crate::syscalls::SYSCALL_GET_PUBLIC_INPUT,
+            ));
+            vm.finish_staged_syscall(SyscallCompletion::Success);
+            assert!(vm.last_staged_syscall_context().is_some());
+            replace(&mut vm).unwrap();
+            assert!(vm.last_staged_syscall_context().is_none());
+            assert!(!vm.has_prepaid_argument_decode());
+            assert_eq!(vm.remaining_gas(), 60);
+            vm.prepay_argument_decode(40).unwrap();
+            vm.consume_prepaid_argument_decode(40).unwrap();
+            assert_eq!(vm.remaining_gas(), 20);
+
+            vm.retain_captured_root_tables(0, 0, Memory::STACK_START, 1)
+                .unwrap();
+            replace(&mut vm).unwrap();
+            assert!(vm.captured_root_tables.is_none());
+            assert_eq!(vm.remaining_gas(), 20);
+        }
+    }
+    #[test]
     fn argument_decode_escrow_requires_the_exact_prepaid_cost() {
         let mut vm = quiet_vm(100);
         vm.prepay_argument_decode(40)
@@ -6703,7 +6678,7 @@ seiyaku Demo {
   }
 }
 "#;
-        let output = kotodama_lang::session::CompilerSession::c10()
+        let output = kotodama_lang::session::CompilerSession::default()
             .build(kotodama_lang::session::CompileRequest {
                 source,
                 source_name: Some("contracts/runtime_trap.ko"),
@@ -6920,6 +6895,26 @@ seiyaku Demo {
         assert_eq!(adaptive.capabilities(), HardwareCapabilities::none());
     }
     #[test]
+    fn funded_construction_keeps_adaptive_policy_and_original_pool() {
+        let budget = iroha_allocation::AllocationBudget::new(512 * 1024 * 1024);
+        let original = IVM::try_new_for_external_host_with_memory_budget(100, &budget).unwrap();
+        let sibling = original.try_new_in_same_memory_pool(100_000).unwrap();
+        for (vm, gas) in [(&original, 100), (&sibling, 100_000)] {
+            let expected = IvmConfig::adaptive(gas);
+            assert_eq!(vm.remaining_gas(), gas);
+            assert_eq!(vm.memory.stack_limit(), expected.stack_limit_for_gas());
+            assert_eq!(vm.acceleration_policy(), expected.acceleration());
+            assert!(vm.allocation_budget().unwrap().same_pool(&budget));
+        }
+        drop((original, sibling));
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        let standalone = IVM::try_new(100).unwrap();
+        let sibling = standalone.try_new_in_same_memory_pool(100_000).unwrap();
+        assert!(sibling.allocation_budget().is_none());
+        assert_eq!(sibling.memory.stack_limit(), 400_000);
+    }
+    #[test]
     fn stack_limit_for_gas_uses_immutable_v1_policy() {
         set_banner_enabled(false);
         let cfg = IvmConfig::adaptive(100_000);
@@ -6942,25 +6937,6 @@ seiyaku Demo {
             .map_capabilities_builder(|caps| caps)
             .suppress_startup_banner();
         assert_eq!(cfg.capabilities(), builder.config().capabilities());
-    }
-    #[test]
-    fn config_forced_simd_overrides_detection() {
-        set_banner_enabled(false);
-        let _simd_guard = vector::forced_simd_test_lock();
-        let prev = vector::set_thread_forced_simd(None);
-        let cfg = IvmConfig::adaptive(128).with_forced_simd(Some(SimdChoice::Scalar));
-        let vm = IVM::with_config(cfg).suppress_startup_banner().build();
-        assert_eq!(
-            vm.acceleration_policy().forced_simd(),
-            Some(SimdChoice::Scalar)
-        );
-        assert_eq!(vector::simd_choice(), SimdChoice::Scalar);
-        match prev {
-            Some(choice) => {
-                vector::set_thread_forced_simd(Some(choice));
-            }
-            None => vector::clear_thread_forced_simd(),
-        }
     }
     #[test]
     fn adaptive_config_suppressed_helpers() {
@@ -7099,12 +7075,11 @@ mod failed_program_install_tests {
     fn compiled(policy: SyscallPolicy) -> PreparedContract {
         let bytes = Compiler::new_with_options(CompilerOptions {
             host_policy: policy,
-            ..CompilerOptions::c10()
+            ..CompilerOptions::default()
         })
         .compile_source("seiyaku CompleteImage { view fn main() authorize(anyone) { () } }")
         .unwrap();
-        let profile = IvmProfileId::of_engine_policy(crate::IvmEngine::C10, policy)
-            .expect("C10 implements every named policy");
+        let profile = IvmProfileId::of_policy(policy);
         crate::prepare_contract_for_profile(Arc::<[u8]>::from(bytes), profile).unwrap()
     }
 

@@ -222,6 +222,7 @@ fn cancelled_fresh_faucet_preparation_does_not_fetch_a_puzzle_or_create_custody(
     };
     let request = FaucetRequest {
         issuer: faucet.issuer,
+        issuer_public_key: faucet.issuer_public_key,
         asset_definition: faucet.asset_definition,
         amount: faucet.amount,
         fee_payment: faucet.requested_fee,
@@ -298,6 +299,7 @@ fn cancellation_during_real_submit_preflight_preserves_signed_bytes_and_allows_e
             let faucet_request = match &operation.operation {
                 OperationV1::Faucet(faucet) => Some(FaucetRequest {
                     issuer: faucet.issuer.clone(),
+                    issuer_public_key: faucet.issuer_public_key.clone(),
                     asset_definition: faucet.asset_definition.clone(),
                     amount: faucet.amount.clone(),
                     fee_payment: faucet.requested_fee.clone(),

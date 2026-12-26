@@ -44,7 +44,7 @@ daemon = [
 ]
 # Build the standalone external signer only in release lanes that request it.
 dev-tools = ["daemon"]
-accel-metal = ["fastpq-gpu", "ivm/metal", "norito/codec-gpu-metal"]
+accel-metal = ["fastpq-gpu", "iroha_crypto/mldsa-metal", "ivm/metal", "norito/codec-gpu-metal"]
 # Explicit toolkit-coupled helper bundle; these helpers still require separate
 # nvcc/cudart qualification and are not part of driverless daemon defaults.
 accel-cuda = ["fastpq-gpu", "iroha_core/cuda", "ivm/cuda", "norito/codec-gpu-cuda"]
@@ -125,7 +125,6 @@ iroha_musubi_service = { workspace = true }
 iroha_operation_journal = { workspace = true }
 iroha_storage_client = { workspace = true }
 iroha_core = { workspace = true, default-features = false }
-iroha_core_zk = { workspace = true, default-features = false }
 iroha_logger = { workspace = true }
 iroha_futures = { workspace = true }
 iroha_panic_hook = { workspace = true }
@@ -177,6 +176,9 @@ tempfile = { workspace = true }
 iroha_executor_data_model = { workspace = true }
 
 [dev-dependencies]
+crossbeam-epoch = "=0.9.21"
+iroha_core_zk = { workspace = true, default-features = false }
+iroha = { workspace = true, features = ["test-fixtures"] }
 iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
 iroha_service_model = { workspace = true }
 iroha_deploy = { workspace = true }
@@ -195,6 +197,7 @@ time = { workspace = true }
 ivm = { workspace = true, features = ["cuda"] }
 
 [target.'cfg(unix)'.dependencies]
+iroha_inrou_owner = { workspace = true }
 rustix = { version = "1.1.4", features = ["event", "fs", "net", "pipe", "process"] }
 
 [package.metadata.cargo-all-features]

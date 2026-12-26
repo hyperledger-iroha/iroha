@@ -31,6 +31,9 @@ pub(super) struct TerminalInventory {
     #[norito(required)]
     pub(super) inrou_canary: Option<InrouCanaryV1>,
     pub(super) canary_onboarding_request: AccountOnboardingPlanRequestV1,
+    /// Canonical public key of the canary account. The account ID is a commitment and carries
+    /// no key; every reader binds this key to the account (`specs/account_id_commitment.md`).
+    pub(super) canary_public_key: String,
     pub(super) faucet_policy: FaucetPolicyV1,
     pub(super) fee_intent: FeeIntentV1,
     /// Original beacon execution data, authenticated but never replayed.
@@ -77,7 +80,13 @@ impl TerminalInventory {
                         "full_inrou stage hash differs from the complete canary closure"
                     ));
                 }
-                validate_inrou(canary)
+                // Historical custody keeps the public name it was signed with.
+                let public_root = if canary.public_root == FOUNDING_PUBLIC_ROOT {
+                    FOUNDING_PUBLIC_ROOT
+                } else {
+                    PUBLIC_ROOT
+                };
+                validate_inrou(canary, public_root)
             }
             _ => Err(eyre!(
                 "core_testnet requires null Inrou fields; full_inrou requires the complete Inrou closure"
@@ -108,7 +117,7 @@ impl TerminalInventory {
             .ok_or_else(|| eyre!("historical hosts must be an object"))?;
         if hosts.get("schema").and_then(Value::as_str)
             != Some("iroha.taira.public-reset.host-pair.v1")
-            || hosts.get("provider").and_then(Value::as_str) != Some("macstadium-dublin")
+            || hosts.get("provider").and_then(Value::as_str) != Some("ovh")
         {
             return Err(eyre!(
                 "historical hosts do not bind the approved physical provider"
@@ -201,8 +210,8 @@ impl TerminalEdge {
 fn validate_edge_custody(edge: &TerminalEdge, revision: &RevisionV1) -> Result<()> {
     if edge.slug != "taira-edge"
         || edge.state_root != format!("{}/state", edge.service_root)
-        || edge.platform.os != "macos"
-        || edge.platform.arch != "aarch64"
+        || edge.platform.os != "linux"
+        || edge.platform.arch != "x86_64"
         || edge.platform.kvm_api_version != 0
     {
         return Err(eyre!("historical edge role or platform differs"));
@@ -293,7 +302,10 @@ fn validate_inventory_custody(inventory: &TerminalInventory) -> Result<()> {
     validate_revision_source_fields(&inventory.revision)?;
     validate_revision_build_fields(&inventory.revision)?;
     validate_timeouts(&inventory.timeouts)?;
-    validate_canary_onboarding_request(&inventory.canary_onboarding_request)?;
+    validate_canary_onboarding_request(
+        &inventory.canary_onboarding_request,
+        &inventory.canary_public_key,
+    )?;
     validate_faucet_policy(&inventory.faucet_policy)?;
     validate_fee_intent(&inventory.fee_intent)?;
     validate_cleanup(&inventory.cleanup)?;
@@ -309,12 +321,35 @@ fn validate_inventory_custody(inventory: &TerminalInventory) -> Result<()> {
     let mut node_fingerprints = BTreeSet::new();
     let mut build_fingerprint = None;
     let mut config_fingerprint = None;
+    // Sealed inventories bind the role order of the completed deployment. Keep that
+    // proof readable only here; a new intent must replace all prior binary pins.
+    const SEALED_ROLES: [&str; 8] = [
+        "iroha3d",
+        "iroha_cli",
+        "kagami",
+        "sorafs_node",
+        "config",
+        "genesis",
+        "genesis_hash",
+        "validator_unit",
+    ];
+    let roles: &[&str] = if inventory.validators[0]
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.role.as_str())
+        .eq(SEALED_ROLES)
+    {
+        &SEALED_ROLES
+    } else {
+        &VALIDATOR_ARTIFACT_ROLES
+    };
     for (validator, expected_slug) in inventory.validators.iter().zip(VALIDATOR_SLUGS) {
-        validate_validator(
+        validate_validator_binding(
             validator,
             expected_slug,
             &inventory.revision,
             inventory.qualification_scope,
+            roles,
         )?;
         if !node_fingerprints.insert(validator.node_fingerprint.clone()) {
             return Err(eyre!("validator node fingerprints must be distinct"));
@@ -671,6 +706,29 @@ mod tests {
     }
 
     #[test]
+    fn terminal_custody_keeps_the_public_name_it_was_signed_with() {
+        let fixture = sample_inventory_fixture();
+        let named = |name: &str| {
+            let mut inventory = fixture.clone();
+            inventory.inrou_canary.as_mut().unwrap().public_root = name.to_owned();
+            canonical_inventory_bytes(&inventory).unwrap()
+        };
+        for name in [FOUNDING_PUBLIC_ROOT, PUBLIC_ROOT] {
+            let (inventory, _guard) = decode(&named(name), "historical").unwrap();
+            assert_eq!(inventory.inrou_canary.unwrap().public_root, name);
+        }
+        assert!(decode(&named("https://other.example.org"), "historical").is_err());
+        // Only history may carry the original network's name. Decoding a candidate
+        // leaves this rule to the scope check that every admission runs.
+        let admits = |name: &str| {
+            let (candidate, _guard) = decode_inventory(&named(name), "candidate").unwrap();
+            candidate.validate_inrou_scope().is_ok()
+        };
+        assert!(admits(PUBLIC_ROOT));
+        assert!(!admits(FOUNDING_PUBLIC_ROOT));
+    }
+
+    #[test]
     fn terminal_custody_accepts_opaque_retired_capabilities_and_shared_public_routes() {
         let fixture = sample_inventory_fixture();
         let mut value: Value =
@@ -789,6 +847,32 @@ mod tests {
             .unwrap()
             .insert("hostname".into(), Value::from("other-guest.example.org"));
         assert!(decode(&json::to_vec(&value).unwrap(), "historical").is_err());
+    }
+
+    #[test]
+    fn sealed_validator_artifacts_are_historical_proof_only() {
+        let mut original = sample_inventory_fixture();
+        let current = original.validators[1].artifacts.clone();
+        for validator in &mut original.validators {
+            validator.artifacts.retain(|entry| {
+                matches!(
+                    entry.role.as_str(),
+                    "iroha3d" | "iroha_cli" | "kagami" | "sorafs_node"
+                ) || VALIDATOR_SUPPORT_ROLES.contains(&entry.role.as_str())
+            });
+            validator.artifacts.swap(2, 3);
+        }
+        original.artifact_closure_sha256 = super::super::artifact_closure_sha256(&original);
+        let bytes = canonical_inventory_bytes(&original).unwrap();
+        let (sealed, _guard) = decode(&bytes, "sealed").unwrap();
+        let (authorization, trusted) = sign(&sealed, &bytes);
+        verify_authorization(&sealed, &sha256_hex(&bytes), &authorization, &trusted).unwrap();
+        assert!(validate_inventory_structure(&original).is_err());
+        let intent = sealed.topology_intent(&original.hosts).unwrap();
+        assert!(inputs::validate_topology_intent(&intent).is_err());
+        original.validators[1].artifacts = current;
+        original.artifact_closure_sha256 = super::super::artifact_closure_sha256(&original);
+        assert!(decode(&canonical_inventory_bytes(&original).unwrap(), "mixed").is_err());
     }
 
     #[test]

@@ -50,6 +50,40 @@
         "discriminant": 7,
         "tag": "MinInitialAmountUnsatisfied",
         "type": "AccountAdmissionMinInitialAmountUnsatisfied"
+      },
+      {
+        "discriminant": 8,
+        "tag": "MultisigRegistrationRequired"
+      },
+      {
+        "discriminant": 9,
+        "tag": "AccountControllerConflict"
+      },
+      {
+        "discriminant": 10,
+        "tag": "AccountControllerMismatch"
+      },
+      {
+        "discriminant": 11,
+        "tag": "AccountControllerRequired"
+      },
+      {
+        "discriminant": 12,
+        "tag": "InvalidAccountController",
+        "type": "String"
+      },
+      {
+        "discriminant": 13,
+        "tag": "ProtocolAccountRegistration"
+      },
+      {
+        "discriminant": 14,
+        "tag": "ProtocolAccountNotCreated"
+      },
+      {
+        "discriminant": 15,
+        "tag": "UnassignedCurve",
+        "type": "u8"
       }
     ]
   },
@@ -121,20 +155,6 @@
       }
     ]
   },
-  "AccountController": {
-    "Enum": [
-      {
-        "discriminant": 0,
-        "tag": "Single",
-        "type": "PublicKey"
-      },
-      {
-        "discriminant": 1,
-        "tag": "Multisig",
-        "type": "MultisigPolicy"
-      }
-    ]
-  },
   "AccountEventFilter": {
     "Struct": [
       {
@@ -199,12 +219,7 @@
     }
   },
   "AccountId": {
-    "Struct": [
-      {
-        "name": "controller",
-        "type": "AccountController"
-      }
-    ]
+    "Vec": "u8"
   },
   "Algorithm": {
     "Enum": [
@@ -1801,6 +1816,11 @@
         "discriminant": 60,
         "tag": "Bond",
         "type": "AssetDefinitionId"
+      },
+      {
+        "discriminant": 61,
+        "tag": "AccountController",
+        "type": "AccountId"
       }
     ]
   },
@@ -2588,34 +2608,6 @@
       {
         "name": "actual",
         "type": "NumericSpec"
-      }
-    ]
-  },
-  "MultisigMember": {
-    "Struct": [
-      {
-        "name": "public_key",
-        "type": "PublicKey"
-      },
-      {
-        "name": "weight",
-        "type": "u16"
-      }
-    ]
-  },
-  "MultisigPolicy": {
-    "Struct": [
-      {
-        "name": "version",
-        "type": "u8"
-      },
-      {
-        "name": "threshold",
-        "type": "u16"
-      },
-      {
-        "name": "members",
-        "type": "Vec<MultisigMember>"
       }
     ]
   },
@@ -3936,6 +3928,10 @@
       {
         "discriminant": 69,
         "tag": "ton_testnet"
+      },
+      {
+        "discriminant": 70,
+        "tag": "ton_testnet_kusd"
       }
     ]
   },
@@ -4678,9 +4674,6 @@
   },
   "Vec<InstructionBox>": {
     "Vec": "InstructionBox"
-  },
-  "Vec<MultisigMember>": {
-    "Vec": "MultisigMember"
   },
   "Vec<RawGenesisTx>": {
     "Vec": "RawGenesisTx"

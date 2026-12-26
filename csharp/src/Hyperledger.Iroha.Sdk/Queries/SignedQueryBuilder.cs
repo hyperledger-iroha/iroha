@@ -216,7 +216,7 @@ public sealed class SignedQueryBuilder
         }
 
         var context = new TransactionEncodingContext(AuthorityAccountId);
-        context.EnsureAuthorityMatchesPrivateKey(privateKeySeed);
+        var authorityKey = context.EnsureAuthorityMatchesPrivateKey(privateKeySeed);
 
         var payloadBytes = EncodeQueryRequestWithAuthority(
             context,
@@ -229,6 +229,9 @@ public sealed class SignedQueryBuilder
         var signedQuery = new CanonicalNoritoWriter();
         signedQuery.WriteField(context.EncodeConstVec(signatureBytes));
         signedQuery.WriteField(payloadBytes);
+        // authority_key: the single-key witness, outside the signed payload
+        // (specs/account_id_commitment.md section 5.5).
+        signedQuery.WriteField(AuthorityWitnessCodec.Encode(context.Layout, authorityKey));
         var signedQueryBytes = signedQuery.ToArray();
 
         var versionedNoritoBytes = new byte[signedQueryBytes.Length + 1];

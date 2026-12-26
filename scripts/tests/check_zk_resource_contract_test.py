@@ -368,17 +368,20 @@ def test_relation_values_are_the_recorded_arithmetic() -> None:
         )
         == 10_485_760
     )
-    assert values["transport.frame_overhead_bytes"] == 264_224
-    assert values["transport.chain_frame_limit_bytes"] == 17_305_664
-    # A 16 MiB payload needs 17,305,664 bytes of frame for a sync response.
+    assert values["transport.ml_dsa_signature_len"] == 3_309
+    assert values["transport.max_signature_bundle_bytes"] == 31 * 3_309
+    assert values["rs16.max_availability_frame_bytes"] == 3_424_497
+    assert values["transport.frame_overhead_bytes"] == 5_970_122
+    assert values["transport.chain_frame_limit_bytes"] == 28_717_460
+    # A 16 MiB payload needs 28,717,460 bytes of frame for a sync response.
     target = {**values, "block.max_block_bytes": 16 * MIB}
     assert (
         evaluate(
             "block.max_block_bytes + 2 * transport.frame_overhead_bytes", target, "test"
         )
-        == 17_305_664
+        == 28_717_460
     )
-    assert values["transport.max_plaintext_frame_bytes"] == 17_825_792
+    assert values["transport.max_plaintext_frame_bytes"] == 32 * MIB
     # The largest payload for which a feasible sync setting exists today.
     assert (
         evaluate(
@@ -389,6 +392,40 @@ def test_relation_values_are_the_recorded_arithmetic() -> None:
         == 16_777_216
     )
     assert evaluate("ceil_div(7, 2) == 4 and max(1, 2) == 2", values, "test") is True
+
+
+def test_privacy_action_context_reserves_the_complete_signed_x509_frame() -> None:
+    """Exercise the recorded inequality at the same boundaries as the chain policy."""
+    values = {item["id"]: item["value"] for item in CONTRACT["bounds"]}
+    rule = relation(CONTRACT, "privacy_action_context_fits_transaction")
+    assert rule["expect"] == {"today": "holds", "x2_target": "holds"}
+    # The four-validator test fixes this minimum independently of the contract.
+    minimum = 9_900_189
+    assert values["transaction.max_signatures"] == 16
+    assert values["transaction.max_signer_bytes"] == 11_884
+    assert values["transaction.maximal_action_framing_bytes"] == 9_888 + 317
+    for cap, signers, fits in (
+        (minimum - 317, 16, False),  # Omitting the signed attachment.
+        (minimum - 1, 16, False),
+        (minimum, 16, True),
+        (values["transaction.max_tx_bytes"], 65, True),
+        (values["transaction.max_tx_bytes"], 66, False),
+    ):
+        probe = {**values, "transaction.max_tx_bytes": cap, "transaction.max_signatures": signers}
+        assert CHECKER["evaluate_relation"](rule["expr"], probe, rule["id"]) is fits, (cap, signers)
+
+
+def test_privacy_proof_attachment_fits_the_expansion_cap() -> None:
+    """An expansion cap one byte below the proof cap would refuse a permitted attachment."""
+    values = {item["id"]: item["value"] for item in CONTRACT["bounds"]}
+    rule = relation(CONTRACT, "privacy_proof_attachment_fits_expansion")
+    assert rule["expect"] == {"today": "holds", "x2_target": "holds"}
+    proof = values["proof.privacy_max_proof_bytes_per_action"]
+    assert proof == 9_437_184
+    assert values["proof.privacy_max_pgc_bootstrap_proof_bytes"] < proof
+    for cap, fits in ((proof - 1, False), (proof, True)):
+        probe = {**values, "transaction.max_decompressed_bytes": cap}
+        assert CHECKER["evaluate_relation"](rule["expr"], probe, rule["id"]) is fits, cap
 
 
 def test_node_local_validity_bounds_are_defects_owned_by_a_task() -> None:
@@ -581,7 +618,14 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
         encoding="utf-8")
     # The budget is the parent-committed value: one whole reservation and the copied
     # verifier-input bytes per ballot, and a ballot that does not fit charges nothing.
-    assert "let ballot = committed_ballot_parameters(parameters).map_err(|_| {" in budget
+    assert "let ballot = committed_ballot_parameters(parameters).map_err(|error| match &error {" in budget
+    # A committed value that does not decode is a verdict; a read that this node could not
+    # finish is local unavailability, never a verdict on the block.
+    selected = CHECKER["normalize"](budget)
+    assert 'PassError::Policy(_) => BallotBudgetErrorV1::Policy(' in selected
+    assert ("PassError::Execution(original) if let Some(refusal) = original.decode_refusal() => { "
+            "BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::DecodeUnavailable(") in selected
+    assert "other => BallotBudgetErrorV1::Unavailable(" in selected
     assert ("            reservations: ballot.max_verification_reservations_per_block,\n"
             "            bytes: ballot.max_verifier_input_bytes_per_block,\n") in budget
     assert re.search(
@@ -617,7 +661,13 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
                    for record in CONTRACT["completeness"]["excluded"])
     queue_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in queue_source
-    assert "self.ballot_bounds.verifier_concurrency.get()" in queue_source
+    # Proof work shares one pool, which starts nothing above the configured concurrency.
+    assert "self.ballot_verifiers" in queue_source
+    assert ".verify(admitted, envelope, &self.ballot_bounds, now_ms)" in queue_source
+    pool_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs").read_text(encoding="utf-8")
+    assert "const ANONYMOUS_BALLOT" not in pool_source
+    assert "if self.active.len() >= bounds.verifier_concurrency.get()" in pool_source
+    assert "if !pool.reserve(bounds, priority, now) {" in pool_source
     relation_ids = {item["id"] for item in CONTRACT["relations"]}
     for item in CONTRACT["declared"]:
         assert item["status"] == "not_implemented"
@@ -1394,6 +1444,40 @@ def test_a_value_bound_into_state_but_compared_nowhere_is_recorded_unenforced() 
     assert_fails(edited(observation_gone), "private_settlement.rs no longer contains")
 
 
+def test_stock_replay_and_settlement_share_the_game_product_limits() -> None:
+    """The checkpoint and worst-case traversal belong to the same game profile."""
+    groups = CONTRACT["completeness"]["excluded"]
+    game, = (
+        group for group in groups
+        if any("RACE_MAX_TICKS_V1" in file["symbols"] for file in group.get("files", []))
+    )
+    limits = {file["path"]: file["exprs"] for file in game["files"]}
+    assert limits["crates/iroha_data_model/src/game.rs"]["GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1"] == (
+        "512 * 1024"
+    )
+    assert limits["crates/iroha_core/src/gas.rs"]["STOCK_MAX_SLOT_TICKS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
+    )
+
+
+def test_pq_archive_quorum_tracks_the_same_fault_bound_as_the_committee() -> None:
+    """The archive derives its maximum quorum from the same f as the validator set."""
+    topology = "crates/iroha_model_base/src/topology.rs"
+    archive = "crates/iroha_core/src/sumeragi/finality/pq/archive.rs"
+    entries = {
+        (file["path"], symbol): file
+        for group in CONTRACT["completeness"]["excluded"]
+        for file in group.get("files", [group])
+        for symbol in file["symbols"]
+    }
+    faults = entries[topology, "MAX_FAULTS_PER_HEIGHT"]
+    assert set(faults["term_of"]["MAX_FAULTS_PER_HEIGHT"]) == {
+        f"{topology}: MAX_VALIDATORS_PER_HEIGHT",
+        f"{archive}: MAX_QUORUM",
+    }
+    assert entries[archive, "MAX_QUORUM"]["exprs"]["MAX_QUORUM"] == "2 * MAX_FAULTS_PER_HEIGHT + 1"
+
+
 def test_every_limit_in_an_owner_file_is_listed_or_excluded() -> None:
     """The inventory cannot silently omit a limit an owner file or directory defines."""
     section = CONTRACT["completeness"]
@@ -2044,28 +2128,35 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
     assert len(catalogs["execution_policy_digest_v1"]["fields"]) == 15
     assert len(catalogs["zk_consensus_policy_hash"]["fields"]) == 45
     assert catalogs["nexus_consensus_policy_v1"]["fields"] == {}
-    # The execution-policy digest binds 152 fields: fraud is one exact typed policy,
+    # The execution-policy digest binds 163 fields: fraud is one exact typed policy,
     # and ten committee sizes come from a loop. Ordinary signing admission now has
     # the separate committed CryptoAdmissionPolicyV1 owner, so the four retired
-    # node-local crypto fields are absent from this digest, and the runtime-upgrade
-    # provenance policy left with the manifest records it admitted.
+    # node-local crypto fields are absent from this digest. The five frozen
+    # runtime-provenance baseline slots remain signed through their builder helper.
     execution_source = (ROOT / catalogs["execution_policy_digest_v1"]["path"]).read_text(encoding="utf-8")
     execution_fields = CHECKER["catalog_fields"](execution_source, catalogs["execution_policy_digest_v1"], "t")
-    assert len(execution_fields) == 152
+    assert len(execution_fields) == 163
+    assert execution_fields[0] == "chain_id"
+    assert [field for field in execution_fields if field.startswith("governance.parliament_tle_")] == [
+        "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
+        "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
+        "governance.parliament_tle_partial_release_signer_provider_handle",
+        "governance.parliament_tle_partial_release_signer_provider_revision",
+        "governance.parliament_tle_partial_release_signer_provider_policy_digest",
+    ]
     assert {
         "crypto.default_hash",
         "crypto.allowed_signing",
         "crypto.sm2_distid_default",
         "crypto.allowed_curve_ids",
+    }.isdisjoint(execution_fields)
+    assert [field for field in execution_fields if field.startswith("governance.runtime_upgrade_provenance.")] == [
         "governance.runtime_upgrade_provenance.mode",
         "governance.runtime_upgrade_provenance.require_sbom",
         "governance.runtime_upgrade_provenance.require_slsa",
-        "governance.runtime_upgrade_provenance.signature_threshold",
         "governance.runtime_upgrade_provenance.trusted_signers",
-    }.isdisjoint(execution_fields)
-    assert not any(
-        field.startswith("governance.runtime_upgrade_provenance.") for field in execution_fields
-    )
+        "governance.runtime_upgrade_provenance.signature_threshold",
+    ]
     assert "governance.fma_committee_size" in execution_fields
     # The Nexus digest is not a catalog of identities only: it is the third catalog.
     assert catalogs["execution_policy_digest_v1"]["digests"] == {
@@ -2101,7 +2192,7 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
         assert item["source"] == "committed" and "defect" not in item
     carrier = bound(CONTRACT, "transaction.private_settlement_max_carrier_bytes")
     assert carrier["value"] == 4 * MIB
-    assert {site["stage"] for site in carrier["enforcement"]} >= {"follower"}
+    assert {site["stage"] for site in carrier["enforcement"]} >= {"follower", "torii", "queue"}
     includable = relation(CONTRACT, "private_settlement_carrier_within_includable_transaction")
     assert includable["expect"] == {"today": "holds", "x2_target": "holds"}
     assert "open" not in includable and includable["enforcement"]
@@ -2290,7 +2381,8 @@ def test_catalog_field_reader(tmp_path: Path) -> None:
         ] {
             policy.push(name, &usize_field(size));
         }
-        policy.finish()
+        let encoded = Preimage { fields: policy.fields }.encode();
+        hash(encoded)
     }
 
     pub fn compute_zk_consensus_policy_hash(zk: &Zk) -> [u8; 32] {
@@ -2338,27 +2430,43 @@ def test_catalog_field_reader(tmp_path: Path) -> None:
             fields(unreadable, push, "t")
     with pytest.raises(error, match="`zk_policy_put_u32\\(` call binds a field whose name"):
         fields(source.replace('"max_verify_batch"', "MAX_BATCH_FIELD"), put, "t")
-    # A frozen-slot helper binds the field it is given; one without an argument binds none.
-    frozen = source.replace(
+    # Literal slots and a live field forwarded under its signed slot name.
+    frozen = """
+    impl Fields {
+        fn push_frozen_runtime_provenance_v1(&mut self) {
+            self.push("governance.runtime_upgrade_provenance.mode", &1_u8);
+        }
+        fn push_frozen_quarantine_tx_budget_v1(&mut self, budget: u64) {
+            self.push("pipeline.quarantine_tx_max_cycles", &budget);
+        }
+    }
+    """ + source.replace(
         "        // policy.push(",
         "        policy.push_frozen_runtime_provenance_v1();\n"
         "        policy.push_frozen_quarantine_tx_budget_v1(pipeline.quarantine_tx_max_gas);\n"
         "        // policy.push(",
     )
-    assert fields(frozen, push, "t")[:3] == [
+    frozen_catalog = {**push, "policy_helpers": {
+        "push_frozen_runtime_provenance_v1": "Fields",
+        "push_frozen_quarantine_tx_budget_v1": "Fields",
+    }}
+    assert fields(frozen, frozen_catalog, "t")[:4] == [
         "pipeline.dynamic_prepass",
         "pipeline.overlay_max_bytes",
+        "governance.runtime_upgrade_provenance.mode",
         "pipeline.quarantine_tx_max_gas",
     ]
-    with pytest.raises(error, match="binds a field whose name the checker cannot read"):
+    with pytest.raises(error, match="requires one named policy field"):
         fields(
             frozen.replace(
                 "push_frozen_quarantine_tx_budget_v1(pipeline.quarantine_tx_max_gas)",
                 "push_frozen_quarantine_tx_budget_v1(budget)",
             ),
-            push,
+            frozen_catalog,
             "t",
         )
+    with pytest.raises(error, match="must forward its field to one slot"):
+        fields(frozen.replace("&budget);", "&0);"), frozen_catalog, "t")
 
     # A typed preimage struct: nested structs contribute their fields below the field's name.
     structs = """
@@ -3179,8 +3287,16 @@ def test_lane_route_statements_state_that_there_is_no_rescue_above_the_global_bu
     assert "global_rescue_carries_a_stalled_lane_transaction_only_within_the_global_budget" in {
         test["name"] for test in proposer["tests"]
     }
-    assert "if next > max_bytes {" in {site["contains"] for site in proposer["enforcement"]}
-    assert "let next = bytes.saturating_add(transaction.encoded_len());\n        if next > max_bytes {" in payload
+    fits = "wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes)"
+    assert fits in {site["contains"] for site in proposer["enforcement"]}
+    selector = CHECKER["normalize"](payload)
+    # A ballot reserves its whole wire ceiling, every other input its exact length.
+    assert (
+        "ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 .max(transaction.encoded_len()) "
+        "} else { transaction.encoded_len() };"
+    ) in selector
+    assert f"let Some(next) = {fits} else {{ selection.byte_skips += 1; continue; }};" in selector
+    assert selector.count("wire_reserved = next;") == 1
 
 
 def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> None:
@@ -3193,8 +3309,28 @@ def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> Non
         for site in proposer["enforcement"]
         if site["path"] == "crates/iroha_core/src/sumeragi/payload.rs"
     )
-    # Fourteen committed-policy sites and one global-packing site are mutated below.
-    assert len(cases) == 15
+    # Include invocation and block wrappers as well as their shared policy check.
+    assert len(cases) == 18
+    # Ordinary ingress skips Torii's dedicated handler. The queue and execution
+    # both check the Core binding, which includes the projected continuation.
+    carrier = bound(CONTRACT, "transaction.private_settlement_max_carrier_bytes")
+    assert {
+        site["stage"] for site in carrier["enforcement"] if ".check_size(" in site["contains"]
+    } == {"queue", "follower"}
+    assert {
+        site["stage"] for site in carrier["enforcement"]
+        if "private_settlement_required_continuation_bytes_v1(" in site["contains"]
+    } == {"follower", "torii"}
+    for record in (
+        carrier,
+        bound(CONTRACT, "transaction.private_settlement_cleanup_frame_bytes"),
+        bound(CONTRACT, "transaction.private_settlement_max_carrier_signers"),
+        bound(CONTRACT, "transaction.max_signer_bytes"),
+        bound(CONTRACT, "transaction.maximal_action_framing_bytes"),
+        relation(CONTRACT, "privacy_action_context_fits_transaction"),
+        relation(CONTRACT, "privacy_proof_attachment_fits_expansion"),
+    ):
+        cases.extend((record["id"], site) for site in record["enforcement"])
     assert len(
         {(owner, site["path"], CHECKER["normalize"](site["contains"])) for owner, site in cases}
     ) == len(cases)
@@ -3559,6 +3695,19 @@ def test_mutation_sweep_changes_every_limit_of_a_scope_and_reports_survivors() -
     assert changed == 1 and survivors == ["crates/iroha_data_model/src/sccp/commitment.rs: SCCP_HISTORY_MAX_SIZE_V1"]
 
 
+def test_signature_limit_ignores_const_generic_parameters() -> None:
+    source = (
+        "impl SharedDomain for Domain { const MAX: usize = MAX_SIGNATURE_BUNDLE_BYTES; }\n"
+        "struct SignatureBytes<const MAX: usize>(Storage);\n"
+        "impl<\n    const MAX: usize,\n    const LIMIT: usize,\n> SignatureBytes<MAX> {}\n"
+    )
+    scope = {"path": "signatures.rs", "kind": "const"}
+    assert CHECKER["scope_symbols"](source, scope, "x") == ["MAX"]
+    assert CHECKER["scope_expression"](source, scope, "MAX", "x") == "MAX_SIGNATURE_BUNDLE_BYTES"
+    changed = CHECKER["mutate_limit"](source, scope, "MAX", "x")
+    assert changed == source.replace("MAX_SIGNATURE_BUNDLE_BYTES", "1")
+
+
 def test_definition_reader_and_limit_mutation(tmp_path: Path) -> None:
     """Expressions are read whole: array types, blocks, literals, statics and trait constants."""
     source = (
@@ -3684,7 +3833,7 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
         if "features" in test
     }
     assert gated[("crates/iroha_core/tests/zk_roots_get_cap.rs", "zk_roots_get_respects_cap_and_max")] == [
-        "zk-tests",
+        "iroha-core-tests",
     ]
     assert gated[("crates/iroha_core/tests/zk_proof_retention.rs", "manual_prune_instruction_applies_new_cap")] == [
         "zk-tests"
@@ -3765,8 +3914,9 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
     assert not any("zk-stark" in command or "proofs-stark" in command for command in commands)
     assert any(
         command.startswith(
-            "cargo test --locked -p iroha_core --features zk-tests --test iroha_core_group_05 -- "
+            "cargo test --locked -p iroha_core --features iroha-core-tests --test iroha_core_group_05 -- "
         )
+        and "zk_roots_get_respects_cap_and_max" in command
         for command in commands
     )
     assert any(
@@ -4624,7 +4774,7 @@ def test_every_compared_limit_and_literal_of_the_path_crates_is_classified() -> 
         and "path" in scope
         and not any(scope["path"].startswith(crate + "/") for crate in PATH_CRATES)
     }
-    assert extra == {"crates/iroha/src/client/native_payment/session.rs"}
+    assert extra == {"crates/iroha_payment/src/client/native_payment/session.rs"}
     assert len(paths) > 1500 and all(
         any(path.startswith(crate + "/") for crate in PATH_CRATES) or path in extra for path in paths
     )
@@ -4992,10 +5142,27 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         "crates/iroha_torii/src/sorafs/pop_api.rs: POP_PROOF_REQUEST_MAX_BYTES_V1",
     ]
     # A constant the compared code names directly is imported and listed, not a term.
-    assert "MAX_JSON_BYTES" in imported["crates/iroha_primitives/src/json.rs"]
-    assert bound(CONTRACT, "transaction.json_document_max_bytes")["owner"]["symbol"] == "MAX_JSON_BYTES"
+    json_path = "crates/iroha_primitives/src/json.rs"
+    assert "MAX_JSON_BYTES" in imported[json_path]
+    assert "MAX_JSON_BYTES" not in terms.get(json_path, {})
+    json_owner = bound(CONTRACT, "transaction.json_document_max_bytes")
+    assert json_owner["owner"] == {
+        "path": json_path, "symbol": "MAX_JSON_BYTES", "kind": "const", "expr": "1_048_576"
+    }
+    assert json_owner["class"] == "consensus" and json_owner["value"] == 1_048_576
+    consumer_paths = {
+        "crates/iroha_core/src/compliance/mod.rs",
+        "crates/iroha_data_model/src/nexus/runtime_catalog.rs",
+    }
+    consumer_scopes = [scope for scope in scopes if scope.get("path") in consumer_paths]
+    assert {scope["path"] for scope in consumer_scopes} == consumer_paths
+    json_terms = CHECKER["limit_terms"](ROOT, consumer_scopes)
+    assert json_terms[json_path]["MAX_JSON_BYTES"] == [
+        "crates/iroha_core/src/compliance/mod.rs: LANE_COMPLIANCE_POLICY_MAX_FIELD_BYTES",
+        "crates/iroha_data_model/src/nexus/runtime_catalog.rs: MAX_NEXUS_RUNTIME_CATALOG_BYTES",
+    ]
     # This imported term has a dedicated fixed-geometry classification. Pin its
-    # exact owner, expressions, consumer and reason instead of relabelling it.
+    # exact owner, expressions, consumers and reason instead of relabelling it.
     geometry_term = ("crates/iroha_model_base/src/topology.rs", "MAX_FAULTS_PER_HEIGHT")
     geometry_holder, geometry_reason = holders[geometry_term]
     assert geometry_holder["symbols"] == ["MAX_FAULTS_PER_HEIGHT", "MAX_VALIDATORS_PER_HEIGHT"]
@@ -5005,33 +5172,104 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     }
     assert geometry_holder["term_of"] == {
         "MAX_FAULTS_PER_HEIGHT": [
-            "crates/iroha_model_base/src/topology.rs: MAX_VALIDATORS_PER_HEIGHT"
+            "crates/iroha_core/src/sumeragi/finality/pq/archive.rs: MAX_QUORUM",
+            "crates/iroha_model_base/src/topology.rs: MAX_VALIDATORS_PER_HEIGHT",
         ]
     }
     assert excluded_terms[geometry_term] == geometry_holder["term_of"]["MAX_FAULTS_PER_HEIGHT"]
     assert geometry_reason == (
-        "Committee geometry is a fixed protocol admission structure: exactly 3f + 1 "
-        "validators for 1 <= f <= 10. These unchanged constants moved to the "
-        "model-base topology owner. The exact geometry is distinct from the larger "
-        "generic frame-sizing ceiling transport.max_committee_size; neither is a "
-        "local tuning knob."
+        "Committee geometry fixes 3f + 1 validators for 1 <= f <= 10. The PQ archive "
+        "derives a ceiling of 2f + 1 votes at the largest committee size. Verification "
+        "still requires exactly the actual committee's quorum. The separate "
+        "transport.max_committee_size sizes generic frames."
     )
-    # The fixed BLS key width in the query committee's allocation geometry is pinned the same way.
-    bls_term = ("crates/iroha_crypto/src/signature/bls/consensus.rs", "PUBLIC_KEY_LEN")
-    bls_holder, bls_reason = holders[bls_term]
-    assert bls_holder["symbols"] == ["PUBLIC_KEY_LEN"]
-    assert bls_holder["exprs"] == {"PUBLIC_KEY_LEN": "48"}
-    assert bls_holder["term_of"] == {
-        "PUBLIC_KEY_LEN": ["crates/iroha_core/src/sumeragi/crypto.rs: maximum_query_committee_allocation_bytes"]
+    # The allocation now compares both layouts directly. Only BLS needs pairing storage.
+    committee = "crates/iroha_core/src/sumeragi/crypto.rs"
+    allocation = "maximum_query_committee_allocation_bytes"
+    owner, allocation_reason = holders[committee, allocation]
+    expression = owner["exprs"][allocation]
+    assert "demand(iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES, false)?" in expression
+    assert ".max(demand(consensus::PUBLIC_KEY_LEN, true)?)" in expression
+    assert CHECKER["comparison_scan"](expression)["plain"] == {"ML_DSA_65_PUBLIC_KEY_BYTES", "PUBLIC_KEY_LEN"}
+    assert bound(CONTRACT, "transport.ml_dsa_65_public_key_bytes")["value"] == 1952
+    # Conservative import resolution includes both public definitions of PUBLIC_KEY_LEN.
+    bls = "crates/iroha_crypto/src/signature/bls/consensus.rs"
+    mldsa = "crates/iroha_crypto/src/signature/mldsa_consensus.rs"
+    for path, width in ((bls, "48"), (mldsa, "ML_DSA_65_PUBLIC_KEY_BYTES")):
+        key = (path, "PUBLIC_KEY_LEN")
+        holder, _ = holders[key]
+        assert holder["symbols"] == ["PUBLIC_KEY_LEN"]
+        assert holder["exprs"] == {"PUBLIC_KEY_LEN": width}
+        assert "PUBLIC_KEY_LEN" in imported[path]
+        assert "term_of" not in holder and key not in excluded_terms
+        source = CHECKER["_read"](ROOT, path, "test")
+        old = f"PUBLIC_KEY_LEN: usize = {width};"
+        assert source.count(old) == 1
+        found = _with_override(path, source.replace(old, "PUBLIC_KEY_LEN: usize = 1;"))
+        assert any(f"{path}: the excluded limit `PUBLIC_KEY_LEN` is now `1`" in item for item in found), found
+    assert holders[bls, "PUBLIC_KEY_LEN"][1] == allocation_reason
+    assert "larger of the 31-member ML-DSA and BLS layouts, including pairing storage for BLS" in allocation_reason
+    assert "The BLS key encoding is fixed at 48 bytes." in allocation_reason
+    assert "transport.ml_dsa_65_public_key_bytes" in holders[mldsa, "PUBLIC_KEY_LEN"][1]
+    source = CHECKER["_read"](ROOT, committee, "test")
+    paired = "demand(consensus::PUBLIC_KEY_LEN, true)"
+    assert source.count(paired) == 1
+    found = _with_override(committee, source.replace(paired, "demand(consensus::PUBLIC_KEY_LEN, false)"))
+    assert any(f"{committee}: the excluded limit `{allocation}`" in item for item in found), found
+    swap_path = "crates/iroha_data_model/src/nexus/private_swap.rs"
+    swap_depth = (swap_path, "PRIVATE_SWAP_DEPTH_V1")
+    assert excluded_terms[swap_depth] == [f"{swap_path}: PRIVATE_SWAP_BIN_COUNT_V1"]
+    assert holders[swap_depth][1].startswith("Shape and range constants of the private-swap family")
+    # The pool scan counts three reserved output rows for each registered leg.
+    # The registration limit and the window apply across transactions.
+    pool_path = "crates/iroha_data_model/src/nexus/private_settlement.rs"
+    pool_owner = "crates/iroha_core/src/private_settlement/global_state.rs"
+    slots = (pool_path, "PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1")
+    scan = "PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1"
+    shape, reason = holders[slots]
+    assert shape["exprs"] == {
+        "PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1": "3",
+        "PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1": "1024",
+        "PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1": "4096",
     }
-    assert excluded_terms[bls_term] == bls_holder["term_of"]["PUBLIC_KEY_LEN"]
-    assert bls_reason.startswith(
-        "Closed native BLS authority allocation geometry, not a new request or protocol ceiling."
+    assert excluded_terms[slots] == [f"{pool_owner}: {scan}"]
+    bound_owner, bound_reason = holders[(pool_owner, scan)]
+    assert bound_owner["exprs"][scan] == (
+        "PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1 * PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1"
     )
-    assert "The 48-byte constant is the fixed canonical BLS-normal compressed public-key width" in bls_reason
+    assert bound_reason == reason
+    assert reason.startswith("Settlement pool capacity and anchor freshness")
+    # SCCP subtracts the committee pin margin from the maximum outbound lifetime.
+    params = "crates/iroha_data_model/src/sccp/params.rs"
+    pin_margin = (params, "SCCP_PIN_MARGIN_MS_V1")
+    assert excluded_terms[pin_margin] == [f"{params}: SCCP_MAX_OUTBOUND_TTL_MS_V1"]
+    assert holders[pin_margin][0]["exprs"][pin_margin[1]] == "86_400_000"
+    assert holders[pin_margin][1].startswith("SCCP protocol time windows and the fixed exempt-quota value")
+    # The sample count and row size bound the witness bundle, which in turn bounds Torii ingress.
+    witness = "crates/sorafs_node/src/por/witness.rs"
+    bundle = f"{witness}: POR_WITNESSES_MAX_BYTES_V1"
+    por_terms = {
+        ("crates/sorafs_manifest/src/por.rs", "POR_PROOF_MAX_SAMPLES_V1"): ("500", bundle),
+        (witness, "POR_WITNESS_ROW_MAX_BYTES_V1"): ("18 * 1024", bundle),
+        (witness, "POR_WITNESSES_MAX_BYTES_V1"): (
+            "(POR_WITNESS_ROW_MAX_BYTES_V1 + 1) * POR_PROOF_MAX_SAMPLES_V1 - 1",
+            "crates/iroha_torii/src/routing.rs: POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1",
+        ),
+    }
+    for key, (expression, consumer) in por_terms.items():
+        holder, reason = holders[key]
+        assert excluded_terms[key] == [consumer]
+        assert holder["exprs"][key[1]] == expression
+        assert reason.startswith("The SoraFS services of Torii")
+    keys = "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs"
+    key_width, key_reason = holders[keys, "WIDTH"]
+    assert "fixed 42-column order and 37-column bit traces" in key_reason
+    assert terms[keys] == key_width["term_of"]
     # Every other term retains the general term classification.
     for key in excluded_terms:
-        if key not in (geometry_term, bls_term):
+        if key[0] == keys:
+            assert holders[key] == (key_width, key_reason)
+        elif key not in (geometry_term, swap_depth, slots, pin_margin) and key not in por_terms:
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.
@@ -6725,9 +6963,48 @@ def test_every_constant_the_path_crates_import_is_classified() -> None:
     assert ("crates/sorafs_manifest/src/token.rs", "STREAM_TOKEN_MAX_STREAMS_V1") in excluded
 
 
+def test_imported_circuit_widths_pin_both_key_gadgets_and_their_terms() -> None:
+    """Keep every circuit dimension found by the conservative WIDTH import scan."""
+    prototype = "crates/fastpq_prover/src/state_commitment_prototypes/"
+    keys = prototype + "key_gadgets.rs"
+    widths = {
+        keys: "ORDER_RIGHT_LIMB + 2 | BIT_VALUE + ENCODED_BITS_PER_BYTE",
+        prototype + "poseidon2.rs": "12",
+        prototype + "rescue.rs": "12",
+        "crates/iroha_pasta/src/poseidon/mod.rs": "3",
+        "crates/iroha_plonk_gadgets/src/range/algebraic15.rs": "9",
+    }
+    holders = {
+        holder["path"]: holder
+        for group in CONTRACT["completeness"]["excluded"]
+        for holder in group.get("files", [group])
+        if holder.get("path") in widths and "WIDTH" in holder["symbols"]
+    }
+    assert {path: row["exprs"]["WIDTH"] for path, row in holders.items()} == widths
+    terms = holders[keys]["term_of"]
+    assert set(terms) == set(holders[keys]["symbols"]) - {"WIDTH"}
+    assert len(terms) == 11
+    assert terms["LANE_WIDTH"] == [f"{keys}: BIT_LIMB", f"{keys}: ORDER_PREFIX"]
+    assert terms["ORDER_RIGHT_LIMB"] == terms["BIT_VALUE"] == [f"{keys}: WIDTH"]
+    assert terms["ENCODED_BITS_PER_BYTE"] == [f"{keys}: BIT_VALUE", f"{keys}: WIDTH"]
+    # Dropping a term changes both the width and the list of columns that use it.
+    source = CHECKER["_read"](ROOT, keys, "test")
+    found = _with_override(keys, source.replace(
+        "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE;", "WIDTH: usize = BIT_VALUE + 1;"
+    ))
+    assert len(found) == 2, found
+    assert any("the excluded limit `WIDTH`" in problem for problem in found), found
+    assert any("the term `ENCODED_BITS_PER_BYTE`" in problem for problem in found), found
+
+
 def test_changing_an_imported_constant_in_memory_fails_the_checker() -> None:
     """A constant another crate defines is pinned: its change is reported by name."""
     cases = (
+        # Change the second WIDTH without changing its terms, then a term shared by both AIRs.
+        ("crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs",
+         "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE;", "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE + 1;", "`WIDTH`"),
+        ("crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs",
+         "LANE_WIDTH: usize = 11;", "LANE_WIDTH: usize = 10;", "`LANE_WIDTH`"),
         ("crates/iroha_model_base/src/name.rs", "MAX_NAME_BYTES: usize = 255;", "MAX_NAME_BYTES: usize = 256;", "transaction.name_max_bytes"),
         ("crates/sorafs_manifest/src/token.rs", "STREAM_TOKEN_MAX_STREAMS_V1: u16 = 1_024;", "STREAM_TOKEN_MAX_STREAMS_V1: u16 = 1_025;", "`STREAM_TOKEN_MAX_STREAMS_V1`"),
         ("crates/iroha_crypto/src/merkle_map/ordered_range.rs", "MAX_NORITO_TREE_ENTRIES: usize = 65_536;", "MAX_NORITO_TREE_ENTRIES: usize = 1;", "`MAX_NORITO_TREE_ENTRIES`"),
@@ -7015,3 +7292,221 @@ def test_fastpq_producer_census_preserves_original_genesis_successor() -> None:
         assert len(found) == 2, found
         assert any("`self.height.max(3)`" in item and "neither a site" in item for item in found), found
         assert any(f"`{site}` occurs 1 time(s)" in item and "records 2" in item for item in found), found
+
+
+@pytest.mark.parametrize(
+    "site,changed_site",
+    (
+        ("length <= 32 * 1024 * 1024", "length <= 33 * 1024 * 1024"),
+        ("store.as_os_str().encode_wide().count() <= 4096", "store.as_os_str().encode_wide().count() <= 4097"),
+        ("components <= 63", "components <= 64"),
+    ),
+)
+def test_windows_evidence_reader_local_limits_remain_pinned(site: str, changed_site: str) -> None:
+    """Changing either path geometry or a read allocation ceiling must fail the census."""
+    path = "crates/iroha_core/src/kura/read_only_evidence_windows.rs"
+    matches = [
+        (holder, group["reason"])
+        for group in CONTRACT["completeness"]["literals"]["groups"]
+        for holder in group["files"]
+        if holder["path"] == path and site in holder["sites"]
+    ]
+    assert len(matches) == 1, matches
+    holder, reason = matches[0]
+    assert holder["sites"][site] == 1
+    assert "read-only evidence reader (its Unix and Windows store readers)" in reason
+    assert "None is a transaction, block, frame or generic proof byte ceiling." in reason
+    source = CHECKER["_read"](ROOT, path, "test")
+    assert source.count(site) == 1
+    found = _with_override(path, source.replace(site, changed_site))
+    assert len(found) == 2, found
+    assert any(f"`{site}` matches no literal comparison" in problem for problem in found), found
+    assert any(f"`{changed_site}` (1 time(s)) is neither" in problem for problem in found), found
+
+
+def test_crl_age_inventory_tracks_the_canonical_acceptance_gate() -> None:
+    """A post-rejection diagnostic cannot substitute for the actual CRL admission gate."""
+    item = bound(CONTRACT, "x509.max_crl_age_seconds")
+    path = "crates/iroha_core/src/smartcontracts/isi/privacy.rs"
+    site = next(x for x in item["enforcement"] if x["path"] == path)
+    assert site["stage"] == "follower"
+    assert site["contains"] == (
+        "if PrivacyZkX509PresentationBoundsV1::from_crl(record.update_interval()) "
+        ".is_ok_and(|bounds| bounds.contains_unix_seconds(block_unix_seconds)) "
+        "{ return Ok(()); }"
+    )
+    source = CHECKER["_read"](ROOT, path, "test")
+    predicate = ".is_ok_and(|bounds| bounds.contains_unix_seconds(block_unix_seconds))"
+    assert source.count(predicate) == 1
+    key = path
+    assert key not in CHECKER["_OVERRIDES"]
+    CHECKER["_OVERRIDES"][key] = source.replace(predicate, ".is_ok_and(|_bounds| true)")
+    try:
+        found = []
+        CHECKER["_check_sites"](ROOT, item, item["id"], found, item["owner"])
+        assert len(found) == 1 and path in found[0] and "no longer contains" in found[0], found
+    finally:
+        CHECKER["_OVERRIDES"].pop(key)
+
+
+def test_policy_helper_fields_are_explicit_ordered_and_source_scanned() -> None:
+    """A helper's fields participate in source order and in unlisted-field rejection."""
+    source = '''
+    struct Fields { fields: Vec<Field> }
+    impl Fields {
+        fn frozen(&mut self) {
+            self.push("frozen.mode", &1_u8);
+            self.push("frozen.signers", &Vec::<Vec<u8>>::new());
+        }
+    }
+    fn digest() {
+        let mut policy = Fields::default();
+        policy.push("before", &1);
+        policy.frozen();
+        policy.push("after", &2);
+    }
+    '''
+    catalog = {"path": "a.rs", "function": "digest", "field_form": "policy_push",
+               "policy_helpers": {"frozen": "Fields"}}
+    fields = CHECKER["catalog_fields"]
+    expected = ["before", "frozen.mode", "frozen.signers", "after"]
+    assert fields(source, catalog, "test") == expected
+    grown = source.replace('self.push("frozen.mode", &1_u8);',
+                           'self.push("frozen.mode", &1_u8); self.push("frozen.new", &false);')
+    assert fields(grown, catalog, "test") == ["before", "frozen.mode", "frozen.new", "frozen.signers", "after"]
+    removed = source.replace('self.push("frozen.mode", &1_u8);', '')
+    assert fields(removed, catalog, "test") == ["before", "frozen.signers", "after"]
+    # Reader metadata participates in the cache key: a successful earlier read
+    # cannot make a subsequently unrecorded or misowned helper acceptable.
+    for helpers in ({}, {"frozen": "Other"}, {"frozen": "Fields", "unused": "Fields"}):
+        with pytest.raises(CHECKER["ContractError"]):
+            fields(source, {**catalog, "policy_helpers": helpers}, "test")
+    assert fields(source, catalog, "test") == expected
+
+
+@pytest.mark.parametrize(
+    "old,new,diagnostic",
+    (
+        ("policy.frozen();", "policy.frozen(1);", "takes no arguments"),
+        ("policy.frozen();", "policy.frozen(); policy.frozen();", "called exactly once"),
+        ("policy.frozen();", "", "called exactly once"),
+        ("policy.frozen();", "policy.unknown();", "unrecorded policy helper"),
+        ("policy.frozen();", "policy.finish();", "unrecorded policy helper"),
+        ("policy.frozen();", "policy.frozen::<u8>();", "generic policy method"),
+        ("Fields::default()", "Other::default()", "requires one `Fields` builder"),
+        ("impl Fields {", "impl Fields {} impl Fields {", "one plain impl"),
+        ("impl Fields {", "#[cfg(any())] impl Fields {", "unsupported attributes"),
+        ("fn frozen(&mut self)", "fn changed(&mut self)", "one definition"),
+        ("fn frozen(&mut self)", "fn frozen(&mut self) {} fn frozen(&mut self)", "one definition"),
+        ("fn frozen(&mut self)", "#[cfg(any())] fn frozen(&mut self)", "unsupported attributes"),
+        ("fn frozen(&mut self)", "fn frozen(&mut self, value: u8)", "requires one named policy field"),
+        ("fn frozen(&mut self)", "#[cfg(any())] pub(crate) fn frozen(&mut self)", "unsupported declaration modifiers"),
+        ("fn frozen(&mut self)", "async fn frozen(&mut self)", "unsupported declaration modifiers"),
+        ('self.push("frozen.mode", &1_u8);', '', "cannot be empty"),
+        ('self.push("frozen.mode", &1_u8);', 'self.push(FIELD, &1_u8);', "name the checker cannot read"),
+        ('self.push("frozen.mode", &1_u8);', 'if true { self.push("frozen.mode", &1_u8); }', "only `self.push` statements"),
+        ('self.push("frozen.mode", &1_u8);', 'self.frozen();', "only `self.push` statements"),
+        ('self.push("frozen.mode", &1_u8);', 'self.push("frozen.mode", &{ self.frozen(); 1_u8 });', "receiver in field values"),
+        ('self.push("frozen.mode", &1_u8);', 'self.push("frozen.mode", &1_u8)', "needs a semicolon"),
+    ),
+)
+def test_policy_helper_reader_fails_closed(old: str, new: str, diagnostic: str) -> None:
+    """Unsupported helper syntax or lost ownership must never hide signed fields."""
+    source = '''
+    impl Fields {
+        fn frozen(&mut self) { self.push("frozen.mode", &1_u8); }
+    }
+    fn digest() { let mut policy = Fields::default(); policy.frozen(); }
+    '''
+    catalog = {"path": "a.rs", "function": "digest", "field_form": "policy_push",
+               "policy_helpers": {"frozen": "Fields"}}
+    assert source.count(old) == 1
+    assert CHECKER["catalog_fields"](source, catalog, "test") == ["frozen.mode"]
+    with pytest.raises(CHECKER["ContractError"], match=re.escape(diagnostic)):
+        CHECKER["catalog_fields"](source.replace(old, new), catalog, "test")
+
+
+@pytest.mark.parametrize("helpers", ([], None, {"push": "Fields"}, {"bad.name": "Fields"}, {"frozen": []}))
+def test_policy_helper_metadata_rejects_invalid_declarations(helpers: object) -> None:
+    """Helper declarations are exact method-to-builder mappings, not permissive hints."""
+    source = 'fn digest() { let mut policy = Fields::default(); policy.push("a", &1); }'
+    catalog = {"path": "a.rs", "function": "digest", "field_form": "policy_push",
+               "policy_helpers": helpers}
+    with pytest.raises(CHECKER["ContractError"], match="policy_helpers maps"):
+        CHECKER["catalog_fields"](source, catalog, "test")
+
+
+def test_resource_contract_render_preserves_canonical_escaped_text() -> None:
+    """The current inventory's ASCII-escaped canonical form roundtrips Unicode."""
+    value = {"reason": "§6 signed policy — current source", "line": "a\nb", "quote": '"'}
+    rendered = CHECKER["render"](value)
+    assert rendered == json.dumps(value, indent=2, ensure_ascii=True) + "\n"
+    assert json.loads(rendered) == value
+    assert "§6" not in rendered and "\\u00a7" in rendered
+
+
+def test_an_imported_term_becomes_a_direct_limit_without_losing_coverage(tmp_path: Path) -> None:
+    """Direct comparison changes term attribution while preserving imported coverage."""
+    contract = _imports_demo(tmp_path)
+    scopes = CHECKER["expand_scopes"](tmp_path, contract["completeness"], [])
+    user = "crates/user/src/lib.rs"
+    shape = "crates/shape/src/lib.rs"
+    original_imports = CHECKER["imported_constants"](tmp_path, scopes)
+    original_terms = CHECKER["limit_terms"](tmp_path, scopes)
+    assert original_terms[shape]["BASE_ROWS"] == [f"{user}: MAX_USER_ROWS"]
+    source = (tmp_path / user).read_text(encoding="utf-8")
+    CHECKER["_OVERRIDES"][user] = source + "\npub fn directly_bounded(n: usize) -> bool { n <= shape::BASE_ROWS }\n"
+    try:
+        assert CHECKER["imported_constants"](tmp_path, scopes) == original_imports
+        terms = CHECKER["limit_terms"](tmp_path, scopes)
+        expected = copy.deepcopy(original_terms)
+        del expected[shape]["BASE_ROWS"]
+        assert terms == expected
+        found = []
+        CHECKER["check_completeness"](tmp_path, contract, found)
+        assert f"completeness {shape}: `BASE_ROWS` is neither a listed bound nor excluded with a reason" in found
+    finally:
+        del CHECKER["_OVERRIDES"][user]
+    assert CHECKER["limit_terms"](tmp_path, scopes) == original_terms
+
+
+def test_integrated_game_and_time_limits_keep_consensus_owners_and_enforcement() -> None:
+    """Inventory drift controls retain values, source sites and open native gaps."""
+    expected = {
+        "storage.game_partition_worlds": ("GAME_PARTITION_MAX_WORLDS", "16", 16),
+        "storage.game_partition_peers": ("GAME_PARTITION_MAX_PEERS", "2", 2),
+        "storage.game_partition_units": ("GAME_PARTITION_MAX_UNITS", "64", 64),
+        "storage.game_partition_receipts": ("GAME_PARTITION_MAX_RECEIPTS", "256", 256),
+        "work.game_partition_unit_advances": ("GAME_PARTITION_MAX_WORK", "4096", 4096),
+        "proof.game_partition_import_bytes": ("GAME_PARTITION_MAX_PROOF_BYTES", "1024 * 1024", 1048576),
+        "work.time_trigger_progress_attempts": ("MAX_ATTEMPTS", "1_024", 1024),
+        "block.max_time_trigger_registrations": ("MAX_TIME_TRIGGERS_TOTAL", "4_096", 4096),
+    }
+    for identifier, (symbol, expression, value) in expected.items():
+        item = bound(CONTRACT, identifier)
+        assert item["class"] == "consensus" and item["source"] == "constant"
+        assert (item["owner"]["symbol"], item["owner"]["expr"], item["value"]) == (symbol, expression, value)
+        if identifier == "block.max_time_trigger_registrations":
+            assert any(test["name"] == "time_registration_cap_rejects_overflow_without_silencing_admitted_work"
+                       for test in item["tests"])
+        else:
+            assert item["test_gap"]["owner"] == "F.2"
+        found = []
+        CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
+        assert found == [], (identifier, found)
+        # Each retained site must detect removal, including both consumers of a
+        # shared predicate; the test never replaces source files on disk.
+        for site in item["enforcement"]:
+            path = site["path"]
+            source = CHECKER["_read"](ROOT, path, "test")
+            pattern = r"\s*".join(re.escape(piece) for piece in site["contains"].split())
+            changed, count = re.subn(pattern, "/* removed integrated limit */", source)
+            assert count == site.get("count", 1), (identifier, site, count)
+            assert path not in CHECKER["_OVERRIDES"]
+            CHECKER["_OVERRIDES"][path] = changed
+            try:
+                found = []
+                CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
+                assert any("no longer contains" in problem for problem in found), (identifier, found)
+            finally:
+                CHECKER["_OVERRIDES"].pop(path)

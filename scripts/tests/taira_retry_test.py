@@ -127,7 +127,7 @@ def complete_previous_fixture(value=None):
         role=f"taira-validator-{i}"
         row.setdefault("slug",role)
         row.setdefault("endpoint",{"hostname":role+".example","host_identity_sha256":"a"*64,"known_host_line_sha256":"b"*64})
-        row.setdefault("platform",{"os":"linux","architecture":"aarch64"})
+        row.setdefault("platform",{"os":"linux","architecture":"x86_64"})
         row.setdefault("service_root","/srv/taira/"+role)
         row.setdefault("state_root","/var/lib/taira/"+role)
         row.setdefault("reset_guard","/var/lib/taira/"+role+"/.reset-guard")
@@ -138,13 +138,13 @@ def complete_previous_fixture(value=None):
         row.setdefault("artifacts",[{"role":"iroha_cli","local_path":"/runtime/artifacts/bin/iroha","sha256":"b"*64}])
         for a in row["artifacts"]:
             a.setdefault("remote_path",row["service_root"]+"/releases/"+revision["commit"]+"/bin/iroha")
-            a.update(size=10,mode=493,source_commit=revision["commit"],target="aarch64-unknown-linux-gnu")
+            a.update(size=10,mode=493,source_commit=revision["commit"],target="x86_64-unknown-linux-gnu")
     value.setdefault("validator_clients",[{"slug":f"taira-validator-{i}","probe_origin":f"http://127.0.0.1:{18080+i}/"} for i in range(1,5)])
     edge=value.setdefault("edge",{})
-    edge.setdefault("slug","taira-edge");edge.setdefault("endpoint",{"hostname":"edge.example"});edge.setdefault("platform",{"os":"linux","architecture":"aarch64"})
+    edge.setdefault("slug","taira-edge");edge.setdefault("endpoint",{"hostname":"edge.example"});edge.setdefault("platform",{"os":"linux","architecture":"x86_64"})
     edge.setdefault("service_root","/srv/taira/edge");edge.setdefault("state_root","/var/lib/taira/edge");edge.setdefault("reset_guard","/var/lib/taira/edge/.guard");edge.setdefault("nginx_config","/etc/nginx/taira.conf");edge.setdefault("initial_state",{"kind":"vacant"});edge.setdefault("artifacts",copy.deepcopy(value["validators"][0]["artifacts"]))
     for a in edge["artifacts"]:a.setdefault("remote_path","/srv/taira/edge/releases/"+revision["commit"]+"/bin/iroha")
-    for key in ("faucet_policy","fee_intent","canary_onboarding_request","cleanup","timeouts"):value.setdefault(key,{"synthetic_selected_intent":True})
+    for key in ("faucet_policy","fee_intent","canary_onboarding_request","canary_public_key","cleanup","timeouts"):value.setdefault(key,{"synthetic_selected_intent":True})
     value.setdefault("beacon_bootstrap",{"old_signed_session":"must not enter topology"})
     for key in ("runtime_client_config_sha256","onboarding_token_sha256","validator_client_configs_sha256","artifact_closure_sha256"):value.setdefault(key,"9"*64)
     return value
@@ -152,7 +152,7 @@ def complete_previous_fixture(value=None):
 
 def expected_topology(previous,attempt,nonce):
     # Independent field-list oracle: a predecessor computed pin must never leak through.
-    top=("qualification_scope","previous_genesis_hash","validator_clients","faucet_policy","fee_intent","canary_onboarding_request","cleanup","timeouts")
+    top=("qualification_scope","previous_genesis_hash","validator_clients","faucet_policy","fee_intent","canary_onboarding_request","canary_public_key","cleanup","timeouts")
     out={k:copy.deepcopy(previous[k]) for k in top}
     out.update(schema="iroha.taira.public-reset.topology-intent.v1",deployment_id="taira-"+attempt,authorization_nonce=nonce,revision={k:previous["revision"][k] for k in ("source_root","source_manifest_path")})
     fields=("slug","endpoint","platform","service_root","state_root","reset_guard","initial_state")
@@ -168,7 +168,7 @@ def expected_topology(previous,attempt,nonce):
 def artifact_receipts():
     artifacts = [
         {"name": name, "size": 10, "sha256": "b" * 64}
-        for name in ("iroha", "iroha3d_taira", "sorafs-node", "kagami")
+        for name in retry.BINARY_ROLES.values()
     ]
     build = {
         "commit": "a" * 40,
@@ -176,7 +176,7 @@ def artifact_receipts():
         "tree": "c" * 40,
         "source_unchanged": True,
         "toolchain_unchanged": True,
-        "target": "aarch64-unknown-linux-gnu",
+        "target": "x86_64-unknown-linux-gnu",
         "profile": "release",
         "jobs": 6,
         "deployed": False,
@@ -217,6 +217,9 @@ def full_plan():
         per_store=footprint,
         per_replica_runtime=footprint,
         headroom=[
+            {"path": "/home/service", "label": label, **footprint}
+            for label in ("edge artifact uploads", "edge installed artifacts")
+        ] + [
             {
                 "path": "/runtime",
                 "label": "filesystem headroom",
@@ -230,7 +233,8 @@ def full_plan():
 def core_plan():
     return {"schema": capacity.PLAN_SCHEMA, "allocations": [
         {"path": "/runtime", "label": label, "bytes": 10, "inodes": 1}
-        for label in ("coordinator artifact snapshot", "per-role artifact uploads", "per-role installed artifacts")
+        for label in ("coordinator artifact snapshot", "per-role artifact uploads", "per-role installed artifacts",
+                      "edge artifact uploads", "edge installed artifacts")
     ] + [{"path": "/runtime", "label": "guest filesystem headroom", "bytes": 2 * 1024**3, "inodes": 16384}]}
 
 
@@ -240,23 +244,20 @@ def measured_inputs():
         "receipt.json": 2896,
         "container.json": 1398,
         "service.json": 2891,
-        "manifests/aarch64.to": 502,
+        "manifests/x86_64.to": 502,
         "manifests/discovery.to": 502,
         "manifests/bundle.to": 502,
         "payloads/bundle.bin": 4082,
-        "payloads/guest/aarch64/initrd.img": 13923072,
-        "payloads/guest/aarch64/vmlinux": 27236288,
-        "payloads/guest/aarch64/rootfs.ext4": 1610612736,
+        "payloads/guest/x86_64/initrd.img": 13923072,
+        "payloads/guest/x86_64/vmlinux": 27236288,
+        "payloads/guest/x86_64/rootfs.ext4": 1610612736,
         "payloads/discovery/index.json": 729,
     }
     roles = [
         {"slug": f"taira-validator-{index}", "role": role, "bytes": 128}
         for index in range(1, 5)
         for role in (
-            "iroha3d",
-            "iroha_cli",
-            "kagami",
-            "sorafs_node",
+            *retry.BINARY_ROLES,
             "config",
             "genesis",
             "genesis_hash",
@@ -315,7 +316,7 @@ def derived_capacity(inputs=None, runtime=None, build=None):
             f"/var/lib/taira/taira-validator-{i}/inrou-data" for i in range(1, 5)
         ],
         guest_headroom_path="/private/runtime",
-        backing_path="/approved/vm",
+        edge_service_path="/home/service/.local/share/iroha/taira/edge",
     )
 
 
@@ -334,13 +335,13 @@ class RetryTests(unittest.TestCase):
         retry.write_public(path, value)
         return path
 
-    def ssh_route(self, host, known_hosts, *, proxy=None, forwarding=None):
-        argv = ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-i", "/private/ssh-identity"]
+    def ssh_route(self, known_hosts, *, user="root", agent=False):
+        argv = ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-p", "2222",
+                "-i", "/private/ssh-identity"]
         for value in (
             "BatchMode=yes",
             "NumberOfPasswordPrompts=0",
             "IdentitiesOnly=yes",
-            "IdentityAgent=none",
             "StrictHostKeyChecking=yes",
             "ForwardAgent=no",
             "ClearAllForwardings=yes",
@@ -350,59 +351,68 @@ class RetryTests(unittest.TestCase):
             "UserKnownHostsFile=" + str(known_hosts),
         ):
             argv += ["-o", value]
-        if proxy is not None:
-            argv += ["-o", "ProxyCommand=" + retry.shlex.join(proxy)]
-        if forwarding is not None:
-            argv += ["-W", forwarding, host]
-        else:
-            argv += [host, "/usr/bin/python3 -I -"]
+        if not agent:
+            argv += ["-o", "IdentityAgent=none"]
+        argv += ["ubuntu@51.161.218.175", f"/usr/bin/sudo -n -H -u {user} -- /usr/bin/python3 -I -"]
         return argv
 
-    def test_ssh_pins_exact_host_key_files_for_both_fixed_hops(self):
-        guest_keys = self.record("guest_known_hosts", {"public": "guest"})
-        mac_keys = self.record("mac_known_hosts", {"public": "backing"})
-        proxy = self.ssh_route(
-            "administrator@208.83.1.62", mac_keys, forwarding="192.168.64.3:22"
-        )
-        argv = self.ssh_route("root@192.168.64.3", guest_keys, proxy=proxy)
-        pins = [
-            {
-                "path": str(path),
-                "sha256": retry.hashlib.sha256(path.read_bytes()).hexdigest(),
-            }
-            for path in (guest_keys, mac_keys)
-        ]
-        self.assertEqual(retry.validate_ssh({"argv": argv, "pins": pins}), argv)
-        # The established jump route predates IdentityAgent=none; IdentitiesOnly
-        # and its explicit identity still constrain it to that admitted key.
-        proxy.remove("IdentityAgent=none")
-        proxy.pop(proxy.index("IdentitiesOnly=yes") + 1)
-        argv = self.ssh_route("root@192.168.64.3", guest_keys, proxy=proxy)
-        self.assertEqual(retry.validate_ssh({"argv": argv, "pins": pins}), argv)
+    def synthetic_ovh_pin(self):
+        # Synthetic SSH wire blob only. Tests never read a real key or contact the host.
+        blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(range(32))
+        encoded = retry.base64.b64encode(blob)
+        fingerprint = "SHA256:" + retry.base64.b64encode(retry.hashlib.sha256(blob).digest()).decode().rstrip("=")
+        return b"[51.161.218.175]:2222 ssh-ed25519 " + encoded + b"\n", fingerprint
 
-    def test_ssh_compression_preserves_direct_and_nested_host_key_pins(self):
-        guest_keys, mac_keys = "/public/guest_hosts", "/public/mac_hosts"
-        for host, keys in (("root@192.168.64.3", guest_keys),
-                           ("administrator@208.83.1.62", mac_keys)):
-            argv = self.ssh_route(host, keys)
-            argv[-2:-2] = ["-o", "Compression=yes"]
-            with self.subTest(host=host):
-                self.assertEqual(retry.ssh_host_key_paths(argv), {keys})
-        proxy = self.ssh_route("administrator@208.83.1.62", mac_keys,
-                               forwarding="192.168.64.3:22")
-        argv = self.ssh_route("root@192.168.64.3", guest_keys, proxy=proxy)
-        # The outer guest connection compresses plaintext. Its fixed Mac hop
-        # transports ciphertext and does not need a second compression layer.
-        argv[-2:-2] = ["-o", "Compression=yes"]
-        self.assertEqual(retry.ssh_host_key_paths(argv), {guest_keys, mac_keys})
-        self.assertNotIn("Compression=yes", proxy)
-        proxy[-1:-1] = ["-o", "Compression=yes"]
-        argv = self.ssh_route("root@192.168.64.3", guest_keys, proxy=proxy)
-        self.assertEqual(retry.ssh_host_key_paths(argv), {guest_keys, mac_keys})
+    def test_ovh_same_pinned_login_distinct_execution_users_with_or_without_agent(self):
+        row, fingerprint = self.synthetic_ovh_pin()
+        keys = self.root / "ovh_known_hosts"
+        retry.write_public_bytes(keys, row)
+        def route(user, agent):
+            return {"argv": self.ssh_route(keys, user=user, agent=agent),
+                    "pins": [{"path": str(keys), "sha256": retry.hashlib.sha256(row).hexdigest()}]}
+        with mock.patch.object(retry, "OVH_HOST_KEY_FINGERPRINT", fingerprint):
+            for agent in (True, False):
+                guest, edge = route("root", agent), route("taira-edge", agent)
+                self.assertEqual(retry.validate_ovh_routes(guest, edge), (guest["argv"], edge["argv"]))
+                self.assertEqual(retry.ovh_execution_user(edge["argv"][-1]), "taira-edge")
+                for user in ("root", "ubuntu", "0", "123", "_bad", "-bad", "other;cmd", "bad user", "#0"):
+                    with self.subTest(user=user, agent=agent), self.assertRaises(retry.RetryError):
+                        retry.validate_ovh_routes(guest, route(user, agent))
+                with self.assertRaises(retry.RetryError):
+                    retry.validate_ovh_guest(edge)
+                with self.assertRaises(retry.RetryError):
+                    retry.validate_ovh_routes(guest, route("taira-edge", not agent))
+                edge["argv"][edge["argv"].index("-i") + 1] = "/private/other"
+                with self.assertRaises(retry.RetryError):
+                    retry.validate_ovh_routes(guest, edge)
+            guest["pins"][0]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(retry.RetryError, "digest"):
+                retry.validate_ovh_guest(guest)
+
+    def test_ovh_provisioning_fingerprint_is_independent_of_file_digest(self):
+        row, fingerprint = self.synthetic_ovh_pin()
+        path = self.root / "public-pin"
+        retry.write_public_bytes(path, row)
+        pin = {"path": str(path), "sha256": retry.hashlib.sha256(row).hexdigest()}
+        with self.assertRaisesRegex(retry.RetryError, "fingerprint"):
+            retry.validate_ovh_guest({"argv": self.ssh_route(path), "pins": [pin]})
+        with mock.patch.object(retry, "OVH_HOST_KEY_FINGERPRINT", fingerprint):
+            retry.validate_ovh_known_hosts(row)
+            for invalid in (
+                b"# comment\n" + row, row.rstrip(), row.rstrip() + b" comment\n",
+                b"", b"# no key\n", row + row, row + b"\x00", row.replace(b"2222", b"22"),
+                row.replace(b"51.161", b"52.161"), row.replace(b"ssh-ed25519", b"ssh-rsa"),
+                row.replace(b"ssh-ed25519 ", b"ssh-ed25519 !!!"),
+                row.replace(b"AAAA", b"BBBB"), row[:-5], row[:-2] + b"A\n",
+            ):
+                with self.subTest(invalid=invalid), self.assertRaises(retry.RetryError):
+                    retry.validate_ovh_known_hosts(invalid)
 
     def test_ssh_compression_accepts_only_explicit_yes_and_preserves_route_guards(self):
-        good = self.ssh_route("root@192.168.64.3", "/public/guest_hosts")
+        keys = "/public/guest_hosts"
+        good = self.ssh_route(keys)
         good[-2:-2] = ["-o", "Compression=yes"]
+        self.assertEqual(retry.ssh_host_key_paths(good), {keys})
         for option in ("Compression=no", "Compression=adaptive", "Compression=1",
                        "StrictHostKeyChecking=no", "ProxyCommand=ssh arbitrary"):
             changed = good[:-2] + ["-o", option] + good[-2:]
@@ -416,12 +426,9 @@ class RetryTests(unittest.TestCase):
         for extra in (["-C"], ["-o", "Compression=yes"]):
             with self.subTest(extra=extra), self.assertRaises(retry.RetryError):
                 retry.ssh_host_key_paths(good[:-2] + extra + good[-2:])
-        banned = good[:-2] + ["root@denylist.vultr.example", good[-1]]
-        with self.assertRaises(retry.RetryError):
-            retry.ssh_host_key_paths(banned)
 
     def test_ssh_rejects_unrelated_or_missing_pins_before_reading_any_bytes(self):
-        argv = self.ssh_route("root@192.168.64.3", "/public/known_hosts")
+        argv = self.ssh_route("/public/known_hosts")
         valid = {"path": "/public/known_hosts", "sha256": "a" * 64}
         secret = {"path": "/private/ssh-identity", "sha256": "b" * 64}
         for pins in ([secret], [valid, secret], [], [valid, valid]):
@@ -433,30 +440,29 @@ class RetryTests(unittest.TestCase):
                     retry.validate_ssh({"argv": argv, "pins": pins})
                 read.assert_not_called()
 
-    def test_ssh_rejects_shell_proxy_wrong_forwarding_and_option_override(self):
-        proxy = self.ssh_route(
-            "administrator@208.83.1.62",
-            "/public/mac_hosts",
-            forwarding="192.168.64.3:22",
-        )
-        good = self.ssh_route("root@192.168.64.3", "/public/guest_hosts", proxy=proxy)
-        wrong_target = copy.deepcopy(good)
-        wrong_target[
-            wrong_target.index(
-                next(arg for arg in wrong_target if arg.startswith("ProxyCommand="))
-            )
-        ] = "ProxyCommand=" + retry.shlex.join(proxy).replace(
-            "192.168.64.3:22", "192.168.64.4:22"
-        )
-        shell = copy.deepcopy(good)
-        shell[
-            shell.index(next(arg for arg in shell if arg.startswith("ProxyCommand=")))
-        ] += "; touch /bad"
-        override = good[:-2] + ["-o", "stricthostkeychecking=no"] + good[-2:]
-        local_command = good[:-2] + ["-o", "LocalCommand=touch /bad"] + good[-2:]
-        for argv in (wrong_target, shell, override, local_command):
-            with self.assertRaises(retry.RetryError):
-                retry.ssh_host_key_paths(argv)
+    def test_ssh_rejects_route_override_proxy_foreign_login_and_launchers(self):
+        good = self.ssh_route("/public/guest_hosts")
+        for extra in (["-o", "ProxyCommand=/usr/bin/ssh -W 51.161.218.175:2222 proxy"],
+                      ["-o", "HostKeyAlias=other"], ["-W", "other:22"], ["-p", "2222"],
+                      ["-o", "Port=2222"], ["-o", "LocalCommand=not-allowed"]):
+            with self.subTest(extra=extra), self.assertRaises(retry.RetryError):
+                retry.ssh_host_key_paths(good[:-2] + extra + good[-2:])
+        for old, new in (
+            ("2222", "22"), ("-T", "-t"), ("StrictHostKeyChecking=yes", "StrictHostKeyChecking=no"),
+            ("IdentitiesOnly=yes", "IdentitiesOnly=no"), ("IdentityAgent=none", "IdentityAgent=/tmp/agent"),
+            ("ForwardAgent=no", "ForwardAgent=yes"), (good[-2], "root@51.161.218.175"),
+            ("UserKnownHostsFile=/public/guest_hosts", 'UserKnownHostsFile=/public/"guest_hosts"'),
+            (good[-2], "ubuntu@other.test"), (good[-1], "/usr/bin/python3 -I -"),
+            (good[-1], good[-1].replace(" -n", "")), (good[-1], good[-1] + " ; echo bad"),
+        ):
+            with self.subTest(new=new), self.assertRaises(retry.RetryError):
+                retry.ssh_host_key_paths([new if item == old else item for item in good])
+
+    def test_binary_bootstrap_keeps_fixed_root_launcher_and_quotes_source(self):
+        source = "print('quoted')\nprint(42)"
+        self.assertEqual(retry.shlex.split(retry.ovh_validator_command(source)),
+                         ["/usr/bin/sudo", "-n", "-H", "-u", "root", "--",
+                          "/usr/bin/python3", "-I", "-c", source])
 
     def test_duplicate_json_and_record_replacement_reject(self):
         with self.assertRaises(retry.RetryError):
@@ -539,6 +545,31 @@ class RetryTests(unittest.TestCase):
                       {"validator_clients": list(reversed(valid["validator_clients"]))}):
             with self.assertRaises(retry.RetryError):
                 retry.require_candidate_probe_inventory(value)
+
+    def test_retired_cli_must_be_an_x86_64_executable_under_the_exact_pin(self):
+        for machine in (62, 183):
+            payload = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00" + machine.to_bytes(2, "little")
+            with tempfile.TemporaryFile() as f:
+                f.write(payload)
+                f.flush()
+                os.fchmod(f.fileno(), 0o755)
+                pinned = mock.Mock(fd=f.fileno())
+                pin = retry.hashlib.sha256(payload).hexdigest()
+                pinned.digest.return_value = pin
+                helpers = {"PinnedFile": mock.Mock(return_value=pinned)}
+                if machine == 62:
+                    self.assertIs(retry._retire_binary(helpers, "fixture", pin), pinned)
+                    pinned.verify.assert_called_once_with()
+                else:
+                    with self.assertRaisesRegex(retry._retire_RebindError, "x86_64"):
+                        retry._retire_binary(helpers, "fixture", pin)
+                    pinned.close.assert_called_once_with()
+
+    def test_retained_edge_unit_is_required_before_retirement(self):
+        retry.require_retained_edge_unit({"edge": {"systemd_unit_sha256": "f" * 64}})
+        for invalid in (None, "x" * 64, "e" * 63):
+            with self.assertRaisesRegex(retry.RetryError, "retained nginx unit"):
+                retry.require_retained_edge_unit({"edge": {"systemd_unit_sha256": invalid}})
 
     def test_actual_artifact_identity_is_separate_from_attempt(self):
         build, binary, source = artifact_receipts()
@@ -717,7 +748,7 @@ class RetryTests(unittest.TestCase):
         bindings = {}
         for role, name in (
             ("bundle", "bundle.to"),
-            ("guest", "aarch64.to"),
+            ("guest", "x86_64.to"),
             ("discovery", "discovery.to"),
         ):
             path = stage / "manifests" / name
@@ -802,10 +833,8 @@ class RetryTests(unittest.TestCase):
             ),
             13391737316,
         )
-        self.assertEqual(
-            sum(row["bytes"] for row in result["backing_plan"]["allocations"]),
-            sum(row["bytes"] for row in rows) + 2 * 1024**3,
-        )
+        self.assertNotIn("backing_plan", result)
+        self.assertEqual(result["derivation"]["required_bytes"], sum(row["bytes"] for row in rows))
         inputs, runtime = measured_inputs()
         runtime["lease_volumes"][1]["max_total_bytes"] += 1024**2
         self.assertEqual(
@@ -977,7 +1006,7 @@ class RetryTests(unittest.TestCase):
                 calls.append(argv)
                 self.assertNotIn("doctor", argv)
                 if directory.name == "readiness":
-                    self.assertEqual(argv[-1], "https://taira.sora.org/readyz")
+                    self.assertEqual(argv[-1], "https://reset.sorafs.taira.sora.org/readyz")
                     self.assertIn("Accept: text/plain", argv)
                     (directory / "stdout").write_bytes(
                         b"503" if variant == "not-ready" else b"200")
@@ -990,8 +1019,8 @@ class RetryTests(unittest.TestCase):
                             "git_commit_sha": "0" * 40
                             if variant == "wrong-source"
                             else binary["commit"],
-                            "target_triple": "x86_64-unknown-linux-gnu"
-                            if variant == "wrong-target" else "aarch64-unknown-linux-gnu",
+                            "target_triple": "aarch64-unknown-linux-gnu"
+                            if variant == "wrong-target" else "x86_64-unknown-linux-gnu",
                         }
                     },
                     "tip": 0 if variant == "empty-tip" else 12,
@@ -1692,7 +1721,7 @@ class CoreScopeTests(unittest.TestCase):
         for plan, scope in ((full_plan(), "core_testnet"), (core_plan(), "full_inrou")):
             with self.subTest(scope=scope), self.assertRaises(retry.RetryError):
                 retry.validate_full_capacity(module, plan, scope)
-        for index in range(4):
+        for index in range(len(core_plan()["allocations"])):
             plan = core_plan()
             plan["allocations"].pop(index)
             with self.subTest(missing=index), self.assertRaises(retry.RetryError):
@@ -2162,7 +2191,7 @@ class WorkflowTests(unittest.TestCase):
         operation = (attempt / "operation.json").read_bytes()
         native_calls = list(self.calls)
         self.plan["capacity_plan"] = retry.postcondition_capacity_plans(
-            str(self.root), "/backing"
+            str(self.root)
         )["guest_plan"]
         result = retry.guest_locked(self.request, self.capacity, self.attempts)
         self.assertTrue(result["postconditions_only"])
@@ -2220,8 +2249,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_retirement_capacity_cannot_authorize_deployment(self):
-        bounded = retry.retirement_capacity_plans(self.plan["runtime_root"], "/backing", self.binary)
-        self.request.update(intent="retirement", backing_path="/backing")
+        bounded = retry.retirement_capacity_plans(self.plan["runtime_root"], self.binary)
+        self.request.update(intent="retirement")
         self.plan["capacity_plan"] = bounded["guest_plan"]
         retry.validate_execution_capacity(self.request, vars(capacity), False, None)
         self.request["intent"] = "deployment"
@@ -2236,7 +2265,7 @@ class WorkflowTests(unittest.TestCase):
         for invalid in (None, "", "apply", True):
             with self.assertRaisesRegex(retry.RetryError, "explicit retry"):
                 retry.execution_intent({"intent": invalid})
-        self.request.update(intent="retirement", backing_path="/backing")
+        self.request.update(intent="retirement")
         with self.assertRaisesRegex(retry.RetryError, "cannot be retired"):
             retry.validate_execution_capacity(self.request, vars(capacity), True, "completed")
 
@@ -2270,7 +2299,7 @@ class PublicProbePrerequisiteTests(unittest.TestCase):
             with self.subTest(entry=entry.__name__), contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(retry.os, "geteuid", return_value=0))
                 stack.enter_context(mock.patch.object(retry.sys, "platform", "linux"))
-                stack.enter_context(mock.patch.object(retry.platform, "machine", return_value="aarch64"))
+                stack.enter_context(mock.patch.object(retry.platform, "machine", return_value="x86_64"))
                 stack.enter_context(mock.patch.object(retry.Path, "glob", return_value=[SimpleNamespace(read_text=lambda: mac)]))
                 stack.enter_context(mock.patch.object(retry.Path, "is_file", return_value=False))
                 untouched = [stack.enter_context(mock.patch.object(owner, name)) for owner, name in (
@@ -2288,7 +2317,7 @@ class PublicProbePrerequisiteTests(unittest.TestCase):
             with self.subTest(entry=entry.__name__), contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(retry.os, "geteuid", return_value=0))
                 stack.enter_context(mock.patch.object(retry.sys, "platform", "linux"))
-                stack.enter_context(mock.patch.object(retry.platform, "machine", return_value="aarch64"))
+                stack.enter_context(mock.patch.object(retry.platform, "machine", return_value="x86_64"))
                 stack.enter_context(mock.patch.object(retry.Path, "glob", return_value=[]))
                 guard = stack.enter_context(mock.patch.object(retry, "require_public_probe_curl"))
                 with self.assertRaisesRegex(retry.RetryError, "guest identity differs"):
@@ -2392,7 +2421,7 @@ class BootPersistenceTests(unittest.TestCase):
 
 
 class MainOrderTests(unittest.TestCase):
-    def run_main(self, *, completed=False, backing_pass=True, retirement_schema=None):
+    def run_main(self, *, completed=False, host_pass=True, retirement_schema=None):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             root.chmod(0o700)
@@ -2400,8 +2429,8 @@ class MainOrderTests(unittest.TestCase):
             plan = {
                 "guest": {"runtime_root": "/runtime", "expected_mac": "00:00:00:00:00:00", "retired_public_imports": []},
                 "guest_ssh": {"argv": ["approved-guest"]},
-                "backing_ssh": {"argv": ["approved-backing"]},
-                "backing_path": "/backing",
+                "provider": "ovh",
+                "edge_ssh": {"argv": ["approved-edge"]},
                 "binary_transfer": {"sha256": "1" * 64},
                 "source_transfer": {"sha256": "2" * 64},
             }
@@ -2418,11 +2447,10 @@ class MainOrderTests(unittest.TestCase):
                     derived = dict(request["plan"], attempts_root="/runtime/retry-v1", capacity_plan={"fixture": request["intent"]})
                     return {"schema": "taira.retry-admission.v1", "commit": build["commit"],
                             "intent": request["intent"], "plan": derived,
-                            "backing_plan": {"fixture": request["intent"]},
+                            "guest_capacity": {"schema": "taira.disk-capacity.result.v1", "errors": [],
+                                               "passed": host_pass if phase == "admission" else True},
                             "postconditions_only": completed,
                             "pending_attempt_id": attempt_id if state["retired"] or completed else None}
-                if wire["function"] == "evaluate":
-                    return {"passed": backing_pass if phase == "backing-capacity" else True}
                 if request["intent"] == "retirement":
                     state["retired"] = True
                     return {"schema": retirement_schema or "taira.retry-retirement.v1",
@@ -2449,17 +2477,17 @@ class MainOrderTests(unittest.TestCase):
                     return calls, False
             return calls, True
 
-    def test_prune_precedes_fresh_guest_and_backing_admission(self):
+    def test_prune_precedes_fresh_host_admission(self):
         calls, passed = self.run_main()
         self.assertTrue(passed)
         self.assertEqual([phase for phase, _ in calls], [
-            "retirement-admission", "retirement-backing-capacity", "retirement",
-            "admission", "backing-capacity", "native-retry"])
+            "retirement-admission", "retirement",
+            "admission", "native-retry"])
 
-    def test_failed_fresh_backing_admission_never_runs_native_deployment(self):
-        calls, passed = self.run_main(backing_pass=False)
+    def test_failed_fresh_host_admission_never_runs_native_deployment(self):
+        calls, passed = self.run_main(host_pass=False)
         self.assertFalse(passed)
-        self.assertEqual(calls[-1][0], "backing-capacity")
+        self.assertEqual(calls[-1][0], "admission")
         self.assertNotIn("native-retry", [phase for phase, _ in calls])
 
     def test_retirement_receipt_cannot_be_a_deployment_success_receipt(self):
@@ -2471,11 +2499,14 @@ class MainOrderTests(unittest.TestCase):
         calls, passed = self.run_main(completed=True)
         self.assertTrue(passed)
         self.assertEqual([phase for phase, _ in calls], [
-            "retirement-admission", "admission", "backing-capacity", "native-retry"])
+            "retirement-admission", "admission", "native-retry"])
 
 
 
 class RetiredPublicPruneTests(unittest.TestCase):
+    # Three copies per validator plus the two edge CLI copies.
+    PUBLIC_BINARY_FILES = 4 * 3 * len(retry.BINARY_ROLES) + 2
+
     def setUp(self):
         # Parent custody is exercised by the real helper. Keep fixtures under
         # this owner-controlled checkout instead of world-writable /tmp.
@@ -2493,8 +2524,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
                         'terminal_sha256': 'c' * 64, 'authorization_sha256': 'd' * 64,
                         'nonce': self.nonce, 'uploads': [],
                         'coordination_relative': 'hosts/' + 'e' * 64}
-        roles = [('iroha_cli', 'iroha'), ('iroha3d', 'iroha3d_taira'),
-                 ('sorafs_node', 'sorafs-node'), ('kagami', 'kagami')]
+        roles = list(retry.BINARY_ROLES.items())
         for _, name in roles:
             self.file(self.bins / name, b'public executable', 0o755)
         self.inventory = {'qualification_scope': 'full_inrou', 'validators': [], 'inrou_canary': {}}
@@ -2506,7 +2536,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
         for slug in retry.RETIRE_SLUGS:
             artifacts = [{'role': role, 'local_path': str(self.bins / name),
                           'size': len(b'public executable')} for role, name in
-                         (roles[:1] if slug == 'taira-edge' else roles)]
+                         ([('iroha_cli', 'iroha')] if slug == 'taira-edge' else roles)]
             host = {'slug': slug, 'artifacts': artifacts,
                     'endpoint': {'host_identity_sha256': 'e' * 64}}
             if slug == 'taira-edge': self.inventory['edge'] = host
@@ -2514,7 +2544,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
             upload = self.work / 'uploads' / slug
             self.context['uploads'].append({'slug': slug, 'archive': str(upload)})
             self.file(upload / 'artifact-config', b'PRIVATE CONFIG PRESERVE', 0o600)
-            for role, name in (roles[:1] if slug == 'taira-edge' else roles):
+            for role, name in ([('iroha_cli', 'iroha')] if slug == 'taira-edge' else roles):
                 staged_name = 'iroha' if role == 'iroha_cli' else 'artifact-' + role
                 for path, mode in [(upload / staged_name, 0o755),
                     (self.runtime / 'journal-v1/staged-artifacts-v1' / ('b' * 64) /
@@ -2540,8 +2570,8 @@ class RetiredPublicPruneTests(unittest.TestCase):
                 self.file(store / 'manifests' / ('f' * 64) / 'chunks/chunk_00000.bin', b'OTHER DATA PRESERVE', 0o600)
                 self.file(store / '.ingest-staging/unknown/chunk_00000.bin', b'UNADMITTED PRESERVE', 0o600)
         for name in ('rootfs.ext4', 'vmlinux', 'initrd.img'):
-            self.file(self.prep / 'inrou-stage/payloads/guest/aarch64' / name, b'public guest', 0o600)
-            path = self.runtime / 'journal-v1/runtime-stage-v1' / ('d' * 64) / 'payloads/guest/aarch64' / name
+            self.file(self.prep / 'inrou-stage/payloads/guest/x86_64' / name, b'public guest', 0o600)
+            path = self.runtime / 'journal-v1/runtime-stage-v1' / ('d' * 64) / 'payloads/guest/x86_64' / name
             self.file(path, b'public guest', 0o400); self.targets.append(path)
         # The retained inventory digest is over its actual native bytes.
         self.file(self.invpath, json.dumps(self.inventory, indent=2).encode(), 0o600)
@@ -2593,9 +2623,9 @@ class RetiredPublicPruneTests(unittest.TestCase):
         self.marker(root, retry.RETIRE_SLUGS[0], 'inrou_stage')
         root.chmod(0o700)
         for name in ('rootfs.ext4', 'vmlinux', 'initrd.img'):
-            self.file(root / 'payloads/guest/aarch64' / name, b'public guest', 0o400)
-        self.file(root / 'payloads/guest/aarch64/private-config', b'PRIVATE PRESERVE', 0o600)
-        self.file(root / 'manifests/aarch64.to', b'PUBLIC METADATA PRESERVE', 0o400)
+            self.file(root / 'payloads/guest/x86_64' / name, b'public guest', 0o400)
+        self.file(root / 'payloads/guest/x86_64/private-config', b'PRIVATE PRESERVE', 0o600)
+        self.file(root / 'manifests/x86_64.to', b'PUBLIC METADATA PRESERVE', 0o400)
         return root
 
     def test_core_prune_does_not_inspect_unrelated_stage_or_guest_store(self):
@@ -2625,22 +2655,22 @@ class RetiredPublicPruneTests(unittest.TestCase):
              mock.patch.object(retry.os.path, "lexists", side_effect=lexists):
             exact, chunks, protected, stores = retry._retire_prune_scopes(self.guard, self.context, inventory)
         self.assertEqual((chunks, stores), (set(), []))
-        self.assertEqual(len(exact), 50)
+        self.assertEqual(len(exact), self.PUBLIC_BINARY_FILES)
         for path in (*exact, *protected):
             admitted(path)
 
     def test_archived_host_stage_three_payloads_are_pruned_and_resume_preserves_siblings(self):
         root = self.archived_host_stage()
-        expected = {root / 'payloads/guest/aarch64' / name
+        expected = {root / 'payloads/guest/x86_64' / name
                     for name in ('rootfs.ext4', 'vmlinux', 'initrd.img')}
         keep = {path: path.read_bytes() for path in root.rglob('*')
                 if path.is_file() and path not in expected}
         first = self.prune()
-        self.assertEqual(first['file_count'], 68)
+        self.assertEqual(first['file_count'], self.PUBLIC_BINARY_FILES + 18)
         self.assertEqual(first, self.prune())
         self.assertTrue(all(not path.exists() for path in expected))
         self.assertTrue(all(path.read_bytes() == raw for path, raw in keep.items()))
-        self.assertTrue(all((self.prep / 'inrou-stage/payloads/guest/aarch64' / path.name).exists()
+        self.assertTrue(all((self.prep / 'inrou-stage/payloads/guest/x86_64' / path.name).exists()
                             for path in expected))
 
     def test_archived_host_stage_requires_exact_carrier_and_nonce(self):
@@ -2661,12 +2691,12 @@ class RetiredPublicPruneTests(unittest.TestCase):
 
     def test_archived_host_stage_rejects_wrong_copy_mode_and_symlink(self):
         root = self.archived_host_stage()
-        payload = root / 'payloads/guest/aarch64/rootfs.ext4'
+        payload = root / 'payloads/guest/x86_64/rootfs.ext4'
         payload.chmod(0o600)
         with self.assertRaisesRegex(retry._retire_RebindError, 'size or mode differs'):
             self.prune()
         payload.unlink()
-        payload.symlink_to(self.prep / 'inrou-stage/payloads/guest/aarch64/rootfs.ext4')
+        payload.symlink_to(self.prep / 'inrou-stage/payloads/guest/x86_64/rootfs.ext4')
         with self.assertRaises(retry.RetryError):
             self.prune()
         self.assertFalse((self.work / 'public-prune-intent.json').exists())
@@ -2675,22 +2705,22 @@ class RetiredPublicPruneTests(unittest.TestCase):
         root = self.archived_host_stage()
         real = Path.unlink
         def interrupted(path, *args, **kwargs):
-            if path == root / 'payloads/guest/aarch64/rootfs.ext4':
+            if path == root / 'payloads/guest/x86_64/rootfs.ext4':
                 raise OSError('interrupted archived stage cleanup')
             return real(path, *args, **kwargs)
         with mock.patch.object(Path, 'unlink', interrupted), self.assertRaises(OSError):
             self.prune()
         self.assertTrue((self.work / 'public-prune-intent.json').exists())
-        self.assertFalse((root / 'payloads/guest/aarch64/initrd.img').exists())
-        self.assertEqual(self.prune()['file_count'], 68)
-        self.assertTrue((root / 'payloads/guest/aarch64/private-config').exists())
+        self.assertFalse((root / 'payloads/guest/x86_64/initrd.img').exists())
+        self.assertEqual(self.prune()['file_count'], self.PUBLIC_BINARY_FILES + 18)
+        self.assertTrue((root / 'payloads/guest/x86_64/private-config').exists())
 
     def test_closed_public_prune_preserves_private_siblings_and_is_idempotent(self):
         preserved = {path: path.read_bytes() for path in self.root.rglob('*')
                      if path.is_file() and path not in self.targets}
         directory_ids = {path: path.stat().st_ino for path in self.root.rglob('*') if path.is_dir()}
         first = self.prune(); second = self.prune()
-        self.assertEqual(first, second); self.assertEqual(first['file_count'], 65)
+        self.assertEqual(first, second); self.assertEqual(first['file_count'], self.PUBLIC_BINARY_FILES + 15)
         self.assertTrue(all(not path.exists() for path in self.targets))
         self.assertTrue(all(path.read_bytes() == data for path,data in preserved.items()))
         self.assertTrue(all(path.stat().st_ino == inode for path,inode in directory_ids.items()))
@@ -2721,7 +2751,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in self.targets))
         self.reclaim.reset_mock()
         self.reclaim.return_value = SimpleNamespace(returncode=0)
-        self.assertEqual(self.prune()['file_count'], 65)
+        self.assertEqual(self.prune()['file_count'], self.PUBLIC_BINARY_FILES + 15)
         self.assertEqual([call.args[0][0] for call in self.reclaim.call_args_list],
                          ['/usr/bin/sync', '/usr/sbin/fstrim'])
 
@@ -2747,7 +2777,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
             returncode=1 if argv[0] == '/usr/sbin/fstrim' else 0)
         with self.assertRaisesRegex(retry._retire_RebindError, 'trim failed'): self.prune()
         self.reclaim.side_effect = None
-        self.assertEqual(self.prune()['file_count'], 65)
+        self.assertEqual(self.prune()['file_count'], self.PUBLIC_BINARY_FILES + 15)
 
     def test_closed_public_prune_rejects_forged_manifest_and_unpublished_retirement(self):
         self.result['published'] = False
@@ -2762,7 +2792,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
         for index, path in enumerate(manifests):
             path.chmod(0o444 if index % 2 else 0o644)
         before = {path: retry.identity(path.stat()) for path in manifests}
-        self.assertEqual(self.prune()['file_count'], 65)
+        self.assertEqual(self.prune()['file_count'], self.PUBLIC_BINARY_FILES + 15)
         self.assertEqual(before, {path: retry.identity(path.stat()) for path in manifests})
 
     def test_closed_public_prune_rejects_public_manifest_write_permissions_and_links(self):
@@ -2883,15 +2913,15 @@ class SupersededImportTests(unittest.TestCase):
                         'source_manifest_sha256': closure_ref['sha256'], 'source_closure_sha256': 'c' * 64,
                         'cargo_lock_sha256': 'd' * 64}, 'validators': []}
         self.artifacts = []
-        for name in ('iroha', 'iroha3d_taira', 'sorafs-node', 'kagami'):
+        for name in retry.BINARY_ROLES.values():
             self.file(self.bins / name, b'public binary', 0o755)
             self.file(self.current_bins / name, b'current binary', 0o755)
             self.artifacts.append({'name': name, 'size': len(b'public binary'), 'sha256': 'f' * 64})
-        roles = [('iroha_cli', 'iroha'), ('iroha3d', 'iroha3d_taira'), ('sorafs_node', 'sorafs-node'), ('kagami', 'kagami')]
+        roles = list(retry.BINARY_ROLES.items())
         for index in range(5):
             host = {'slug': retry.RETIRE_SLUGS[index], 'artifacts': [
                 {'role': role, 'local_path': str(self.bins / name), 'size': len(b'public binary'), 'sha256': 'f' * 64}
-                for role, name in (roles if index < 4 else roles[:1])]}
+                for role, name in (roles if index < 4 else [('iroha_cli', 'iroha')])]}
             if index < 4: self.old['validators'].append(host)
             else: self.old['edge'] = host
         inventory_ref = self.record(self.runtime / 'old-inputs/inventory.json', self.old)
@@ -2998,7 +3028,7 @@ class SupersededImportTests(unittest.TestCase):
         self.native.return_value = SimpleNamespace(returncode=0)
         self.assertEqual(len(self.prune()), 1)
 
-    def test_superseded_import_protects_same_artifact_source_and_all_four_binaries(self):
+    def test_superseded_import_protects_same_artifact_source_and_all_release_binaries(self):
         retry.RETIRE_BINS = self.bins
         self.current = copy.deepcopy(self.old)
         ref = self.record(self.invpath, self.current)
@@ -3055,11 +3085,11 @@ class SupersededImportTests(unittest.TestCase):
         for descriptor in ({}, {**self.descriptor, 'source_pack': str(self.runtime / 'prep/private-key')}):
             with self.assertRaises(retry.RetryError): retry.validate_retired_public_imports([descriptor])
         with self.assertRaises(retry.RetryError): retry.validate_retired_public_imports([self.descriptor] * 2)
-        base = retry.retirement_capacity_plans(str(self.runtime), '/backing', self.binary)
-        extra = retry.retirement_capacity_plans(str(self.runtime), '/backing', self.binary, 2)
+        base = retry.retirement_capacity_plans(str(self.runtime), self.binary)
+        extra = retry.retirement_capacity_plans(str(self.runtime), self.binary, 2)
         self.assertEqual(extra['guest_plan']['allocations'][0]['bytes'] - base['guest_plan']['allocations'][0]['bytes'],
                          2 * (retry.RETIRE_IMPORT_MAX_INTENT_BYTES + 1024 * 1024))
-        with self.assertRaises(retry.RetryError): retry.retirement_capacity_plans(str(self.runtime), '/backing', self.binary, 5)
+        with self.assertRaises(retry.RetryError): retry.retirement_capacity_plans(str(self.runtime), self.binary, 5)
 
 
 

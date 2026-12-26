@@ -25,7 +25,7 @@ fn staking_instructions_change_only_future_reward_exposure() {
         validator: validator.clone(),
         stake_account: validator.clone(),
         initial_stake: Quantity::from(1_000_u64),
-        metadata: Metadata::default(),
+        metadata: delegation_fixture_terms(),
     }
     .execute(&validator, &mut stx)
     .expect("register genuine bonded self-stake");
@@ -41,7 +41,7 @@ fn staking_instructions_change_only_future_reward_exposure() {
         validator: validator.clone(),
         staker: nominator.clone(),
         amount: Quantity::from(500_u64),
-        metadata: Metadata::default(),
+        metadata: delegation_fixture_terms(),
     }
     .execute(&nominator, &mut stx)
     .expect("bond genuine nomination");
@@ -87,6 +87,7 @@ fn staking_instructions_change_only_future_reward_exposure() {
         validator: validator.clone(),
         page_index: 0,
         exposure: vec![ValidationFeeRewardExposure {
+            commission_bps: 0,
             service_blocks: 1,
             stakes: original[&identity].clone(),
         }],
@@ -107,7 +108,7 @@ fn staking_instructions_change_only_future_reward_exposure() {
         validator: validator.clone(),
         staker: nominator.clone(),
         amount: Quantity::from(300_u64),
-        metadata: Metadata::default(),
+        metadata: delegation_fixture_terms(),
     }
     .execute(&nominator, &mut stx)
     .expect("later deposit must not capture earlier service");
@@ -217,6 +218,7 @@ fn staking_instructions_change_only_future_reward_exposure() {
         validator: validator.clone(),
         page_index: 1,
         exposure: vec![ValidationFeeRewardExposure {
+            commission_bps: 0,
             service_blocks: 1,
             stakes: changed[&identity].clone(),
         }],

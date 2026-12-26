@@ -1,5 +1,7 @@
 //! Governance deployment CLI helpers.
-use super::shared::{decode_hex32, print_with_summary, resolve_contract_address_target};
+use super::shared::{
+    compute_proposal_id, decode_hex32, print_with_summary, resolve_contract_address_target,
+};
 use crate::{
     Run, RunContext,
     json_utils::{json_array, json_object, json_value},
@@ -8,142 +10,101 @@ use eyre::{Result, eyre};
 use iroha::client::Client;
 use iroha::data_model::{
     governance::types::{AbiVersion, ContractAbiHash, ContractCodeHash},
-    isi::{InstructionBox, SetParameter},
+    isi::{InstructionBox, SetParameter, governance::ProposeDeployContract},
     parameter::{CustomParameterId, Parameter, custom::CustomParameter},
 };
-use iroha_model_base::name::Name;
+use iroha_core::smartcontracts::code::{
+    PROTECTED_CONTRACT_NAMESPACES_PARAMETER, validate_protected_contract_namespaces,
+};
 #[derive(clap::Args, Debug)]
 pub struct ProposeDeployArgs {
+    /// Contract address to deploy to
     #[arg(long, conflicts_with = "contract_alias")]
     pub contract_address: Option<String>,
+    /// Contract alias to deploy to; the configured node resolves it to an address
     #[arg(long, conflicts_with = "contract_address")]
     pub contract_alias: Option<String>,
+    /// Code hash of the contract artifact (64 hexadecimal characters)
     #[arg(long)]
     pub code_hash: String,
+    /// ABI hash the artifact was built against (64 hexadecimal characters)
     #[arg(long)]
     pub abi_hash: String,
+    /// ABI version; only 1 exists
     #[arg(long, default_value = "1")]
     pub abi_version: u16,
 }
 impl Run for ProposeDeployArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        if self.abi_version != 1 {
+            return Err(eyre!(
+                "unsupported --abi-version {}: only 1 exists",
+                self.abi_version
+            ));
+        }
+        let code_hash = decode_hex32(&self.code_hash)?;
+        let abi_hash = decode_hex32(&self.abi_hash)?;
         let client: Client = context.client_from_config()?;
-        let (contract_address, contract_alias) = match (
+        let contract_address = resolve_contract_address_target(
+            &client,
             self.contract_address.as_deref(),
             self.contract_alias.as_deref(),
-        ) {
-            (Some(_), Some(_)) => {
-                return Err(eyre!(
-                    "exactly one of --contract-address or --contract-alias must be provided"
-                ));
-            }
-            (Some(contract_address), None) => {
-                let contract_address: iroha::data_model::smart_contract::ContractAddress =
-                    contract_address
-                        .parse()
-                        .map_err(|err| eyre!("invalid --contract-address: {err}"))?;
-                (Some(contract_address), None)
-            }
-            (None, Some(contract_alias)) => {
-                let contract_alias: iroha::data_model::smart_contract::ContractAlias =
-                    contract_alias
-                        .parse()
-                        .map_err(|err| eyre!("invalid --contract-alias: {err}"))?;
-                (None, Some(contract_alias))
-            }
-            (None, None) => {
-                return Err(eyre!(
-                    "provide exactly one contract target via --contract-address or --contract-alias"
-                ));
-            }
-        };
-        let request = iroha::client::DeployContractProposalDraftRequestV1 {
-            proposal_operator: client.account().clone(),
-            contract_address,
-            contract_alias,
+        )?;
+        let proposal_id = compute_proposal_id(
+            client.account(),
+            &contract_address,
+            &code_hash,
+            &abi_hash,
+            None,
+        );
+        let instruction = ProposeDeployContract {
+            contract_address: contract_address.clone(),
+            code_hash: ContractCodeHash::new(code_hash),
+            abi_hash: ContractAbiHash::new(abi_hash),
             abi_version: AbiVersion::new(self.abi_version),
-            code_hash: ContractCodeHash::new(decode_hex32(&self.code_hash)?),
-            abi_hash: ContractAbiHash::new(decode_hex32(&self.abi_hash)?),
             manifest_provenance: None,
         };
-        let response = client.post_deploy_contract_proposal_draft(&request)?;
-        let summary = Some(format!(
-            "deploy propose: proposal_id={}",
-            response.proposal_id
-        ));
-        let value = norito::json::to_value(&response)?;
-        print_with_summary(context, summary, &value)
+        let metadata = context.transaction_metadata().cloned().unwrap_or_default();
+        context.submit_with_receipt_fields(
+            vec![InstructionBox::from(instruction)],
+            metadata,
+            true,
+            None,
+            &[
+                ("proposal_id", hex::encode(proposal_id)),
+                ("contract_address", contract_address.to_string()),
+            ],
+        )
     }
+}
+/// Build the one instruction that replaces the protected-namespace policy.
+///
+/// The list is checked before anything is signed, with the rule Core applies when it reads the
+/// policy back.
+fn protected_namespaces_instruction(namespaces: &[String]) -> Result<InstructionBox> {
+    validate_protected_contract_namespaces(namespaces)
+        .map_err(|error| eyre!("invalid --namespaces: {error}"))?;
+    let id = CustomParameterId::new(PROTECTED_CONTRACT_NAMESPACES_PARAMETER.parse()?);
+    let payload = iroha_primitives::json::Json::from(json_value(namespaces)?);
+    Ok(SetParameter::new(Parameter::Custom(CustomParameter::new(id, payload))).into())
 }
 #[derive(clap::Args, Debug)]
 pub struct ProtectedSetArgs {
-    /// Comma-separated namespaces (e.g., apps,system)
+    /// Complete new list, comma-separated without spaces (e.g., universal,dataspace:7)
     #[arg(long)]
     pub namespaces: String,
 }
 impl Run for ProtectedSetArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        // Build a SetParameter(Custom) instruction for gov_protected_namespaces
-        let name: Name = "gov_protected_namespaces".parse()?;
-        let id = CustomParameterId(name);
-        let arr: Vec<String> = self
-            .namespaces
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let json_arr = json_value(&arr)?;
-        let custom = CustomParameter::new(id, iroha_primitives::json::Json::from(json_arr));
-        let isi = SetParameter::new(Parameter::Custom(custom));
-        let boxed: InstructionBox = isi.into();
-        let bytes = norito::to_bytes(&boxed)?;
-        let (wire_id, payload_bytes) = norito::decode_from_bytes::<(String, Vec<u8>)>(&bytes)?;
-        let payload_hex = hex::encode(payload_bytes);
-        let tx_instruction = json_object(vec![
-            ("wire_id", json_value(&wire_id)?),
-            ("payload_hex", json_value(&payload_hex)?),
-        ])?;
-        let tx_instructions = json_array(vec![tx_instruction])?;
-        let out = json_object(vec![
-            ("ok", json_value(&true)?),
-            ("tx_instructions", tx_instructions),
-        ])?;
-        let count = self
-            .namespaces
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .count();
-        let summary = Some(format!("protected set: namespaces_count={count}"));
-        print_with_summary(context, summary, &out)
+        let namespaces: Vec<String> = self.namespaces.split(',').map(str::to_owned).collect();
+        context.finish(vec![protected_namespaces_instruction(&namespaces)?])
     }
 }
 #[derive(clap::Args, Debug)]
-pub struct ProtectedApplyArgs {
-    /// Comma-separated namespaces (e.g., apps,system)
-    #[arg(long)]
-    pub namespaces: String,
-}
-impl Run for ProtectedApplyArgs {
+pub struct ProtectedClearArgs {}
+impl Run for ProtectedClearArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config()?;
-        let namespaces: Vec<String> = self
-            .namespaces
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let value = client.post_gov_protected_set_json(&namespaces)?;
-        let ok = value
-            .get("ok")
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        let applied = value
-            .get("applied")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        let summary = Some(format!("protected apply: ok={ok} applied={applied}"));
-        print_with_summary(context, summary, &value)
+        context.finish(vec![protected_namespaces_instruction(&[])?])
     }
 }
 #[derive(clap::Args, Debug)]
@@ -219,6 +180,9 @@ mod tests {
     struct TestContext {
         cfg: Config,
         printed: Vec<norito::json::Value>,
+        submitted: Vec<Vec<InstructionBox>>,
+        receipt_fields: Vec<(&'static str, String)>,
+        lines: Vec<String>,
         i18n: Localizer,
     }
     impl TestContext {
@@ -250,6 +214,9 @@ mod tests {
             Self {
                 cfg,
                 printed: Vec::new(),
+                submitted: Vec::new(),
+                receipt_fields: Vec::new(),
+                lines: Vec::new(),
                 i18n: Localizer::new(Bundle::Cli, Language::English),
             }
         }
@@ -292,7 +259,8 @@ mod tests {
             self.printed.push(norito::json::to_value(data)?);
             Ok(())
         }
-        fn println(&mut self, _data: impl std::fmt::Display) -> Result<()> {
+        fn println(&mut self, data: impl std::fmt::Display) -> Result<()> {
+            self.lines.push(data.to_string());
             Ok(())
         }
         fn submit_with_metadata(
@@ -303,9 +271,24 @@ mod tests {
         ) -> Result<()> {
             self.submit(instructions)
         }
+        fn submit_with_receipt_fields(
+            &mut self,
+            instructions: impl Into<Executable>,
+            _metadata: Metadata,
+            wait_for_confirmation: bool,
+            _gas_limit: Option<u64>,
+            fields: &[(&'static str, String)],
+        ) -> Result<()> {
+            assert!(wait_for_confirmation, "the chain's refusal must surface");
+            self.receipt_fields = fields.to_vec();
+            self.submit(instructions)
+        }
         fn submit(&mut self, instructions: impl Into<Executable>) -> Result<()> {
             match instructions.into() {
-                Executable::Instructions(_) => Ok(()),
+                Executable::Instructions(instructions) => {
+                    self.submitted.push(instructions.into_vec());
+                    Ok(())
+                }
                 Executable::ContractCall(_) => {
                     eyre::bail!("unexpected contract-call submission in test context")
                 }
@@ -319,6 +302,143 @@ mod tests {
                     eyre::bail!("unexpected mixed executable batch submission in test context")
                 }
             }
+        }
+    }
+    fn propose_deploy_args() -> ProposeDeployArgs {
+        ProposeDeployArgs {
+            contract_address: Some(
+                "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw".into(),
+            ),
+            contract_alias: None,
+            code_hash: "00".repeat(32),
+            abi_hash: "11".repeat(32),
+            abi_version: 1,
+        }
+    }
+    #[test]
+    fn deploy_propose_submits_exactly_the_requested_proposal() {
+        let mut ctx = TestContext::new();
+        propose_deploy_args().run(&mut ctx).expect("propose run");
+        let contract_address: iroha::data_model::smart_contract::ContractAddress =
+            "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
+                .parse()
+                .expect("contract address");
+        let expected = ProposeDeployContract {
+            contract_address: contract_address.clone(),
+            code_hash: ContractCodeHash::new([0x00; 32]),
+            abi_hash: ContractAbiHash::new([0x11; 32]),
+            abi_version: AbiVersion::new(1),
+            manifest_provenance: None,
+        };
+        assert_eq!(ctx.submitted, vec![vec![InstructionBox::from(expected)]]);
+        let proposal_id = compute_proposal_id(
+            &ctx.cfg.account,
+            &contract_address,
+            &[0x00; 32],
+            &[0x11; 32],
+            None,
+        );
+        assert_eq!(
+            ctx.receipt_fields,
+            [
+                ("proposal_id", hex::encode(proposal_id)),
+                ("contract_address", contract_address.to_string()),
+            ]
+        );
+        assert!(
+            ctx.printed.is_empty() && ctx.lines.is_empty(),
+            "the receipt is the command's only output"
+        );
+    }
+    #[test]
+    fn deploy_propose_submits_nothing_for_invalid_input() {
+        let invalid: [(&str, fn(&mut ProposeDeployArgs)); 4] = [
+            ("--abi-version", |args| args.abi_version = 2),
+            ("--contract-address", |args| {
+                args.contract_address = Some("not-an-address".into());
+            }),
+            ("exactly one contract target", |args| {
+                args.contract_address = None;
+            }),
+            ("hex", |args| args.code_hash = "00".into()),
+        ];
+        for (reason, change) in invalid {
+            let mut ctx = TestContext::new();
+            let mut args = propose_deploy_args();
+            change(&mut args);
+            let error = args
+                .run(&mut ctx)
+                .expect_err("invalid input must be refused")
+                .to_string();
+            assert!(error.contains(reason), "expected {reason}: {error}");
+            assert!(ctx.submitted.is_empty() && ctx.lines.is_empty(), "{reason}");
+        }
+    }
+    /// The policy Core reads back from the one instruction `ctx` submitted.
+    fn submitted_policy(ctx: &TestContext) -> Option<Vec<String>> {
+        assert!(
+            ctx.printed.is_empty(),
+            "only the submission pipeline may report a result"
+        );
+        let [transaction] = ctx.submitted.as_slice() else {
+            panic!("expected one submission, got {:?}", ctx.submitted);
+        };
+        let [instruction] = transaction.as_slice() else {
+            panic!("expected one instruction, got {transaction:?}");
+        };
+        let set = instruction
+            .as_any()
+            .downcast_ref::<SetParameter>()
+            .expect("SetParameter instruction");
+        let mut parameters = iroha::data_model::parameter::Parameters::default();
+        parameters.set_parameter(set.inner().clone());
+        iroha_core::smartcontracts::code::protected_contract_namespaces(&parameters)
+            .expect("canonical policy")
+    }
+    #[test]
+    fn protected_set_submits_the_policy_that_core_reads_back() {
+        let mut ctx = TestContext::new();
+        ProtectedSetArgs {
+            namespaces: "universal,dataspace:7".into(),
+        }
+        .run(&mut ctx)
+        .expect("protected set run");
+        assert_eq!(
+            submitted_policy(&ctx),
+            Some(vec!["universal".to_owned(), "dataspace:7".to_owned()])
+        );
+    }
+    #[test]
+    fn protected_clear_submits_an_empty_policy() {
+        let mut ctx = TestContext::new();
+        ProtectedClearArgs {}
+            .run(&mut ctx)
+            .expect("protected clear run");
+        assert_eq!(submitted_policy(&ctx), Some(Vec::new()));
+    }
+    #[test]
+    fn protected_set_submits_nothing_for_a_list_core_would_reject() {
+        for (namespaces, reason) in [
+            ("", "namespaces[0]"),
+            (",", "namespaces[0]"),
+            ("apps,", "namespaces[1]"),
+            ("apps, system", "namespaces[1]"),
+            ("syst\u{e8}m", "namespaces[0]"),
+            ("apps,apps", "duplicate namespace `apps`"),
+        ] {
+            let mut ctx = TestContext::new();
+            let error = ProtectedSetArgs {
+                namespaces: namespaces.into(),
+            }
+            .run(&mut ctx)
+            .expect_err("malformed policy must be rejected")
+            .to_string();
+            assert!(
+                error.contains("invalid --namespaces") && error.contains(reason),
+                "unexpected error for {namespaces:?}: {error}"
+            );
+            assert!(ctx.submitted.is_empty(), "submitted {namespaces:?}");
+            assert!(ctx.printed.is_empty(), "printed for {namespaces:?}");
         }
     }
     #[test]

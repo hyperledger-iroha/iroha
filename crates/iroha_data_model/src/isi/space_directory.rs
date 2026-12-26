@@ -46,27 +46,12 @@ isi! {
     }
 }
 impl crate::seal::Instruction for ExpireSpaceDirectoryManifest {}
-fn space_directory_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for PublishSpaceDirectoryManifest {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = space_directory_decode_flags();
-        let mut offset = 0usize;
-        let manifest = super::decode_aos_canonical_field::<AssetPermissionManifest>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { manifest }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(PublishSpaceDirectoryManifest {
+    manifest: AssetPermissionManifest,
+});
 impl<'a> norito::core::DecodeFromSlice<'a> for RevokeSpaceDirectoryManifest {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = space_directory_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let uaid = super::decode_aos_canonical_field::<UniversalAccountId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -103,36 +88,11 @@ impl<'a> norito::core::DecodeFromSlice<'a> for RevokeSpaceDirectoryManifest {
         ))
     }
 }
-impl<'a> norito::core::DecodeFromSlice<'a> for ExpireSpaceDirectoryManifest {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = space_directory_decode_flags();
-        let mut offset = 0usize;
-        let uaid = super::decode_aos_canonical_field::<UniversalAccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let dataspace = super::decode_aos_canonical_field::<DataSpaceId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let expired_epoch = super::decode_aos_canonical_field::<u64>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                uaid,
-                dataspace,
-                expired_epoch,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(ExpireSpaceDirectoryManifest {
+    uaid: UniversalAccountId,
+    dataspace: DataSpaceId,
+    expired_epoch: u64,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

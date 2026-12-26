@@ -6,66 +6,59 @@ import Iroha.Isi.Soracloud.ModelEntry
 import Iroha.Isi.Soracloud.LeaseUsage
 
 /-!
-# Writer states that world restore rejects
+# Service activation invariants and restore regressions
 
-`crates/iroha_core/src/state/deserialize_world.rs` re-validates the soracloud tables when a world is
-restored. Each predicate below is one of its checks; each theorem shows that an ordinary successful
-instruction leaves a state on which the check fails.
+The runtime proofs cover revision changes. The topology, artifact and wallet counterexamples
+explain why restore must check historical state at the corresponding audit sequence. These
+predicates distinguish the writer's guarantees from stronger, invalid projection rules.
 -/
 
 namespace Iroha.Isi.Soracloud.RestoreFindings
-open Receipts.SetRuntime (RuntimeCurrent)
 open AppInfra (AppsCurrent refOk)
 open Model
 
 /-! ## Runtime rows and topologies after a version change -/
 
-/-- A row that named the old revision is not current once the version changed. -/
-theorem runtime_stale {s s' : State} {sv : Nat} {r : RuntimeState} {d d' : Deployment}
-    (hc : RuntimeCurrent s) (hr : s.svc.runtime sv = some r) (hr' : s'.svc.runtime sv = some r)
-    (hd : s.deployment sv = some d) (hd' : s'.deployment sv = some d') (hv : d'.version ≠ d.version) :
-    ¬ RuntimeCurrent s' := by
-  intro h
-  obtain ⟨e, he, hev⟩ := h sv r hr'
-  obtain ⟨f, hf, hfv⟩ := hc sv r hr
-  rw [hd'] at he; cases he
-  rw [hd] at hf; cases hf
-  exact hv (hev.trans hfv.symm)
-
-/-- FINDING. An upgrade leaves the published runtime row at the previous revision. -/
-theorem upgrade_runtime_counterexample {a x} {w w' : W} {r : RuntimeState}
-    (h : (Upgrade.exec a x).run w = .ok ((), w')) (hc : RuntimeCurrent w.fam)
-    (hr : w.fam.svc.runtime x.bundle.service = some r) : ¬ RuntimeCurrent w'.fam := by
-  obtain ⟨d, d', hd, hd', _, hv, _⟩ := Upgrade.advances h
-  refine runtime_stale hc hr ?_ hd hd' hv
-  obtain ⟨_, _, _, q, hq, rfl⟩ := (Upgrade.ok ..).1 h
+/-- An upgrade removes the old health report and preserves current observations elsewhere. -/
+theorem upgrade_runtime_current {a x} {w w' : W}
+    (h : (Upgrade.exec a x).run w = .ok ((), w')) (hc : RuntimeCurrent w.fam) :
+    RuntimeCurrent w'.fam ∧ w'.fam.svc.runtime x.bundle.service = none := by
+  obtain ⟨_, d, hd, q, hq, hw⟩ := (Upgrade.ok ..).1 h
+  obtain ⟨_, hother, _⟩ := Upgrade.step_service hq hw
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs, _⟩ := hq
   obtain ⟨_, _, hsvc, _⟩ := Upgrade.place_frame hs
-  show q.placed.svc.runtime _ = _
-  rw [hsvc]; exact hr
+  have hr : w'.fam.svc.runtime = upd w.fam.svc.runtime x.bundle.service none := by
+    rw [hw]
+    change q.placed.svc.runtime = _
+    rw [hsvc]
+    simp only [Admit.addRevision, hd, Option.isSome_some, if_true]
+  refine ⟨?_, by rw [hr, upd_same]⟩
+  intro sv r hrow
+  rw [hr] at hrow
+  by_cases e : sv = x.bundle.service
+  · rw [e, upd_same] at hrow; cases hrow
+  · rw [upd_other _ _ e] at hrow
+    obtain ⟨d₀, hd₀, hv⟩ := hc sv r hrow
+    exact ⟨d₀, (hother sv e).trans hd₀, hv⟩
 
-/-- FINDING. A rollback leaves the published runtime row at the abandoned revision. -/
-theorem rollback_runtime_counterexample {a x} {w w' : W} {r : RuntimeState}
-    (h : (Iroha.Isi.Soracloud.Rollback.exec a x).run w = .ok ((), w')) (hc : RuntimeCurrent w.fam)
-    (hr : w.fam.svc.runtime x.service = some r) : ¬ RuntimeCurrent w'.fam := by
-  obtain ⟨d, d', hd, hd', hv, hne, _⟩ := Iroha.Isi.Soracloud.Rollback.advances h
-  refine runtime_stale hc hr ?_ hd hd' (hv ▸ hne)
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ :=
-    (Iroha.Isi.Soracloud.Rollback.ok ..).1 h
-  exact hr
-
-/-- FINDING. An automatic rollout rollback leaves the runtime row at the failed candidate. -/
-theorem rollout_runtime_counterexample {a x} {w w' : W} {r : RuntimeState} {d d' : Deployment}
-    (h : (Advance.exec a x).run w = .ok ((), w')) (hc : RuntimeCurrent w.fam)
-    (hr : w.fam.svc.runtime x.service = some r) (hd : w.fam.deployment x.service = some d)
+/-- A rollout that changes the active revision clears the failed candidate's health report. -/
+theorem rollout_runtime_cleared {a x} {w w' : W} {d d' : Deployment}
+    (h : (Advance.exec a x).run w = .ok ((), w')) (hd : w.fam.deployment x.service = some d)
     (hd' : w'.fam.deployment x.service = some d') (hv : d'.version ≠ d.version) :
-    ¬ RuntimeCurrent w'.fam := by
-  refine runtime_stale hc hr ?_ hd hd' hv
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ := (Advance.ok ..).1 h
-  exact hr
+    w'.fam.svc.runtime x.service = none := by
+  obtain ⟨_, _, _, _, _, d₀, hd₀, _, _, _, r, _, _, _, _, _, n, _, q, hq, b, _, _, _, rfl⟩ :=
+    (Advance.ok ..).1 h
+  rw [hd] at hd₀; cases hd₀
+  obtain ⟨hservice, _, _, _, _, _, _, _, _, _, hcase⟩ := Advance.next_spec hq
+  have hk := hservice.trans (Iroha.Isi.Soracloud.Rollback.find_service hd)
+  have hdep : q.1 = d' := Option.some.inj (((deployment_commit _ _ _ _).trans (if_pos hk)).symm.trans hd')
+  rcases hcase with ⟨_, heq, _⟩ | ⟨ha, _⟩
+  · exact (hv (hdep ▸ heq)).elim
+  · change (if q.2 = .rollback then upd w.fam.svc.runtime q.1.service none else w.fam.svc.runtime)
+      x.service = none
+    rw [if_pos ha, hk, upd_same]
 
-/-- FINDING. An upgrade of a service that an application topology names leaves that topology
-pointing at an inactive revision. -/
+/-- A pin describes the revision at app admission. It need not name the live tip. -/
 theorem upgrade_topology_counterexample {a x} {w w' : W} {app : Nat} {st : AppState} {r : ServiceRef}
     (h : (Upgrade.exec a x).run w = .ok ((), w')) (hc : AppsCurrent w.fam)
     (ha : w.fam.svc.apps app = some st) (hr : r ∈ st.services) (hs : r.service = x.bundle.service) :
@@ -88,12 +81,11 @@ theorem upgrade_topology_counterexample {a x} {w w' : W} {app : Nat} {st : AppSt
 
 /-! ## Consumed training artifacts -/
 
-/-- Every artifact event is the exact projection of its artifact. -/
+/-- An invalid stronger rule would equate registration-time and current consumption. -/
 def ArtifactProjection (s : State) : Prop := ∀ e ∈ s.models.artifactEvents,
   ∃ r, getArtifact s.models.artifacts (e.service, e.artifact) = some r ∧ e.consumed = r.consumed
 
-/-- FINDING. Registering a weight consumes the training artifact without a new artifact event, so the
-registration event of the artifact stops matching it, permanently. -/
+/-- Registration is immutable. Consumption is established by the linked weight event. -/
 theorem weight_projection_counterexample {a x} {w w' : W} {e : ArtifactEvent}
     (h : (RegisterWeight.exec a x).run w = .ok ((), w')) (hc : CurrentExists w.fam.models)
     (he : e ∈ w.fam.models.artifactEvents) (h1 : e.service = x.service) (h2 : e.artifact = x.job)
@@ -117,15 +109,14 @@ theorem artifact_event_unconsumed {a x} {w w' : W}
 
 /-! ## Wallet request ids -/
 
-/-- Request events carry the canonical id of their own sequence (`<apartment>:wallet:<sequence>`);
-approvals carry it too or resolve an earlier request with the same id. -/
+/-- An invalid stronger rule would derive client-signed IDs from the later audit sequence. -/
 def WalletCanonical (canon : Nat → Nat → Nat) (s : State) : Prop := ∀ e ∈ s.agents.events,
   (e.action = .walletRequested → e.requestId = some (canon e.apartment e.seq)) ∧
   (e.action = .walletApproved → e.requestId = some (canon e.apartment e.seq) ∨
     ∃ e' ∈ s.agents.events, e'.seq < e.seq ∧ e'.action = .walletRequested ∧
       e'.apartment = e.apartment ∧ e'.requestId = e.requestId)
 
-/-- FINDING. Any other request id, which the handler accepts, makes the history unrestorable. -/
+/-- The signed request ID need not equal a sequence-derived ID. -/
 theorem wallet_id_counterexample {canon : Nat → Nat → Nat} {a x} {w w' : W}
     (h : (Agent.Request.exec a x).run w = .ok ((), w')) (hk : Agent.Keyed w.fam)
     (hid : x.id ≠ canon x.apartment (w.fam.seq + 1)) : ¬ WalletCanonical canon w'.fam := by
@@ -158,15 +149,14 @@ theorem wallet_id_counterexample {canon : Nat → Nat → Nat} {a x} {w w' : W}
 
 /-! ## Reports after the assignment ended -/
 
-/-- FINDING. The per-block egress allowance of a former reporter keeps accruing after its assignment
-ended: one terminal report may add up to one gibibyte for every block since its last report. -/
-theorem former_reporter_counterexample (c : Checkpoint) (height : Nat) (hopen : c.final = false)
-    (hmax : (height - c.updatedAt) * maxEgressPerBlock ≤ maxU64) :
-    Usage.updateOk { service := 0, version := c.version, slot := c.placement.slot
-                     incarnation := c.placement.incarnation, epoch := c.epoch
-                     started := c.placement.leaseStarted
-                     bytes := c.bytes + (height - c.updatedAt) * maxEgressPerBlock
-                     final := true, nonblank := true, single := true } c false height = true := by
-  simp [Usage.updateOk, hopen, Nat.min_eq_left hmax]
+/-- A former reporter can only close an open checkpoint, with at most one outstanding block. -/
+theorem former_reporter_bound {x : Usage.Report} {c : Checkpoint} {height : Nat}
+    (h : Usage.updateOk x c false height = true) :
+    x.final = true ∧ c.final = false ∧ x.bytes - c.bytes ≤ maxEgressPerBlock := by
+  have ho := h
+  simp only [Usage.updateOk, Bool.false_or, Bool.and_eq_true, Bool.not_eq_true'] at ho
+  obtain ⟨hf, hc⟩ := ho.1.2
+  exact ⟨hf, hc, Nat.le_trans (Usage.terminal_bound h hf)
+    (by simpa using Nat.mul_le_mul_right maxEgressPerBlock (Nat.min_le_right (height - c.updatedAt) 1))⟩
 
 end Iroha.Isi.Soracloud.RestoreFindings

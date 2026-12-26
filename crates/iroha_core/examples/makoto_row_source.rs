@@ -4,6 +4,10 @@
 mod bootstrap;
 #[path = "makoto_peer/original_rows.rs"]
 mod original_rows;
+#[expect(
+    dead_code,
+    reason = "the row source uses only the shared transport's endpoint; its record framing, request check and bridge serve makoto_peer_transport and makoto_peer_loopback"
+)]
 #[path = "makoto_peer/transport.rs"]
 mod transport;
 
@@ -91,7 +95,7 @@ fn load_block(kura: &Path, height: u64) -> Result<original_rows::Block> {
             max_output_bytes: 32 * 1024 * 1024,
             max_decode_allocation_bytes: 512 * 1024 * 1024,
             #[cfg(unix)]
-            owner_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&kura)?),
+            owner_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(kura)?),
         },
     )?;
     let wire = store.read_carrier(height)?;

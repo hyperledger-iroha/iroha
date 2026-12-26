@@ -31,7 +31,7 @@ Environment bootstrap
 
 Provisioning manifest status (OA12)
 - [`fixtures/sdk/pos/manifest_v1.json`](../../../fixtures/sdk/pos/manifest_v1.json) is the shared synthetic Swift/Android unit fixture. XcodeGen includes it as a resource.
-- `PosManifestLoader` verifies one canonical signed payload before exposing its typed fields. The envelope contains only its base64 payload and Ed25519 signature; unsigned outer fields and duplicate or unknown payload fields are rejected.
+- `PosManifestLoader` verifies one canonical signed payload before exposing its typed fields. The envelope contains only its base64 payload, the Ed25519 signature and the operator's Ed25519 key; the key must be the operator's own (the operator's I105 account is the account of the key) before the signature is verified under it. Other unsigned outer fields and duplicate or unknown payload fields are rejected.
 - The manifest card shows its ID/sequence, rotation hint and configured backend roots. A fixture signature does not qualify hardware custody.
 - Pair manifest card screenshots with the Android sample’s `pos_security_audit.log` entries when rehearsing rotation drills so both platforms keep aligned OA12 evidence.
 

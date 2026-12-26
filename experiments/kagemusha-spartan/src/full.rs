@@ -1933,11 +1933,11 @@ mod tests {
         // The same circuit from the packed store and from the builder's form.
         let (arrays, templates, pi, counts, tables, copies) =
             wire(Wiring::sealed()).finish_sealed();
+        // The native build's own entry, handed the sealed templates.
         let (packed, packed_io, packed_witness, packed_fill) =
-            UniformCircuit::build_packed_rows_grouped_with_release::<3>(
+            UniformCircuit::build_rows_grouped::<3>(
                 "sealed wiring",
                 arrays,
-                templates,
                 pi,
                 counts,
                 tables,
@@ -1947,7 +1947,10 @@ mod tests {
                 b"sealed wiring",
                 None,
                 |_| {},
+                Some(templates),
+                None,
             );
+        let packed_witness = packed_witness.expect("dense witness requested");
         let (arrays, pi, counts, tables, copies) = wire(Wiring::default()).finish();
         let (built, io, witness, fill) = UniformCircuit::build_rows_grouped_with_release::<3>(
             "sealed wiring",

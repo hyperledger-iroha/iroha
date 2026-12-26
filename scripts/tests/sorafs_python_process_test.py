@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import types
 
 import pytest
 
@@ -182,109 +183,136 @@ def test_output_parent_substitution_is_rejected(runtime):
 
 
 
-def test_inherited_pipe_timeout_reaps_direct_child_and_stops_own_session(runtime,monkeypatch):
-    runtime["timeout_seconds"]=0.2
-    original=owner.subprocess.Popen; children=[]
-    def capture(*args,**kwargs):
-        process=original(*args,**kwargs); children.append(process); return process
-    monkeypatch.setattr(owner.subprocess,"Popen",capture)
-    code=("import subprocess,sys; subprocess.Popen([sys.executable,'-I','-B','-c',"
-          "\"import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(10)\"])")
-    with pytest.raises(owner.ProcessError,match="wall-clock"): run(code,runtime)
-    assert children[0].poll()==0
+def test_inherited_pipe_timeout_reaps_direct_child_and_stops_own_session(runtime, monkeypatch):
+    # Give both interpreters the ordinary startup budget. The descendant must
+    # hold the pipe open after the direct child has exited successfully.
+    original = owner.subprocess.Popen
+    children = []
+
+    def capture(*args, **kwargs):
+        process = original(*args, **kwargs)
+        children.append(process)
+        return process
+
+    monkeypatch.setattr(owner.subprocess, "Popen", capture)
+    descendant = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('pipe inherited', flush=True); time.sleep(10)"
+    )
+    code = f"import subprocess, sys; subprocess.Popen([sys.executable, '-I', '-B', '-c', {descendant!r}])"
+    with pytest.raises(owner.ProcessError, match="wall-clock"):
+        run(code, runtime)
+    assert runtime["stdout_path"].read_bytes() == b"pipe inherited\n"
+    assert children[0].returncode == 0
+    with pytest.raises(ChildProcessError):
+        os.waitpid(children[0].pid, os.WNOHANG)
 
 
-@pytest.mark.parametrize('sig', (owner.signal.SIGTERM, owner.signal.SIGKILL))
-@pytest.mark.parametrize('remaining_group', ('permitted', 'absent'))
-def test_permission_refusal_reaps_exited_child_before_same_group_retry(monkeypatch, sig, remaining_group):
-    events = []
-    class ExitedChild:
-        pid = 1729
-        def wait(self, *, timeout):
-            events.append(('wait', timeout))
-            return 0
-    def signal_group(pid, actual_signal):
-        events.append(('signal', pid, actual_signal))
-        if len(events) == 1:
-            raise PermissionError(1, 'unreaped exited group')
-        if remaining_group == 'absent':
-            raise ProcessLookupError(3, 'group gone after reap')
-    monkeypatch.setattr(owner.os, 'killpg', signal_group)
-    owner._signal_owned_group(ExitedChild(), sig)
-    assert events == [('signal', 1729, sig), ('wait', 0.5), ('signal', 1729, sig)]
+TERM, KILL, PROBE = owner.signal.SIGTERM, owner.signal.SIGKILL, 0
 
 
-@pytest.mark.parametrize('sig', (owner.signal.SIGTERM, owner.signal.SIGKILL))
-def test_permission_refusal_does_not_retry_when_child_remains_live(monkeypatch, sig):
-    events = []
-    denied = PermissionError(1, 'actual group refusal')
-    class LiveChild:
-        pid = 1729
-        def wait(self, *, timeout):
-            events.append(('wait', timeout))
+class StandInGroup:
+    """An owned group whose answers are fixed; time passes only in sleep()."""
+    pid = 1729
+
+    def __init__(self, monkeypatch, answer, exits=True):
+        self.events, self.answer, self.exits, self.now = [], answer, exits, 0.0
+        monkeypatch.setattr(owner.os, 'killpg', self.killpg)
+        monkeypatch.setattr(owner, 'time', types.SimpleNamespace(
+            monotonic=lambda: self.now, sleep=self.sleep))
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def killpg(self, pid, sig):
+        assert pid == self.pid
+        reaped = ('wait', 0.5) in self.events or ('wait', 5) in self.events
+        assert not (reaped and sig), 'a reaped child no longer reserves its group id'
+        self.events.append(sig)
+        error = self.answer(sig, self.events.count(PROBE), reaped)
+        if error is not None:
+            raise error
+
+    def wait(self, *, timeout):
+        self.events.append(('wait', timeout))
+        if not self.exits:
             raise owner.subprocess.TimeoutExpired('owned child', timeout)
-    def signal_group(pid, actual_signal):
-        events.append(('signal', pid, actual_signal))
-        raise denied
-    monkeypatch.setattr(owner.os, 'killpg', signal_group)
-    with pytest.raises(PermissionError) as error:
-        owner._signal_owned_group(LiveChild(), sig)
-    assert error.value is denied
-    assert events == [('signal', 1729, sig), ('wait', 0.5)]
+        return 0
+
+    def signals(self):
+        return [event for event in self.events if event in (TERM, KILL)]
 
 
-@pytest.mark.parametrize('sig', (owner.signal.SIGTERM, owner.signal.SIGKILL))
-def test_permission_refusal_for_remaining_group_is_not_suppressed(monkeypatch, sig):
-    events = []
-    denied = PermissionError(1, 'remaining group refused')
-    class ExitedChild:
-        pid = 1729
-        def wait(self, *, timeout):
-            events.append(('wait', timeout))
-            return 0
-    def signal_group(pid, actual_signal):
-        events.append(('signal', pid, actual_signal))
-        raise denied
-    monkeypatch.setattr(owner.os, 'killpg', signal_group)
+REFUSED = PermissionError(1, 'injected group refusal')
+
+
+def test_refused_sigterm_does_not_prevent_sigkill(monkeypatch):
+    group = StandInGroup(monkeypatch, lambda sig, probes, reaped: REFUSED if sig == TERM else None)
+    owner._stop_owned_process(group)
+    assert group.signals() == [TERM, KILL] and group.events[-1] == ('wait', 5)
+    assert group.now == pytest.approx(0.5, abs=0.02)
+
+
+def test_stop_ends_when_the_system_reaps_exited_descendants(monkeypatch):
+    # Every member has exited: the group refuses every signal until its last member is reaped.
+    group = StandInGroup(monkeypatch, lambda sig, probes, reaped:
+                         ProcessLookupError(3, 'orphans reaped') if reaped and probes == 5 else REFUSED)
+    owner._stop_owned_process(group)
+    assert group.events == [TERM, PROBE, KILL, ('wait', 0.5)] + [PROBE] * 4
+
+
+def test_stop_of_a_group_that_is_already_gone_signals_and_reaps_once(monkeypatch):
+    group = StandInGroup(monkeypatch, lambda *_: ProcessLookupError(3, 'gone'))
+    owner._stop_owned_process(group)
+    assert group.events == [TERM, PROBE, KILL, ('wait', 5)]
+
+
+def test_refused_live_child_is_an_error_at_once(monkeypatch):
+    group = StandInGroup(monkeypatch, lambda *_: REFUSED, exits=False)
     with pytest.raises(PermissionError) as error:
-        owner._signal_owned_group(ExitedChild(), sig)
-    assert error.value is denied
-    assert events == [('signal', 1729, sig), ('wait', 0.5), ('signal', 1729, sig)]
+        owner._stop_owned_process(group)
+    assert error.value is REFUSED
+    assert group.events == [TERM, PROBE, KILL, ('wait', 0.5)]
+
+
+@pytest.mark.parametrize('after_reap', (REFUSED, None), ids=('still-refused', 'answers-again'))
+def test_remaining_group_is_an_error_within_one_reap_bound(monkeypatch, after_reap):
+    # A group that answers again may belong to another process: it is neither signalled nor success.
+    group = StandInGroup(monkeypatch, lambda sig, probes, reaped: after_reap if reaped else REFUSED)
+    with pytest.raises(PermissionError) as error:
+        owner._stop_owned_process(group)
+    assert error.value is REFUSED
+    assert group.signals() == [TERM, KILL]
+    assert group.now == pytest.approx(owner.ORPHAN_REAP_SECONDS, abs=0.02)
 
 
 def test_overflow_from_exited_unreaped_child_keeps_byte_limit_error(runtime, monkeypatch):
     import select
     children = []
-    poll_observations = []
-    gate = runtime['cwd'] / 'exit-after-poll'
+    gate = runtime['cwd'] / 'exit-before-cleanup'
     original_popen = owner.subprocess.Popen
+    original_stop = owner._stop_owned_process
     def capture(*args, **kwargs):
-        child = original_popen(*args, **kwargs)
-        original_poll = child.poll
-        def poll_then_release():
-            observed = original_poll()
-            if not poll_observations:
-                # The real child remains live until this exact poll observes it.
-                assert observed is None
-                poll_observations.append(observed)
-                gate.write_bytes(b'exit')
-                # Observe actual EOF without polling or waiting again. The child
-                # exits after the live observation and before cleanup signals it.
-                ready, _, _ = select.select([child.stderr], [], [], 2)
-                assert ready and os.read(child.stderr.fileno(), 1) == b''
-                assert child.returncode is None
-            return observed
-        child.poll = poll_then_release
-        children.append(child)
-        return child
+        children.append(original_popen(*args, **kwargs))
+        return children[-1]
+    def release_then_stop(child):
+        # The overflow did not reap the child, so its group id is still reserved.
+        assert child.returncode is None
+        gate.write_bytes(b'exit')
+        # Observe actual EOF without polling or waiting. The child exits before
+        # cleanup signals it.
+        ready, _, _ = select.select([child.stderr], [], [], 2)
+        assert ready and os.read(child.stderr.fileno(), 1) == b''
+        assert child.returncode is None
+        original_stop(child)
     monkeypatch.setattr(owner.subprocess, 'Popen', capture)
+    monkeypatch.setattr(owner, '_stop_owned_process', release_then_stop)
     runtime['stderr_limit'] = 0
     source = ("import os,time\nfrom pathlib import Path\nos.write(2,b'!')\n"
               f"while not Path({str(gate)!r}).exists(): time.sleep(.001)")
     try:
         with pytest.raises(owner.ProcessError, match='byte limit'):
             run(source, runtime)
-        assert poll_observations == [None]
         assert len(children) == 1 and children[0].returncode == 0
         assert runtime['stderr_path'].read_bytes() == b''
         with pytest.raises(ChildProcessError):
@@ -296,27 +324,51 @@ def test_overflow_from_exited_unreaped_child_keeps_byte_limit_error(runtime, mon
             child.wait(timeout=5)
 
 
-def test_actual_live_child_permission_refusal_remains_failure(runtime, monkeypatch):
-    child = owner.subprocess.Popen(
+def live_session(runtime):
+    return owner.subprocess.Popen(
         (sys.executable, '-I', '-B', '-c', 'import time; time.sleep(20)'),
         stdin=owner.subprocess.DEVNULL, stdout=owner.subprocess.PIPE,
         stderr=owner.subprocess.PIPE, cwd=runtime['cwd'],
         env=owner.private_environment(runtime['home'], runtime['temporary']),
         start_new_session=True,
     )
+
+
+def test_actual_live_child_is_killed_after_a_refused_sigterm(runtime, monkeypatch):
+    child = live_session(runtime)
+    original_killpg = owner.os.killpg
+    def refuse_sigterm(pid, sig):
+        assert pid == child.pid
+        if sig == TERM:
+            raise PermissionError(1, 'injected refusal of SIGTERM')
+        original_killpg(pid, sig)
+    try:
+        monkeypatch.setattr(owner.os, 'killpg', refuse_sigterm)
+        owner._stop_owned_process(child)
+        assert child.returncode == -KILL
+    finally:
+        if child.poll() is None:
+            original_killpg(child.pid, KILL)
+        child.wait(timeout=5)
+        child.stdout.close()
+        child.stderr.close()
+
+
+def test_actual_live_child_permission_refusal_remains_failure(runtime, monkeypatch):
+    child = live_session(runtime)
     original_killpg = owner.os.killpg
     signals = []
     denied = PermissionError(1, 'injected refusal for actual live owned group')
     def refuse(pid, sig):
-        assert pid == child.pid and sig == owner.signal.SIGTERM
-        signals.append((pid, sig))
+        assert pid == child.pid
+        signals.append(sig)
         raise denied
     try:
         monkeypatch.setattr(owner.os, 'killpg', refuse)
         with pytest.raises(PermissionError) as error:
-            owner._signal_owned_group(child, owner.signal.SIGTERM)
+            owner._stop_owned_process(child)
         assert error.value is denied and child.poll() is None
-        assert signals == [(child.pid, owner.signal.SIGTERM)]
+        assert signals == [TERM, PROBE, KILL]
     finally:
         monkeypatch.setattr(owner.os, 'killpg', original_killpg)
         # This exact newly-created Python session remains the fixture's owner.

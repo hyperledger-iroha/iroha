@@ -163,10 +163,16 @@ fn actual_physical_rows_commit_only_virtual_names_bare_keys_and_bare_values() {
         .build_carrier(&selected, &AllocationBudget::new(0), &block)
         .err()
         .expect("original pool refusal");
-    assert!(matches!(
-        refusal,
-        KeyedCaptureError::Tree(KeyedStateError::Admission(_))
-    ));
+    // The empty pool refuses the first leaf's charged byte buffer.
+    assert!(
+        matches!(
+            refusal,
+            KeyedCaptureError::Tree(KeyedStateError::Buffer(
+                iroha_allocation::ChargedBufferError::Admission(_)
+            ))
+        ),
+        "{refusal:?}"
+    );
 }
 
 #[test]

@@ -4,9 +4,8 @@ use super::*;
 
 /// Decode a byte element sequence into an already owned destination prefix.
 ///
-/// This uses the same advertised element framing as `ConstVec<u8>`, not
-/// `Vec<u8>`'s raw-byte specialization. V1 admits fixed or compact per-element
-/// length prefixes; reserved layout bits remain rejected. Returns the number of
+/// This follows `ConstVec<u8>` framing. Minor 0 uses fixed or compact
+/// per-element lengths and dense stores raw bytes. Returns the number of
 /// initialized bytes and exact source consumption. Trailing bytes are left for
 /// the caller's boundary policy. On error, destination contents are unspecified.
 /// Sequence, field, cumulative and nesting accounting remain active; neither
@@ -20,26 +19,19 @@ pub fn decode_byte_element_sequence_into(
     bytes: &[u8],
     destination: &mut [u8],
 ) -> Result<(usize, usize), Error> {
-    let (count, offset) = read_seq_len_slice(bytes)?;
-    let flags = effective_decode_flags().unwrap_or_else(default_encode_flags);
-    validate_layout_code(flags)?;
+    let header = SequenceHeader::read(bytes)?;
+    let count = header.count;
     if count > destination.len() {
         return Err(Error::LengthMismatch);
     }
-    if is_dense_layout_code(flags) {
-        // A dense byte sequence is its raw bytes after the count.
-        let end = offset
-            .checked_add(count)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let raw = bytes
-            .get(offset..end)
-            .ok_or_else(|| Error::LengthMismatch)?;
+    if is_dense_layout_code(header.flags) {
+        let (raw, end) = header.raw_bytes();
         destination[..count].copy_from_slice(raw);
         note_payload_access(bytes, end);
         return Ok((count, end));
     }
     let mut index = 0;
-    let used = visit_binary_sequence_with_count(bytes, flags, count, |span| {
+    let used = header.visit(|span| {
         let element = span.get(bytes)?;
         record_slice_access(element, span.len());
         // A byte has a total, fixed-width scalar decoder. Retain the same
@@ -67,10 +59,10 @@ pub(super) fn read_byte_value(bytes: &[u8]) -> Result<u8, Error> {
 }
 
 /// Little-endian fixed-width length one; its first byte is also the compact varint `1`.
-const LENGTH_ONE: [u8; 8] = 1_u64.to_le_bytes();
+pub(super) const LENGTH_ONE: [u8; 8] = 1_u64.to_le_bytes();
 
 /// Per-element stride of canonical `[len = 1][byte]` framing under `flags`.
-fn byte_element_stride(flags: u8) -> usize {
+pub(super) fn byte_element_stride(flags: u8) -> usize {
     if compact_len_enabled_for_flags(flags) {
         2
     } else {
@@ -105,6 +97,35 @@ fn byte_element_values(body: &[u8], flags: u8) -> impl Iterator<Item = u8> + '_ 
     let stride = byte_element_stride(flags);
     body.chunks_exact(stride)
         .map(move |element| element[stride - 1])
+}
+
+/// Inspect an exact body of individually framed bytes after the caller admitted its count.
+///
+/// This coalesces only the stateless per-field check of repeated `inspect_len_from_slice`.
+/// The caller owns the original sequence charge, destination and any depth checks.
+/// Dense layouts, insufficient field ceilings and malformed bodies return `None` without
+/// recording access. The caller must then perform its ordinary ordered walk, which
+/// determines the first rejection and preserves any already written prefix.
+#[doc(hidden)]
+pub fn inspect_framed_byte_elements(
+    body: &[u8],
+    count: usize,
+) -> Option<impl Iterator<Item = u8> + '_> {
+    let flags = effective_layout_flags();
+    let stride = byte_element_stride(flags);
+    if is_dense_layout_code(flags)
+        || count.checked_mul(stride)? != body.len()
+        || budget_scope::tightest_limits().field_bytes < 1
+        || !canonical_byte_element_body(body, flags)
+    {
+        return None;
+    }
+    if count != 0 {
+        // The last prefix reaches furthest. Inspecting the prefixes alone leaves the
+        // final byte for the enclosing decoder's own payload consumption policy.
+        record_slice_access(&body[body.len() - stride..], stride - 1);
+    }
+    Some(byte_element_values(body, flags))
 }
 
 /// Decode an element-framed `[u8; N]` value whose framing is canonical.
@@ -148,48 +169,30 @@ pub(super) fn decode_canonical_byte_array<const N: usize>(
 
 /// Decode a canonically framed one-byte element sequence without per-element field decoders.
 ///
-/// Returns `Ok(None)` without side effects unless the count header is followed by exactly
-/// canonical `[len = 1][byte]` elements; the generic decoder then owns every rejection. For
-/// canonical input this performs the generic decoder's checks and budget charges in their
-/// original order: count admission, span planning storage, each element's field ceiling and
-/// one-byte body charge, the output storage, and the element nesting level.
+/// The caller has charged the count and checked the minimum extent. For an
+/// exact minor-0 run, preserve span, field, destination and depth charges in
+/// order. Other inputs use the ordinary planner with the same admitted count.
 #[inline(never)]
-pub(super) fn decode_byte_element_sequence<'a, T>(
-    bytes: &[u8],
-) -> Result<Option<(Vec<T>, usize)>, Error>
-where
-    T: DeserializePayload<'a>,
-{
-    let flags = effective_decode_flags().unwrap_or_else(default_encode_flags);
-    if is_dense_layout_code(flags) {
-        return decode_dense_byte_sequence::<T>(bytes).map(Some);
-    }
-    if validate_header_flags(flags).is_err() {
-        return Ok(None);
-    }
-    let Some(header) = bytes.get(..8) else {
-        return Ok(None);
-    };
-    let declared = u64::from_le_bytes(header.try_into().expect("eight-byte count header"));
-    let Ok(count) = usize::try_from(declared) else {
-        return Ok(None);
-    };
+pub(super) fn decode_byte_element_sequence(
+    header: &SequenceHeader<'_>,
+) -> Result<Option<(Vec<u8>, usize)>, Error> {
+    let SequenceHeader {
+        bytes,
+        count,
+        flags,
+        offset,
+    } = *header;
     let Some(used) = count
         .checked_mul(byte_element_stride(flags))
-        .and_then(|body| body.checked_add(header.len()))
+        .and_then(|body| body.checked_add(offset))
     else {
         return Ok(None);
     };
-    let Some(body) = bytes.get(header.len()..used) else {
+    let Some(body) = bytes.get(offset..used) else {
         return Ok(None);
     };
     if !canonical_byte_element_body(body, flags) {
         return Ok(None);
-    }
-    let (admitted, _) = read_seq_len_slice(bytes)?;
-    debug_assert_eq!(admitted, count);
-    if crate::debug_trace_enabled() {
-        trace_sequence_decode(core::any::type_name::<T>(), count);
     }
     reserve_decode_sequence_storage::<SequenceSpan>(count)?;
     if count != 0 {
@@ -197,7 +200,9 @@ where
         reserve_decode_allocation_units(count)?;
     }
     note_payload_access(bytes, used);
-    let storage = reserve_decode_sequence_storage::<T>(count)?;
+    // The caller selects this path only for u8. Keep the same storage
+    // admission before allocating the vector that the caller takes over.
+    let storage = reserve_decode_sequence_storage::<u8>(count)?;
     let mut values = Vec::new();
     values
         .try_reserve(count)
@@ -209,73 +214,35 @@ where
         drop(DecodeDepthGuard::enter()?);
     }
     values.extend(byte_element_values(body, flags));
-    T::__norito_from_byte_elements(values)
-        .map(|values| Some((values, used)))
-        .map_err(|_| Error::LengthMismatch)
+    Ok(Some((values, used)))
 }
 
-/// Decode a dense one-byte element sequence: its count, then its raw bytes.
-///
-/// The count, allocation and access accounting are those of the raw `Vec<u8>`
-/// decoder; dense byte sequences of every container share that layout.
-fn decode_dense_byte_sequence<'a, T>(bytes: &[u8]) -> Result<(Vec<T>, usize), Error>
-where
-    T: DeserializePayload<'a>,
-{
-    let (len, offset) = read_seq_len_slice(bytes)?;
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let mut raw = try_decode_vec_with_capacity::<u8>(len)?;
+/// Decode the raw layout shared by `Vec<u8>` and dense byte sequences.
+pub(super) fn decode_raw_byte_sequence(bytes: &[u8]) -> Result<(Vec<u8>, usize), Error> {
+    let (slice, end) = take_prefixed_slice(bytes, 0, read_seq_len_slice)?;
+    let mut raw = try_decode_vec_with_capacity::<u8>(slice.len())?;
     raw.extend_from_slice(slice);
-    let values = T::__norito_from_byte_elements(raw).map_err(|_| Error::LengthMismatch)?;
-    record_slice_access(bytes, end);
-    Ok((values, end))
+    Ok((raw, end))
 }
 
-/// Visit every length-prefixed element span of a sequence with a known count.
-///
-/// Returns the total sequence payload length consumed from the front of `bytes`.
-/// The caller obtains `count` through the original sequence admission kernel and
-/// retains the advertised layout/decode context. This allocates no span or element graph.
-/// A containing field must still require complete consumption and decode each element
-/// with its canonical leaf kernel. This traversal authenticates no application value.
-///
-/// # Errors
-/// Preserves the original count, advertised layout, span, field and cumulative refusal.
-#[doc(hidden)]
-pub fn visit_binary_sequence_with_count(
-    bytes: &[u8],
-    flags: u8,
-    count: usize,
-    mut visit: impl FnMut(SequenceSpan) -> Result<(), Error>,
+/// Only `u8` implements the byte reconstruction hook. Scalar width alone
+/// would incorrectly select other one-byte types such as `bool` and `i8`.
+pub(super) fn is_dense_byte_sequence<'a, T: DeserializePayload<'a>>() -> bool {
+    dense_layout_active() && T::__norito_from_byte_elements(Vec::new()).is_ok()
+}
+
+/// Stream raw bytes into a collection whose count and storage have already
+/// been admitted, without creating a temporary vector or per-element spans.
+pub(super) fn visit_raw_bytes<'a, T: DeserializePayload<'a>>(
+    header: &SequenceHeader<'_>,
+    mut on_value: impl FnMut(T) -> Result<(), Error>,
 ) -> Result<usize, Error> {
-    validate_layout_code(flags)?;
-    require_context_layout(flags)?;
-    let (declared_count, mut offset) = inspect_seq_len_slice_with_flags(bytes, flags)?;
-    if declared_count != count {
-        return Err(Error::LengthMismatch);
+    let (raw, end) = header.raw_bytes();
+    record_slice_access(header.bytes, end);
+    for byte in raw.chunks_exact(1) {
+        on_value(T::__norito_scalar(byte)?)?;
     }
-    validate_binary_sequence_reservation(bytes, flags, count)?;
-    for _ in 0..count {
-        let tail = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
-        let (elem_len, header_len) = read_len_from_slice_with_flags(tail, flags)?;
-        let start = offset
-            .checked_add(header_len)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let end = start
-            .checked_add(elem_len)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        if end > bytes.len() {
-            return Err(Error::LengthMismatch);
-        }
-        visit(SequenceSpan { start, end })?;
-        offset = end;
-    }
-    Ok(offset)
+    Ok(end)
 }
 
 #[cfg(test)]
@@ -287,6 +254,106 @@ mod tests {
         write_element_sequence::<u8, _>(&mut Encoder::for_buffer(&mut bytes), values.iter())
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn byte_sequence_sources_keep_access_and_destination_charges_in_order() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let values = [0x01, 0xff];
+            let mut vector = Vec::new();
+            write_seq_len(&mut vector, values.len() as u64).unwrap();
+            vector.extend_from_slice(&values);
+            for (mut bytes, is_vector) in [(vector, true), (encode(&values), false)] {
+                let raw = is_vector || flags == DENSE_LAYOUT_CODE;
+                let used = bytes.len();
+                bytes.push(0xee);
+                let read = || {
+                    if is_vector {
+                        decode_vec_from_slice_serial::<u8>(&bytes)
+                    } else {
+                        decode_element_sequence_from_slice_serial::<u8>(&bytes)
+                    }
+                };
+                // The count and output cost one byte each per element.
+                // Framed elements also incur a span and a one-byte field.
+                let cost = values.len()
+                    * if raw {
+                        2
+                    } else {
+                        3 + size_of::<SequenceSpan>()
+                    };
+                for limit in [cost - 1, cost] {
+                    let _payload = PayloadCtxGuard::enter(&bytes);
+                    let limits = DecodeLimits::new(2, 1, 2, limit, 1);
+                    let (result, usage) = with_decode_limits_measured(limits, read);
+                    assert_eq!(usage.total_elements(), 2);
+                    if limit == cost {
+                        assert_eq!(result.unwrap(), (values.to_vec(), used));
+                        assert_eq!(usage.total_allocated_bytes(), cost);
+                        assert_eq!(payload_ctx_max_access(), Some(used));
+                    } else {
+                        assert!(matches!(result, Err(Error::TotalAllocationExceeded { .. })));
+                        assert_eq!(usage.total_allocated_bytes(), cost - values.len());
+                        let accessed = if raw { used - values.len() } else { used };
+                        assert_eq!(payload_ctx_max_access(), Some(accessed));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_byte_non_byte_types_keep_field_framing_and_validation() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let mut bytes = Vec::new();
+            write_seq_len(&mut bytes, 1).unwrap();
+            write_len_to_vec_with_flags(&mut bytes, 1, flags);
+            bytes.push(0xff);
+            let used = bytes.len();
+            bytes.push(0xee);
+            assert_eq!(
+                decode_element_sequence_from_slice_serial::<i8>(&bytes).unwrap(),
+                (vec![-1], used)
+            );
+            assert_eq!(
+                decode_vec_from_slice_serial::<i8>(&bytes).unwrap(),
+                (vec![-1], used)
+            );
+            assert!(decode_element_sequence_from_slice_serial::<bool>(&bytes).is_err());
+            assert!(decode_vec_from_slice_serial::<bool>(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn framed_byte_inspection_tracks_only_prefixes_and_leaves_rejections_to_the_caller() {
+        for flags in [0, header_flags::COMPACT_LEN] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let bytes = encode(&[0x11, 0x22, 0x33]);
+            let body = &bytes[8..];
+            let _payload = PayloadCtxGuard::enter(&bytes);
+            let limits = DecodeLimits::new(3, 0, 3, 3, 0);
+            with_decode_limits_scope(limits, || {
+                assert!(inspect_framed_byte_elements(body, 3).is_none());
+            });
+            assert!(inspect_framed_byte_elements(body, usize::MAX).is_none());
+            assert!(inspect_framed_byte_elements(body, 2).is_none());
+            assert!(inspect_framed_byte_elements(&body[1..], 3).is_none());
+            assert_eq!(payload_ctx_max_access(), Some(0));
+            assert_eq!(
+                inspect_framed_byte_elements(body, 3)
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                [0x11, 0x22, 0x33],
+            );
+            assert_eq!(payload_ctx_max_access(), Some(bytes.len() - 1));
+            let mut bad = body.to_vec();
+            bad[body.len() - 2] = 0x80;
+            assert!(inspect_framed_byte_elements(&bad, 3).is_none());
+        }
+        let _flags = DecodeFlagsGuard::enter(DENSE_LAYOUT_CODE);
+        assert!(inspect_framed_byte_elements(&[1, 3], 1).is_none());
     }
 
     #[test]
@@ -317,6 +384,99 @@ mod tests {
                     ));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn planned_count_width_and_cumulative_charges_match_the_checked_visitor() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            for count in [0_usize, 1, 127, 128] {
+                let mut bytes = Vec::new();
+                write_seq_len(&mut bytes, count as u64).unwrap();
+                for i in 0..count {
+                    write_len_to_vec_with_flags(&mut bytes, 2, flags);
+                    bytes.extend_from_slice(&(i as u16).to_le_bytes());
+                }
+                let used = bytes.len();
+                bytes.push(0xff);
+                let cost = count * (1 + core::mem::size_of::<SequenceSpan>() + 2);
+                let limits = DecodeLimits::new(count, 2, count, cost, 8);
+                let (plan, usage) =
+                    with_decode_limits_measured(limits, || plan_binary_sequence(&bytes, flags));
+                let plan = plan.unwrap();
+                assert_eq!(plan.used, used);
+                assert_eq!(usage.total_elements(), count);
+                assert_eq!(usage.total_allocated_bytes(), cost);
+
+                let mut scratch = vec![SequenceSpan { start: 0, end: 0 }; count];
+                let (prepared, prepared_usage) = with_decode_limits_measured(limits, || {
+                    prepare_element_sequence(&bytes, &mut scratch)
+                });
+                assert_eq!(prepared.unwrap().used(), used);
+                assert_eq!(scratch, plan.spans);
+                assert_eq!(prepared_usage, usage);
+
+                let (inspected, inspection_usage) =
+                    with_decode_limits_measured(limits, || inspect_element_sequence(&bytes));
+                assert_eq!(inspected.unwrap(), (count, used));
+                assert_eq!(inspection_usage.total_elements(), 0);
+                assert_eq!(inspection_usage.total_allocated_bytes(), count * 2);
+
+                let mut visited = Vec::new();
+                let consumed = visit_binary_sequence_with_count(&bytes, flags, count, |span| {
+                    visited.push(span);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(consumed, used);
+                assert_eq!(visited, plan.spans);
+                let (values, consumed) =
+                    decode_element_sequence_from_slice_serial::<u16>(&bytes).unwrap();
+                assert_eq!(consumed, used);
+                assert_eq!(values, (0..count as u16).collect::<Vec<_>>());
+                let mut seen = 0_u16;
+                let consumed = SequenceHeader::read(&bytes)
+                    .unwrap()
+                    .decode_elements::<u16>(|value| {
+                        assert_eq!(value, seen);
+                        seen += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(consumed, used);
+                assert_eq!(usize::from(seen), count);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_charges_span_storage_before_reading_an_incomplete_element() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let mut bytes = Vec::new();
+            write_seq_len(&mut bytes, 1).unwrap();
+            write_len_to_vec_with_flags(&mut bytes, 2, flags);
+            bytes.push(0x11);
+            let span = 1 + core::mem::size_of::<SequenceSpan>();
+            let plan = |budget| {
+                with_decode_limits_measured(DecodeLimits::new(1, 2, 1, budget, 8), || {
+                    plan_binary_sequence(&bytes, flags)
+                })
+            };
+            let (result, usage) = plan(span - 1);
+            assert!(
+                matches!(result, Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == span as u64)
+            );
+            assert_eq!(usage.total_allocated_bytes(), 1);
+            let (result, usage) = plan(span);
+            assert!(
+                matches!(result, Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == (span + 2) as u64)
+            );
+            assert_eq!(usage.total_allocated_bytes(), span);
+            let (result, usage) = plan(span + 2);
+            assert!(matches!(result, Err(Error::LengthMismatch)));
+            assert_eq!(usage.total_allocated_bytes(), span + 2);
         }
     }
 

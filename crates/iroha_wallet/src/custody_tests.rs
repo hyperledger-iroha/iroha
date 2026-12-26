@@ -63,6 +63,72 @@ fn generated_wallet_is_private_native_and_public_output_has_no_key() {
 }
 
 #[test]
+fn stock_wallet_reopens_as_the_same_single_key_ml_dsa_65_account() {
+    let (temporary, store) = fixture();
+    let network = network();
+    let info = store.create_stock("stock", &network).unwrap();
+    drop(store);
+
+    let reopened = WalletStore::open(&temporary.path().join("wallets"), None).unwrap();
+    assert_eq!(reopened.show("stock").unwrap(), info);
+    let loaded = reopened.load_config("stock").unwrap();
+    assert_eq!(loaded.network_id, network.network_id);
+    assert_eq!(
+        loaded.account_chain_discriminant,
+        network.chain_discriminant
+    );
+    assert_eq!(loaded.key_pair.algorithm(), Algorithm::MlDsa);
+    assert_eq!(loaded.account.single_key_algorithm(), Ok(Algorithm::MlDsa));
+    assert_eq!(loaded.key_pair.public_key().to_string(), info.public_key);
+    assert_eq!(
+        loaded.account,
+        AccountId::of(loaded.key_pair.public_key().clone())
+    );
+    let _profile = ChainDiscriminantGuard::enter(network.chain_discriminant);
+    assert_eq!(loaded.account.to_string(), info.account_id);
+
+    let directory = info.config_path.parent().unwrap();
+    assert_eq!(fs::read_dir(directory).unwrap().count(), 3);
+    for file in ["wallet.json", "client.toml", "private.key"] {
+        let metadata = directory.join(file).metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+    }
+}
+
+#[test]
+fn stock_wallets_are_independent_and_never_adopt_an_existing_signer() {
+    let (_temporary, store) = fixture();
+    let network = network();
+    let owner = store.create_stock("owner", &network).unwrap();
+    let relayer = store.create_stock("relayer", &network).unwrap();
+    assert_ne!(owner.public_key, relayer.public_key);
+    assert_ne!(owner.account_id, relayer.account_id);
+    assert!(store.create_stock("owner", &network).is_err());
+    assert_eq!(store.show("owner").unwrap(), owner);
+
+    let existing = store
+        .import_key_pair("existing", &network, &key(77))
+        .unwrap();
+    assert!(store.create_stock("existing", &network).is_err());
+    assert_eq!(store.show("existing").unwrap(), existing);
+    assert_eq!(
+        store.load_config("existing").unwrap().key_pair.algorithm(),
+        Algorithm::Ed25519
+    );
+}
+
+#[test]
+fn stock_wallet_rejects_invalid_context_before_publication() {
+    let (_temporary, store) = fixture();
+    let mut context = network();
+    assert!(store.create_stock("../stock", &context).is_err());
+    context.chain_discriminant = 0;
+    assert!(store.create_stock("stock", &context).is_err());
+    assert!(store.list().unwrap().is_empty());
+}
+
+#[test]
 fn wallets_are_distinct_sorted_and_duplicate_names_never_replace() {
     let (_temporary, store) = fixture();
     let z = store.create("zebra", &network()).unwrap();

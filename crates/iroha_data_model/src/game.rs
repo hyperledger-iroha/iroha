@@ -1,12 +1,17 @@
 //! Generic deterministic multiplayer session manifests, authorization and retained consensus state.
+pub mod stock;
+pub use stock::stock_replay_profile_id_v1;
+
 pub use crate::game_resources::*;
 use crate::{NetworkId, account::AccountId, asset::AssetDefinitionId};
-use iroha_crypto::{Hash, PublicKey, Signature};
+use iroha_crypto::{Algorithm, Hash, PublicKey, Signature};
 use iroha_primitives::numeric::Quantity;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 /// Maximum participants admitted by the generic bounded lifecycle.
 pub const GAME_MAX_PARTICIPANTS_V1: usize = 32;
+/// Maximum canonical replay bytes on a signed Stock checkpoint, before profile-specific checks.
+pub const GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1: usize = 512 * 1024;
 /// Consensus blocks for the immutable checkpoint selection window.
 pub const GAME_CHECKPOINT_WINDOW_BLOCKS_V1: u64 = 30;
 /// Consensus blocks per forced commitment or reveal phase.
@@ -93,6 +98,17 @@ game_record! {
   pub payout_policy:GamePayoutPolicyV1,
  }
 }
+impl GameManifestV1 {
+    /// The sole signature suite for invitations and gameplay in this execution profile.
+    #[must_use]
+    pub fn gameplay_algorithm(&self) -> Algorithm {
+        if self.profile_id == stock_replay_profile_id_v1() {
+            Algorithm::MlDsa
+        } else {
+            Algorithm::Ed25519
+        }
+    }
+}
 game_record! {
  /// Canonical `GameOutcomeV1` with application-independent bounded fields.
  #[derive(norito::NoritoSchema)]
@@ -124,7 +140,7 @@ game_record! {
  pub struct GameParticipantV1 {
   /// Wallet that authorizes the exact stake and receives any eventual payout.
   pub account:AccountId,
-  /// Ed25519 gameplay key with no wallet-spending authority.
+  /// Profile-specific gameplay key with no wallet-spending authority.
   pub input_key:PublicKey,
   /// Immutable participant data interpreted only by the selected application adapter.
   pub application_data:Vec<u8>,
@@ -156,7 +172,7 @@ game_record! {
  pub struct GameSlotSignatureV1 {
   /// Permanent participant slot assigned at admission.
   pub slot:u8,
-  /// Canonical Ed25519 signature over the exact domain-separated body.
+  /// Canonical profile-specific signature over the exact domain-separated body.
   pub signature:Signature,
  }
 }
@@ -170,6 +186,41 @@ game_record! {
   /// Every original participant signature in increasing slot order.
   pub signatures:Vec<GameSlotSignatureV1>,
  }
+}
+game_record! {
+ /// Certified checkpoint in the replay session storage and Stock instruction definitions.
+ #[derive(norito::NoritoSchema)]
+ #[norito_schema(name = "iroha_data_model::game::SignedStockCheckpointV1")]
+ pub struct SignedStockCheckpointV1 {
+  /// Cumulative certified checkpoint.
+  pub checkpoint:GameCheckpointV1,
+  /// Every original participant signature in increasing slot order.
+  pub signatures:Vec<GameSlotSignatureV1>,
+  /// Canonical Stock input prefix. Required even when empty at genesis or for other profiles.
+  pub replay:Vec<u8>,
+ }
+}
+impl From<SignedGameCheckpointV1> for SignedStockCheckpointV1 {
+    fn from(signed: SignedGameCheckpointV1) -> Self {
+        Self {
+            checkpoint: signed.checkpoint,
+            signatures: signed.signatures,
+            replay: Vec::new(),
+        }
+    }
+}
+impl TryFrom<SignedStockCheckpointV1> for SignedGameCheckpointV1 {
+    type Error = &'static str;
+
+    fn try_from(signed: SignedStockCheckpointV1) -> Result<Self, Self::Error> {
+        if !signed.replay.is_empty() {
+            return Err("the installed game checkpoint cannot represent a Stock replay");
+        }
+        Ok(Self {
+            checkpoint: signed.checkpoint,
+            signatures: signed.signatures,
+        })
+    }
 }
 game_record! {
  /// Canonical `GameCommitmentSetV1` with application-independent bounded fields.
@@ -201,7 +252,7 @@ game_record! {
   pub slot:u8,
   /// Hash of exact session, epoch, tick, slot, opaque payload and salt.
   pub commitment:Hash,
-  /// Canonical Ed25519 signature over the exact domain-separated body.
+  /// Canonical profile-specific signature over the exact domain-separated body.
   pub signature:Signature,
  }
 }
@@ -295,11 +346,77 @@ game_record! {
   pub claimed:bool,
  }
 }
-game_record! {
- /// Canonical `GameSessionRecordV1` with application-independent bounded fields.
- #[derive(norito::NoritoSchema)]
- #[norito_schema(name = "iroha_data_model::game::GameSessionRecordV1")]
- pub struct GameSessionRecordV1 {
+// Keep the common fields in wire order and move each exactly once during migration.
+// Both rows have their own schema identity and exactly one checkpoint decoder.
+macro_rules! game_session_records {
+    (
+        $($(#[$head_doc:meta])* pub $head:ident : $head_ty:ty,)*
+        @checkpoint
+        $($(#[$tail_doc:meta])* pub $tail:ident : $tail_ty:ty,)*
+    ) => {
+        game_record! {
+            /// Installed game session row and public game session query result.
+            #[derive(norito::NoritoSchema)]
+            #[norito_schema(name = "iroha_data_model::game::GameSessionRecordV1")]
+            pub struct GameSessionRecordV1 {
+                $($(#[$head_doc])* pub $head: $head_ty,)*
+                /// Cumulative certified checkpoint. Genesis needs no signatures.
+                pub checkpoint: Option<SignedGameCheckpointV1>,
+                $($(#[$tail_doc])* pub $tail: $tail_ty,)*
+            }
+        }
+        game_record! {
+            /// Game session row selected by the Stock replay release.
+            #[derive(norito::NoritoSchema)]
+            #[norito_schema(name = "iroha_data_model::game::ReplayGameSessionV1")]
+            pub struct ReplayGameSessionV1 {
+                $($(#[$head_doc])* pub $head: $head_ty,)*
+                /// Cumulative certified checkpoint including the explicit replay prefix.
+                pub checkpoint: Option<SignedStockCheckpointV1>,
+                $($(#[$tail_doc])* pub $tail: $tail_ty,)*
+            }
+        }
+        impl From<GameSessionRecordV1> for ReplayGameSessionV1 {
+            fn from(row: GameSessionRecordV1) -> Self {
+                Self {
+                    $($head: row.$head,)*
+                    checkpoint: row.checkpoint.map(Into::into),
+                    $($tail: row.$tail,)*
+                }
+            }
+        }
+        impl ReplayGameSessionV1 {
+            /// Check an exact staged copy against the installed source without cloning either row.
+            #[must_use]
+            pub fn matches_predecessor(&self, original: &GameSessionRecordV1) -> bool {
+                let checkpoint_matches = match (&self.checkpoint, &original.checkpoint) {
+                    (None, None) => true,
+                    (Some(copy), Some(source)) => {
+                        copy.replay.is_empty()
+                            && copy.checkpoint == source.checkpoint
+                            && copy.signatures == source.signatures
+                    }
+                    _ => false,
+                };
+                checkpoint_matches
+                    $(&& self.$head == original.$head)*
+                    $(&& self.$tail == original.$tail)*
+            }
+        }
+        impl TryFrom<ReplayGameSessionV1> for GameSessionRecordV1 {
+            type Error = &'static str;
+
+            fn try_from(row: ReplayGameSessionV1) -> Result<Self, Self::Error> {
+                Ok(Self {
+                    $($head: row.$head,)*
+                    checkpoint: row.checkpoint.map(SignedGameCheckpointV1::try_from).transpose()?,
+                    $($tail: row.$tail,)*
+                })
+            }
+        }
+    };
+}
+game_session_records! {
   /// Canonical version bound by the session or proof.
   pub version:u16,
   /// Canonical network id bound by the session or proof.
@@ -340,8 +457,7 @@ game_record! {
   pub epoch:u64,
   /// Consensus height through which the current phase accepts evidence.
   pub deadline_height:u64,
-  /// Cumulative certified checkpoint; the native genesis checkpoint needs no signatures.
-  pub checkpoint:Option<SignedGameCheckpointV1>,
+  @checkpoint
   /// Certified pending input frontier that cannot be discarded after disclosure.
   pub pending_certificate:Option<GameCommitmentSetV1>,
   /// Next batch boundary for permissionless forced progress.
@@ -362,7 +478,6 @@ game_record! {
   pub terminal_at_height:Option<u64>,
   /// Opaque canonical application result, authenticated by the execution proof.
   pub result:Option<GameOutcomeV1>,
- }
 }
 /// Monotone lifecycle phases; only proof validation authorizes settlement.
 #[derive(
@@ -487,7 +602,7 @@ game_record! {
     pub struct GameAdmissionParticipantV1 {
         /// Wallet authorizing admission.
         pub account: AccountId,
-        /// Race-specific Ed25519 gameplay authority.
+        /// Profile-specific gameplay authority.
         pub input_key: PublicKey,
         /// Compiled adapter data approved by the wallet.
         pub application_data: Vec<u8>,
@@ -537,10 +652,28 @@ game_record! {
 impl GameAdmissionBodyV1 {
     /// Project immutable facts without sorting, normalizing or accepting aliases.
     pub fn from_session(session: &GameSessionRecordV1) -> Self {
+        Self::from_admission_parts(
+            &session.participants,
+            &session.item_stakes,
+            &session.resources,
+        )
+    }
+    /// Project the same immutable admission from a replay session.
+    pub fn from_replay_session(session: &ReplayGameSessionV1) -> Self {
+        Self::from_admission_parts(
+            &session.participants,
+            &session.item_stakes,
+            &session.resources,
+        )
+    }
+    fn from_admission_parts(
+        participants: &[GameParticipantV1],
+        item_stakes: &[GameItemStakeV1],
+        resources: &[GameResourceReservationRecordV1],
+    ) -> Self {
         Self {
             version: 1,
-            participants: session
-                .participants
+            participants: participants
                 .iter()
                 .map(|p| GameAdmissionParticipantV1 {
                     account: p.account.clone(),
@@ -548,8 +681,7 @@ impl GameAdmissionBodyV1 {
                     application_data: p.application_data.clone(),
                 })
                 .collect(),
-            wagers: session
-                .item_stakes
+            wagers: item_stakes
                 .iter()
                 .map(|item| GameAdmissionWagerV1 {
                     slot: item.slot,
@@ -557,8 +689,7 @@ impl GameAdmissionBodyV1 {
                     metadata_hash: item.metadata_hash,
                 })
                 .collect(),
-            resources: session
-                .resources
+            resources: resources
                 .iter()
                 .map(|r| GameAdmissionResourceV1 {
                     slot: r.slot,
@@ -570,7 +701,8 @@ impl GameAdmissionBodyV1 {
                 .collect(),
         }
     }
-    /// Validate bounded canonical authorization geometry. Adapters impose their own exact roster requirements.
+    /// Validate the canonical admission for the original Ed25519 game profiles.
+    /// Session handlers must use [`Self::validate_for_manifest`] instead.
     ///
     /// # Errors
     ///
@@ -579,6 +711,31 @@ impl GameAdmissionBodyV1 {
     /// NFT identity; invalid participant slots; non-increasing wager slots or resource
     /// slot/role pairs; or too many resources for one participant.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_algorithm(Algorithm::Ed25519)
+    }
+
+    /// Validate the immutable roster against the manifest's signature suite.
+    /// Compiled adapters separately constrain the roster size and participant data.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed admission geometry, mismatched input or invitation keys, and
+    /// Stock wallets without a distinct single-key ML-DSA-65 spending authority.
+    pub fn validate_for_manifest(&self, manifest: &GameManifestV1) -> Result<(), String> {
+        let algorithm = manifest.gameplay_algorithm();
+        if let GameAccessV1::Invite(key) = &manifest.access
+            && key.try_algorithm().ok() != Some(algorithm)
+        {
+            return Err("game invitation key does not match its execution profile".into());
+        }
+        if algorithm == Algorithm::MlDsa && (!self.wagers.is_empty() || !self.resources.is_empty())
+        {
+            return Err("Stock does not accept NFT wagers or equipment".into());
+        }
+        self.validate_for_algorithm(algorithm)
+    }
+
+    fn validate_for_algorithm(&self, algorithm: Algorithm) -> Result<(), String> {
         use std::collections::BTreeSet;
         if self.version != 1
             || self.participants.len() > GAME_MAX_PARTICIPANTS_V1
@@ -593,11 +750,27 @@ impl GameAdmissionBodyV1 {
             if p.account.to_string().len() > GAME_RESOURCE_MAX_ACCOUNT_ID_BYTES_V1
                 || p.account.encode().len() > GAME_ADMISSION_MAX_ACCOUNT_ENCODED_BYTES_V1
                 || p.application_data.len() > GAME_ADMISSION_MAX_PARTICIPANT_DATA_BYTES_V1
-                || p.input_key.algorithm() != iroha_crypto::Algorithm::Ed25519
+                || p.input_key.try_algorithm().ok() != Some(algorithm)
                 || !accounts.insert(&p.account)
                 || !keys.insert(&p.input_key)
             {
                 return Err("invalid or duplicated game admission participant".into());
+            }
+            if algorithm == Algorithm::MlDsa {
+                let (_, input) = p
+                    .input_key
+                    .borrowed_parts()
+                    .map_err(|_| "invalid Stock input key")?;
+                let gameplay_id = crate::account::AccountIdBytes::single_key(algorithm, input)
+                    .map_err(|_| "invalid Stock input key commitment")?;
+                if p.account.single_key_algorithm() != Ok(algorithm)
+                    || self
+                        .participants
+                        .iter()
+                        .any(|player| player.account.id_bytes() == &gameplay_id)
+                {
+                    return Err("Stock requires distinct ML-DSA-65 wallet and gameplay keys".into());
+                }
             }
         }
         let mut nfts = BTreeSet::new();
@@ -655,4 +828,122 @@ mod additional_frame_owner_identity_tests {
             "iroha_data_model::game::GameAdmissionBodyV1",
         );
     }
+}
+
+/// Derive custody without ever deriving a signing scalar.
+pub fn game_custody_account_v1(
+    network: &NetworkId,
+    session: &Hash,
+    asset: &AssetDefinitionId,
+) -> AccountId {
+    AccountId::protocol(
+        crate::account::protocol_domains::GAME_CUSTODY,
+        &[
+            network.as_bytes(),
+            session.as_ref(),
+            asset.to_string().as_bytes(),
+        ],
+    )
+}
+
+/// Hash the exact chain-selected history, not a relayer-provided projection.
+pub fn game_dispute_root_v1(session: &GameSessionRecordV1) -> Hash {
+    dispute_root(
+        &session.network_id,
+        session.session_id,
+        session.epoch,
+        session.checkpoint.as_ref().map(|c| c.checkpoint),
+        &session.transcript_anchors,
+        &session.forced_batches,
+    )
+}
+
+/// Hash the same dispute history after the replay storage migration.
+pub fn replay_game_dispute_root_v1(session: &ReplayGameSessionV1) -> Hash {
+    dispute_root(
+        &session.network_id,
+        session.session_id,
+        session.epoch,
+        session.checkpoint.as_ref().map(|c| c.checkpoint),
+        &session.transcript_anchors,
+        &session.forced_batches,
+    )
+}
+
+fn dispute_root(
+    network: &NetworkId,
+    session_id: Hash,
+    epoch: u64,
+    checkpoint: Option<GameCheckpointV1>,
+    anchors: &[GameTranscriptAnchorV1],
+    batches: &[GameForcedBatchV1],
+) -> Hash {
+    game_message_hash_v1(
+        network,
+        "dispute-history",
+        &(
+            session_id,
+            epoch,
+            checkpoint,
+            anchors.to_vec(),
+            batches.to_vec(),
+        ),
+    )
+}
+
+/// Divide at the immutable quantum, awarding at most one extra unit per ordered winner.
+///
+/// # Errors
+/// Rejects invalid precision, unrepresentable quantities and inexact splits.
+pub fn game_winner_amounts_v1(
+    pool: &Quantity,
+    recipient_count: usize,
+    scale: u32,
+) -> Result<Vec<Quantity>, &'static str> {
+    use iroha_primitives::numeric::{MAX_DECIMAL_SCALE, Numeric, RoundingMode};
+    if recipient_count == 0
+        || recipient_count > GAME_MAX_PARTICIPANTS_V1
+        || scale > MAX_DECIMAL_SCALE
+        || pool.scale() > scale
+    {
+        return Err("session payout recipient count or precision is invalid");
+    }
+    if recipient_count == 1 {
+        return Ok(vec![pool.clone()]);
+    }
+    let share = pool
+        .try_mul_div_decimal_round(
+            &Numeric::one(),
+            &Numeric::from(recipient_count as u64),
+            scale,
+            RoundingMode::Floor,
+        )
+        .map_err(|_| "session payout division overflow")?;
+    let quantum = Quantity::try_from_numeric(
+        Numeric::try_new(1_u32, scale)
+            .map_err(|_| "session payout quantum cannot be represented")?,
+    )
+    .map_err(|_| "session payout quantum cannot be represented")?;
+    let mut remaining = pool.clone();
+    let mut amounts = vec![share; recipient_count];
+    for amount in &amounts {
+        remaining = remaining
+            .checked_sub(amount)
+            .map_err(|_| "session payout liability underflow")?;
+    }
+    for amount in &mut amounts {
+        if remaining.is_zero() {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(&quantum)
+            .map_err(|_| "session payout remainder is below its frozen quantum")?;
+        *amount = amount
+            .checked_add(&quantum)
+            .map_err(|_| "session payout residual unit overflow")?;
+    }
+    if !remaining.is_zero() {
+        return Err("session payout remainder exceeds one unit per winner");
+    }
+    Ok(amounts)
 }

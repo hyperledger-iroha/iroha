@@ -3,9 +3,11 @@ pub use self::model::SettlementId;
 mod atomic;
 mod id;
 mod payment_projection;
+mod payment_return;
 pub use payment_projection::{
     AtomicPaymentProjectionError, project_atomic_payment_receipt_unverified,
 };
+pub use payment_return::{NativePaymentPartialReturnLink, NativePaymentReturnLink};
 #[cfg(test)]
 mod id_tests;
 use super::*;
@@ -23,7 +25,7 @@ pub use atomic::{
 };
 use derive_more::{Constructor, Display};
 use getset::{CopyGetters, Getters};
-use iroha_crypto::{Hash, HashOf, derive_non_signing_ed25519_public_key};
+use iroha_crypto::{Hash, HashOf};
 use iroha_data_model_derive::model;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
@@ -34,7 +36,6 @@ use norito::codec::{Decode, Encode};
 
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::collections::{BTreeMap, BTreeSet};
-const FX_CORRIDOR_ESCROW_ACCOUNT_DOMAIN_V1: &[u8] = b"iroha:fx-corridor:escrow-account:v1";
 #[model]
 mod model {
     use super::*;
@@ -356,16 +357,27 @@ pub fn fx_corridor_escrow_account_id_v1(
     corridor_id: &FxCorridorId,
     asset_definition_id: &AssetDefinitionId,
 ) -> AccountId {
-    let corridor_id = corridor_id.encode();
-    let asset_definition_id = asset_definition_id.encode();
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        FX_CORRIDOR_ESCROW_ACCOUNT_DOMAIN_V1,
+    // The bare V1 compact layout frames each UUID byte with a one-byte
+    // length. Both lengths enclosing the bounded name fit in two bytes.
+    // Each data space contains one framed u64. Each of the four remaining
+    // corridor fields has a one-byte outer length.
+    const ASSET_BYTES: usize = 16 * 2;
+    const CORRIDOR_BYTES: usize =
+        2 + 2 + iroha_model_base::name::MAX_NAME_BYTES + 2 * (1 + 8) + 2 * ASSET_BYTES + 4;
+    let mut corridor = [0; CORRIDOR_BYTES];
+    let mut asset = [0; ASSET_BYTES];
+    let corridor_len = norito::codec::encode_adaptive_into(corridor_id, &mut &mut corridor[..])
+        .expect("bounded compact FX corridor");
+    let asset_len = norito::codec::encode_adaptive_into(asset_definition_id, &mut &mut asset[..])
+        .expect("bounded compact FX asset");
+    AccountId::protocol(
+        crate::account::protocol_domains::FX_CORRIDOR_ESCROW,
         &[
             network_id.as_bytes(),
-            corridor_id.as_slice(),
-            asset_definition_id.as_slice(),
+            &corridor[..corridor_len],
+            &asset[..asset_len],
         ],
-    ))
+    )
 }
 /// Complete governed set of native FX corridor policies.
 #[derive(
@@ -429,7 +441,7 @@ impl FxCorridorPolicyRegistry {
     pub fn from_custom_parameter(
         custom: &crate::parameter::CustomParameter,
     ) -> Result<Option<Self>, norito::Error> {
-        if custom.id() != &Self::parameter_id() {
+        if custom.id().name().as_ref() != Self::PARAMETER_ID_STR {
             return Ok(None);
         }
         Ok(Some(custom.payload().try_into_any_norito::<Self>()?))
@@ -931,60 +943,36 @@ impl SettlementInstructionBox {
     /// Stable Norito wire identifier for boxed settlement instructions.
     pub const WIRE_ID: &'static str = "iroha.settlement";
 }
-fn settlement_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_settlement_decode_from_slice {
-    ($ty:ty { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = settlement_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_settlement_decode_from_slice!(DvpIsi {
+super::impl_aos_decode_from_slice!(DvpIsi {
     settlement_id: SettlementId,
     delivery_leg: SettlementLeg,
     payment_leg: SettlementLeg,
     plan: SettlementPlan,
     metadata: Metadata,
 });
-impl_settlement_decode_from_slice!(PvpIsi {
+super::impl_aos_decode_from_slice!(PvpIsi {
     settlement_id: SettlementId,
     primary_leg: SettlementLeg,
     counter_leg: SettlementLeg,
     plan: SettlementPlan,
     metadata: Metadata,
 });
-impl_settlement_decode_from_slice!(SetFxCorridorPolicy {
+super::impl_aos_decode_from_slice!(SetFxCorridorPolicy {
     policy: FxCorridorPolicy,
 });
-impl_settlement_decode_from_slice!(FundFxCorridorEscrow {
+super::impl_aos_decode_from_slice!(FundFxCorridorEscrow {
     policy_id: Name,
     expected_policy_revision: u64,
     destination_asset_definition_id: AssetDefinitionId,
     amount: Quantity,
 });
-impl_settlement_decode_from_slice!(RefundFxCorridorEscrow {
+super::impl_aos_decode_from_slice!(RefundFxCorridorEscrow {
     policy_id: Name,
     expected_policy_revision: u64,
     destination_asset_definition_id: AssetDefinitionId,
     amount: Quantity,
 });
-impl_settlement_decode_from_slice!(SettleFxCorridor {
+super::impl_aos_decode_from_slice!(SettleFxCorridor {
     policy_id: Name,
     expected_policy_revision: u64,
     source_asset_definition_id: AssetDefinitionId,
@@ -995,55 +983,15 @@ impl_settlement_decode_from_slice!(SettleFxCorridor {
     expected_destination_amount: Quantity,
     oracle_evidence: FxCorridorOracleEvidence,
 });
-impl<'a> norito::core::DecodeFromSlice<'a> for SettlementInstructionBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = settlement_decode_flags();
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Dvp(super::decode_aos_slice_field::<DvpIsi>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::Pvp(super::decode_aos_slice_field::<PvpIsi>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::SetFxCorridorPolicy(super::decode_aos_slice_field::<SetFxCorridorPolicy>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            3 => Self::FundFxCorridorEscrow(super::decode_aos_slice_field::<FundFxCorridorEscrow>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            4 => Self::RefundFxCorridorEscrow(super::decode_aos_slice_field::<
-                RefundFxCorridorEscrow,
-            >(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            5 => Self::SettleFxCorridor(super::decode_aos_slice_field::<SettleFxCorridor>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            6 => Self::Atomic(super::decode_aos_slice_field::<SettleAtomic>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid SettlementInstructionBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
+super::impl_box_decode_from_slice!(SettlementInstructionBox {
+    0 => Dvp(DvpIsi),
+    1 => Pvp(PvpIsi),
+    2 => SetFxCorridorPolicy(SetFxCorridorPolicy),
+    3 => FundFxCorridorEscrow(FundFxCorridorEscrow),
+    4 => RefundFxCorridorEscrow(RefundFxCorridorEscrow),
+    5 => SettleFxCorridor(SettleFxCorridor),
+    6 => Atomic(SettleAtomic),
+});
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1455,6 +1403,78 @@ mod tests {
         assert_ne!(first, other_network);
         assert_ne!(first, other_asset);
         assert_ne!(first, other_corridor);
+    }
+
+    #[test]
+    fn fx_protocol_escrow_keeps_its_derivation_through_the_registry() {
+        let policy = fx_policy();
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::new(b"fx-network-one"),
+        ));
+        let corridor = policy.corridor_id();
+        let asset = &policy.destination_asset_definition_id;
+        // The protocol-class commitment of the same domain and fields
+        // (`specs/account_id_commitment.md` section 3).
+        let domain = crate::account::protocol_domains::FX_CORRIDOR_ESCROW;
+        assert_eq!(domain.as_bytes(), b"iroha:fx-corridor:escrow-account:v1");
+        let expected = AccountId::from_id_bytes(crate::account::AccountIdBytes::protocol(
+            domain,
+            &[
+                network.as_bytes(),
+                corridor.encode().as_slice(),
+                asset.encode().as_slice(),
+            ],
+        ));
+        let derived = fx_corridor_escrow_account_id_v1(&network, &corridor, asset);
+        assert_eq!(derived, expected);
+        assert_eq!(derived.class(), crate::account::AccountClass::Protocol);
+    }
+
+    #[test]
+    fn fx_escrow_preserves_exact_compact_fields_under_all_caller_layouts() {
+        use norito::core::{WireLayout, WireLayoutGuard};
+        let network =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"fx-network")));
+        let mut corridor = fx_policy().corridor_id();
+        let asset = &corridor.destination_asset_definition_id;
+        for length in [1, 126, 127, 128, iroha_model_base::name::MAX_NAME_BYTES] {
+            corridor.policy_id = "x".repeat(length).parse().unwrap();
+            let expected = AccountId::protocol(
+                crate::account::protocol_domains::FX_CORRIDOR_ESCROW,
+                &[network.as_bytes(), &corridor.encode(), &asset.encode()],
+            );
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let _layout = WireLayoutGuard::enter(layout);
+                assert_eq!(
+                    fx_corridor_escrow_account_id_v1(&network, &corridor, asset),
+                    expected
+                );
+                assert_eq!(norito::core::effective_layout(), layout);
+            }
+        }
+    }
+
+    #[test]
+    fn fx_registry_checks_exact_parameter_name_before_decoding() {
+        use crate::parameter::CustomParameter;
+        let mut registry = FxCorridorPolicyRegistry::default();
+        registry.upsert(fx_policy());
+        let matching = registry.clone().into_custom_parameter();
+        assert_eq!(
+            FxCorridorPolicyRegistry::from_custom_parameter(&matching).unwrap(),
+            Some(registry)
+        );
+        let malformed = iroha_primitives::json::Json::new(17_u64);
+        let other = CustomParameter::new(
+            "iroha:fx_corridor_policies_other".parse().unwrap(),
+            malformed.clone(),
+        );
+        assert_eq!(
+            FxCorridorPolicyRegistry::from_custom_parameter(&other).unwrap(),
+            None
+        );
+        let bad = CustomParameter::new(FxCorridorPolicyRegistry::parameter_id(), malformed);
+        assert!(FxCorridorPolicyRegistry::from_custom_parameter(&bad).is_err());
     }
 
     #[test]

@@ -42,10 +42,11 @@ _INSTRUCTION = re.compile(r"        \S.*;")
 def _functions(mir):
     """Every MIR function as (name, params, ret, body). All headers must parse."""
     out = []
-    for m in re.finditer(r"^fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{$", mir, re.M):
+    for m in re.finditer(r"^fn .*$", mir, re.M):
+        name, params, result = reader.function_header(m[0])
         end = mir.find("\n}", m.end())
-        _require(end >= 0, f"unterminated {m[1]}")
-        out.append((m[1], m[2], m[3], mir[m.end():end]))
+        _require(end >= 0, f"unterminated {name}")
+        out.append((name, params, result, mir[m.end():end]))
     _require(out and len(out) == len(re.findall(r"^fn ", mir, re.M)), "unrecognized function header")
     return tuple(out)
 
@@ -112,7 +113,7 @@ DYNAMIC_CALLEES = {
     ("sign", "<dyn Signer as Signer>::sign"),
     ("record_vote", "<dyn Signer as Signer>::sign_prepare"),
     ("send_proposal::{closure#7}", "<dyn Signer as Signer>::sign_proposal"),
-    ("on_echo", "<dyn Crypto as Crypto>::verify"),
+    ("on_echo", "<dyn crypto::Crypto as crypto::Crypto>::verify"),
 }
 
 # The tracked state: every write or mutable loan of it is a signer write.
@@ -161,7 +162,7 @@ CALLERS = {"record_vote": {"cast_vote"}, "cast_vote": {"try_prepare", "try_commi
 
 # Every constructor of a released own vote or timeout, and every caller of route.
 RELEASES = {
-    "WireMessage::Vote": {"route"},
+    "WireMessage::Vote": {"route", "replay_prepare"},
     "WireMessage::Timeout": {"sign_timeout", "rebroadcast"},
     "route": {"cast_vote", "raise_stage", "retransmit_tick"},
 }
@@ -345,8 +346,8 @@ ADVANCE_ROWS = {
         "_10 = std::option::Option::<TimeoutVote>::take(move _11) -> [return: bb6, unwind continue];"],
     6: ["_12 = <Mine as Default>::default() -> [return: bb7, unwind: bb31];"],
     7: ["_9 = Mine { proposal: move (_12.0: std::option::Option<message::Proposal>), "
-        "prepare: copy (_12.1: std::option::Option<message::Vote>), "
-        "commit: copy (_12.2: std::option::Option<message::Vote>), timeout: move _10 };",
+        "prepare: move (_12.1: std::option::Option<message::Vote>), "
+        "commit: move (_12.2: std::option::Option<message::Vote>), timeout: move _10 };",
         "drop(((*_1).40: machine::Mine)) -> [return: bb8, unwind: bb9];"],
     8: ["((*_1).40: machine::Mine) = move _9;",
         "drop((_12.3: std::option::Option<message::TimeoutVote>)) -> [return: bb10, unwind continue];"],
@@ -354,9 +355,9 @@ ADVANCE_ROWS = {
     29: ["_40 = propose::<impl Core>::propose(copy _1) -> [return: bb30, unwind continue];"],
 }
 MINE_DEFAULT = [
-    "_1 = <std::option::Option<Proposal> as Default>::default() -> [return: bb1, unwind continue];",
-    "_2 = <std::option::Option<Vote> as Default>::default() -> [return: bb2, unwind: bb5];",
-    "_3 = <std::option::Option<Vote> as Default>::default() -> [return: bb3, unwind: bb5];",
+    "_1 = <std::option::Option<message::Proposal> as Default>::default() -> [return: bb1, unwind continue];",
+    "_2 = <std::option::Option<Vote> as Default>::default() -> [return: bb2, unwind: bb7];",
+    "_3 = <std::option::Option<Vote> as Default>::default() -> [return: bb3, unwind: bb6];",
     "_4 = <std::option::Option<TimeoutVote> as Default>::default() -> [return: bb4, unwind: bb5];",
     "_0 = Mine { proposal: move _1, prepare: move _2, commit: move _3, timeout: move _4 };",
 ]
@@ -377,9 +378,13 @@ def _check_advance(load, mir):
             + r"mod\.rs:\d+:\d+: \d+:\d+>::default", f[0]) and f[2] in ("Mine", "machine::Mine")]
     _require(len(hits) == 1, "Mine::default")
     _, default = _graph("Mine::default", hits[0][3])
-    _require(sorted(default) == list(range(7))
-             and [r for bb in range(5) for r in default[bb][1]] == MINE_DEFAULT + ["return;"],
-             "Mine::default rows")
+    # Dropping the non-Copy votes on unwind must never reach a normal successor.
+    expected = {bb: (False, [row]) for bb, row in enumerate(MINE_DEFAULT[:4])}
+    expected[4] = (False, [MINE_DEFAULT[4], "return;"])
+    for bb, local in ((5, 3), (6, 2), (7, 1)):
+        expected[bb] = (True, [f"drop(_{local}) -> [return: bb{bb + 1}, unwind terminate(cleanup)];"])
+    expected[8] = (True, ["resume;"])
+    _require(default == expected, "Mine::default rows")
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +411,7 @@ LOCK_TILE = '''0 _122 = const false; | _120 = const false; | _123 = const false;
 18 _39 = &((*_1).23: topology::Topology); | _38 = Topology::round(move _39, copy _27) -> [return: bb20, unwind: bb87];
 19 _35 = const false; | goto -> bb23;
 20 _42 = &(_2.7: types::Bitmap); | _41 = types::Bitmap::ones(move _42) -> [return: bb21, unwind: bb73];
-21 _40 = &mut _41; | _44 = &_38; | _43 = λ1 { round: move _44 }; | _35 = <FlatMap<Enumerate<std::slice::Iter<'_, u8>>, std::iter::Map<Filter<std::ops::Range<u32>, {closure@crates/iroha_sumeragi/src/types.rs:236:25: 236:35}>, {closure@crates/iroha_sumeragi/src/types.rs:237:22: 237:32}>, {closure@crates/iroha_sumeragi/src/types.rs:234:44: 234:64}> as Iterator>::any::<λ1>(move _40, move _43) -> [return: bb22, unwind: bb73];
+21 _40 = &mut _41; | _44 = &_38; | _43 = λ1 { round: move _44 }; | _35 = <FlatMap<Enumerate<std::slice::Iter<'_, u8>>, std::iter::Map<Filter<std::ops::Range<u32>, {closure@crates/iroha_sumeragi/src/types.rs:223:25: 223:35}>, {closure@crates/iroha_sumeragi/src/types.rs:224:22: 224:32}>, {closure@crates/iroha_sumeragi/src/types.rs:221:44: 221:64}> as Iterator>::any::<λ1>(move _40, move _43) -> [return: bb22, unwind: bb73];
 22 drop(_38) -> [return: bb23, unwind: bb87];
 23 _48 = &_3; | _49 = const machine::votes::<impl machine::Core>::on_qc::promoted[3]; | _47 = <PqcVia as PartialEq>::eq(move _48, move _49) -> [return: bb24, unwind: bb87];
 24 switchInt(move _47) -> [0: bb26, otherwise: bb25];

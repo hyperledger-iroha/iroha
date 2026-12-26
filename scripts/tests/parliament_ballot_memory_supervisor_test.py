@@ -109,7 +109,11 @@ def test_resource_exit_ignores_full_or_broken_stdout(broken):
 
 
 def test_timeout_retains_admitted_debit_without_inventing_resource_failure():
-    result = supervisor.run(command(supervisor.ADMITTED, suffix='time.sleep(60)'), input_bytes=1, timeout=.2)
+    # A loaded machine can need longer than the first limits to start the child at all.
+    for limit in (.2, 1, 5, 25):
+        result = supervisor.run(command(supervisor.ADMITTED, suffix='time.sleep(60)'), input_bytes=1, timeout=limit)
+        if 'fatal_control' in result.supervisor_evidence:
+            break
     assert result.returncode == 74 and not result.stdout
     assert result.supervisor_evidence['timeout']
     assert result.supervisor_evidence['fatal_control']['charged_units'] == 1

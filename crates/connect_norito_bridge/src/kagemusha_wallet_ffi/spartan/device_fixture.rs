@@ -19,10 +19,14 @@ impl<P: ffi::advance::KagemushaWalletPlatformV1 + 'static, S: Send> ffi::open::A
     fn spartan(&mut self, action: Action<'_>) -> ffi::Result<ffi::Response> {
         self.0.call(action)
     }
-    fn begin(&mut self, _: [&[u8]; 4]) -> ffi::Result<Vec<u8>> {
+    fn begin(&mut self, _: [&[u8]; 4], _: &[u8; 32]) -> ffi::Result<Vec<u8>> {
         Err(ffi::Failure::code(ffi::INVALID))
     }
-    fn finish(&mut self, _: &[u8]) -> ffi::Result<(Box<dyn ffi::Wallet>, ffi::state::Scheduler)> {
+    fn finish(
+        &mut self,
+        _: &[u8; 32],
+        _: &[u8],
+    ) -> ffi::Result<(Box<dyn ffi::Wallet>, ffi::state::Scheduler)> {
         Err(ffi::Failure::code(ffi::INVALID))
     }
     fn cancel(&mut self) -> ffi::Result<()> {
@@ -108,6 +112,8 @@ fn process_threads() -> Option<u32> {
 #[cfg(target_vendor = "apple")]
 fn process_threads() -> Option<u32> {
     unsafe extern "C" {
+        /// The task port that `mach_task_self()` names in `<mach/mach_init.h>`.
+        static mach_task_self_: libc::mach_port_t;
         fn mach_port_deallocate(
             task: libc::mach_port_t,
             name: libc::mach_port_t,
@@ -137,7 +143,7 @@ fn process_threads() -> Option<u32> {
     }
     // SAFETY: the port names this process; task_threads writes both outputs.
     let mut threads = Threads {
-        task: unsafe { libc::mach_task_self() },
+        task: unsafe { mach_task_self_ },
         ports: std::ptr::null_mut(),
         count: 0,
     };
@@ -276,22 +282,33 @@ impl SessionAdapter {
         })
     }
 
-    /// Begin account admission through C with credential, certificates, account and asset originals.
-    pub fn begin_account(&mut self, originals: [&[u8]; 4]) -> Result<[u8; 32]> {
+    /// Begin account admission through C with credential, certificates, account and asset
+    /// originals and the account's 32-byte Ed25519 key.
+    pub fn begin_account(
+        &mut self,
+        originals: [&[u8]; 4],
+        account_public_key: &[u8; 32],
+    ) -> Result<[u8; 32]> {
         self.calls[1] += 1;
         let [credential, certificates, account, asset] = originals;
-        let request = ffi::WalletOpenRequest {
+        let request = ffi::WalletOpenRequestWithAccountKey {
             credential: credential.as_ptr(),
             credential_length: credential.len(),
             certificates: certificates.as_ptr(),
             certificates_length: certificates.len(),
             account: account.as_ptr(),
             account_length: account.len(),
+            account_public_key: account_public_key.as_ptr(),
+            account_public_key_length: account_public_key.len(),
             asset: asset.as_ptr(),
             asset_length: asset.len(),
         };
         let reply = call(|out| unsafe {
-            ffi::connect_norito_kagemusha_spartan_begin_account_v1(self.handle, &request, out)
+            ffi::connect_norito_kagemusha_spartan_begin_account_with_account_key_v1(
+                self.handle,
+                &request,
+                out,
+            )
         })?;
         if reply.status != 15 || reply.token != self.handle {
             return Err("wrong account challenge response".into());
@@ -302,12 +319,19 @@ impl SessionAdapter {
             .map_err(|_| "account challenge must be32 bytes".into())
     }
 
-    /// Authorize the current account challenge and return its authenticated wallet identity.
-    pub fn authorize_account(&mut self, signature: &[u8]) -> Result<[u8; 32]> {
+    /// Authorize the current account challenge with the account's 32-byte key and signature
+    /// and return its authenticated wallet identity.
+    pub fn authorize_account(
+        &mut self,
+        account_public_key: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<[u8; 32]> {
         self.calls[2] += 1;
         let reply = call(|out| unsafe {
-            ffi::connect_norito_kagemusha_spartan_authorize_account_v1(
+            ffi::connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1(
                 self.handle,
+                account_public_key.as_ptr(),
+                account_public_key.len(),
                 signature.as_ptr(),
                 signature.len(),
                 out,

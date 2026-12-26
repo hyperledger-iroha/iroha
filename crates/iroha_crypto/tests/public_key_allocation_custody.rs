@@ -889,3 +889,38 @@ fn owned_gost_public_parser_allocates_only_its_retained_payload() {
 
 #[path = "signature_allocation_custody.rs"]
 mod signature_allocation_custody;
+
+#[test]
+fn repeated_equations_survive_table_refusal_without_changing_individual_evidence() {
+    let _serial = SERIAL.lock().unwrap();
+    let pair = KeyPair::try_from_seed(vec![0x6e; 32], Algorithm::Ed25519).unwrap();
+    let parsed =
+        iroha_crypto::ed25519_parse_public_key(pair.public_key().try_to_bytes().unwrap().1)
+            .unwrap();
+    let messages: [[u8; 32]; 33] = std::array::from_fn(|i| [i as u8; 32]);
+    let signatures = messages
+        .each_ref()
+        .map(|message| iroha_crypto::Signature::try_new(pair.private_key(), message).unwrap());
+    let verify = |out: &mut [Option<iroha_crypto::Ed25519EquationEvidence>]| {
+        parsed.verify_equations_for_evidence(out.iter_mut().enumerate().map(|(i, slot)| {
+            // Refusals on both sides of a normalization boundary and in the tail.
+            let signer_input = if matches!(i, 15 | 16 | 32) { 0 } else { i };
+            (
+                messages[i].as_slice(),
+                signatures[signer_input].payload(),
+                slot,
+            )
+        }));
+    };
+    // Initialize the process-wide base table before refusing the per-key table.
+    let mut expected = [None; 33];
+    verify(&mut expected);
+    assert_eq!(expected.iter().filter(|p| p.is_some()).count(), 30);
+    let mut actual = [expected[0]; 33];
+    let pool = AllocationBudget::new(0);
+    arm(&pool, true);
+    verify(&mut actual);
+    disarm();
+    assert_eq!(CALLS.load(SeqCst), 1, "one table reservation for the run");
+    assert_eq!(actual, expected);
+}

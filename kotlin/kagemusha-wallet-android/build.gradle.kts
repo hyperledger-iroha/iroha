@@ -142,6 +142,11 @@ tasks.withType<Test>().configureEach {
     useJUnitPlatform {
         if (!hostNativeTask) excludeTags("host-native")
     }
+    // Managed cases read these shared vectors, so a changed file must rerun them.
+    for (name in listOf("spartan_pq_ml_dsa_65.properties", "spartan_unload_review_v3.bin")) {
+        inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kagemusha/$name"))
+            .withPathSensitivity(PathSensitivity.NONE)
+    }
     // Assert the actual library and standalone instrumentation APK custody manifests.
     if (name == "testDebugUnitTest") {
         dependsOn("processDebugManifest", "processDebugAndroidTestManifest")

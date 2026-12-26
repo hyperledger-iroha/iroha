@@ -235,6 +235,8 @@ pub static ACCOUNTS: CollectionSpec = CollectionSpec {
         account("id"),
         text("label"),
         text("uaid"),
+        // The three-state controller object (`specs/account_id_commitment.md` section 7.1).
+        json("controller"),
         // Joined only for queries that mention them (`routing::collection_sources`).
         text_list("alias_scopes"),
         json("aliases"),
@@ -524,6 +526,7 @@ pub static ACCOUNT_HISTORY: CollectionSpec = CollectionSpec {
         number("expires_at_ms"),
         number("finalized_at_ms"),
         text("requesting_fi_id"),
+        json("nexus_fee_receipt"),
     ],
     metadata: false,
     default_sort: &[],

@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, WrapErr, ensure, eyre};
 use integration_tests::sandbox;
 use iroha::{
     client::{
@@ -38,20 +38,47 @@ use sha2::{Digest as _, Sha256};
 
 use crate::status_poll;
 
+#[path = "native_payment_network/allowance.rs"]
+mod allowance;
 #[path = "native_payment_network/concurrent_gateways.rs"]
 mod concurrent_gateways;
 #[path = "native_payment_network/full_return.rs"]
 mod full_return;
+#[path = "support/paid_notification.rs"]
+mod notification;
+#[path = "native_payment_network/push.rs"]
+mod push;
 #[path = "native_payment_network/rejected_payment.rs"]
 mod rejected_payment;
 #[cfg(unix)]
 #[path = "native_payment_network/resource_bound.rs"]
 mod resource_bound;
+#[path = "support/retained_state.rs"]
+mod retained_state;
 #[path = "native_payment_network/transfer_throughput.rs"]
 mod transfer_throughput;
 
+/// Independently reconstruct a common certified cut from one closed validator.
+fn replay_stopped(network: &Network, height: u64) -> Result<Arc<iroha_core::state::State>> {
+    let peer = &network.validators()[0];
+    ensure!(!peer.is_running());
+    let (config, sora) = peer
+        .latest_start_config()
+        .ok_or_else(|| eyre!("missing original payment run configuration"))?;
+    ensure!(!sora, "unexpected profile for permissioned payment fixture");
+    let voters = network.validators().iter().map(|peer| peer.id()).collect();
+    retained_state::replay(
+        &config,
+        &peer.kura_store_dir(),
+        &network.genesis(),
+        &network.chain_id(),
+        &voters,
+        height,
+    )
+}
+
 /// Successfully consume every collection page before treating an absent balance as zero.
-fn account_snapshot(
+pub(super) fn account_snapshot(
     client: &iroha::blocking::Client,
     owner: &AccountId,
 ) -> Result<std::collections::BTreeMap<AssetId, Quantity>> {
@@ -203,24 +230,21 @@ async fn wait_for_applied_height(network: &Network, height: u64) -> Result<()> {
     // Kura can already contain this height while startup replay has not published State.
     // The live status owner reports its classified committed State height. Readiness here
     // never submits a transaction or needs a successor to the original payment.
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            let mut ready = true;
-            for peer in network.validators() {
-                let client = peer.client();
-                match client.client().status().get().await {
-                    Ok(status) if status.blocks >= height => {}
-                    _ => ready = false,
-                }
-            }
-            if ready {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let mut ready = true;
+        for (index, peer) in network.validators().iter().enumerate() {
+            let status = status_poll::read_until(deadline, || peer.status())
+                .await
+                .wrap_err_with(|| format!("validator {index} awaiting applied height {height}"))?;
+            ready &= status.blocks >= height;
         }
-    })
-    .await
-    .map_err(|_| eyre!("all four validators must publish applied State at height {height}"))
+        if ready {
+            return Ok(());
+        }
+        let wake = tokio::time::Instant::now() + Duration::from_millis(200);
+        tokio::time::sleep_until(wake.min(deadline)).await;
+    }
 }
 
 fn verifier(wire: &[u8], pins: &SignedGenesisPinsV1) -> Result<SumeragiFinalityVerifier> {
@@ -253,13 +277,63 @@ fn native_payment_genesis_authenticates_exact_preexecuted_signed_root() -> Resul
 
 #[test]
 fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip() -> Result<()> {
+    paid_payment_at_final_tip(
+        stringify!(paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip),
+        None,
+    )
+}
+
+#[test]
+fn controller_rotation_preserves_one_paid_effect_at_restart() -> Result<()> {
+    paid_payment_at_final_tip(
+        stringify!(controller_rotation_preserves_one_paid_effect_at_restart),
+        Some(key(0x79)),
+    )
+}
+
+fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) -> Result<()> {
+    use iroha::client::NativePaymentError;
+    use iroha_data_model::{
+        account::AccountController,
+        isi::{Grant, ReplaceAccountController},
+    };
+    use iroha_executor_data_model::permission::account::CanReplaceAccountController;
+
     let payer = AccountId::new(key(0x76).public_key().clone());
     let recipient = AccountId::new(key(0x77).public_key().clone());
-    let (network, rt) = sandbox::start_network_blocking_or_skip(
-        builder(&payer, &recipient),
-        stringify!(paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip),
-    )?
-    .ok_or_else(|| eyre!("required four-process native payment acceptance cannot skip startup"))?;
+    let genesis = if let Some(controller) = &previous_controller {
+        // The recipient may replace only this controller. Their single fee unit
+        // covers the rekey, keeping the payer's full balance available at H2.
+        let account = AccountId::new(controller.public_key().clone());
+        builder(&account, &recipient)
+            .with_genesis_instruction(Grant::account_permission(
+                CanReplaceAccountController { account },
+                recipient.clone(),
+            ))
+            .with_genesis_instruction(Mint::asset_quantity(
+                1_u32,
+                AssetId::of(fee_asset(), recipient.clone()),
+            ))
+    } else {
+        builder(&payer, &recipient)
+    };
+    // The fixed-height push fixture observes the first post-genesis payment.
+    // The controller replacement case has a separate transaction at that height.
+    let (genesis, listener) = if previous_controller.is_none() {
+        let (recipe, listener) = notification::configure(genesis)?;
+        (
+            recipe.with_config_layer(|layer| {
+                layer.write(["torii", "push", "request_timeout_ms"], 300_000_i64);
+            }),
+            Some(listener),
+        )
+    } else {
+        (genesis, None)
+    };
+    let (network, rt) =
+        sandbox::start_network_blocking_or_skip(genesis, label)?.ok_or_else(|| {
+            eyre!("required four-process native payment acceptance cannot skip startup")
+        })?;
     let result = (|| -> Result<()> {
         ensure!(network.validators().len() == 4 && network.topology_entries().len() == 4);
         let original_pids = rt.block_on(async {
@@ -275,32 +349,98 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         })?;
         let (genesis_wire, selected_pins) = pins(&network)?;
         let gateway = network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
-        let initial_height = rt.block_on(gateway.client().status().get())?.blocks;
-        let request = NativePaymentRequest::new(
-            SettleAtomic::new(
-                network.network_id(),
-                SettlementId::new(payer.clone(), "invoice-250000".parse()?),
-                AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
-                    source: AssetId::of(principal(), payer.clone()),
-                    recipient: recipient.clone(),
-                    quantity: 250_000_u32.into(),
-                }])
-                .map_err(|error| eyre!(error))?,
-                AtomicSettlementEscrows::empty(),
-                NonZeroU64::new(initial_height + 100).unwrap(),
-                Metadata::default(),
-            ),
-            FeePaymentIntent::authority(
-                vec![FeeChargeLimit::new(
-                    FeeChargeKind::Nexus,
-                    fee_asset(),
-                    Quantity::one(),
-                )],
-                None,
-            ),
-        )?;
+        let genesis_height = status_poll::read_client(&rt, &gateway)?.blocks;
+        ensure!(genesis_height == 1);
+        let device = if let Some(listener) = listener {
+            let root = notification::register(
+                &network.validators()[2],
+                &rt,
+                &network.genesis().0.header(),
+                std::time::Instant::now() + Duration::from_secs(60),
+                &recipient,
+                &key(0x77),
+            )?;
+            let listener = rt.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
+            Some((root, listener))
+        } else {
+            None
+        };
+        let fee_intent = FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                fee_asset(),
+                Quantity::one(),
+            )],
+            None,
+        );
+        let invoice = |owner: &AccountId| -> Result<NativePaymentRequest> {
+            Ok(NativePaymentRequest::new(
+                SettleAtomic::new(
+                    network.network_id(),
+                    SettlementId::new(owner.clone(), "invoice-250000".parse()?),
+                    AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
+                        source: AssetId::of(principal(), owner.clone()),
+                        recipient: recipient.clone(),
+                        quantity: 250_000_u32.into(),
+                    }])
+                    .map_err(|error| eyre!(error))?,
+                    AtomicSettlementEscrows::empty(),
+                    NonZeroU64::new(genesis_height + 100).unwrap(),
+                    Metadata::default(),
+                ),
+                fee_intent.clone(),
+            )?)
+        };
         // Keep application custody with peer stores when KEEP_DIRS preserves this network.
         let root = tempfile::tempdir_in(network.env_dir())?.keep();
+        let request = invoice(&payer)?;
+        let rotation = if let Some(controller) = previous_controller {
+            let previous = AccountId::new(controller.public_key().clone());
+            let stale = invoice(&previous)?;
+            let former =
+                network.validators()[0].client_for(&previous, controller.private_key().clone());
+            let original_id = former.account_client().native_payment_workflow_id(&stale)?;
+            let manager =
+                network.validators()[2].client_for(&recipient, key(0x77).private_key().clone());
+            let transaction = manager.submit(
+                ReplaceAccountController {
+                    account: previous.clone(),
+                    new_controller: AccountController::single(key(0x76).public_key().clone()),
+                },
+                fee_intent.clone(),
+            )?;
+            rt.block_on(wait_for_applied_height(&network, 2))?;
+            // A new controller must authorize a fresh payer-scoped intent. The
+            // old request stays bound to its original account and journal ID.
+            ensure!(matches!(
+                gateway.account_client().native_payment(
+                    stale,
+                    Arc::new(FileWorkflowStorage::open_or_create(root.join("payer"))?),
+                    payment_finality(root.join("payer-finality"))?,
+                    verifier(&genesis_wire, &selected_pins)?,
+                ),
+                Err(NativePaymentError::InvalidRequest(_))
+            ));
+            ensure!(
+                gateway
+                    .account_client()
+                    .native_payment_workflow_id(&request)?
+                    != original_id
+            );
+            Some(allowance::Rotation {
+                previous,
+                transaction,
+            })
+        } else {
+            None
+        };
+        let initial_height = if rotation.is_some() {
+            let height = status_poll::read_client(&rt, &gateway)?.blocks;
+            ensure!(height == 2);
+            height
+        } else {
+            genesis_height
+        };
         let options = NativePaymentRunOptions {
             workflow: WorkflowRunOptions {
                 observation_timeout: Duration::from_secs(120),
@@ -331,6 +471,23 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         ensure!(fee.fee_asset_id == fee_asset());
         rt.block_on(network.ensure_blocks(final_height))?;
         rt.block_on(wait_for_applied_height(&network, final_height))?;
+        let live_context = rt.block_on(allowance::audit(
+            &network,
+            allowance::Phase::BeforeRestart,
+            allowance::Expected::Payment {
+                original: &settled.receipt,
+                rotation: rotation.as_ref(),
+            },
+        ))?;
+        ensure!(live_context == settled.receipt.context_id());
+        let delivery = if let Some((push_root, listener)) = device {
+            let mut provider =
+                push::Provider::new(&network, push_root, listener, &recipient, &settled.receipt)?;
+            let unacknowledged = rt.block_on(provider.accept_payment())?;
+            Some((provider, unacknowledged))
+        } else {
+            None
+        };
         let original_hash = settled.receipt.transaction_hash();
         let original_settlement = settled.receipt.settlement().clone();
         let destination = AssetId::of(principal(), recipient.clone());
@@ -355,7 +512,32 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         // Persisted completion and inbox bytes grant no verification status. Stop every node,
         // replay the same stores, and refetch the original proof through a different gateway.
         rt.block_on(network.shutdown());
-        rt.block_on(network.start_all())?;
+        let delivery = if let Some((provider, unacknowledged)) = delivery {
+            drop(unacknowledged);
+            let pending = provider.stopped(&network)?;
+            Some((provider, pending))
+        } else {
+            None
+        };
+        // Exercise the same Strict replay as the maximum-size case on the
+        // ordinary test stack, independently of the maximum transport budget.
+        {
+            use iroha_core::state::{StorageReadOnly as _, WorldReadOnly as _};
+
+            let state = replay_stopped(&network, final_height)?;
+            let view = state.try_view_once()?;
+            if let Some(rotation) = &rotation {
+                ensure!(view.world().accounts().get(&rotation.previous).is_none());
+                ensure!(view.world().accounts().get(&payer).is_some());
+            }
+            let receipts = view.world().settlement_receipts();
+            ensure!(receipts.iter().count() == 1);
+            ensure!(
+                receipts.get(&request.intent().settlement_id) == Some(&original_settlement),
+                "cold replay changed the authenticated payment receipt"
+            );
+        }
+        rt.block_on(network.restart_with_first_validator_layer(&Default::default()))?;
         rt.block_on(network.ensure_blocks(final_height))?;
         rt.block_on(wait_for_applied_height(&network, final_height))?;
         rt.block_on(async {
@@ -383,7 +565,22 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         ensure!(
             recovered.transaction_hash() == original_hash
                 && recovered.settlement() == &original_settlement
+                && recovered.context_id() == live_context
         );
+        ensure!(
+            live_context
+                == rt.block_on(allowance::audit(
+                    &network,
+                    allowance::Phase::AfterRestart,
+                    allowance::Expected::Payment {
+                        original: &recovered,
+                        rotation: rotation.as_ref(),
+                    }
+                ))?
+        );
+        if let Some((provider, pending)) = delivery {
+            provider.acknowledge(&rt, &pending, &recipient, &recovered)?;
+        }
         let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
             root.join("bank"),
         )?))?;
@@ -422,7 +619,7 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         for peer in network.validators() {
             let client = peer.client();
             ensure!(
-                rt.block_on(client.client().status().get())?.blocks == final_height,
+                status_poll::read_client(&rt, &client)?.blocks == final_height,
                 "receipt delivery or recovery produced unrelated traffic"
             );
             let payer_asset = client
@@ -453,7 +650,7 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
                 .query_single(FindAssetDefinitionById::new(fee_asset()))?;
             ensure!(
                 fee_definition.total_quantity() == &Quantity::from(199_u32),
-                "exactly one Nexus fee must burn supply from genesis 200, got {}",
+                "the payment's one Nexus fee must burn supply from 200, got {}",
                 fee_definition.total_quantity()
             );
         }

@@ -9,6 +9,49 @@ final class ToriiDaClientTests: XCTestCase {
         super.tearDown()
     }
 
+    func testStrictGatewayRequestsRefuseBeforeManifestLookup() async throws {
+        let client = try makeHTTPClient()
+        let provider = try sampleProvider()
+        let fetcher = MockGatewayFetcher()
+        let ticket = String(repeating: "a", count: 64)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        ToriiDaStubURLProtocol.handler = { _ in
+            XCTFail("strict transport must reject before requesting a manifest")
+            throw URLError(.badURL)
+        }
+        let fixture = try TransportAdmissionFixture.load()
+        XCTAssertFalse(fixture.cases.filter(\.admitted).isEmpty)
+        XCTAssertFalse(fixture.cases.filter { !$0.admitted }.isEmpty)
+        for entry in fixture.cases {
+            let options = entry.options
+            if entry.admitted {
+                XCTAssertNoThrow(try options.validateDirectGatewayTransport(), entry.name)
+                continue
+            }
+            do {
+                _ = try await client.fetchDaPayloadViaGateway(
+                    storageTicketHex: ticket, providers: [provider], options: options, orchestrator: fetcher
+                )
+                XCTFail("strict transport reached a direct fetch")
+            } catch SorafsOrchestratorError.establishedRouteRequired {}
+            do {
+                _ = try await client.proveDaAvailabilityToDirectory(
+                    storageTicketHex: ticket, providers: [provider], outputDir: directory,
+                    options: options, orchestrator: fetcher
+                )
+                XCTFail("strict transport reached DA proof generation")
+            } catch SorafsOrchestratorError.establishedRouteRequired {}
+        }
+        XCTAssertNil(fetcher.lastOptions)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        for label in fixture.invalidTransportPolicies {
+            XCTAssertThrowsError(try SorafsGatewayFetchOptions(transportPolicy: label).validateDirectGatewayTransport(), label)
+        }
+        for label in fixture.invalidWriteModes {
+            XCTAssertThrowsError(try SorafsGatewayFetchOptions(writeMode: label).validateDirectGatewayTransport(), label)
+        }
+    }
+
     func testFetchDaPayloadInjectsChunkerHandle() async throws {
         let bundle = try decodeManifestBundle()
         let provider = try sampleProvider()
@@ -767,5 +810,38 @@ private struct MockDaProofSummaryGenerator: DaProofSummaryGenerating {
                           payload: Data,
                           options: ToriiDaProofSummaryOptions) throws -> ToriiDaProofSummary {
         return value
+    }
+}
+
+/// Transport admission cases that every SDK shares.
+private struct TransportAdmissionFixture: Decodable {
+    struct Case: Decodable {
+        let name: String
+        let transportPolicy: String?
+        let transportPolicyOverride: String?
+        let writeMode: String?
+        let admitted: Bool
+
+        var options: SorafsGatewayFetchOptions {
+            SorafsGatewayFetchOptions(
+                transportPolicy: transportPolicy,
+                writeMode: writeMode,
+                policyOverride: transportPolicyOverride.map { .init(transportPolicy: $0) }
+            )
+        }
+    }
+
+    let cases: [Case]
+    let invalidTransportPolicies: [String]
+    let invalidWriteModes: [String]
+
+    static func load() throws -> Self {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Self.self, from: Data(contentsOf: root
+            .appendingPathComponent("fixtures/sdk/sorafs_transport_admission_v1.json")))
     }
 }

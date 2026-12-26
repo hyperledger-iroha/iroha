@@ -51,6 +51,8 @@ mod transaction_ingress_overload_tests {
             NonZeroU64::new(Queue::retained_byte_cost_floor_for_transactions(1))
                 .expect("non-zero retained byte budget");
         let queue = Queue::from_config(queue_cfg, events);
+        reject_ingress_if_queue_capacity_saturated(&queue, &state, 0)
+            .expect("no incoming transaction is always a no-op");
         reject_ingress_if_queue_capacity_saturated(&queue, &state, 1)
             .expect("one incoming tx should fit the empty byte budget");
         let err = reject_ingress_if_queue_capacity_saturated(&queue, &state, 2)

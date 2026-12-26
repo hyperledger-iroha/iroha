@@ -32,14 +32,64 @@ def Lease.remaining (l : Lease) (height storage : Nat) : Option Nat := do
   let total ← checkedAdd t egress
   if l.prepaid ≤ total then some 0 else checkedSub l.prepaid total
 
+/-- Reservation for the entire term, independent of the host's observed height. -/
+def Lease.fixedCost (l : Lease) (storage : Nat) : Option Nat := do
+  let runtime ← checkedMul l.runtimePrice (l.expires - l.started)
+  let units ← mulMax maxU128 (l.expires - l.started) (ceilDiv storage gib)
+  let disk ← checkedMul l.storagePrice units
+  checkedAdd runtime disk
+
+def Lease.egressBudget (l : Lease) (storage : Nat) : Option Nat := do
+  checkedSub l.prepaid (← l.fixedCost storage)
+
+/-- Charge the aggregate MiB ceiling once, even when the epoch starts mid-MiB. -/
+def Lease.covers (l : Lease) (budget share : Nat) : Bool :=
+  let total := l.settled + l.replicas * share
+  decide (total ≤ maxU128 ∧ 0 < l.egressPrice ∧ ceilDiv total mib * l.egressPrice ≤ budget)
+
+def Lease.slotBytes (l : Lease) (k : Nat) : Nat :=
+  ((l.checkpoints.filter (·.placement.slot == k)).map (·.bytes)).sum
+
+def Lease.allocated (l : Lease) (storage : Nat) : Bool :=
+  match l.egressBudget storage with
+  | none => false
+  | some budget =>
+    (List.range' 1 l.replicas).all (fun k => l.covers budget (l.slotBytes k)) &&
+    l.checkpoints.all fun c => decide (0 < c.placement.slot ∧ c.placement.slot ≤ l.replicas) &&
+      (c.final || l.checkpoints.all fun other =>
+        other.final || other.placement.slot != c.placement.slot || other.placement == c.placement)
+
+/-- A set of unequal host observations is safe when each slot stays under
+its fixed share. An unused remainder is never assigned to two slots. -/
+theorem Lease.aggregate_bound (l : Lease) (budget share : Nat) (totals : List Nat)
+    (covered : l.covers budget share = true) (size : totals.length = l.replicas)
+    (each : ∀ v ∈ totals, v ≤ share) :
+    l.settled + totals.sum ≤ maxU128 ∧
+    ceilDiv (l.settled + totals.sum) mib * l.egressPrice ≤ budget := by
+  have aux (xs : List Nat) (h : ∀ v ∈ xs, v ≤ share) : xs.sum ≤ xs.length * share := by
+    induction xs with
+    | nil => simp
+    | cons x xs ih =>
+      have hx := h x (by simp)
+      have ht := ih (fun v hv => h v (by simp [hv]))
+      rw [List.sum_cons, List.length_cons, Nat.succ_mul]
+      omega
+  have bound := aux totals each
+  rw [size] at bound
+  simp only [covers, decide_eq_true_eq] at covered
+  have ht := Nat.add_le_add_left bound l.settled
+  exact ⟨Nat.le_trans ht covered.1, Nat.le_trans (Nat.mul_le_mul_right _ (Nat.div_le_div_right
+    (Nat.sub_le_sub_right (Nat.add_le_add_right ht mib) 1))) covered.2.2⟩
+
 /-- `status_at`. -/
 def Lease.statusAt (l : Lease) (height storage : Nat) : Option LeaseStatus :=
-  if l.status = .suspended then some .suspended
-  else if l.expires ≤ height then some .expired
-  else match l.remaining height storage with
+  if l.expires ≤ height then some .expired
+  else match l.fixedCost storage with
     | none => none
-    | some 0 => some .exhausted
-    | some _ => some l.status
+    | some fixed =>
+      let next := (l.accounted - l.settled) / l.replicas + 1
+      if l.accounted < l.settled then none
+      else if l.covers (l.prepaid - fixed) next then some l.status else some .exhausted
 
 /-- Reporter order key of a checkpoint. -/
 def Checkpoint.key (c : Checkpoint) : List Nat :=
@@ -68,7 +118,7 @@ def Lease.valid (l : Lease) : Bool :=
 /-- `SoraServiceRolloutStateV1::validate` (numeric part). -/
 def Rollout.valid (r : Rollout) : Bool :=
   r.baseline != r.candidate && decide (r.canary ≤ 100) && decide (r.traffic ≤ 100) &&
-  decide (0 < r.maxFailures) && decide (r.created ≤ r.updated) &&
+  decide (0 < r.window) && decide (0 < r.maxFailures) && decide (r.created ≤ r.updated) &&
   match r.stage with
   | .canary => decide (0 < r.canary ∧ r.canary < 100 ∧ r.canary ≤ r.traffic ∧ r.traffic < 100 ∧
       r.failures < r.maxFailures)
@@ -129,6 +179,33 @@ def Deployment.matches (d : Deployment) (b : Bundle) : Bool :=
       l.egressPrice == b.economics.egressPrice && d.volumes.length == b.volumes.length &&
       b.volumes.all (fun v => d.volumes.any (fun s => s.spec == v))
 
+def extensionFunded (d : Option Deployment) (l next : Lease) : Bool :=
+  if next.expires ≤ l.expires then true else
+  match d.bind Deployment.storage with
+  | none => false
+  | some st => match l.egressBudget st, next.egressBudget st with
+    | some before, some after => decide (before ≤ after)
+    | _, _ => false
+
+def checkedExtension (old : Option Deployment) (l next : Lease) (height : Nat) :
+    Option (Option Lease) := do
+  let storage ← old.bind Deployment.storage
+  if extensionFunded old l next then
+    let status ← next.statusAt height storage
+    some (some { next with status })
+  else none
+
+theorem checkedExtension_ok {d l n height r} (h : checkedExtension d l n height = some r) :
+    ∃ status, r = some { n with status } ∧ extensionFunded d l n = true := by
+  unfold checkedExtension at h
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨_, _, h⟩ := h
+  split at h
+  · simp only [Option.bind_eq_some_iff] at h
+    obtain ⟨status, _, h⟩ := h
+    exact ⟨status, (Option.some.inj h).symm, by assumption⟩
+  · contradiction
+
 /-- `build_http_service_lease_state`: the outer option is the refusal. -/
 def buildLease (b : Bundle) (old : Option Deployment) (height : Nat) (extend : Bool) :
     Option (Option Lease) :=
@@ -143,31 +220,24 @@ def buildLease (b : Bundle) (old : Option Deployment) (height : Nat) (extend : B
                  egressPrice := e.egressPrice, started := height, expires := expires
                  epoch := 1, settled := 0, checkpoints := [], accounted := 0 })
   | some l =>
-    if l.runtimePrice ≠ e.runtimePrice ∨ l.storagePrice ≠ e.storagePrice ∨
+    if (extend = true ∧ l.expires ≤ height) ∨ l.runtimePrice ≠ e.runtimePrice ∨ l.storagePrice ≠ e.storagePrice ∨
         l.egressPrice ≠ e.egressPrice then none else do
-    let prepaid ← if extend then checkedAdd l.prepaid e.prepaid else some l.prepaid
-    let expires ← if extend then addMax maxU64 (max l.expires height) e.duration else some l.expires
-    some (some { l with
-      status := if l.status = .suspended then .suspended
-        else if expires ≤ height then .expired else .active
+    let prepaid := if extend then max l.prepaid e.prepaid else l.prepaid
+    let target ← if extend then addMax maxU64 l.started e.duration else some l.expires
+    let expires := max l.expires target
+    let next := { l with
+      status := if expires ≤ height then .expired else .active
       quota := e.quota, replicas := b.replicas, deposit := max l.deposit e.deposit
-      prepaid := prepaid, expires := expires })
+      prepaid := prepaid, expires := expires }
+    checkedExtension old l next height
 
-/-- One entry of `build_http_service_lease_volume_states`. -/
-def buildVolume (l : Lease) (old : Option Deployment) (v : Volume) : Option VolumeState :=
-  match old.bind (fun d => d.volumes.find? (fun s => s.spec.name == v.name)) with
-  | none => some ⟨v, l.started, l.expires, 1⟩
-  | some s =>
-    if s.spec = v then some ⟨v, l.started, l.expires, s.generation⟩
-    else (addMax maxU64 s.generation 1).map (fun g => ⟨v, l.started, l.expires, g⟩)
-
-/-- `build_http_service_lease_volume_states`. -/
-def buildVolumes (b : Bundle) (lease : Option Lease) (old : Option Deployment) :
-    Option (List VolumeState) :=
-  if b.plane ≠ .http then some [] else
+/-- `build_http_service_lease_volume_states`. Every revision of a service declares the same volumes,
+so one lease has one generation of each disk. -/
+def buildVolumes (b : Bundle) (lease : Option Lease) : List VolumeState :=
+  if b.plane ≠ .http then [] else
   match lease with
-  | none => some []
-  | some l => b.volumes.mapM (buildVolume l old)
+  | none => []
+  | some l => b.volumes.map fun v => ⟨v, l.started, l.expires, 1⟩
 
 /-- An existing lease never restarts: its incarnation, epoch, settled usage and checkpoints survive
 every rebuild, and its prepaid balance and expiry never shrink. -/
@@ -176,19 +246,24 @@ theorem buildLease_keeps {b : Bundle} {d : Deployment} {l : Lease} {h : Nat} {x 
     (hb : buildLease b (some d) h x = some r) :
     ∃ l', r = some l' ∧ l'.started = l.started ∧ l'.epoch = l.epoch ∧ l'.settled = l.settled ∧
       l'.checkpoints = l.checkpoints ∧ l'.accounted = l.accounted ∧ l.prepaid ≤ l'.prepaid ∧
-      l.expires ≤ l'.expires ∧ l.deposit ≤ l'.deposit := by
+      l.expires ≤ l'.expires ∧ l.deposit ≤ l'.deposit ∧
+      l'.prepaid = (if x then max l.prepaid b.economics.prepaid else l.prepaid) ∧
+      l'.expires = (if x then max l.expires (l.started + b.economics.duration) else l.expires) := by
   have e : (some d : Option Deployment).bind (·.lease) = some l := hl
   unfold buildLease at hb
   simp only [hp, ne_eq, not_true_eq_false, if_false, e] at hb
   split at hb; · cases hb
   cases x
   · simp only [Bool.false_eq_true, if_false, Option.bind_eq_bind, Option.bind_some,
-      Option.some.injEq] at hb
-    exact ⟨_, hb.symm, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _, Nat.le_refl _, Nat.le_max_left _ _⟩
-  · simp only [if_true, Option.bind_eq_bind, Option.bind_eq_some_iff, checkedAdd_eq_some,
-      addMax_eq_some, Option.some.injEq] at hb
-    obtain ⟨_, ⟨_, rfl⟩, _, ⟨_, rfl⟩, rfl⟩ := hb
-    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_add_right _ _,
-      Nat.le_trans (Nat.le_max_left _ _) (Nat.le_add_right _ _), Nat.le_max_left _ _⟩
+      Nat.max_self] at hb
+    obtain ⟨_, rfl, _⟩ := checkedExtension_ok hb
+    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _, Nat.le_refl _, Nat.le_max_left _ _,
+      rfl, rfl⟩
+  · simp only [if_true, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      addMax_eq_some] at hb
+    obtain ⟨_, ⟨_, rfl⟩, hb⟩ := hb
+    obtain ⟨_, rfl, _⟩ := checkedExtension_ok hb
+    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_max_left _ _, Nat.le_max_left _ _,
+      Nat.le_max_left _ _, rfl, rfl⟩
 
 end Iroha.Isi.Soracloud

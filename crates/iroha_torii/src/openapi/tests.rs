@@ -323,15 +323,29 @@ const TRANSACTION_ACCEPTANCE_BAD_REQUEST_REJECT_CODES: &[&str] = &[
     "PRTRY:TX_SIGNATURE_MISSING",
     "PRTRY:TX_SIGNATURE_UNKNOWN_SIGNER",
     "PRTRY:TX_SIGNATURE_INSUFFICIENT",
+    "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
     "ED07",
     "PRTRY:ROUTE_UNRESOLVED",
+    "PRTRY:SCCP_EVIDENCE_REJECTED",
+    "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+    "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+    "PRTRY:RUNTIME_REJECTED",
+];
+#[cfg(feature = "app_api")]
+/// Queue 400 codes that SoraFS signed-ingress routes never return: each route accepts only its
+/// own `Executable::Instructions` commands, so SCCP evidence and `IvmProved` never reach the queue.
+const SORAFS_SIGNED_INGRESS_UNREACHABLE_REJECT_CODES: &[&str] = &[
+    "PRTRY:SCCP_EVIDENCE_REJECTED",
+    "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
 ];
 const TRANSACTION_SUBMISSION_FORBIDDEN_REJECT_CODES: &[&str] = &[
+    "PRTRY:UNREGISTERED_AUTHORITY",
     "PRTRY:QUEUE_GOVERNANCE_REJECTED",
     "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
     "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-    "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
 ];
+const TRANSACTION_SUBMISSION_UNPROCESSABLE_REJECT_CODES: &[&str] =
+    &["PRTRY:NEXUS_FEE_ADMISSION_REJECTED"];
 const TRANSACTION_SUBMISSION_CONFLICT_REJECT_CODES: &[&str] =
     &["PRTRY:ALREADY_COMMITTED", "PRTRY:ALREADY_ENQUEUED"];
 const TRANSACTION_SUBMISSION_RATE_LIMIT_REJECT_CODES: &[&str] = &[
@@ -591,6 +605,7 @@ fn expected_operation_effect(method: &str, path: &str) -> &'static str {
                 | "/v1/sorafs/publish/prepare"
                 | "/v1/sorafs/publish/proof"
                 | "/v1/sorafs/repair/source"
+                | "/v1/sorafs/repair/plan"
         )
     {
         return "expensive";
@@ -715,6 +730,10 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                     | "/v1/multisig/spec"
                     | "/v1/nexus/private-settlements/context/{height}"
                     | "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule"
+                    | "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule"
+                    | "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof"
+                    | "/v1/nexus/private-swaps/bundle"
+                    | "/v1/nexus/private-swaps/pool"
                     | "/v1/nexus/staking/prepare"
                     | "/v1/nfts/query"
                     | "/v1/proofs/query"
@@ -1288,7 +1307,7 @@ fn account_onboarding_current_state_openapi_is_one_closed_v1_observation() {
         .get("parameters")
         .and_then(Value::as_array)
         .expect("atomic onboarding auth headers");
-    assert_eq!(parameters.len(), 5);
+    assert_eq!(parameters.len(), 6);
     let parameter_names = parameters
         .iter()
         .map(|parameter| {
@@ -1306,6 +1325,7 @@ fn account_onboarding_current_state_openapi_is_one_closed_v1_observation() {
         BTreeSet::from([
             "X-Iroha-Account",
             "X-Iroha-Nonce",
+            "X-Iroha-Public-Key",
             "X-Iroha-Signature",
             "X-Iroha-Timestamp-Ms",
             "X-Iroha-Witness",
@@ -1619,9 +1639,9 @@ fn uploaded_private_model_runtime_openapi_surface_is_absent() {
         );
     }
     let runtime_snapshot = schemas
-        .get("SoracloudRuntimeSnapshot")
+        .get("SoracloudRuntimeStatus")
         .and_then(Value::as_object)
-        .expect("SoracloudRuntimeSnapshot schema");
+        .expect("SoracloudRuntimeStatus schema");
     assert!(
         !runtime_snapshot
             .get("properties")
@@ -1636,7 +1656,7 @@ fn uploaded_private_model_runtime_openapi_surface_is_absent() {
             .is_some_and(|required| required
                 .iter()
                 .all(|field| field.as_str() != Some("hf_sources"))),
-        "SoracloudRuntimeSnapshot must not require a retired HF runtime field"
+        "SoracloudRuntimeStatus must not require a retired HF runtime field"
     );
 
     let soracloud_tag = document["tags"]
@@ -2361,6 +2381,26 @@ fn public_lane_reward_claim_schema_requires_exact_fee_consent() {
 }
 
 #[test]
+fn registration_metadata_requires_the_complete_delegation_contract() {
+    use iroha_data_model::nexus::DelegationTerms;
+
+    let document = canonical_document();
+    let schemas = component_schemas(&document);
+    let metadata = &schemas["PublicLaneValidatorRecord"]["properties"]["metadata"];
+    assert!(
+        metadata.get("required").is_none(),
+        "self-staking is allowed"
+    );
+    assert!(metadata.get("dependentRequired").is_none());
+    let properties = metadata["properties"].as_object().unwrap();
+    assert_eq!(properties.len(), 1);
+    let field = &properties[DelegationTerms::COMMISSION];
+    assert_eq!(field["type"].as_str(), Some("integer"));
+    assert_eq!(field["minimum"].as_u64(), Some(0));
+    assert_eq!(field["maximum"].as_u64(), Some(10_000));
+}
+
+#[test]
 fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
     let document = canonical_document();
     let schemas = component_schemas(&document);
@@ -2381,6 +2421,10 @@ fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
         .expect("closed public-lane validator status variants");
     let expected = BTreeMap::from([
         ("Active", BTreeSet::from(["type"])),
+        (
+            "AwaitingReadiness",
+            BTreeSet::from(["missed_target_epoch", "type"]),
+        ),
         ("Exited", BTreeSet::from(["type"])),
         ("Exiting", BTreeSet::from(["releases_at_ms", "type"])),
         (
@@ -2442,6 +2486,35 @@ fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
         );
     }
 
+    for name in ["PublicLaneStakeShare", "PublicLaneUnbonding"] {
+        let record = &schemas[name];
+        let lots = &record["properties"]["lots"];
+        assert_eq!(lots["type"].as_str(), Some("array"));
+        assert_eq!(
+            lots["maxItems"].as_u64(),
+            Some(iroha_data_model::nexus::PublicLaneStakeShare::MAX_LOTS as u64)
+        );
+        assert_eq!(
+            lots["items"]["$ref"].as_str(),
+            Some("#/components/schemas/PublicLaneStakeLot")
+        );
+        assert!(
+            record["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key.as_str() == Some("lots"))
+        );
+    }
+    assert_strict_object_schema(
+        schemas,
+        "PublicLaneStakeLot",
+        &["liability_start_height", "amount"],
+        &[],
+    );
+    let lot = &schemas["PublicLaneStakeLot"]["properties"];
+    assert_eq!(lot["liability_start_height"]["minimum"].as_u64(), Some(1));
+    assert_eq!(lot["amount"]["type"].as_str(), Some("string"));
     let unbonding = schemas["PublicLaneUnbonding"]
         .as_object()
         .expect("public-lane unbonding schema");
@@ -2608,6 +2681,46 @@ fn authenticated_transaction_nullable_fields_are_required_and_nullable() {
     );
 }
 #[test]
+fn selected_game_session_layouts_keep_the_installed_checkpoint_closed() {
+    let document = canonical_document();
+    let schemas = component_schemas(&document);
+    assert_strict_object_schema(
+        schemas,
+        "SignedGameCheckpointV1",
+        &["checkpoint", "signatures"],
+        &[],
+    );
+    assert_strict_object_schema(
+        schemas,
+        "SignedStockCheckpointV1",
+        &["checkpoint", "signatures", "replay"],
+        &[],
+    );
+    assert_eq!(
+        schemas["SignedStockCheckpointV1"]["properties"]["replay"]["maxItems"].as_u64(),
+        Some(iroha_data_model::game::GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1 as u64),
+    );
+    for (index, record, checkpoint) in [
+        (0, "GameSessionRecordV1", "SignedGameCheckpointV1"),
+        (1, "ReplayGameSessionV1", "SignedStockCheckpointV1"),
+    ] {
+        assert_eq!(
+            schemas["SelectedGameSessionV1"]["anyOf"][index]["$ref"],
+            Value::from(format!("{COMPONENT_SCHEMA_REF_PREFIX}{record}")),
+        );
+        assert_eq!(
+            schemas[record]["properties"]["checkpoint"]["oneOf"][0]["$ref"],
+            Value::from(format!("{COMPONENT_SCHEMA_REF_PREFIX}{checkpoint}")),
+        );
+    }
+    let row = &schemas["GameSessionProofV1"]["properties"]["rows"]["items"];
+    assert_eq!(
+        row["properties"]["position"]["properties"]["table"]["enum"],
+        norito::json!(["world.game_sessions", "world.replay_game_sessions"]),
+    );
+}
+
+#[test]
 fn incoming_static_openapi_contracts_remain_bound_to_runtime_routes() {
     let document = canonical_document();
     let schemas = component_schemas(&document);
@@ -2629,7 +2742,11 @@ fn incoming_static_openapi_contracts_remain_bound_to_runtime_routes() {
     for (path, schema) in [
         ("/v1/games/capabilities", "GameCapabilitiesV1"),
         ("/v1/games/sessions", "GameSessionListResponseV1"),
-        ("/v1/games/sessions/{session_id}", "GameSessionRecordV1"),
+        ("/v1/games/sessions/{session_id}", "SelectedGameSessionV1"),
+        (
+            "/v1/games/sessions/{session_id}/proof",
+            "GameSessionProofV1",
+        ),
         ("/v1/nft-offers/capabilities", "NftOfferCapabilitiesV1"),
         ("/v1/nft-offers", "NftOfferListResponseV1"),
         ("/v1/nft-offers/{offer_id}", "NftSaleRecordV1"),
@@ -3377,6 +3494,59 @@ fn musubi_provider_bundle_attestation_and_exact_release_contract_is_static() {
         Some("#/components/schemas/RegisterMusubiProviderBundleAttestationV1")
     );
 }
+#[test]
+fn transaction_admission_deferral_is_documented_on_admitting_routes() {
+    // Review round 3B, F3: these operations run Core admission before their own checks and
+    // answer 503 `transaction_admission_deferred` with `Retry-After` when it cannot complete.
+    let document = canonical_document();
+    for path in [
+        "/v1/pipeline/transactions/batch",
+        "/v1/sorafs/pin/register",
+        "/v1/multisig/propose",
+        "/v1/multisig/approve",
+        "/v1/multisig/cancel",
+        "/v1/contracts/call/multisig/propose",
+        "/v1/contracts/call/multisig/approve",
+        "/v1/accounts/recovery/propose",
+        "/v1/accounts/recovery/approve",
+        "/v1/accounts/recovery/cancel",
+        "/v1/accounts/recovery/finalize",
+        "/v1/accounts/recovery/policy/set",
+    ] {
+        let responses = openapi_operation(&document, path, "post")
+            .get("responses")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("POST {path} responses"));
+        let deferred = responses
+            .get("503")
+            .unwrap_or_else(|| panic!("POST {path} documents 503"));
+        assert!(
+            deferred["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("transaction_admission_deferred")),
+            "POST {path} names the deferral code"
+        );
+        assert_eq!(
+            deferred["headers"]["Retry-After"]["schema"]["type"].as_str(),
+            Some("integer"),
+            "POST {path} Retry-After"
+        );
+        assert_eq!(
+            deferred["content"]["application/json"]["schema"]["$ref"].as_str(),
+            Some("#/components/schemas/ErrorEnvelope"),
+            "POST {path} envelope"
+        );
+        // The deferral sends no reject code; the header names only the route's other
+        // unavailability, so it publishes no closed list that could include the deferral.
+        assert!(
+            response_documents_reject_code(responses, "503")
+                && deferred["headers"]["x-iroha-reject-code"]["schema"]
+                    .get("enum")
+                    .is_none(),
+            "POST {path} reject code is open and excludes the deferral"
+        );
+    }
+}
 // The shared typed contract macros must precede every lexical consumer.
 include!("tests/sorafs_contracts.rs");
 include!("tests/sorafs_publication_contracts.rs");
@@ -3688,4 +3858,119 @@ fn multisig_occurrence_contract_separates_identity_from_content() {
             .unwrap()
             .contains("Financial execution verification requires it")
     );
+}
+
+#[test]
+fn multisig_spec_response_documents_the_policy_and_ttl_the_data_model_writes() {
+    // `specs/account_id_commitment.md` section 7.3: `/v1/multisig/spec` answers
+    // `MultisigSpec { policy, transaction_ttl_ms }`, assembled from the controller record
+    // and the native state.
+    let document = canonical_document();
+    let schemas = component_schemas(&document);
+    let operation = openapi_operation(&document, "/v1/multisig/spec", "post");
+    assert_eq!(
+        operation_response_schema_ref(operation, "200", "/v1/multisig/spec"),
+        "#/components/schemas/MultisigSpecResponse"
+    );
+    assert_eq!(
+        property_ref(schemas, "MultisigSpecResponse", "spec"),
+        "#/components/schemas/MultisigSpecPayload"
+    );
+    assert_strict_object_schema(
+        schemas,
+        "MultisigSpecPayload",
+        &["policy", "transaction_ttl_ms"],
+        &[],
+    );
+    assert_eq!(
+        property_ref(schemas, "MultisigSpecPayload", "policy"),
+        "#/components/schemas/MultisigPolicy"
+    );
+    assert_strict_object_schema(
+        schemas,
+        "MultisigPolicy",
+        &["version", "threshold", "members"],
+        &[],
+    );
+    // Ruling R3 (open item 45): every stored policy is within the data model's byte cap, so
+    // the document states that cap and the route adds no bound of its own.
+    let cap = iroha_data_model::account::controller::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1;
+    let policy_description = schemas
+        .get("MultisigPolicy")
+        .and_then(Value::as_object)
+        .and_then(|schema| schema.get("description"))
+        .and_then(Value::as_str)
+        .expect("MultisigPolicy description");
+    assert!(
+        policy_description.contains(&format!(
+            "canonical Norito encoding is at most {},{:03} bytes",
+            cap / 1_000,
+            cap % 1_000
+        )),
+        "{policy_description}"
+    );
+    let members = component_properties(schemas, "MultisigPolicy")
+        .get("members")
+        .and_then(Value::as_object)
+        .expect("MultisigPolicy.members schema");
+    assert_eq!(
+        members
+            .get("items")
+            .and_then(Value::as_object)
+            .and_then(|items| items.get("$ref"))
+            .and_then(Value::as_str),
+        Some("#/components/schemas/MultisigMember")
+    );
+    assert_strict_object_schema(schemas, "MultisigMember", &["public_key", "weight"], &[]);
+    assert_eq!(
+        property_ref(schemas, "MultisigMember", "public_key"),
+        "#/components/schemas/NativePublicKeyV1"
+    );
+
+    // The documented fields are exactly the ones the data model writes, at every level.
+    let keys = [0x31_u8, 0x32].map(|seed| {
+        iroha_crypto::KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519)
+    });
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        2,
+        keys.iter()
+            .map(|key| {
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .expect("member")
+            })
+            .collect(),
+    )
+    .expect("policy");
+    let spec = iroha_executor_data_model::isi::multisig::MultisigSpec::new(
+        policy,
+        core::num::NonZeroU64::new(60_000).expect("ttl"),
+    );
+    let written = norito::json::to_value(&spec).expect("serialize multisig spec");
+    let field_names = |value: &Value| {
+        value
+            .as_object()
+            .expect("object")
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let documented = |name: &str| {
+        component_properties(schemas, name)
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(field_names(&written), documented("MultisigSpecPayload"));
+    let written_policy = written
+        .as_object()
+        .and_then(|spec| spec.get("policy"))
+        .expect("written policy");
+    assert_eq!(field_names(written_policy), documented("MultisigPolicy"));
+    let written_member = written_policy
+        .as_object()
+        .and_then(|policy| policy.get("members"))
+        .and_then(Value::as_array)
+        .and_then(|members| members.first())
+        .expect("written member");
+    assert_eq!(field_names(written_member), documented("MultisigMember"));
 }

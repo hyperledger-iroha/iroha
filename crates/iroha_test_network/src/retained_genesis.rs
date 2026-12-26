@@ -263,6 +263,7 @@ impl NetworkBuilder {
                 && self.observer_p2p_bootstrap.is_none()
                 && self.observer_slow_reader_relays.is_none()
                 && self.custom_genesis.is_none()
+                && self.genesis_creation_time_base_ms.is_none()
                 && self.genesis_staking_policy.is_none()
                 && self.genesis_isi.iter().all(Vec::is_empty)
                 && self.genesis_post_topology_isi.iter().all(Vec::is_empty)
@@ -270,6 +271,7 @@ impl NetworkBuilder {
                 && self.topology_genesis_isi.is_empty()
                 && !self.genesis_committee_keys_for_global_peers
                 && self.npos_genesis_bootstrap_stake.is_none()
+                && self.npos_genesis_validator_metadata == Metadata::default()
                 && matches!(self.ivm_fuel, IvmFuelConfig::Unset)
                 && self.genesis_key_pair == *SAMPLE_GENESIS_ACCOUNT_KEYPAIR
                 && !self.private_settlement_route_control
@@ -307,17 +309,35 @@ impl NetworkBuilder {
         let _scope =
             iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
         let max_validator_capacity = self.max_validator_capacity.unwrap_or(self.n_peers);
-        let env = Environment::new();
+        let env = self
+            .durable_directory
+            .as_ref()
+            .map_or_else(Environment::new, DurableNetworkDirectory::environment);
+        // Peers follow the signed roster, but a durable seat keeps the index that
+        // generated its transport identities and names its directory.
+        let seats = validator_keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| match (&self.durable_directory, &self.seed) {
+                (Some(_), Some(seed)) => {
+                    DurableNetworkDirectory::seat_of(seed, validator_keys.len(), key)
+                }
+                (Some(_), None) => Err(eyre!("a durable network needs its identity seed")),
+                (None, _) => Ok(index),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let durable = self.durable_directory.is_some();
         let peers = validator_keys
             .into_iter()
-            .enumerate()
-            .map(|(index, key)| {
+            .zip(seats)
+            .map(|(key, index)| {
                 let seed = self
                     .seed
                     .as_ref()
                     .map(|seed| format!("{seed}-peer-{index}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|seed| seed.as_bytes()))
+                    .with_durable_seat(durable.then_some(index))
                     .with_validator_key(key)
                     .build_with_program(&env, Program::Irohad)
             })
@@ -354,6 +374,7 @@ impl NetworkBuilder {
             env,
             peers,
             committee_validators: Vec::new(),
+            unlisted_committee_validators: false,
             observers: Vec::new(),
             observer_advertised_p2p_addresses: HashMap::new(),
             observer_slow_reader_relays: None,
@@ -364,6 +385,7 @@ impl NetworkBuilder {
             peer_startup_timeout_override: self.peer_startup_timeout,
             consensus_profile: profile,
             genesis_key_pair: None,
+            genesis_creation_time_base_ms: None,
             genesis_isi: Vec::new(),
             genesis_post_topology_isi: Vec::new(),
             generated_staking_policy: None,
@@ -583,8 +605,8 @@ mod tests {
         let mut foreign = owners.clone();
         foreign[0] = KeyPair::from_seed(b"foreign retained owner".to_vec(), Algorithm::BlsNormal);
         assert!(attempt(originals.clone(), foreign));
-        // Genesis transactions use the Genesis marker; the operator's chain label
-        // is selected externally and does not alter the signed genesis or NetworkId.
+        // A renamed manifest can carry the same original proposal bytes. Native
+        // execution must still check its chain label against the signed policy.
         let selected_chain = ChainId::from("renamed-retained-chain");
         assert_ne!(admitted.genesis.manifest.chain_id(), &selected_chain);
         let mut manifest_value: norito::json::Value =
@@ -599,7 +621,7 @@ mod tests {
         assert!(attempt(source.clone(), owners.clone()));
         source.manifest_sha256 = sha256(&source.manifest_json);
         let renamed = RetainedNetworkGenesis::new(source, owners.clone())
-            .expect("an independently selected chain label preserves the signed genesis");
+            .expect("structural admission does not re-execute genesis");
         assert_eq!(renamed.genesis.manifest.chain_id(), &selected_chain);
         assert_eq!(renamed.genesis.profile().unwrap().chain_id, selected_chain);
         assert_eq!(renamed.genesis.originals.signed_wire, originals.signed_wire);
@@ -611,6 +633,26 @@ mod tests {
             iroha_data_model::NetworkId::from_genesis_hash(
                 admitted.genesis.validated.block().hash()
             )
+        );
+        let topology = generated
+            .peers
+            .iter()
+            .map(NetworkPeer::id)
+            .collect::<Vec<_>>();
+        let layers = generated
+            .config_layers()
+            .map(Cow::into_owned)
+            .collect::<Vec<_>>();
+        let mut runtime = resolve_actual_config_result(&generated.peers[0], &layers).unwrap();
+        runtime.common.chain = selected_chain;
+        let refusal = renamed
+            .genesis
+            .validate_runtime(&runtime, &topology)
+            .err()
+            .expect("native admission must reject the renamed chain");
+        assert!(
+            format!("{refusal:#}").contains("Signed genesis policy mismatch"),
+            "{refusal:#}"
         );
         assert_eq!(config::genesis_signing_count(), signs_before);
         // A validly encoded change to signed semantics still fails with a new digest.

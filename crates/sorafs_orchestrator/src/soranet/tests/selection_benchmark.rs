@@ -28,7 +28,7 @@ fn benchmark_directory(count: usize, clustered: bool) -> RelayDirectory {
                 avg_rtt_ms: Some(5 + rank as u32),
                 asn: Some(64512 + group as u32),
                 region: Some(format!("region-{group}")),
-                validator_lane: !clustered && rank % 5 == 0,
+                validator_lane: !clustered && rank.is_multiple_of(5),
             };
             relay
         })
@@ -74,6 +74,7 @@ fn benchmark_route_selection() {
                     policy,
                     &avoid_entry,
                 )
+                .unwrap()
                 .unwrap();
                 let mut avoid_both = avoid_entry.clone();
                 avoid_both.insert(middle.path_metadata.asn.unwrap());
@@ -88,6 +89,7 @@ fn benchmark_route_selection() {
                     policy,
                     &avoid_both,
                 )
+                .unwrap()
                 .unwrap();
                 (middle.relay_id, exit.relay_id)
             };

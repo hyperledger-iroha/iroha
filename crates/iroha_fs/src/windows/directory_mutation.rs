@@ -186,9 +186,17 @@ pub enum DirectoryMutationStep {
 pub struct DirectoryMutation {
     original: Arc<Original>,
     ancestors: Vec<Arc<Original>>,
+    access: DirectoryAccess,
 }
 
-fn walk(path: &Path, mutation: bool) -> io::Result<DirectoryMutation> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectoryAccess {
+    Inspect,
+    Parent,
+    Target,
+}
+
+fn walk(path: &Path, access: DirectoryAccess) -> io::Result<DirectoryMutation> {
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
         return Err(invalid("native drive path required"));
@@ -241,20 +249,24 @@ fn walk(path: &Path, mutation: bool) -> io::Result<DirectoryMutation> {
             _ => Err(invalid("normal native directory components required")),
         })
         .collect::<io::Result<_>>()?;
-    if names.len() >= 128 || (mutation && names.is_empty()) {
+    if names.len() >= 128 || (access != DirectoryAccess::Inspect && names.is_empty()) {
         return Err(invalid("native directory mutation depth is invalid"));
     }
     let mut original = Arc::new(Original::new(root));
     let mut ancestors = Vec::with_capacity(names.len());
     for (index, name) in names.iter().enumerate() {
         original.revalidate()?;
-        let access = FILE_READ_ATTRIBUTES
-            | if mutation && index + 1 == names.len() {
-                FILE_WRITE_ATTRIBUTES | DELETE
+        let requested = FILE_READ_ATTRIBUTES
+            | if index + 1 == names.len() {
+                match access {
+                    DirectoryAccess::Inspect => 0,
+                    DirectoryAccess::Parent => FILE_WRITE_ATTRIBUTES,
+                    DirectoryAccess::Target => FILE_WRITE_ATTRIBUTES | DELETE,
+                }
             } else {
                 0
             };
-        let file = relative_open(&original.file, name, access, false, null_mut())?;
+        let file = relative_open(&original.file, name, requested, false, null_mut())?;
         ancestors.push(original);
         original = Arc::new(Original::new(file));
         original.revalidate()?;
@@ -262,9 +274,10 @@ fn walk(path: &Path, mutation: bool) -> io::Result<DirectoryMutation> {
     let result = DirectoryMutation {
         original,
         ancestors,
+        access,
     };
     result.revalidate_original()?;
-    if mutation {
+    if access != DirectoryAccess::Inspect {
         validate_current_owner(&result.original.file)?;
     }
     Ok(result)
@@ -276,7 +289,20 @@ impl DirectoryMutation {
     /// # Errors
     /// Refuses nonlocal paths, reparse points, unsafe ACLs, foreign ownership and native errors.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let result = walk(path.as_ref(), true)?;
+        let result = walk(path.as_ref(), DirectoryAccess::Target)?;
+        result.require_at(path.as_ref())?;
+        Ok(result)
+    }
+
+    /// Retain a current-user parent for child operations and write-through metadata sync.
+    ///
+    /// This handle requests no delete access, so a sibling store can keep the parent
+    /// pinned against replacement. The parent itself cannot be moved or removed through it.
+    ///
+    /// # Errors
+    /// Refuses nonlocal paths, reparse points, unsafe ACLs, foreign ownership and native errors.
+    pub fn open_parent(path: impl AsRef<Path>) -> io::Result<Self> {
+        let result = walk(path.as_ref(), DirectoryAccess::Parent)?;
         result.require_at(path.as_ref())?;
         Ok(result)
     }
@@ -306,7 +332,7 @@ impl DirectoryMutation {
     pub fn require_at(&self, path: impl AsRef<Path>) -> io::Result<()> {
         self.revalidate_original()?;
         validate_current_owner(&self.original.file)?;
-        let named = walk(path.as_ref(), false)?;
+        let named = walk(path.as_ref(), DirectoryAccess::Inspect)?;
         if named.identity()? != self.identity()? {
             return Err(io::Error::other("native directory original was replaced"));
         }
@@ -399,6 +425,7 @@ impl DirectoryMutation {
             *slot = Some(Self {
                 original: Arc::new(Original::new(file)),
                 ancestors,
+                access: DirectoryAccess::Target,
             });
             observe(DirectoryMutationStep::Created)
         })();
@@ -443,6 +470,9 @@ impl DirectoryMutation {
         published: &mut bool,
         mut observe: impl FnMut(DirectoryMutationStep) -> io::Result<()>,
     ) -> io::Result<()> {
+        if self.access != DirectoryAccess::Target {
+            return Err(invalid("parent-only directory cannot be renamed"));
+        }
         if *published {
             return Err(invalid("native directory rename already published"));
         }
@@ -502,6 +532,9 @@ impl DirectoryMutation {
         removed: &mut bool,
         mut observe: impl FnMut(DirectoryMutationStep) -> io::Result<()>,
     ) -> io::Result<()> {
+        if self.access != DirectoryAccess::Target {
+            return Err(invalid("parent-only directory cannot be removed"));
+        }
         if *removed || self.original.removed.load(Ordering::Acquire) {
             return Err(invalid("native directory removal already latched"));
         }

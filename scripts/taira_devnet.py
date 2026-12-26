@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Bring up, verify, inspect, or stop one disposable four-peer Taira devnet.
 
-``up`` requires an explicit owner-only Inrou guest-canary workspace, builds the
-current Kagami, fixed-FD Taira daemon, CLI, and SoraFS node; asks Kagami
-for a fresh four-validator NPoS Nexus network using the canonical Taira chain
-id; seats the SORA Parliament in genesis (sixteen citizens under the
-recommended ``[gov]`` profile, refusing a network that cannot seat every body);
-validates all four configs; starts the peers; and proves finality with one
+``up`` requires an explicit owner-only Inrou guest-canary workspace. It builds
+Kagami, the fixed-FD Taira daemon, CLI, SoraFS node and attachment sanitizer.
+Kagami generates a fresh four-validator NPoS Nexus network with the canonical
+Taira chain ID. The CLI seats the SORA Parliament in genesis with sixteen
+citizens under the recommended ``[gov]`` profile and refuses a network that
+cannot seat every body. The harness validates all four configs, starts
+the peers and proves finality with one
 signed ``iroha tx ping`` submission followed by the typed transaction-status
 waiter.
 The generated profile enables the sole first-release Inrou backend, one
 PortableVM per validator, with four canonical same-host identities. ``up`` is
-therefore intentionally available only on a qualified Linux AArch64/KVM host;
+therefore intentionally available only on a qualified Linux x86_64/KVM host;
 the daemon remains authoritative for the complete identity, immutable runtime
 closure, namespace, cgroup, QMP, and firewall preflight.
 The required ``--inrou-canary-dir`` stages operator-supplied guest assets with
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import errno
 import fcntl
 import grp
@@ -72,6 +74,7 @@ from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 
 try:
+    import taira_cargo_artifact as cargo_artifact
     import taira_source_observation as source_observation
     from taira_constants import (
         CHAIN_ID as DEFAULT_CHAIN_ID,
@@ -80,6 +83,7 @@ try:
         network_id_from_genesis_hash,
     )
 except ModuleNotFoundError:
+    from scripts import taira_cargo_artifact as cargo_artifact
     from scripts import taira_source_observation as source_observation
     from scripts.taira_constants import (
         CHAIN_ID as DEFAULT_CHAIN_ID,
@@ -95,6 +99,14 @@ DEFAULT_DIR = Path("/var/lib/iroha-taira-devnet")
 DEFAULT_API_PORT = 29_080
 DEFAULT_P2P_PORT = 33_337
 DEFAULT_OPERATION_TIMEOUT_SECONDS = 300
+# The generated stop script gives one hosting validator 90 s to stop its guest
+# and 5 s to die after SIGKILL. It stops the peers one after another.
+STOP_PEER_TIMEOUT_SECONDS = 100
+# The generated start script returns once every daemon has its record.
+START_TIMEOUT_SECONDS = 60
+# A program that a daemon starts shows the daemon's command line for less than this.
+FORK_SETTLE_SECONDS = 0.05
+TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A five-second signed block cadence gives four optimized daemons and the guest
 # workload qualification headroom over Kagami's one-second localnet default.
 DEFAULT_BLOCK_CADENCE_MS = 5_000
@@ -128,7 +140,10 @@ TAIRA_PROCESS_RECORD_RUNTIME_KEYS_V1 = TAIRA_PROCESS_RECORD_KEYS_V1 - {
     "schema_version",
     "peer_index",
 }
-LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+# The generated start script adds this option on a peer's first start only.
+TAIRA_FIRST_START_ARGUMENT = "--sumeragi-assert-fresh-key"
+LINUX_PROC_PATH = Path("/proc")
+LINUX_BOOT_ID_PATH = LINUX_PROC_PATH / "sys/kernel/random/boot_id"
 LOWER_BOOT_ID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
@@ -171,12 +186,11 @@ TAIRA_INROU_MAX_STORAGE_BYTES = (1536 + 80) * 1024 * 1024
 TAIRA_INROU_GUEST_IMAGE_MAX_BYTES = 1600 * 1024 * 1024
 TAIRA_INROU_START_GRACE_MS = 30_000
 TAIRA_INROU_STOP_GRACE_MS = 10_000
-TAIRA_INROU_EGRESS_RATE_PER_MINUTE = 600
-TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE = 100 * 1024 * 1024
 INROU_CANARY_CONTAINER_FILE = "container_manifest.json"
 INROU_CANARY_SERVICE_FILE = "service_manifest.json"
 INROU_CANARY_BUNDLE_FILE = "bundle.tgz"
-INROU_CANARY_GUEST_DIRECTORY = Path("inrou") / "aarch64"
+INROU_CANARY_GUEST_ISA = "x86_64"
+INROU_CANARY_GUEST_DIRECTORY = Path("inrou") / INROU_CANARY_GUEST_ISA
 INROU_CANARY_GUEST_FILES = ("vmlinux", "rootfs.ext4", "initrd.img")
 INROU_CANARY_INPUT_SNAPSHOT_DIRECTORY = Path("taira-inrou-input")
 INROU_GUEST_QUALIFICATION_FILE = "inrou_guest_qualification.json"
@@ -200,7 +214,7 @@ INROU_STAGE_GUEST_PAYLOAD = Path("payloads") / "guest"
 INROU_STAGE_DISCOVERY_PAYLOAD = Path("payloads") / "discovery"
 INROU_STAGE_DISCOVERY_DOCUMENT = INROU_STAGE_DISCOVERY_PAYLOAD / "index.json"
 INROU_STAGE_BUNDLE_MANIFEST = Path("manifests") / "bundle.to"
-INROU_STAGE_GUEST_MANIFEST = Path("manifests") / "aarch64.to"
+INROU_STAGE_GUEST_MANIFEST = Path("manifests") / f"{INROU_CANARY_GUEST_ISA}.to"
 INROU_STAGE_DISCOVERY_MANIFEST = Path("manifests") / "discovery.to"
 MAX_INROU_STAGE_RECEIPT_BYTES = 64 * 1024
 PREPARED_CANARY_DIRECTORY = Path("runtime") / "taira-prepared-canary-v1"
@@ -228,55 +242,20 @@ INROU_CANARY_SERVICE_VERSION_PREFIX_V1 = "artifact-"
 INROU_CANARY_ROUTE_HOST_V1 = "taira.sora.org"
 INROU_CANARY_ROUTE_PREFIX_V1 = "/api/v1/inrou-canary"
 INROU_CANARY_HEALTH_PATH_V1 = f"{INROU_CANARY_ROUTE_PREFIX_V1}/health"
-INROU_CANARY_REPORT_KEYS_V1 = frozenset(
-    {
-        "command",
-        "status",
-        "public_root",
-        "checks",
-        "warnings",
-        "failures",
-        "service_name",
-        "service_version",
-        "mutation_mode",
-        "route_host",
-        "route_path",
-        "active_host_adverts",
-        "hosted_replica_count",
-        "bundle_hash",
-        "bundle_content_cid",
-        "bundle_manifest_digest_hex",
-        "guest_content_cid",
-        "guest_manifest_digest_hex",
-        "discovery_payload_dir",
-        "discovery_document_hash",
-        "discovery_content_cid",
-        "discovery_manifest_digest_hex",
-        "public_discovery_url",
-        "public_discovery_cid_host_url",
-        "deployment_bundle_hash",
-        "container_manifest_hash",
-        "service_manifest_hash",
-        "observed_at_unix_ms",
-        "replica_identities",
-        "local_placement",
-        "authorization_sha256",
-        "authorization_nonce",
-        "mutation_kind",
-        "mutation_phase",
-        "idempotency_key",
-        "operation",
-        "transaction_hash_hex",
-        "prepared_envelope_sha256",
-        "prepared_envelope_size",
-        "recovery_outcome",
-        "applied_block_height",
-        "evidence",
-        "execution_expires_at_unix_ms",
-        "fee_payment",
-        "fee_quote",
-    }
-)
+# The exact fields that `iroha taira inrou-canary` and `inrou-check` print. A Rust test compares the
+# same file with the command's own output.
+INROU_OPERATOR_REPORT_FIELDS_V1 = {
+    name: frozenset(fields)
+    for name, fields in json.loads(
+        (REPO_ROOT / "fixtures/soracloud/taira_inrou_operator_reports_v1.json").read_text(
+            encoding="utf-8"
+        )
+    ).items()
+}
+INROU_CANARY_REPORT_KEYS_V1 = INROU_OPERATOR_REPORT_FIELDS_V1["applied_service_report"]
+INROU_CHECK_REPORT_KEYS_V1 = INROU_OPERATOR_REPORT_FIELDS_V1["check_report"]
+# The devnet's canary answers through the network's public route, not only as a local candidate.
+INROU_PROBE_SCOPE_V1 = "public"
 INROU_CANARY_CHECK_KEYS_V1 = frozenset({"name", "http_status", "ok", "detail"})
 INROU_CANARY_REPLICA_KEYS_V1 = frozenset(
     {
@@ -312,46 +291,8 @@ PREPARED_REPORT_MUTATION_KEYS_V1 = frozenset(
     }
 )
 PREPARED_REPORT_FEE_KEYS_V1 = frozenset({"fee_payment", "fee_quote"})
-INROU_CHECK_REPORT_KEYS_V1 = frozenset(
-    {
-        "command",
-        "status",
-        "public_root",
-        "checks",
-        "warnings",
-        "failures",
-        "service_name",
-        "service_version",
-        "route_host",
-        "route_path",
-        "active_host_adverts",
-        "hosted_replica_count",
-        "bundle_hash",
-        "bundle_content_cid",
-        "bundle_manifest_digest_hex",
-        "guest_content_cid",
-        "guest_manifest_digest_hex",
-        "discovery_payload_dir",
-        "discovery_document_hash",
-        "discovery_content_cid",
-        "discovery_manifest_digest_hex",
-        "public_discovery_url",
-        "public_discovery_cid_host_url",
-        "deployment_bundle_hash",
-        "container_manifest_hash",
-        "service_manifest_hash",
-        "observed_at_unix_ms",
-        "replica_identities",
-        "local_placement",
-    }
-)
 COMPILED_TOOL_EVIDENCE_KEYS_V1 = frozenset({"path", "sha256", "bytes"})
-COMPILED_TOOLCHAIN_NAMES_V1 = (
-    "kagami",
-    "iroha3d_taira",
-    "iroha",
-    "sorafs-node",
-)
+COMPILED_TOOLCHAIN_NAMES_V1 = tuple(cargo_artifact.DEVNET_BINARIES)
 SOURCE_OBSERVATION_KEYS_V1 = frozenset(
     {
         "branch",
@@ -450,8 +391,8 @@ SORAFS_CONTENT_CID_V1_RE = re.compile(r"b[a-z2-7]{58}")
 LOWER_32_BYTE_HEX_RE = re.compile(r"[0-9a-f]{64}")
 IROHA_HASH_LITERAL_RE = re.compile(r"hash:[0-9A-F]{64}#[0-9A-F]{4}")
 LOWER_GIT_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
-LINUX_AARCH64_TARGET_RE = re.compile(
-    r"aarch64-[a-z0-9_]+-linux(?:-[a-z0-9_.+]+)?"
+LINUX_X86_64_TARGET_RE = re.compile(
+    r"x86_64-[a-z0-9_]+-linux(?:-[a-z0-9_.+]+)?"
 )
 TAIRA_QUALIFICATION_BRANCH = "optimizations"
 MCP_PROTOCOL_VERSION = "2026-07-28"
@@ -543,6 +484,8 @@ CLI_SURFACES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "--out-file",
             "--bound-manifest-out",
             "--nexus-context-output",
+            "--sccp-reset-history",
+            "--fresh-sccp-reset-nonce",
             "--expected-hash-out",
         ),
     ),
@@ -595,6 +538,7 @@ INROU_CANARY_CLI_SURFACES: tuple[
             "--public-root",
             "--onboarding-token-file",
             "--faucet-authority",
+            "--faucet-authority-public-key",
             "--faucet-asset-id",
             "--faucet-amount",
             "--authorization-sha256",
@@ -674,17 +618,24 @@ def _decode_canonical_i105_account_id(
 
     global _I105_ACCOUNT_DECODER
     if _I105_ACCOUNT_DECODER is None:
-        codec_path = REPO_ROOT / "python" / "iroha_torii_client" / "_account_id.py"
+        codec_path = REPO_ROOT / "python" / "iroha_torii_client" / "account_id_commitment.py"
         spec = importlib.util.spec_from_file_location(
             "taira_devnet_account_id_codec", codec_path
         )
         if spec is None or spec.loader is None:
             fail("cannot load the canonical I105 AccountId codec")
         codec = importlib.util.module_from_spec(spec)
+        # The codec defines dataclasses under postponed annotations, which look
+        # their module up in sys.modules while the class is created.
+        sys.modules[spec.name] = codec
         spec.loader.exec_module(codec)
-        decoder = getattr(codec, "decode_canonical_i105_account_id", None)
-        if not callable(decoder):
-            fail("canonical I105 AccountId codec omits its decoder")
+        account = codec.AccountIdBytes
+
+        def decoder(text: str, *, expected_discriminant: int | None) -> bytes:
+            if expected_discriminant is None:
+                return account.from_i105(text)[1].bytes
+            return account.from_i105_for_discriminant(text, expected_discriminant).bytes
+
         _I105_ACCOUNT_DECODER = decoder
     return _I105_ACCOUNT_DECODER(
         value,
@@ -880,8 +831,8 @@ def require_inrou_qualification_host(
     effective_uid = os.geteuid() if effective_uid is None else effective_uid
     if system != "Linux":
         fail("Taira Inrou V1 qualification requires Linux")
-    if machine.lower() != "aarch64":
-        fail("Taira Inrou V1 qualification requires Linux AArch64")
+    if machine.lower() != "x86_64":
+        fail("Taira Inrou V1 qualification requires Linux x86_64")
     if effective_uid != 0:
         fail("Taira Inrou V1 qualification must start as uid 0")
     (require_canonical_inrou_nss_identities if identity_probe is None else identity_probe)()
@@ -1402,9 +1353,9 @@ class LinuxPidfdProcessOps:
         if not hasattr(select, "poll"):
             fail("Taira process control requires pollable pidfds")
         required = (
-            Path("/proc"),
-            Path("/proc/self/stat"),
-            Path("/proc/self/status"),
+            LINUX_PROC_PATH,
+            LINUX_PROC_PATH / "self/stat",
+            LINUX_PROC_PATH / "self/status",
             LINUX_BOOT_ID_PATH,
         )
         if any(not path.exists() for path in required):
@@ -1465,7 +1416,9 @@ class LinuxPidfdProcessOps:
         return bool(poller.poll(timeout_ms))
 
     @staticmethod
-    def _read_proc(path: Path, limit: int) -> bytes:
+    def _proc_head(path: Path, limit: int) -> bytes:
+        """Read at most one byte more than `limit`, so that the caller can tell a longer file."""
+
         flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
         descriptor = os.open(path, flags)
         try:
@@ -1477,20 +1430,24 @@ class LinuxPidfdProcessOps:
                 payload.extend(chunk)
         finally:
             os.close(descriptor)
+        return bytes(payload)
+
+    def _read_proc(self, path: Path, limit: int) -> bytes:
+        payload = self._proc_head(path, limit)
         if len(payload) > limit:
             fail(f"Linux procfs record exceeds its Taira safety bound: {path}")
-        return bytes(payload)
+        return payload
 
     @staticmethod
     def _parse_stat(payload: bytes, pid: int) -> tuple[str, int, int, int]:
+        # The process chooses its own name, and it may contain any byte, also ") ".
         try:
-            suffix = payload.decode("ascii").rstrip("\n").rsplit(") ", 1)[1]
-            fields = suffix.split()
-            state = fields[0]
+            fields = payload.rsplit(b") ", 1)[1].split()
+            state = fields[0].decode("ascii")
             process_group_id = int(fields[2])
             session_id = int(fields[3])
             start_time_ticks = int(fields[19])
-        except (IndexError, UnicodeDecodeError, ValueError):
+        except (IndexError, ValueError):
             fail(f"Linux procfs stat is malformed for Taira process {pid}")
         if len(state) != 1 or start_time_ticks <= 0:
             fail(f"Linux procfs stat is malformed for Taira process {pid}")
@@ -1498,14 +1455,10 @@ class LinuxPidfdProcessOps:
 
     @staticmethod
     def _parse_status(payload: bytes, pid: int) -> tuple[int, int]:
-        try:
-            text = payload.decode("ascii")
-        except UnicodeDecodeError:
-            fail(f"Linux procfs status is malformed for Taira process {pid}")
         values: dict[str, tuple[int, ...]] = {}
         for label in ("Uid", "Gid"):
-            prefix = f"{label}:"
-            rows = [line for line in text.splitlines() if line.startswith(prefix)]
+            prefix = f"{label}:".encode("ascii")
+            rows = [line for line in payload.split(b"\n") if line.startswith(prefix)]
             if len(rows) != 1:
                 fail(f"Linux procfs status is malformed for Taira process {pid}")
             try:
@@ -1517,9 +1470,27 @@ class LinuxPidfdProcessOps:
             values[label] = parsed
         return values["Uid"][1], values["Gid"][1]
 
-    def observe(self, pid: int) -> dict[str, object] | None:
+    def argv(self, pid: int) -> list[str] | None:
+        """Read the command line of any process, or return None if it has none or has exited."""
+
         self.require_supported()
-        proc_root = Path("/proc") / str(pid)
+        try:
+            cmdline = self._proc_head(LINUX_PROC_PATH / str(pid) / "cmdline", 64 * 1024)
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        return [os.fsdecode(argument) for argument in cmdline.split(b"\0")[:-1]] or None
+
+    @staticmethod
+    def _executable_path(proc_root: Path) -> str:
+        # Linux marks an unlinked binary. The next build unlinks the one of a running daemon, and
+        # the device and the inode still prove it.
+        return os.readlink(proc_root / "exe").removesuffix(" (deleted)")
+
+    def observe(self, pid: int) -> dict[str, object] | None:
+        """Read the exact identity of one process, or return None if it has exited."""
+
+        self.require_supported()
+        proc_root = LINUX_PROC_PATH / str(pid)
         try:
             stat_before = self._read_proc(proc_root / "stat", 16 * 1024)
             state, process_group_id, session_id, start_time_ticks = self._parse_stat(
@@ -1535,7 +1506,7 @@ class LinuxPidfdProcessOps:
             if not raw_argv or any(not argument for argument in raw_argv):
                 return None
             argv = [os.fsdecode(argument) for argument in raw_argv]
-            executable_path = os.readlink(proc_root / "exe")
+            executable_path = self._executable_path(proc_root)
             executable = os.stat(proc_root / "exe")
             uid, gid = self._parse_status(
                 self._read_proc(proc_root / "status", 128 * 1024),
@@ -1543,15 +1514,17 @@ class LinuxPidfdProcessOps:
             )
             stat_after = self._read_proc(proc_root / "stat", 16 * 1024)
             cmdline_after = self._read_proc(proc_root / "cmdline", 64 * 1024)
-            executable_path_after = os.readlink(proc_root / "exe")
+            executable_path_after = self._executable_path(proc_root)
             executable_after = os.stat(proc_root / "exe")
             uid_after, gid_after = self._parse_status(
                 self._read_proc(proc_root / "status", 128 * 1024),
                 pid,
             )
+            state_after, *identity_after = self._parse_stat(stat_after, pid)
+            if state_after == "Z" or not cmdline_after:
+                return None
             if (
-                self._parse_stat(stat_after, pid)
-                != (state, process_group_id, session_id, start_time_ticks)
+                identity_after != [process_group_id, session_id, start_time_ticks]
                 or cmdline_after != cmdline
                 or executable_path_after != executable_path
                 or (executable_after.st_dev, executable_after.st_ino)
@@ -1560,7 +1533,7 @@ class LinuxPidfdProcessOps:
             ):
                 fail(f"Taira process {pid} changed while observing procfs")
             boot_id = self._read_proc(LINUX_BOOT_ID_PATH, 128).decode("ascii").strip()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return None
         except UnicodeDecodeError:
             fail(f"Linux boot identity is malformed while observing Taira process {pid}")
@@ -1584,7 +1557,7 @@ class LinuxPidfdProcessOps:
             return tuple(
                 sorted(
                     int(entry.name)
-                    for entry in Path("/proc").iterdir()
+                    for entry in LINUX_PROC_PATH.iterdir()
                     if entry.name.isdigit() and int(entry.name) > 1
                 )
             )
@@ -1670,7 +1643,10 @@ def _canonical_taira_process_identity(
         "--config",
         str(target / f"peer{peer_index}.toml"),
     ]
-    if value.get("argv") != expected_argv:
+    if value.get("argv") not in (
+        expected_argv,
+        [*expected_argv, TAIRA_FIRST_START_ARGUMENT],
+    ):
         fail(f"{context} does not bind the exact Taira daemon argv/config identity")
     return {
         key: list(item) if key == "argv" else item
@@ -1746,15 +1722,38 @@ def _bind_taira_process_identity(
             ops.close_pidfd(descriptor)
 
 
+def _daemon_peer_index(argv: object, target: Path) -> int | None:
+    """Return the peer whose generated daemon command line this is."""
+
+    if (
+        not isinstance(argv, list)
+        or len(argv) < 4
+        or argv[4:] not in ([], [TAIRA_FIRST_START_ARGUMENT])
+        or Path(str(argv[0])).name != "iroha3d_taira"
+        or argv[1:3] != ["--sora", "--config"]
+    ):
+        return None
+    configs = [str(target / f"peer{index}.toml") for index in range(PEER_COUNT)]
+    return configs.index(argv[3]) if argv[3] in configs else None
+
+
 def _matching_taira_processes(target: Path, *, ops: Any = None) -> dict[int, list[int]]:
-    """Discover matching daemon argvs through pidfd-stabilized procfs reads."""
+    """Find every process that runs with the command line of one of these peers.
+
+    All processes of the host are looked at, and they start, rename themselves and exit at any
+    time. Only one with the command line of a peer has to have a readable exact identity, and only
+    if it still has that command line after a pause: a child that a daemon has just forked shows
+    the daemon's until it runs its own program.
+    """
 
     ops = _PROCESS_OPS if ops is None else ops
-    matches = {index: [] for index in range(PEER_COUNT)}
-    expected_configs = {
-        str(target / f"peer{index}.toml"): index for index in range(PEER_COUNT)
-    }
-    for pid in ops.process_ids():
+    matches: dict[int, list[int]] = {index: [] for index in range(PEER_COUNT)}
+    candidates = [
+        pid for pid in ops.process_ids() if _daemon_peer_index(ops.argv(pid), target) is not None
+    ]
+    if candidates:
+        time.sleep(FORK_SETTLE_SECONDS)
+    for pid in candidates:
         descriptor = ops.open_pidfd(pid)
         if descriptor is None:
             continue
@@ -1764,15 +1763,7 @@ def _matching_taira_processes(target: Path, *, ops: Any = None) -> dict[int, lis
             observed = ops.observe(pid)
             if not ops.send_signal(descriptor, 0) or observed is None:
                 continue
-            argv = observed.get("argv")
-            if (
-                not isinstance(argv, list)
-                or len(argv) != 4
-                or Path(str(argv[0])).name != "iroha3d_taira"
-                or argv[1:3] != ["--sora", "--config"]
-            ):
-                continue
-            peer_index = expected_configs.get(argv[3])
+            peer_index = _daemon_peer_index(observed.get("argv"), target)
             if peer_index is not None:
                 matches[peer_index].append(pid)
         finally:
@@ -1842,41 +1833,6 @@ def require_running_cohort(
             _PROCESS_OPS.close_pidfd(descriptor)
 
 
-def require_stoppable_cohort(
-    target: Path,
-    run: Runner,
-) -> tuple[dict[str, object], ...]:
-    """Preflight a complete record cohort, allowing an already-exited incarnation."""
-
-    del run
-    _PROCESS_OPS.require_supported()
-    _reject_legacy_taira_pidfiles(target)
-    identities: list[dict[str, object]] = []
-    descriptors: list[int | None] = []
-    try:
-        for index in range(PEER_COUNT):
-            identity = read_taira_process_identity(target, index)
-            identities.append(identity)
-            descriptors.append(_bind_taira_process_identity(identity))
-        if len({identity["pid"] for identity in identities}) != PEER_COUNT:
-            fail("generated peer process records do not identify four distinct processes")
-        matches = _matching_taira_processes(target)
-        for index, (identity, descriptor) in enumerate(
-            zip(identities, descriptors, strict=True)
-        ):
-            expected = [identity["pid"]] if descriptor is not None else []
-            if matches[index] != expected:
-                fail(
-                    f"peer{index} process record does not exclusively bind the process "
-                    "using its generated config"
-                )
-        return tuple(identities)
-    finally:
-        for descriptor in descriptors:
-            if descriptor is not None:
-                _PROCESS_OPS.close_pidfd(descriptor)
-
-
 def require_partial_restart_cohort(
     target: Path,
     restarted_peer_index: int,
@@ -1931,6 +1887,46 @@ def require_partial_restart_cohort(
             _PROCESS_OPS.close_pidfd(descriptor)
 
 
+@contextlib.contextmanager
+def signals_ignored() -> Iterator[None]:
+    """Finish a teardown that ends the command, whatever signal arrives meanwhile.
+
+    The stop scripts inherit this, because Ctrl-C reaches the whole foreground process group. Do
+    not start a validator in here: it would inherit it as well.
+    """
+
+    handlers = {
+        number: signal.signal(number, signal.SIG_IGN) for number in TERMINATION_SIGNALS
+    }
+    try:
+        yield
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+
+
+@contextlib.contextmanager
+def signals_held() -> Iterator[None]:
+    """Finish one step of a longer command before a termination signal unwinds this process.
+
+    A generated start script records each peer that it starts. Killed in between, it leaves a
+    child that starts one more peer after the teardown has looked for them.
+    """
+
+    received: list[int] = []
+    handlers = {
+        number: signal.signal(number, lambda number, _frame: received.append(number))
+        for number in TERMINATION_SIGNALS
+    }
+    try:
+        yield
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+        if received:
+            signal.raise_signal(received[0])
+
+
 def stop_peer_for_restart(
     target: Path,
     peer_index: int,
@@ -1946,7 +1942,7 @@ def stop_peer_for_restart(
     run(
         ["/bin/bash", str(stop), "--peer-index", str(peer_index)],
         cwd=target,
-        timeout=30,
+        timeout=STOP_PEER_TIMEOUT_SECONDS,
     )
     require_partial_restart_cohort(target, peer_index, expected_processes, run)
 
@@ -1963,13 +1959,14 @@ def start_peer_after_restart(
     require_partial_restart_cohort(target, peer_index, expected_processes, run)
     start = target / "start.sh"
     generated_script_sha256(start)
-    run(
-        ["/bin/bash", str(start), "--peer-index", str(peer_index)],
-        cwd=target,
-        env=env,
-        timeout=60,
-        capture_output=False,
-    )
+    with signals_held():
+        run(
+            ["/bin/bash", str(start), "--peer-index", str(peer_index)],
+            cwd=target,
+            env=env,
+            timeout=START_TIMEOUT_SECONDS,
+            capture_output=False,
+        )
     current = require_running_cohort(target, run)
     before = expected_processes[peer_index]
     after = current[peer_index]
@@ -2001,15 +1998,48 @@ def require_stopped_cohort(target: Path, run: Runner) -> None:
         fail(f"Taira teardown left managed peer processes running: {residual}")
 
 
+def _stop_recorded_peers(target: Path, stop: Path, run: Runner) -> list[str]:
+    """Stop every peer whose own record binds its running process, and return what went wrong.
+
+    A record names one peer's config, process and start time, so it proves its own peer whatever
+    the other records say. An interrupted start or stop leaves any subset of them. A process that
+    no record binds is never signalled, and a problem of one peer does not keep another running.
+    """
+
+    problems = []
+    for index in range(PEER_COUNT):
+        record = _taira_process_record_path(target, index)
+        if not record.exists() and not record.is_symlink():
+            continue
+        try:
+            descriptor = _bind_taira_process_identity(read_taira_process_identity(target, index))
+            if descriptor is not None:
+                _PROCESS_OPS.close_pidfd(descriptor)
+            elif strangers := _matching_taira_processes(target)[index]:
+                # The record is evidence of how that process came to run, so it stays.
+                fail(f"its record does not bind the processes {strangers} that run its config")
+            run(
+                ["/bin/bash", str(stop), "--peer-index", str(index)],
+                cwd=target,
+                timeout=STOP_PEER_TIMEOUT_SECONDS,
+            )
+        except (DevnetError, subprocess.TimeoutExpired) as error:
+            problems.append(f"peer{index}: {error}")
+    return problems
+
+
 def stop_network(
     root: Path,
     run: Runner,
     *,
     tolerate_failure: bool = False,
-    expected_partial_peer_index: int | None = None,
-    expected_partial_processes: Sequence[dict[str, object]] | None = None,
+    require_graceful: bool = False,
 ) -> bool:
-    """Stop only peers owned by the generated Kagami bundle."""
+    """Stop every recorded peer of the generated network and prove that none runs.
+
+    A peer that had to be killed is stopped too. That is only reported, unless the caller
+    qualifies the graceful stop with `require_graceful`.
+    """
 
     try:
         _PROCESS_OPS.require_supported()
@@ -2021,51 +2051,20 @@ def stop_network(
         if not target.is_dir():
             fail(f"network path is not a directory: {target}")
         _reject_legacy_taira_pidfiles(target)
-        record_paths = [
-            _taira_process_record_path(target, index) for index in range(PEER_COUNT)
-        ]
-        present_record_paths = [
-            path for path in record_paths if path.exists() or path.is_symlink()
-        ]
-        if not present_record_paths:
+        problems: list[str] = []
+        if any(target.glob("peer*.process.json")):
+            stop = target / "stop.sh"
+            if stop.is_symlink() or not stop.is_file():
+                fail(f"generated Taira network is incomplete: missing safe {stop.name}")
+            problems = _stop_recorded_peers(target, stop, run)
+        try:
             require_stopped_cohort(target, run)
-            return True
-        if len(present_record_paths) == PEER_COUNT:
-            # The generated stop script has process-control authority. Do not run
-            # it until all four exact process records prove that the live cohort
-            # is ours through held pidfds.
-            require_stoppable_cohort(target, run)
-        else:
-            if (
-                expected_partial_peer_index is None
-                or expected_partial_processes is None
-            ):
-                fail(
-                    "Taira teardown found a partial process-record cohort: "
-                    + ", ".join(path.name for path in present_record_paths)
-                )
-            expected_present = {
-                _taira_process_record_path(target, index)
-                for index in range(PEER_COUNT)
-                if index != expected_partial_peer_index
-            }
-            if set(present_record_paths) != expected_present:
-                fail(
-                    "selected restart cleanup found an unexpected partial process-record "
-                    "cohort: "
-                    + ", ".join(path.name for path in present_record_paths)
-                )
-            require_partial_restart_cohort(
-                target,
-                expected_partial_peer_index,
-                expected_partial_processes,
-                run,
-            )
-        stop = target / "stop.sh"
-        if stop.is_symlink() or not stop.is_file():
-            fail(f"generated Taira network is incomplete: missing safe {stop.name}")
-        run(["/bin/bash", str(stop)], cwd=stop.parent, timeout=30)
-        require_stopped_cohort(target, run)
+        except DevnetError as error:
+            fail("; ".join([*problems, str(error)]))
+        if problems and require_graceful:
+            fail("; ".join(problems))
+        for problem in problems:
+            print(f"warning: the Taira cohort is stopped, but {problem}", file=sys.stderr)
         return True
     except (DevnetError, subprocess.TimeoutExpired) as error:
         if not tolerate_failure:
@@ -2169,6 +2168,30 @@ def require_safe_cleanup_target(
     return target_metadata.st_dev, target_metadata.st_ino, target_metadata.st_uid
 
 
+def _remove_quarantined_network(root: Path, quarantine: Path) -> None:
+    """Remove a quarantined tree if it is the one that its name binds.
+
+    The name holds the device and inode that were proven before the rename. So a later command can
+    finish a removal that was killed, and never removes a tree that replaced the proven one.
+    """
+
+    device, inode, _owner = _direct_root_owned_directory_identity(
+        quarantine,
+        label="network cleanup quarantine",
+        expected_owner=os.geteuid(),
+    )
+    if quarantine.name != f"{NETWORK_CLEANUP_QUARANTINE}-{device}-{inode}":
+        fail(
+            "network cleanup target changed while it was quarantined; preserved at "
+            f"{quarantine}. Inspect it, remove it and run this again"
+        )
+    _require_no_cleanup_mount_crossing(quarantine, device)
+    shutil.rmtree(quarantine)
+    fsync_directory(root, label="managed devnet root")
+    if quarantine.exists() or quarantine.is_symlink():
+        fail(f"network cleanup quarantine survived destruction: {quarantine}")
+
+
 def destroy_network(
     root: Path,
     target: Path,
@@ -2176,34 +2199,21 @@ def destroy_network(
 ) -> bool:
     """Quarantine and destroy one previously pinned, stopped network tree."""
 
-    quarantine = root / NETWORK_CLEANUP_QUARANTINE
-    if quarantine.exists() or quarantine.is_symlink():
-        fail(f"a prior network cleanup quarantine requires recovery: {quarantine}")
+    for leftover in sorted(root.glob(f"{NETWORK_CLEANUP_QUARANTINE}*")):
+        _remove_quarantined_network(root, leftover)
     current_identity = require_safe_cleanup_target(root, target)
     if current_identity != expected_identity:
         fail(f"network cleanup target changed before destruction: {target}")
     if current_identity is None:
         return False
+    device, inode, _owner = current_identity
+    quarantine = root / f"{NETWORK_CLEANUP_QUARANTINE}-{device}-{inode}"
     try:
         os.rename(target, quarantine)
     except OSError as error:
         fail(f"cannot quarantine the proven network cleanup target {target}: {error}")
     fsync_directory(root, label="managed devnet root")
-    quarantined_identity = _direct_root_owned_directory_identity(
-        quarantine,
-        label="network cleanup quarantine",
-        expected_owner=current_identity[2],
-    )
-    if quarantined_identity != current_identity:
-        fail(
-            "network cleanup target changed while it was quarantined; preserved at "
-            f"{quarantine}"
-        )
-    _require_no_cleanup_mount_crossing(quarantine, current_identity[0])
-    shutil.rmtree(quarantine)
-    fsync_directory(root, label="managed devnet root")
-    if quarantine.exists() or quarantine.is_symlink():
-        fail(f"network cleanup quarantine survived destruction: {quarantine}")
+    _remove_quarantined_network(root, quarantine)
     if target.exists() or target.is_symlink():
         fail(f"a new network cleanup target appeared during destruction: {target}")
     return True
@@ -2227,8 +2237,10 @@ def reset_network(
         fail(f"managed devnet root changed before network replacement: {root}")
     target = network_dir(root)
     target_identity = require_safe_cleanup_target(root, target)
-    stop_network(root, run, tolerate_failure=False)
-    destroy_network(root, target, target_identity)
+    # A signal still ends the command that goes on after this.
+    with signals_held():
+        stop_network(root, run)
+        destroy_network(root, target, target_identity)
     return target
 
 
@@ -2251,23 +2263,10 @@ def cargo_build_command(
         profile,
         "--target",
         target_triple,
-        "-p",
-        "iroha_kagami",
-        "--bin",
-        "kagami",
-        "-p",
-        "irohad",
-        "--bin",
-        "iroha3d_taira",
-        "-p",
-        "iroha_cli",
-        "--bin",
-        "iroha",
-        "-p",
-        "sorafs_node",
-        "--bin",
-        "sorafs-node",
     ]
+    command.extend(["--features", ",".join(cargo_artifact.TAIRA_NODE_FEATURES)])
+    for name, package in cargo_artifact.DEVNET_BINARIES.items():
+        command.extend(["-p", package, "--bin", name])
     return command
 
 
@@ -2282,7 +2281,7 @@ def cargo_build_env(rustc: Path) -> dict[str, str]:
 
 
 def rustc_host_target(run: Runner) -> tuple[Path, str]:
-    """Select one native Linux/AArch64 compiler and its exact artifact triple."""
+    """Select one native Linux/x86_64 compiler and its exact artifact triple."""
 
     rustc_name = shutil.which("rustc")
     if rustc_name is None:
@@ -2302,9 +2301,9 @@ def rustc_host_target(run: Runner) -> tuple[Path, str]:
     if len(host_lines) != 1:
         fail("rustc did not report one canonical host target")
     target_triple = host_lines[0]
-    if LINUX_AARCH64_TARGET_RE.fullmatch(target_triple) is None:
+    if LINUX_X86_64_TARGET_RE.fullmatch(target_triple) is None:
         fail(
-            "Taira Inrou qualification requires a native Linux/AArch64 Rust target, "
+            "Taira Inrou qualification requires a native Linux/x86_64 Rust target, "
             f"found `{target_triple}`"
         )
     return rustc, target_triple
@@ -2399,19 +2398,81 @@ def qualification_bin_dir(
     return current, (metadata.st_dev, metadata.st_ino)
 
 
+@contextlib.contextmanager
+def qualification_profile_lock(directory: Path, identity: tuple[int, int]):
+    """Serialize published file changes with Cargo, outside the build itself."""
+
+    lock = directory / ".cargo-lock"
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or info.st_mode & 0o022
+            ):
+                fail("unsafe Taira Cargo profile lock")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+            def revalidate() -> None:
+                current = directory.lstat()
+                if (
+                    (current.st_dev, current.st_ino) != identity
+                    or directory.resolve(strict=True) != directory
+                    or not os.path.samestat(info, lock.lstat())
+                    or os.fstat(fd).st_nlink != 1
+                ):
+                    fail("Taira Cargo profile or lock changed")
+
+            revalidate()
+            yield
+            revalidate()
+        finally:
+            os.close(fd)
+    except (OSError, cargo_artifact.contract.ReleaseArtifactError) as error:
+        fail(f"cannot prepare Taira Cargo outputs under {directory}: {error}")
+
+
 def clear_qualification_binary(path: Path) -> None:
     """Remove one exact generated binary so Cargo must produce it in this invocation."""
 
     if not path.exists() and not path.is_symlink():
         return
     metadata = path.lstat()
-    if (
-        not stat.S_ISREG(metadata.st_mode)
-        or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_nlink != 1
-    ):
+    if not stat.S_ISREG(metadata.st_mode):
         fail(f"refusing non-regular qualification binary output: {path}")
+    if metadata.st_nlink != 1:
+        # A previous Cargo invocation may have stopped before capture.
+        cargo_artifact.capture_devnet_pair(path)
+        if _stable_file_identity(path.lstat()) != _stable_file_identity(metadata):
+            fail(f"qualification binary changed before removal: {path}")
     path.unlink()
+
+
+def prepare_qualification_binary(path: Path) -> Path:
+    """Detach only a verified Cargo pair so execution stays single-link."""
+
+    path = require_executable(path)
+    before = path.lstat()
+    if before.st_nlink == 1:
+        return path
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            digest = cargo_artifact.capture_devnet_pair(path, output=output)
+            os.fchmod(output.fileno(), 0o700)
+            if (
+                executable_evidence(temporary) != {"sha256": digest, "bytes": before.st_size}
+                or not os.path.samestat(os.fstat(output.fileno()), temporary.lstat())
+                or _stable_file_identity(path.lstat()) != _stable_file_identity(before)
+            ):
+                fail(f"qualification binary changed during capture: {path}")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return path
 
 
 def current_source_observation(run: Runner) -> dict[str, str]:
@@ -2426,7 +2487,7 @@ def current_source_observation(run: Runner) -> dict[str, str]:
 def binary_paths(
     args: argparse.Namespace,
     run: Runner,
-) -> tuple[Path, Path, Path, Path, str]:
+) -> tuple[dict[str, Path], str]:
     """Build the mandatory current-workspace qualification binaries."""
 
     target_dir, target_identity = qualification_target_dir(args.target_dir)
@@ -2436,9 +2497,9 @@ def binary_paths(
         target_triple,
         target_identity,
     )
-    names = ["kagami", "iroha3d_taira", "iroha", "sorafs-node"]
-    for name in names:
-        clear_qualification_binary(bin_dir / name)
+    with qualification_profile_lock(bin_dir, bin_dir_identity):
+        for name in COMPILED_TOOLCHAIN_NAMES_V1:
+            clear_qualification_binary(bin_dir / name)
     print(f"Building current Taira binaries ({TAIRA_BUILD_PROFILE})...", flush=True)
     run(
         cargo_build_command(
@@ -2456,12 +2517,12 @@ def binary_paths(
         != bin_dir_identity
     ):
         fail("Taira qualification output directory changed during the Cargo build")
-    kagami, irohad, iroha = (
-        require_executable(bin_dir / name)
-        for name in ("kagami", "iroha3d_taira", "iroha")
-    )
-    sorafs_node = require_executable(bin_dir / "sorafs-node")
-    return kagami, irohad, iroha, sorafs_node, target_triple
+    with qualification_profile_lock(bin_dir, bin_dir_identity):
+        binaries = {
+            name: prepare_qualification_binary(bin_dir / name)
+            for name in COMPILED_TOOLCHAIN_NAMES_V1
+        }
+    return binaries, target_triple
 
 
 def executable_evidence(path: Path) -> dict[str, int | str]:
@@ -2529,26 +2590,15 @@ def executable_evidence(path: Path) -> dict[str, int | str]:
 
 
 def compiled_toolchain_evidence(
-    kagami: Path,
-    irohad: Path,
-    iroha: Path,
-    sorafs_node: Path,
+    binaries: dict[str, Path],
 ) -> dict[str, dict[str, int | str]]:
     """Bind every current-workspace binary used by one qualification run."""
 
-    binaries = {
-        "kagami": kagami,
-        "iroha3d_taira": irohad,
-        "iroha": iroha,
-        "sorafs-node": sorafs_node,
-    }
-    items = tuple(binaries.items())
-
-    def inspect(item: tuple[str, Path]) -> tuple[str, dict[str, int | str]]:
-        name, path = item
+    def inspect(name: str) -> tuple[str, dict[str, int | str]]:
+        path = binaries[name]
         return name, {"path": str(require_executable(path)), **executable_evidence(path)}
 
-    return dict(parallel_map(items, inspect))
+    return dict(parallel_map(COMPILED_TOOLCHAIN_NAMES_V1, inspect))
 
 
 def help_has_option(help_text: str, option: str) -> bool:
@@ -2558,22 +2608,13 @@ def help_has_option(help_text: str, option: str) -> bool:
 
 
 def preflight_cli_surfaces(
-    kagami: Path,
-    irohad: Path,
-    iroha: Path,
-    sorafs_node: Path,
+    binaries: dict[str, Path],
     run: Runner,
     *,
     full_doctor: bool,
 ) -> None:
     """Prove every compiled command used by ``up`` before replacing a cohort."""
 
-    binaries: dict[str, Path] = {
-        "kagami": kagami,
-        "iroha3d_taira": irohad,
-        "iroha": iroha,
-        "sorafs-node": sorafs_node,
-    }
     surfaces = [*CLI_SURFACES, *INROU_CANARY_CLI_SURFACES]
     if full_doctor:
         surfaces.append(
@@ -3415,7 +3456,7 @@ def require_cluster_build_identity(
     expected_target_triple: str,
     request: Request,
 ) -> None:
-    """Require every running validator to expose the current Linux/AArch64 build."""
+    """Require every running validator to expose the current Linux/x86_64 build."""
 
     def check(root: str) -> None:
         status, payload = request(root + "status", None)
@@ -3848,13 +3889,13 @@ def require_inrou_canary_workspace(path: Path) -> InrouCanaryWorkspaceEvidence:
     )
     _require_exact_directory_entries(
         inrou,
-        {"aarch64"},
+        {INROU_CANARY_GUEST_ISA},
         label="Inrou canary guest root",
     )
     _require_exact_directory_entries(
         guest_directory,
         set(INROU_CANARY_GUEST_FILES),
-        label="Inrou canary AArch64 guest directory",
+        label="Inrou canary x86_64 guest directory",
     )
     specifications = (
         (INROU_CANARY_CONTAINER_FILE, MAX_INROU_CANARY_MANIFEST_BYTES),
@@ -3920,11 +3961,11 @@ def require_inrou_canary_workspace(path: Path) -> InrouCanaryWorkspaceEvidence:
         },
         label="Inrou canary workspace",
     )
-    _require_exact_directory_entries(inrou, {"aarch64"}, label="Inrou canary guest root")
+    _require_exact_directory_entries(inrou, {INROU_CANARY_GUEST_ISA}, label="Inrou canary guest root")
     _require_exact_directory_entries(
         guest_directory,
         set(INROU_CANARY_GUEST_FILES),
-        label="Inrou canary AArch64 guest directory",
+        label="Inrou canary x86_64 guest directory",
     )
     return InrouCanaryWorkspaceEvidence(
         root=workspace,
@@ -4151,7 +4192,6 @@ _NEXUS_STORAGE_SECTION = "nexus.storage"
 _NEXUS_STORAGE_WEIGHTS_SECTION = "nexus.storage.disk_budget_weights"
 _SORAFS_STORAGE_SECTION = "sorafs.storage"
 _SORACLOUD_RUNTIME_SECTION = "soracloud_runtime"
-_SORACLOUD_RUNTIME_EGRESS_SECTION = "soracloud_runtime.egress"
 _SORACLOUD_RUNTIME_INROU_SECTION = "soracloud_runtime.inrou"
 
 
@@ -4456,32 +4496,6 @@ def _validated_trusted_inrou_guest_artifact(
     return artifact
 
 
-def _require_canonical_taira_egress(
-    config: Path,
-    lines: list[str],
-    sections: list[tuple[str, bool, int, int]],
-) -> None:
-    """Validate the one closed Taira runtime egress policy."""
-
-    _one_storage_section(config, sections, _SORACLOUD_RUNTIME_SECTION)
-    egress = _one_storage_section(config, sections, _SORACLOUD_RUNTIME_EGRESS_SECTION)
-    assignments = _storage_section_assignments(config, lines, egress)
-    _require_exact_keys(
-        config,
-        _SORACLOUD_RUNTIME_EGRESS_SECTION,
-        assignments,
-        {"default_allow", "allowed_hosts", "rate_per_minute", "max_bytes_per_minute"},
-    )
-    expected = {
-        "default_allow": "false",
-        "allowed_hosts": "[]",
-        "rate_per_minute": str(TAIRA_INROU_EGRESS_RATE_PER_MINUTE),
-        "max_bytes_per_minute": str(TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE),
-    }
-    if assignments != expected:
-        fail(f"generated Taira config has the wrong egress budgets: {config}")
-
-
 def _validated_generated_taira_profiles(target: Path) -> tuple[tuple[Path, str], ...]:
     """Read and validate Kagami's complete Taira base profiles once."""
 
@@ -4499,7 +4513,6 @@ def _validated_generated_taira_profiles(target: Path) -> tuple[tuple[Path, str],
             config, sections, _SORACLOUD_RUNTIME_SECTION
         )
         _require_canonical_taira_runtime_profile(config, lines, runtime)
-        _require_canonical_taira_egress(config, lines, sections)
         retained = [
             section[0]
             for section in sections
@@ -4541,7 +4554,6 @@ def require_canonical_taira_profiles(
             config, sections, _SORACLOUD_RUNTIME_SECTION
         )
         _require_canonical_taira_runtime_profile(config, lines, runtime)
-        _require_canonical_taira_egress(config, lines, sections)
         inrou = _one_storage_section(config, sections, _SORACLOUD_RUNTIME_INROU_SECTION)
         related = [
             section[0]
@@ -4664,7 +4676,18 @@ def require_inrou_stage(stage_dir: Path) -> None:
         {INROU_STAGE_DISCOVERY_DOCUMENT.name},
         label="native Taira Inrou discovery payload stage",
     )
+    _require_exact_directory_entries(
+        guest, {INROU_CANARY_GUEST_ISA}, label="native Taira Inrou guest stage"
+    )
+    guest_images = guest / INROU_CANARY_GUEST_ISA
+    _require_owner_only_entry(
+        guest_images, directory=True, label="native Taira Inrou guest directory"
+    )
+    _require_exact_directory_entries(
+        guest_images, set(INROU_CANARY_GUEST_FILES), label="native Taira Inrou guest images"
+    )
     required_files = (
+        *(guest_images / name for name in INROU_CANARY_GUEST_FILES),
         stage_dir / INROU_STAGE_RECEIPT_FILE,
         stage_dir / INROU_STAGE_CONTAINER_FILE,
         stage_dir / INROU_STAGE_SERVICE_FILE,
@@ -4683,39 +4706,6 @@ def require_inrou_stage(stage_dir: Path) -> None:
         if metadata.st_size == 0:
             fail(f"native Taira Inrou staged file is empty: {path}")
 
-    guest_files = 0
-    pending = [guest]
-    while pending:
-        directory = pending.pop()
-        try:
-            entries = list(directory.iterdir())
-        except OSError as error:
-            fail(f"cannot inspect native Taira Inrou guest stage {directory}: {error}")
-        for entry in entries:
-            try:
-                metadata = entry.lstat()
-            except OSError as error:
-                fail(f"cannot inspect native Taira Inrou guest entry {entry}: {error}")
-            if stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode):
-                _require_owner_only_entry(
-                    entry,
-                    directory=True,
-                    label="native Taira Inrou guest directory",
-                )
-                pending.append(entry)
-            elif stat.S_ISREG(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode):
-                metadata = _require_owner_only_entry(
-                    entry,
-                    directory=False,
-                    label="native Taira Inrou guest file",
-                )
-                if metadata.st_size == 0:
-                    fail(f"native Taira Inrou guest file is empty: {entry}")
-                guest_files += 1
-            else:
-                fail(f"native Taira Inrou guest stage contains a non-file entry: {entry}")
-    if guest_files == 0:
-        fail(f"native Taira Inrou guest payload stage is empty: {guest}")
 
 
 def _read_inrou_stage_receipt(stage_dir: Path) -> dict[str, Any]:
@@ -4744,7 +4734,7 @@ def _read_inrou_stage_receipt(stage_dir: Path) -> dict[str, Any]:
         "service_file": str(INROU_STAGE_SERVICE_FILE),
         "bundle_payload_file": str(INROU_STAGE_BUNDLE_PAYLOAD),
         "bundle_manifest_file": str(INROU_STAGE_BUNDLE_MANIFEST),
-        "guest_isa": "aarch64",
+        "guest_isa": INROU_CANARY_GUEST_ISA,
         "guest_payload_dir": str(INROU_STAGE_GUEST_PAYLOAD),
         "guest_manifest_file": str(INROU_STAGE_GUEST_MANIFEST),
         "discovery_payload_dir": str(INROU_STAGE_DISCOVERY_PAYLOAD),
@@ -5617,6 +5607,7 @@ def require_canonical_inrou_canary_receipt(
         receipt.get("command") != "taira_inrou_canary"
         or receipt.get("status") != "ok"
         or receipt.get("public_root") != expected_public_root
+        or receipt.get("probe_scope") != INROU_PROBE_SCOPE_V1
         or receipt.get("mutation_mode") != "deploy"
         or receipt.get("service_name") != "taira_inrou_canary"
         or receipt.get("route_host") != INROU_CANARY_ROUTE_HOST_V1
@@ -5789,6 +5780,7 @@ def require_canonical_inrou_check_receipt(
         receipt.get("command") != "taira_inrou_check"
         or receipt.get("status") != "ok"
         or receipt.get("public_root") != expected_public_root
+        or receipt.get("probe_scope") != INROU_PROBE_SCOPE_V1
         or receipt.get("service_name") != "taira_inrou_canary"
         or receipt.get("route_host") != INROU_CANARY_ROUTE_HOST_V1
         or receipt.get("route_path") != INROU_CANARY_HEALTH_PATH_V1
@@ -6206,7 +6198,7 @@ def require_compiled_toolchain_evidence(
     value: object,
     target_triple: str,
 ) -> dict[str, dict[str, int | str]]:
-    """Require all and only the four compiled tools used by qualification."""
+    """Require the exact compiled tools used by qualification."""
 
     if not isinstance(value, dict) or set(value) != set(COMPILED_TOOLCHAIN_NAMES_V1):
         fail("Inrou guest qualification has malformed compiled toolchain evidence")
@@ -6248,7 +6240,7 @@ def require_inrou_guest_qualification(
     target_triple = record.get("target_triple")
     if (
         not isinstance(target_triple, str)
-        or LINUX_AARCH64_TARGET_RE.fullmatch(target_triple) is None
+        or LINUX_X86_64_TARGET_RE.fullmatch(target_triple) is None
     ):
         fail("Inrou guest qualification record has a malformed target identity")
     source_observation = require_source_observation_evidence(
@@ -6979,8 +6971,13 @@ def _validate_alias_frame_v1(value: Any, context: str) -> None:
 
 
 def _validate_onboarding_receipt_v1(value: Any, context: str) -> None:
+    # The receipt carries its authority's key outside the signed bytes; the Rust
+    # verifier binds it to `body.authority` before the signature
+    # (`specs/account_id_commitment.md` sections 6.2 and 6.7).
     receipt = _exact_v1_object(
-        value, frozenset({"body", "plan_hash", "signature"}), context
+        value,
+        frozenset({"body", "plan_hash", "signature", "authority_public_key"}),
+        context,
     )
     body = _exact_v1_object(
         receipt["body"],
@@ -7076,6 +7073,9 @@ def _validate_onboarding_receipt_v1(value: Any, context: str) -> None:
     )
     _validate_hash_literal_v1(receipt["plan_hash"], f"{context}.plan_hash")
     _validate_signature_v1(receipt["signature"], f"{context}.signature")
+    _exact_v1_string(
+        receipt["authority_public_key"], f"{context}.authority_public_key"
+    )
 
 
 def _validate_faucet_claim_v1(value: Any, context: str) -> None:
@@ -7343,35 +7343,13 @@ def _validate_final_canary_v1(
 
 def _validate_inrou_stage_v1(value: Any, context: str) -> None:
     stage = _exact_v1_object(
-        value,
-        frozenset(
-            {
-                "service_name",
-                "service_version",
-                "route_host",
-                "route_path_prefix",
-                "healthcheck_path",
-                "stage_mode",
-                "bundle_hash",
-                "bundle_content_cid",
-                "bundle_manifest_digest_hex",
-                "guest_content_cid",
-                "guest_manifest_digest_hex",
-                "discovery_payload_dir",
-                "discovery_document_hash",
-                "discovery_content_cid",
-                "discovery_manifest_digest_hex",
-                "public_discovery_url",
-                "public_discovery_cid_host_url",
-                "deployment_bundle_hash",
-                "container_manifest_hash",
-                "service_manifest_hash",
-            }
-        ),
-        context,
+        value, INROU_OPERATOR_REPORT_FIELDS_V1["prepared_stage"], context
     )
     for field, field_value in stage.items():
-        _exact_v1_string(field_value, f"{context}.{field}")
+        if field == "placement_targets":
+            require_canonical_inrou_placement_targets(field_value, f"{context}.{field}")
+        else:
+            _exact_v1_string(field_value, f"{context}.{field}")
 
 
 def _validate_prepared_inrou_v1(
@@ -7382,20 +7360,7 @@ def _validate_prepared_inrou_v1(
     expected_authority: str,
 ) -> None:
     prepared = _exact_v1_object(
-        value,
-        frozenset(
-            {
-                "schema",
-                "binding",
-                "operation",
-                "transaction_hash_hex",
-                "signed_transaction_wire_hex",
-                "signed_transaction_wire_sha256",
-                "fee_payment",
-                "fee_quote",
-            }
-        ),
-        context,
+        value, INROU_OPERATOR_REPORT_FIELDS_V1["prepared_transaction"], context
     )
     if (
         prepared["schema"] != "iroha.taira.prepared-soracloud-transaction.v1"
@@ -7425,20 +7390,25 @@ def _validate_prepared_envelope_v1(
     expected_tags: set[str],
 ) -> dict[str, Any]:
     is_inrou = expected_kind.startswith("inrou_")
-    root_fields = {
-        "schema",
-        "binding",
-        "public_root",
-        "chain_id",
-        "network_id",
-        "authority",
-        "operation",
-    }
-    if is_inrou:
-        root_fields.add("stage")
-    root = _exact_v1_object(envelope, frozenset(root_fields), "prepared envelope")
+    root_fields = (
+        INROU_OPERATOR_REPORT_FIELDS_V1["prepared_envelope"]
+        if is_inrou
+        else frozenset(
+            {
+                "schema",
+                "binding",
+                "public_root",
+                "chain_id",
+                "network_id",
+                "authority",
+                "operation",
+            }
+        )
+    )
+    root = _exact_v1_object(envelope, root_fields, "prepared envelope")
     if (
         root["schema"] != "iroha.taira.prepared-mutation-envelope.v1"
+        or root.get("probe_scope", INROU_PROBE_SCOPE_V1) != INROU_PROBE_SCOPE_V1
         or root["public_root"] != expected_public_root
         or root["chain_id"] != DEFAULT_CHAIN_ID
     ):
@@ -7643,7 +7613,7 @@ def _prepared_report(
     if fee_fields:
         expected_keys |= PREPARED_REPORT_FEE_KEYS_V1
     if command_name == "taira_inrou_canary":
-        expected_keys |= {"mutation_mode"}
+        expected_keys = INROU_OPERATOR_REPORT_FIELDS_V1["pin_report"]
     if service_applied and outcome == "Applied":
         expected_keys = INROU_CANARY_REPORT_KEYS_V1
     if set(receipt) != expected_keys:
@@ -7813,10 +7783,15 @@ def _base_write_canary_command(
         )
     if kind == "faucet":
         faucet_policy = require_trusted_localnet_faucet_policy(target)
+        # The generated faucet authority is the localnet operator, whose key the
+        # generated client config carries; the child refuses a key that does not
+        # bind the authority.
         command.extend(
             [
                 "--faucet-authority",
                 faucet_policy.authority,
+                "--faucet-authority-public-key",
+                _client_public_key(target),
                 "--faucet-asset-id",
                 faucet_policy.asset_definition_id,
                 "--faucet-amount",
@@ -8507,21 +8482,18 @@ def up(
             f"{requested_target_dir} and {target}"
         )
     source_observation = current_source_observation(run)
-    kagami, irohad, iroha, sorafs_node, target_triple = binary_paths(args, run)
+    binaries, target_triple = binary_paths(args, run)
     if current_source_observation(run) != source_observation:
         fail(
             "observed non-ignored worktree changed while building the Taira "
             "qualification toolchain"
         )
-    toolchain_evidence = compiled_toolchain_evidence(kagami, irohad, iroha, sorafs_node)
-    preflight_cli_surfaces(
-        kagami,
-        irohad,
-        iroha,
-        sorafs_node,
-        run,
-        full_doctor=args.full_doctor,
-    )
+    toolchain_evidence = compiled_toolchain_evidence(binaries)
+    preflight_cli_surfaces(binaries, run, full_doctor=args.full_doctor)
+    kagami = binaries["kagami"]
+    irohad = binaries["iroha3d_taira"]
+    iroha = binaries["iroha"]
+    sorafs_node = binaries["sorafs-node"]
     _require_unchanged_inrou_canary_workspace(
         inrou_canary_workspace,
         phase="before the disposable cohort was replaced",
@@ -8530,8 +8502,6 @@ def up(
     roots = torii_roots(args.base_api_port)
     inrou_stage: Path
     inrou_canary_outcome: dict[str, Any]
-    restart_cleanup_peer_index: int | None = None
-    restart_cleanup_processes: tuple[dict[str, object], ...] | None = None
     try:
         print("Generating a fresh four-validator Taira network...", flush=True)
         generate_network(
@@ -8576,13 +8546,14 @@ def up(
                 # state, so that retry loop only delays the authoritative smoke.
             }
         )
-        run(
-            ["/bin/bash", str(target / "start.sh")],
-            cwd=target,
-            env=env,
-            timeout=60,
-            capture_output=False,
-        )
+        with signals_held():
+            run(
+                ["/bin/bash", str(target / "start.sh")],
+                cwd=target,
+                env=env,
+                timeout=START_TIMEOUT_SECONDS,
+                capture_output=False,
+            )
         initial_processes = require_running_cohort(target, run)
         # Health/readiness can become available before genesis is committed.
         # Do not quote or submit a signed transaction against the empty height-0
@@ -8681,10 +8652,8 @@ def up(
             target,
             inrou_canary_outcome["local_placement"],
         )
-        restart_cleanup_processes = require_running_cohort(target, run)
-        if restart_cleanup_processes != initial_processes:
+        if require_running_cohort(target, run) != initial_processes:
             fail("Taira peer process identities changed before selected Inrou host restart")
-        restart_cleanup_peer_index = restart_peer_index
         inrou_restart, final = qualify_inrou_host_restart(
             target,
             iroha,
@@ -8692,7 +8661,7 @@ def up(
             inrou_stage,
             inrou_canary_outcome,
             restart_peer_index,
-            restart_cleanup_processes,
+            initial_processes,
             max(final),
             initial_start_script_sha256,
             initial_stop_script_sha256,
@@ -8703,13 +8672,11 @@ def up(
             run,
             request,
         )
-        restart_cleanup_peer_index = None
-        restart_cleanup_processes = None
         if args.full_doctor:
             run_full_doctor(target, iroha, roots[0], run)
         if current_source_observation(run) != source_observation:
             fail("observed non-ignored worktree changed during Taira qualification")
-        if compiled_toolchain_evidence(kagami, irohad, iroha, sorafs_node) != toolchain_evidence:
+        if compiled_toolchain_evidence(binaries) != toolchain_evidence:
             fail("compiled Taira toolchain changed during qualification")
         guest_qualification = write_inrou_guest_qualification(
             target,
@@ -8723,32 +8690,29 @@ def up(
             toolchain_evidence,
         )
     except (DevnetError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-        cleanup_identity: tuple[int, int, int] | None = None
-        cleanup_target_was_validated = False
-        try:
-            cleanup_identity = require_safe_cleanup_target(root, target)
-            cleanup_target_was_validated = True
-        except DevnetError as cleanup_error:
-            print(
-                f"warning: cannot safely identify failed Taira network: {cleanup_error}",
-                file=sys.stderr,
-            )
-        stopped = stop_network(
-            root,
-            run,
-            tolerate_failure=True,
-            expected_partial_peer_index=restart_cleanup_peer_index,
-            expected_partial_processes=restart_cleanup_processes,
-        )
-        dump_logs(target)
-        if stopped and cleanup_target_was_validated:
+        with signals_ignored():
+            cleanup_identity: tuple[int, int, int] | None = None
+            cleanup_target_was_validated = False
             try:
-                destroy_network(root, target, cleanup_identity)
+                cleanup_identity = require_safe_cleanup_target(root, target)
+                cleanup_target_was_validated = True
             except DevnetError as cleanup_error:
                 print(
-                    f"warning: could not destroy stopped Taira network: {cleanup_error}",
+                    f"warning: cannot safely identify failed Taira network: {cleanup_error}",
                     file=sys.stderr,
                 )
+            stopped = stop_network(root, run, tolerate_failure=True)
+            dump_logs(target)
+            if args.keep_failed_network:
+                print(f"The files of the failed network are kept in {target}", file=sys.stderr)
+            elif stopped and cleanup_target_was_validated:
+                try:
+                    destroy_network(root, target, cleanup_identity)
+                except DevnetError as cleanup_error:
+                    print(
+                        f"warning: could not destroy stopped Taira network: {cleanup_error}",
+                        file=sys.stderr,
+                    )
         if isinstance(error, subprocess.TimeoutExpired):
             fail(f"command timed out: {error.cmd}")
         if isinstance(error, KeyboardInterrupt):
@@ -8920,8 +8884,9 @@ def down(args: argparse.Namespace, *, run: Runner = run_command) -> dict[str, An
     root = managed_root(args.dir, create=False)
     target = network_dir(root)
     target_identity = require_safe_cleanup_target(root, target)
-    stop_network(root, run)
-    destroy_network(root, target, target_identity)
+    with signals_ignored():
+        stop_network(root, run)
+        destroy_network(root, target, target_identity)
     return {
         "directory": str(target),
         "network_destroyed": True,
@@ -9062,6 +9027,11 @@ def parser() -> argparse.ArgumentParser:
             "service_manifest.json, bundle.tgz, and their referenced Inrou guest assets"
         ),
     )
+    up_parser.add_argument(
+        "--keep-failed-network",
+        action="store_true",
+        help="after a failure stop the peers but keep their files; `down` removes them",
+    )
     up_parser.set_defaults(handler=up)
 
     check_parser = commands.add_parser("check", help="read four-peer readiness and height")
@@ -9074,7 +9044,8 @@ def parser() -> argparse.ArgumentParser:
     check_parser.set_defaults(handler=check)
 
     down_parser = commands.add_parser(
-        "down", help="stop the disposable peers and destroy the generated network"
+        "down",
+        help="stop the disposable peers and destroy the generated network; Ctrl-C does not stop it",
     )
     down_parser.set_defaults(handler=down)
 
@@ -9128,10 +9099,28 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def stop_peers_when_terminated() -> None:
+    """Let the first Ctrl-C, SIGTERM or SIGHUP unwind this process, and ignore every later one.
+
+    The peers and their guests run in sessions of their own, so they would otherwise outlive
+    this process. The scripts of the teardown inherit that later signals are ignored, because a
+    second Ctrl-C reaches the whole foreground process group.
+    """
+
+    def interrupt(_number: int, _frame: object) -> None:
+        for number in TERMINATION_SIGNALS:
+            signal.signal(number, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    for number in TERMINATION_SIGNALS:
+        signal.signal(number, interrupt)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the selected disposable devnet operation."""
 
     args = parser().parse_args(argv)
+    stop_peers_when_terminated()
     lock_descriptor: int | None = None
     try:
         _PROCESS_OPS.require_supported()
@@ -9142,6 +9131,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DevnetError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
     finally:
         if lock_descriptor is not None:
             os.close(lock_descriptor)

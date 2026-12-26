@@ -12,25 +12,75 @@ python3 scripts/profile_cargo_build.py --local \
 Choose a new external report path for each run; existing reports are never
 overwritten. Local mode uses `cargo_fast.sh --stable-local-metadata --incremental`,
 preserves Cargo's native parallelism unless `--jobs N` is requested, and records
-the Git source snapshot, maintained native census when applicable, pinned
-toolchain, command environment, exact command,
-Cargo unit features/profiles, competing compiler processes and cache growth.
-End-to-end time, complete source-preflight time, lock wait and Cargo time are
-reported separately. Warm-up samples are retained but excluded from the median.
-Only successful samples with unchanged source and zero rebuilt artifacts qualify
-as warm no-op measurements. Source drift or a failed build leaves an invalid
-report and its transcripts for diagnosis.
+the Git source snapshot, pinned toolchain, command environment, exact command,
+Cargo unit features and profiles, competing compiler processes and cache growth.
+The [native input audit](../scripts/audit_native_source_inputs.py) runs separately.
+Warm-ups are excluded from the median. For a warm no-op require a valid report,
+the requested sample count, zero compiled artifacts and a stable workload.
+Source or toolchain drift and failed builds invalidate the report.
+If you pass `--manifest-path`, its directory and the manifest itself must
+resolve inside the checkout selected by `--root`. The source inventory must
+include the selected manifest and any symlink destination. A Git-ignored
+project under `target/` cannot supply a measured workload.
+
+For the direct comparison, add `--direct` before the Cargo separator and use
+a fresh report path. This times the pinned Cargo executable with incremental
+compilation and `VERGEN_GIT_SHA=local-fast-build`. Both modes check output
+ownership before creating profiler state and again for each invocation. The
+wrapper includes its own check in `elapsed_seconds`. Direct mode checks ownership
+outside the timer, so its elapsed time equals `cargo_seconds`. Keep the target,
+features, profile, jobs, build environment and instrumentation matched. Both
+profiler modes set incremental compilation before invoking the guard and
+preserve caller job and codegen limits, including a single-worker environment.
+
+`source_check_seconds` records both full source captures for the series.
+Each capture rechecks Git membership and opens every parent component
+relative to a held directory descriptor. It reuses each validated path
+within that operation. Where `O_DIRECTORY` enforces the directory type,
+the profiler requests separate metadata only when comparing an observed
+entry. It never caches a source identity between checks.
+`profiler_lock_wait_seconds` measures acquisition of the profiler lock. Both
+are outside the per-command timer. Each sample reports `cargo_lock_notices`
+from Cargo's stderr. Cargo includes any such waits in its wall time and does
+not give their duration. Inspect the logs and competing processes before
+comparing runs.
+
+Cache counts cover the selected target tree, including any nested build slots.
+If temporary files or directories disappear during a scan, the profiler counts
+them in `vanished_entries`. Treat growth as approximate when either scan reports
+removals or another writer uses the tree. A missing or replaced target or a read error
+invalidates the run. These cache observations never relax source checks.
 
 Add `--measure-compiler` for edit-to-check experiments. It uses the maintained
 per-child `wait4` instrumentation at a stable path within the target and records
 compiler-unit time and peak RSS; use that same option for both comparison arms.
 The initial instrumented run may need warming. Cached units receive no invented
 compiler measurements. Custom compiler/wrapper overrides must be unset so the
-reported Cargo and rustc binaries are the ones executed. Local reports have the separate
+reported Cargo and rustc binaries are the ones executed. Both local modes use
+a private outer wrapper that runs only the selected compiler or measurement
+launcher. The wrapper refuses a nested workspace wrapper, whose path Cargo
+uses in artifact hashes and whose flags may change the output. Remove any
+`build.rustc-workspace-wrapper` setting for a pinned local run.
+The private wrapper's content hash appears
+in `compiler_wrapper_sha256`. Cargo can reuse its own rustc discovery cache
+across unchanged commands. Discovery probes and compiled artifacts are counted
+separately. Keep `CARGO_CACHE_RUSTC_INFO` and Cargo configuration identical
+across comparisons.
+
+Both local modes check the selected manifest against the source inventory
+and enforce target ownership. This includes Cargo's `-m PATH`, `-m=PATH`,
+`-mPATH` and clustered forms such as `-qmPATH`. The isolated profiler maps
+the selected manifest into its private snapshot and owns both the artifact
+and intermediate build directories. Specify one manifest at most. If the
+manifest is a symlink, Cargo still finds sources relative to the directory
+containing the link. The profiler preserves that directory.
+
+Local reports have the separate
 `iroha-local-build-diagnostic-v1` schema and do not establish release resource or
 authenticated artifact qualification. The wrapper's `CARGO_FAST_TIMINGS=1`
-diagnostic switch emits phase timings without changing source capture or Cargo
-fingerprints.
+diagnostic switch uses Bash's timer with millisecond resolution. Cargo inherits
+the same native search paths as in an untimed invocation. This avoids injecting
+an SDK launcher's `CPATH` and `SDKROOT` into native dependency fingerprints.
 
 The default isolated mode of `scripts/profile_cargo_build.py` keeps Cargo artifacts
 and its report outside the checkout and never gives the
@@ -66,6 +116,13 @@ On macOS, select Xcode's actual Git binary on PATH (locate it with
 `xcrun --find git`). The `/usr/bin/git` system launcher may be terminated by
 macOS when copied for private execution. The selected Git path and bytes must
 match between baseline and candidate.
+
+The macOS system shell can clear Cargo's dynamic loader paths. When the
+fallback path is empty, the measurement helper supplies the pinned Rust
+toolchain's library directory to the compiler child if it contains
+`libLLVM.dylib`. This lets `rust-objcopy` apply the requested stripping
+options. Check the compiler diagnostics as well as the exit code. A failed
+strip can leave a runnable executable and only a warning.
 
 Before measuring, the profiler creates an inode-independent source snapshot
 from Git's tracked and non-ignored untracked path list. This preserves dirty
@@ -151,6 +208,9 @@ conflicting, or unavailable descriptors before invoking the compiler. Raw
 compiler records and their digest remain in the report when artifact matching
 fails, for diagnosis; only reconciled `compiler_measurements` qualify as
 per-unit memory evidence. A failed match does not produce a valid baseline.
+Cargo's test profile flag also covers custom benchmarks with `harness = false`.
+The recorder recognizes both `--test` and the exact `--cfg test` from rustc's
+arguments. A feature named `test` does not set this flag.
 Cargo-selected features remain distinct from compiler `cfg` features injected
 by a build script. Injected features must match Cargo's `build-script-executed`
 record for the exact package and compiler `OUT_DIR`; unaccounted, conflicting,
@@ -188,6 +248,111 @@ them. This is a path-isolation boundary, not an operating-system sandbox:
 transitive build helpers found through the recorded PATH and hostile processes
 with access to unrelated absolute host paths remain outside its guarantee.
 
+
+## Daemon and Nexus build comparisons
+
+Use a separate empty target for each source cut. Run the daemon first, then
+reuse that target for the Nexus harness. Keep the job count fixed across cuts.
+These are two Cargo invocations because test-only executor fixtures must stay
+out of the production daemon.
+
+For the 20-core Apple silicon measurements with Rust 1.99.1, use seven Cargo
+jobs and the compiler allocator settings below. Keep them in a subshell so
+unrelated commands do not inherit them. The allocator settings apply to
+toolchains built with prefixed jemalloc. Check peak RSS again on other hosts
+and toolchains. More concurrent LLVM work can push Core over 13 GiB even
+with identical compiler arguments. Record competing CPU use for both builds.
+
+```sh
+(
+  set -e
+  CARGO_TARGET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iroha-products.XXXXXXXX")"
+  export CARGO_TARGET_DIR CARGO_BUILD_JOBS=7 CARGO_FAST_TIMINGS=1 CARGO_NET_OFFLINE=true
+  export _RJEM_MALLOC_CONF=narenas:2,dirty_decay_ms:200,muzzy_decay_ms:0
+  scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+    build --locked --profile local-release -p irohad --bin iroha3d
+  scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+    test --locked --profile local-release -p integration_tests --test nexus_and_streaming --no-run
+)
+```
+
+Reproduce the earlier four-job runs with `CARGO_BUILD_JOBS=4` and
+`_RJEM_MALLOC_CONF` unset. Treat each scheduling configuration as a separate
+experiment. Offline builds require the locked dependencies in Cargo's cache.
+
+To measure consistency under load, repeat the entire subshell with a fresh
+target each time. Start each pair without a CPU-load threshold. Record every
+attempt and compare the slowest command and the largest compiler process
+against the budgets. Keep the paired results separate from standalone cold
+builds and warm checks.
+
+For everyday rebuilds, keep the ordinary target directory or reuse one
+stable target slot for the pair. Omit the `mktemp` assignment above. To
+distinguish more compilation from CPU contention, divide summed compiler
+CPU seconds by wall seconds for each command. This gives the average number
+of CPUs used by its compilers. A job limit does not reserve those CPUs.
+
+The harness uses the daemon library's portable defaults, including SIMD.
+On Apple targets Core requests the same `libc` traits as the harness's Unix
+process library. The release bundle no longer requests the redundant
+`sha2` 0.10 `std` feature. Both products still enable `digest` 0.10's `std`
+I/O support. Both builds select the same data model. Core's test chain
+uses the model's shared signed fixture builder with the node's committee
+admission checks. The model verifier still checks the completed proof.
+SCCP, Core and Torii unit tests request the model's additional test
+constructors on their own dev dependencies. Those constructors stay out
+of both product builds. Check both feature graphs with
+`python3 -m pytest scripts/tests/daemon_nexus_reuse_test.py` using an offline
+cache populated for `aarch64-apple-darwin`.
+
+Report the second build as a follow-on. Compare Cargo units by profile, features
+and dependency artifacts. A package can compile again under the same name.
+Use the emitted test executable with `--list` and then `--exact` to check actual
+discovery and execution. For independent cold release measurements, use the
+isolated profiler with separate targets, `--jobs 1` and the same Cargo selections
+with `--release` in place of `--profile local-release`. Record a compiler rejected
+by the lockfile as a failed attempt and label any toolchain change separately.
+The locked daemon and Nexus graphs include `bytes` 1.12.1, which requires
+Rust 1.99.1. Cargo rejects both on the historical Rust 1.93.1 toolchain.
+Keep the rejection and report current-toolchain release measurements
+separately from the historical architecture qualification below.
+
+Measure compiler work in consumers as well as in the defining crate. Norito
+shares frame checks and archived address handling, and selects scalar readers
+at compile time. The allocation guard releases its physical owner before one
+concrete notification destructor runs. Core owns the block used for a certified
+World snapshot while the caller supplies the response callback. Check the
+aggregate model, Core and Torii for changes in elapsed time and peak RSS.
+For schema registration, compare distinct type keys and replacement behavior.
+For State capture, check the two encoding passes and the retained key on retry.
+These paths share the map insertion and row writer across concrete types.
+Generated code size can help explain a change but cannot establish a speedup.
+
+For ordinary World tables, measure `iroha_world_tables` together with
+`iroha_core`. The table crate compiles the concrete current and undo decoders,
+writer initialization, resumption, publication and frozen recovery. Core
+owns field order, phase checks and release custody. A Core edit can reuse
+the concrete operations. Trace the actual model and table artifacts passed
+to the Nexus dependencies with `--extern` when measuring follow-on builds.
+Compare wall time, per-unit peak RSS and combined compiler CPU for both
+products. Check that Core keeps the same field order, error paths, allocation
+policies and release order. Run `cargo test --locked -p iroha_world_tables --lib`
+and the Core snapshot and acquisition tests after changing the table list.
+
+Stored and ephemeral queries share index selection and sorting by tie-break
+key type. The caller still charges each row and constructs the keys before
+selection. Check both sort directions, missing metadata, page boundaries
+and the ephemeral path beyond the streaming prefix limit.
+
+For model changes, compare the generated adapters in the model archive
+and its consumers. The JSON tape reader, string writer and infallible
+binary reader delegate to checked implementations. Rust can now instantiate
+these adapters at their call sites. Include both byte and non-byte
+sequence tests, instruction-pair wire comparisons and resource refusals
+when validating the shared Norito paths. Lifecycle dispatch opens the
+bounded work scope after wire lookup and keeps it through typed decoding
+and exact payload comparison. Verify refusal and subsequent valid input
+under prepaid validation.
 
 ## Cold architecture qualification
 

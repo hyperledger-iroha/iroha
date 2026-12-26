@@ -29,7 +29,7 @@ READS = (
 )
 RESPONSE_ROOTS = tuple(read[-1] for read in READS)
 SECURITY = [
-    {'IrohaCanonicalAccount': [], 'IrohaCanonicalNonce': [], 'IrohaCanonicalSignature': [], 'IrohaCanonicalTimestampMs': []},
+    {'IrohaCanonicalAccount': [], 'IrohaCanonicalNonce': [], 'IrohaCanonicalPublicKey': [], 'IrohaCanonicalSignature': [], 'IrohaCanonicalTimestampMs': []},
     {'IrohaCanonicalWitness': []},
 ]
 NESTED_SHAPES = (

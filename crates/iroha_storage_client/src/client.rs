@@ -26,7 +26,8 @@ mod da_tests;
 /// Optional tuning knobs applied when orchestrating `SoraFS` gateway fetches.
 #[derive(Debug, Default, Clone)]
 pub struct SorafsGatewayFetchOptions {
-    /// Maximum retry attempts per chunk before aborting the session.
+    /// Attempts per chunk, from 1 to 16, before the session gives up on a chunk that every
+    /// usable provider has failed. The orchestrator refuses any other number.
     pub retry_budget: Option<usize>,
     /// Hard cap on the number of providers used in a session.
     pub max_peers: Option<usize>,
@@ -147,7 +148,6 @@ impl<'client> StorageClient<'client> {
         providers: impl IntoIterator<Item = SorafsGatewayProviderInput>,
         options: SorafsGatewayFetchOptions,
     ) -> core::result::Result<SorafsFetchOutcome, SorafsFetchError> {
-        let provider_inputs = providers.into_iter().collect::<Vec<_>>();
         let (mut orchestrator_config, max_peers) =
             build_sorafs_gateway_fetch_config(self.client, &options);
         if let Some(metadata) = orchestrator_config.scoreboard.persist_metadata.as_mut() {
@@ -157,7 +157,7 @@ impl<'client> StorageClient<'client> {
             orchestrator_config,
             plan,
             gateway_config,
-            provider_inputs,
+            providers,
             None,
             max_peers,
         )
@@ -178,6 +178,17 @@ impl<'client> StorageClient<'client> {
         fetch_options: SorafsGatewayFetchOptions,
         proof_config: DaProofConfig,
     ) -> Result<DaAvailabilityProof> {
+        // A Torii manifest lookup discloses the storage ticket before chunk selection.
+        if fetch_options
+            .transport_policy
+            .unwrap_or_default()
+            .requires_established_route(
+                fetch_options.policy_override.transport_policy,
+                fetch_options.write_mode_hint.unwrap_or_default(),
+            )
+        {
+            return Err(sorafs_orchestrator::OrchestratorError::EstablishedRouteRequired.into());
+        }
         let manifest = self.da_manifest(storage_ticket).await?;
         let plan = build_car_plan_from_manifest(&manifest.decode_manifest()?)?;
         let fetch_session = self
@@ -364,7 +375,7 @@ fn build_sorafs_gateway_fetch_config(
     }
     config.write_mode = options.write_mode_hint.unwrap_or(WriteModeHint::ReadOnly);
     if let Some(budget) = options.retry_budget {
-        config.fetch.per_chunk_retry_limit = (budget != 0).then_some(budget);
+        config.fetch.per_chunk_retry_limit = Some(budget);
     }
     let max_peers = options.max_peers.filter(|value| *value != 0);
     let mut explicit_transport = options.transport_policy.is_some_and(|policy| {
@@ -539,7 +550,8 @@ mod tests {
             ..SorafsGatewayFetchOptions::default()
         };
         let (config, max_peers) = build_sorafs_gateway_fetch_config(&client, &zero);
-        assert_eq!(config.fetch.per_chunk_retry_limit, None);
+        // Zero is passed on, so that the orchestrator refuses it by name.
+        assert_eq!(config.fetch.per_chunk_retry_limit, Some(0));
         assert!(max_peers.is_none());
     }
 

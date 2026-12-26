@@ -6,6 +6,7 @@ import Iroha.Isi.Asset.NumericApply
 Numeric ids preserve equality (and iteration order where it is observed); the list tables
 represent finite unique-key Rust maps in iteration order. -/
 namespace Iroha.Isi.Finance.Staking
+open Iroha.Isi.VotingUpgrade
 
 structure Npos where
   xor : AssetDefId
@@ -102,6 +103,7 @@ inductive Status where
   | exiting (atMs : Nat)
   | exited
   | slashed (slashId : Nat)
+  | awaitingReadiness (targetEpoch : Nat)
   deriving DecidableEq, Inhabited
 
 structure Validator where
@@ -117,12 +119,22 @@ structure Validator where
   deactivation : Option Nat
   deriving DecidableEq, Inhabited
 
+/-- Ordered first-liable carrier heights and exact amounts in ledger units. -/
+abbrev Lots := List (Nat × Nat)
+def nanoXor : Nat := 10 ^ 19
+
+def validLots (lots : Lots) (amount : Nat) :=
+  lots.length <= 64 && decide ((lots.map Prod.fst).Pairwise (· < ·)) &&
+  lots.all (fun (h,q) => h != 0 && q != 0 && q % nanoXor == 0) &&
+  lots.foldlM (init := 0) (fun z lot => checkedAdd z lot.2) == some amount
+
 structure Unbond where
   id : Nat
   amount : Nat
   releaseAt : Nat
   slashThrough : Nat
   liabilityRelease : Nat
+  lots : Lots
   deriving DecidableEq, Inhabited
 
 structure Share where
@@ -130,6 +142,7 @@ structure Share where
   bonded : Nat
   pending : List (Nat × Unbond)
   metadata : Nat
+  lots : Lots
   deriving DecidableEq, Inhabited
 
 abbrev KeyId := Nat × Nat
@@ -147,6 +160,14 @@ structure ConsensusKey where
 def ConsensusKey.live (k : ConsensusKey) (h : Nat) :=
   !k.disabled && k.activation <= h && k.expiry.all (h < ·)
 
+/-- Outcome and verified seat indices of the transition at the same key as
+`schedule.preparations`. Its committee and both proof lists are sorted and unique. -/
+structure Readiness where
+  outcome : Option (EpochDecision × Beacon)
+  credentials : Bool
+  threshold : List Nat
+  pq : List Nat
+
 structure State where
   height : Nat
   nowMs : Nat
@@ -158,6 +179,12 @@ structure State where
   monetary : MonetarySource
   /-- Absent or canonical-decoded original NPoS parameter. A decoder error is malformed. -/
   npos : Except Err (Option Npos)
+  /-- Original committed parameters before any same-block change. -/
+  parentNpos : Except Err (Option Npos)
+  cadenceMs : Nat
+  /-- Canonical metadata projection. Malformed or obsolete fields fail decoding.
+  Missing commission closes nominations, while an explicit zero opens them. -/
+  commissionBps : Nat → Except Err (Option Nat)
   validators : List (VKey × Validator)
   shares : List (ShareKey × Share)
   custody : VKey → Option (AssetKey × Nat)
@@ -167,16 +194,13 @@ structure State where
   keyIds : List KeyId
   keyLead : Nat
   blsBatchLimit : Nat
-  allowedBls : Bool
-  blsNormal : Nat → Bool
-  verifyPop : Nat → Nat → Bool
+  allowedSuites : List Suite
   deriveKeyId : Nat → Nat → Nat
   signatory : AccountId → Option Nat
   /-- Signature over network, exact encoded registration and activation height. -/
   verifyRegistration : Nat → Nat → List Nat → Nat → Nat → Bool
   /-- Native peer-added events preserve their order in the event buffer. -/
   addedPeers : List Nat
-  rewardIdentityLength : AccountId → Option Nat
   transferBinding : Nat → List Nat → Option (List UInt8)
   directTransferHash : Nat → List UInt8 → AccountId → AssetKey → AssetKey → Nat → Option Nat
   unbondHash : Unbond → Option Nat
@@ -195,11 +219,67 @@ structure State where
   accountHash : AccountId → Option Nat
   /-- Cryptographic verification of network/lane/validator/new-peer/height/old-peer consent. -/
   verifyRebind : Nat → Lane → AccountId → Nat → Nat → Nat → Nat → Bool
+  readiness : Nat → Option Readiness
+  /-- Committed block hashes at their one-based heights. -/
+  cutoffHash : Nat → Option Nat
+  verifyRenewal : Nat → AccountId → Nat → Nat → Nat → Nat → Bool
+
+def bootstrap (s : State) := s.genesis && s.emptyBlockHashes
+
+/-- A same-suite peer and a withdrawal never require an upgrade order. A foreign
+peer has to match the order at the authenticated epoch of this network. -/
+def authenticatedEpoch (s : State) (peer : Option Nat) : Except Err Epoch := do
+  let (epoch,incumbent) ← s.schedule.current s.network
+  check (epoch.first <= s.height && s.height <= epoch.last)
+  if let some key := peer then
+    let candidate ← get (s.schedule.suite key) .malformed
+    if candidate != incumbent then
+      let order ← get (← s.schedule.votingUpgrade) .policy
+      check (order.admitsCandidate epoch.network epoch.index incumbent candidate)
+  return epoch
+
+/-- Successful admission of a foreign suite needs the current network's open
+order and is always a move from BLS to ML-DSA. -/
+theorem foreign_suite_requires_order {s : State} {peer epoch result incumbent candidate}
+    (current : s.schedule.current s.network = .ok (epoch,incumbent))
+    (key : s.schedule.suite peer = some candidate) (other : candidate ≠ incumbent)
+    (admitted : authenticatedEpoch s (some peer) = .ok result) :
+    ∃ order, s.schedule.votingUpgrade = .ok (some order) ∧ order.valid = true ∧
+      order.network = epoch.network ∧ epoch.index ≤ order.selectionEpoch ∧
+      incumbent = .bls ∧ candidate = .mlDsa := by
+  simp [authenticatedEpoch, current, key, other, bind, Except.bind, check, get] at admitted
+  split at admitted <;> simp_all
+  cases hu : s.schedule.votingUpgrade with
+  | error err => simp [hu] at admitted
+  | ok o =>
+    cases o with
+    | none => simp [hu] at admitted
+    | some order =>
+      simp [hu] at admitted
+      split at admitted <;> simp_all
+      rename_i accepts
+      obtain ⟨valid, network, openEpoch, source, target⟩ := (Order.admitsCandidate_iff ..).mp accepts
+      obtain ⟨_, _, _, bls, mlDsa⟩ := (Order.valid_iff ..).mp valid
+      exact ⟨valid, network, openEpoch, source.trans bls, target.trans mlDsa⟩
+
+def checkPeerSuite (s : State) (lane peer : Nat) : Except Err Unit := do
+  if lane == 0 && !bootstrap s then
+    let _ ← authenticatedEpoch s (some peer)
 
 def policy (s : State) : Except Err (Option Npos) := do
   let result ← s.npos
   check (result.all Npos.valid) .malformed
   return result
+
+def admissionPolicy (s : State) : Except Err Npos := do
+  let p ← get (← if s.genesis && s.emptyBlockHashes then s.npos else s.parentNpos)
+  check p.valid .malformed
+  return p
+
+def delegationTerms (s : State) (metadata : Nat) : Except Err (Option Nat) := do
+  let commission ← s.commissionBps metadata
+  check (commission.all fun rate => rate <= 10000)
+  return commission
 
 def laneAllowed (s : State) (l : Lane) : Bool :=
   (s.catalogs.row l).any fun r => s.catalogs.active s.height r && s.catalogs.elected r
@@ -229,12 +309,57 @@ def peerRegistered (s : State) (lane : Lane) (peer height : Nat) : Except Err Un
     k.id == i && k.publicKey == peer && k.expiry.isNone && k.live height)
   check (lane != 0 || s.committed.isEmpty || s.committed.contains peer)
 
+/-- Only the global validator table has a block between opening the PQ draw
+and freezing the selected seats in the boundary guard. -/
+def pqOpening (s : State) (v : Validator) : Option Epoch := do
+  guard (v.key.1 == 0)
+  let current ← s.schedule.readySlots s.height
+  guard (current.epoch.beacon == .pqV1 && s.height + 1 <= u64max &&
+    s.height + 1 == current.epoch.last)
+  return current.epoch
+
+/-- The original floor for this peer in the E+1 preparation survives policy changes. -/
+def openingFloor (s : State) (e : Epoch) (peer : Nat) : Option Nat := do
+  guard (e.index + 1 <= u64max)
+  let p ← s.schedule.preparations (e.index + 1)
+  guard (p.seats.keys.contains peer)
+  return p.minSelf
+
+def preservesOpening (s : State) (old v : Validator) : Bool :=
+  (pqOpening s old).all fun e =>
+    (old.deactivation.isSome || (v.peer == old.peer && v.activation == old.activation &&
+      v.deactivation == old.deactivation)) &&
+    (openingFloor s e old.peer).all fun floor =>
+      decide (old.selfStake >= floor) == decide (v.selfStake >= floor)
+
+theorem opening_binding {s old v e}
+    (h : preservesOpening s old v) (ho : pqOpening s old = some e)
+    (live : old.deactivation = none) :
+    v.peer = old.peer ∧ v.activation = old.activation ∧ v.deactivation = none := by
+  simp [preservesOpening, ho, live] at h
+  exact ⟨h.1.1.1, h.1.1.2, h.1.2⟩
+
+theorem opening_eligibility {s old v e floor}
+    (h : preservesOpening s old v) (ho : pqOpening s old = some e)
+    (hf : openingFloor s e old.peer = some floor) :
+    old.selfStake >= floor ↔ v.selfStake >= floor := by
+  simp [preservesOpening, ho, hf] at h
+  exact h.2
+
 def frozen (s : State) (v : Validator) : Except Err Unit := do
   let some old := s.validators.lookup v.key | return ()
+  check (preservesOpening s old v)
   let changed := v.peer != old.peer || v.activation != old.activation
   check (!(globalHold s old && (changed || v.deactivation != old.deactivation)))
   let p ← policy s
   check (!(laneHold s p old && changed))
+
+theorem frozen_preserves_opening {s old v}
+    (h : frozen s v = .ok ()) (lookup : s.validators.lookup v.key = some old) :
+    preservesOpening s old v := by
+  by_cases ok : preservesOpening s old v
+  · exact ok
+  · simp [frozen, lookup, check, bind, Except.bind, ok] at h
 
 def updateRow [BEq κ] (rows : List (κ × α)) (key : κ) (v : α) :=
   rows.map fun (k,old) => (k, if k == key then v else old)
@@ -245,7 +370,7 @@ def setValidator (s : State) (key : VKey) (v : Validator) :=
 def prune (s : State) : Except Err State := do
   let p ← policy s
   let rows ← s.validators.filterM fun (k,v) => do
-    if k != v.key || v.status != .exited ||
+    if k != v.key || !(v.status matches .exited | .slashed _) || globalHold s v ||
         !(v.deactivation.any (fun d => v.activation <= d && d <= s.height)) ||
         laneHold s p v || v.totalStake != 0 || v.selfStake != 0 ||
         s.shares.any (fun (sk,_) => sk.1 == k.1 && sk.2.1 == k.2) then

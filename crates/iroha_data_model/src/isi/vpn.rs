@@ -61,61 +61,15 @@ impl RefundExpiredVpnLease {
 impl crate::seal::Instruction for OpenVpnLeaseEscrow {}
 impl crate::seal::Instruction for SettleVpnLease {}
 impl crate::seal::Instruction for RefundExpiredVpnLease {}
-fn vpn_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for OpenVpnLeaseEscrow {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = vpn_decode_flags();
-        let mut offset = 0usize;
-        let quote = super::decode_aos_canonical_field::<crate::soranet::vpn::VpnSignedQuoteV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { quote }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SettleVpnLease {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = vpn_decode_flags();
-        let mut offset = 0usize;
-        let lease_id = super::decode_aos_byte_array_field::<32>(bytes, &mut offset, flags)?;
-        let relay_receipt = super::decode_aos_canonical_field::<
-            crate::soranet::vpn::VpnSignedSessionReceiptV1,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        let client_voucher = super::decode_aos_canonical_field::<
-            crate::soranet::vpn::VpnUsageVoucherV1,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                lease_id,
-                relay_receipt,
-                client_voucher,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RefundExpiredVpnLease {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = vpn_decode_flags();
-        let mut offset = 0usize;
-        let lease_id = super::decode_aos_byte_array_field::<32>(bytes, &mut offset, flags)?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { lease_id }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(OpenVpnLeaseEscrow {
+    quote: crate::soranet::vpn::VpnSignedQuoteV1,
+});
+super::impl_aos_decode_from_slice!(SettleVpnLease {
+    lease_id: [u8; 32],
+    relay_receipt: crate::soranet::vpn::VpnSignedSessionReceiptV1,
+    client_voucher: crate::soranet::vpn::VpnUsageVoucherV1,
+});
+super::impl_aos_decode_from_slice!(RefundExpiredVpnLease { lease_id: [u8; 32] });
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -45,4 +45,5 @@ def test_runtime_stub_is_absent_and_readiness_asserts_the_hard_cut() -> None:
     assert "soracloud_runtime_stub" not in manifest
     assert "cargo test -p irohad_lib --lib stub_runtime_" not in readiness
     assert "test ! -e crates/irohad/src/soracloud_runtime_stub.rs" in readiness
-    assert "! rg -n 'soracloud_runtime_stub|stub_runtime_'" in readiness
+    assert "rg --no-config -n 'soracloud_runtime_stub|stub_runtime_'" in readiness
+    assert r"test \$? -eq 1" in readiness

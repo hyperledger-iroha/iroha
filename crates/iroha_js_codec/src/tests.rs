@@ -112,6 +112,23 @@ fn account_admission_preserves_discriminants_and_rejects_malformed_controllers()
 }
 
 #[test]
+fn account_public_key_admission_reports_the_address_error_codes() {
+    let key_pair = KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Ed25519).expect("seed");
+    let (_, key) = key_pair.public_key().to_bytes();
+    account_public_key_admit(0x01, &key).expect("an Ed25519 key is admitted");
+    for (curve_id, bytes, code) in [
+        (0xFF, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+        (0x01, vec![0_u8; 32], "ERR_INVALID_PUBLIC_KEY: "),
+    ] {
+        let error = account_public_key_admit(curve_id, &bytes).unwrap_err();
+        assert_eq!(error.kind(), CodecErrorKind::InvalidArgument);
+        assert!(error.to_string().starts_with(code), "{error}");
+    }
+    assert!(account_public_key_admit(0x01, &key[..31]).is_err());
+    assert!(account_public_key_admit(0x01, &[]).is_err());
+}
+
+#[test]
 fn instruction_frames_and_archives_preserve_existing_golden_bytes() {
     let _network = ChainDiscriminantGuard::enter(FIXTURE_NETWORK_PREFIX);
     for source in [
@@ -524,8 +541,24 @@ fn fixture_value(fixture: &Value, name: &str) -> Value {
         .clone()
 }
 
+/// A distinct Stock wire fixture with the same public checkpoint and epoch fields.
+pub(super) fn stock_checkpoint_fixture(ordinary: &Value) -> Value {
+    use iroha_data_model::isi::game::{CommitGameCheckpointV1, CommitStockCheckpointV1};
+
+    let base: CommitGameCheckpointV1 = json::from_value(ordinary.clone()).unwrap();
+    let mut value =
+        CommitStockCheckpointV1::new(base.session_id, base.checkpoint.into(), base.frontier);
+    value.checkpoint.replay = vec![1, 2, 3];
+    for entry in &mut value.checkpoint.signatures {
+        entry.signature =
+            iroha_crypto::Signature::from_bytes(&[1; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES]);
+    }
+    value.frontier.as_mut().unwrap().signatures = value.checkpoint.signatures.clone();
+    json::to_value(&value).unwrap()
+}
+
 /// Explicit game catalog payloads assembled from the shared native fixture vectors.
-fn game_fixture_payloads() -> [(&'static str, Value); 14] {
+fn game_fixture_payloads() -> [(&'static str, Value); 16] {
     let fixture: Value = json::from_json(include_str!(
         "../../../javascript/iroha_js/test/fixtures/game-v1-codec.json"
     ))
@@ -537,6 +570,12 @@ fn game_fixture_payloads() -> [(&'static str, Value); 14] {
     let proof = fixture_value(&fixture, "ExecutionProofEnvelopeV1");
     let mut frontier = commitment.as_object().unwrap().clone();
     frontier.insert("signatures".to_owned(), checkpoint["signatures"].clone());
+    let commit = object([
+        ("session_id", session.clone()),
+        ("checkpoint", checkpoint),
+        ("frontier", Value::Object(frontier)),
+    ]);
+    let stock_commit = stock_checkpoint_fixture(&commit);
     [
         (
             "OpenGameSessionV1",
@@ -550,14 +589,8 @@ fn game_fixture_payloads() -> [(&'static str, Value); 14] {
             "StartGameSessionV1",
             object([("session_id", session.clone())]),
         ),
-        (
-            "CommitGameCheckpointV1",
-            object([
-                ("session_id", session.clone()),
-                ("checkpoint", checkpoint),
-                ("frontier", Value::Object(frontier)),
-            ]),
-        ),
+        ("CommitGameCheckpointV1", commit),
+        ("CommitStockCheckpointV1", stock_commit),
         (
             "ChallengeGameSessionV1",
             object([
@@ -591,6 +624,14 @@ fn game_fixture_payloads() -> [(&'static str, Value); 14] {
         ),
         (
             "SettleGameSessionV1",
+            object([
+                ("session_id", session.clone()),
+                ("proof", proof.clone()),
+                ("outcome", fixture_value(&fixture, "GameOutcomeV1")),
+            ]),
+        ),
+        (
+            "SettleStockSessionV1",
             object([
                 ("session_id", session.clone()),
                 ("proof", proof.clone()),
@@ -634,11 +675,13 @@ fn all_browser_game_instruction_families_roundtrip_native_json() {
             JoinGameSessionV1 => iroha_data_model::isi::game::JoinGameSessionV1,
             StartGameSessionV1 => iroha_data_model::isi::game::StartGameSessionV1,
             CommitGameCheckpointV1 => iroha_data_model::isi::game::CommitGameCheckpointV1,
+            CommitStockCheckpointV1 => iroha_data_model::isi::game::CommitStockCheckpointV1,
             ChallengeGameSessionV1 => iroha_data_model::isi::game::ChallengeGameSessionV1,
             CommitGameInputsV1 => iroha_data_model::isi::game::CommitGameInputsV1,
             RevealGameInputsV1 => iroha_data_model::isi::game::RevealGameInputsV1,
             AdvanceGameDeadlineV1 => iroha_data_model::isi::game::AdvanceGameDeadlineV1,
             SettleGameSessionV1 => iroha_data_model::isi::game::SettleGameSessionV1,
+            SettleStockSessionV1 => iroha_data_model::isi::game::SettleStockSessionV1,
             ExpireGameSessionV1 => iroha_data_model::isi::game::ExpireGameSessionV1,
             ClaimGamePayoutV1 => iroha_data_model::isi::game::ClaimGamePayoutV1,
             StakeGameItemV1 => iroha_data_model::isi::game::StakeGameItemV1,

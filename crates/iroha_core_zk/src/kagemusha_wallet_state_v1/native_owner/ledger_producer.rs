@@ -36,13 +36,11 @@ pub(crate) fn signed_unload_relay_original(
     network: &iroha_data_model::NetworkId,
 ) -> Result<SignedTransaction, Error> {
     let transaction = ledger_outcome::signed_original(bytes)?;
-    let public = transaction
-        .authority()
-        .try_signatory()
-        .ok_or(Error::Invalid("Unload single account key"))?;
-    let (algorithm, key) = public
-        .try_to_bytes()
-        .map_err(|_| Error::Invalid("Unload account key"))?;
+    let (algorithm, key) = ledger_outcome::bound_single_key(
+        &transaction,
+        "Unload single account key",
+        "Unload signed transaction authority",
+    )?;
     if transaction.network_id() != Some(network)
         || transaction.multisig_signatures().is_some()
         || transaction.signature_count() != 1
@@ -109,16 +107,32 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         self.retained_ledger_original(&row.outcome, entrypoint)?;
         Ok(Some(row.outcome))
     }
-    // Read only: the retained outcome, else Awaiting under the natively derived entrypoint.
+    // A later selected operation cannot invalidate a previously certified outcome.
+    // Under Pending read only the exact inherited checkpoint. Never synchronize
+    // or infer Awaiting from its missing row, even for another signed retry.
     fn unload_outcome(
         &mut self,
-        manifest: &manifest::Manifest,
         original_digest: &[u8; 32],
         signed: &SignedTransaction,
     ) -> Result<LedgerAttemptOutcomeV1, Error> {
         let entrypoint = ledger_outcome::entrypoint(signed)?;
+        let status = self.status()?;
+        if matches!(status, SlotStatus::Pending(_)) {
+            return self.read_pending_predecessor(
+                &status,
+                "Unload pending checkpoint",
+                "Unload pending source changed",
+                |wallet, manifest| {
+                    wallet
+                        .retained_unload_outcome(manifest, &entrypoint, original_digest)?
+                        .map(|outcome| outcome.attempt())
+                        .ok_or(Error::Pending)
+                },
+            );
+        }
+        let (_, manifest) = self.sync_manifest()?;
         Ok(self
-            .retained_unload_outcome(manifest, &entrypoint, original_digest)?
+            .retained_unload_outcome(&manifest, &entrypoint, original_digest)?
             .map_or(LedgerAttemptOutcomeV1::Awaiting { entrypoint }, |outcome| {
                 outcome.attempt()
             }))
@@ -316,19 +330,21 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
         )?;
         Ok((original_digest, signed))
     }
-    /// Read the retained outcome of this exact signed envelope over this exact claim, or
-    /// Awaiting with the entrypoint hash Native derived from the envelope. Only a Confirmed
-    /// outcome establishes the payout; a Rejected one closes this envelope only.
+    /// Read the retained outcome of this exact signed envelope over this exact claim.
+    /// Only Confirmed establishes payout. Rejected closes this envelope alone. Normally
+    /// a missing outcome returns Awaiting with the entrypoint derived from the envelope.
+    /// During a later Pending operation, only a previously retained verdict can be read.
+    /// This path never advances the wallet, ingests evidence or authorizes a retry.
     /// # Errors
-    /// Foreign/changed claim or envelope, lost custody or an invalid selected genesis.
+    /// Foreign/changed originals, lost custody, invalid genesis, changing selection or
+    /// no retained verdict under Pending.
     pub fn unload_attempt_outcome(
         &mut self,
         claim: &[u8],
         signed_wire: &[u8],
     ) -> Result<LedgerAttemptOutcomeV1, Error> {
         let (original_digest, signed) = self.unload_intake(claim, signed_wire)?;
-        let (_, manifest) = self.sync_manifest()?;
-        self.unload_outcome(&manifest, &original_digest, &signed)
+        self.unload_outcome(&original_digest, &signed)
     }
     /// Verify one direct ledger finality original for this exact envelope under the
     /// manifest-selected epoch and retain its first authenticated outcome. No caller height,

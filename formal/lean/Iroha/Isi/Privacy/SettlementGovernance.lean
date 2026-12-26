@@ -124,9 +124,12 @@ structure State where
   governance : PoolKey → Option Governance
   pools : PoolKey → Option Pool
   origins : PoolKey × Nat × Nat → Option Origin
-  /-- Pool-head keys projected from the transaction's staged-lock map. -/
-  lockedHeads : List PoolKey
-  /-- For each retained receipt, its final height and every leg's pool key. -/
+  /-- Pools with a registered leg, projected from the output rows of the transaction's
+  staged-lock map. -/
+  registeredPools : List PoolKey
+  /-- For each retained receipt, its final height and every leg's pool key: the ordinary receipts
+  of `world.private_settlement_receipts` and the completed priced bundles of
+  `world.priced_settlement_bundles` (`Iroha.Isi.PrivateSwap`). -/
   receiptLegs : List (Nat × List PoolKey)
 
 def admittedNow (c : Crypto) (s : State) : Bool :=
@@ -138,6 +141,14 @@ def routeActive (s : State) (r : Route) : Bool :=
   (s.lanes r.lane).any fun l =>
     h != 0 && r.lane != 0 && l.space == r.space && decide (l.activeFrom ≤ h) &&
     l.closing.all (fun x => decide (h < x)) && l.incarnation % 2 == 1 &&
+    l.incarnation == r.incarnation
+
+/-- The exact incarnation still exists, open or closing. Finalize continues a bundle whose
+Register checked `routeActive`; the lane step keeps a closing incarnation that a registered
+bundle names until the bundle is released. -/
+def routePresent (s : State) (r : Route) : Bool :=
+  (s.lanes r.lane).any fun l =>
+    r.lane != 0 && l.space == r.space && l.incarnation % 2 == 1 &&
     l.incarnation == r.incarnation
 
 def positions (n : Nat) : List Nat := (List.range 32).filter n.testBit

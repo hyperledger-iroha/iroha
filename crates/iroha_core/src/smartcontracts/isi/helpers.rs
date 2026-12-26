@@ -12,10 +12,23 @@ use iroha_model_base::metadata::Metadata;
 use iroha_primitives::json::Json;
 use mv::storage::StorageReadOnly;
 
-use crate::{
-    smartcontracts::isi::domain::isi::ensure_controller_policy,
-    state::{StateTransaction, WorldReadOnly},
-};
+use crate::state::{StateTransaction, WorldReadOnly};
+
+/// Whether `account` holds a permission that `wanted` accepts, directly or through a role.
+pub fn account_holds(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+    wanted: impl Fn(&Permission) -> bool,
+) -> bool {
+    world
+        .account_permissions()
+        .get(account)
+        .is_some_and(|permissions| permissions.iter().any(&wanted))
+        || world
+            .account_roles_iter(account)
+            .filter_map(|role| world.roles().get(role))
+            .any(|role| role.permissions().any(&wanted))
+}
 
 /// Whether `authority` holds `permission` directly or through one of its roles in the
 /// transaction's world view.
@@ -90,25 +103,19 @@ pub fn verify_signature_for_signer(
 
 /// Register the protocol custody account on first use.
 ///
+/// The custody account is a protocol account: it has no controller and never a
+/// controller record, so no controller is checked (`specs/account_id_commitment.md`
+/// section 7.3).
+///
 /// Returns `true` when the account was created by this call.
 ///
 /// # Errors
 ///
-/// Rejects a custody controller whose signing algorithm or curve is not allowed.
+/// Propagates a failed account lookup.
 pub fn ensure_custody_account(
     custody: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<bool, InstructionExecutionError> {
-    ensure_controller_policy(
-        custody.controller(),
-        state_transaction
-            .crypto_admission_policy()
-            .map_err(|message| {
-                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
-                    message.into(),
-                )
-            })?,
-    )?;
     if state_transaction.world.account(custody).is_ok() {
         return Ok(false);
     }

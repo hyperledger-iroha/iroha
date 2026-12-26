@@ -100,7 +100,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testGetUaidPortfolioPreservesExactLiteral() async throws {
         let uaidHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#\(accountId)#dataspace:0"
         let payload = """
         {
@@ -173,7 +173,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testGetUaidPortfolioIncludesAssetIdQuery() async throws {
         let uaidHex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543211"
-        let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV#dataspace:0"
+        let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ#dataspace:0"
         let payload = """
         {
           "uaid":"uaid:\(uaidHex)",
@@ -265,7 +265,11 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
             planHash: try ToriiAccountOnboardingReceiptVerifier.canonicalHashLiteral(
                 canonicalBodyNorito: bodyBytes
             ),
-            signature: .string(try authorityKey.sign(planHash).hexUppercased())
+            signature: .string(try authorityKey.sign(planHash).hexUppercased()),
+            authorityPublicKey: CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519,
+                payload: try authorityKey.publicKey()
+            )
         )
     }
 
@@ -481,6 +485,10 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         )
         return try ToriiAccountFaucetPolicyV1(
             faucetAuthority: AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName),
+            faucetAuthorityPublicKey: CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519,
+                payload: try signer.publicKey()
+            ),
             assetDefinitionId: prepared.assetDefinitionId,
             amount: KotodamaQuantity(prepared.amount)
         )
@@ -562,7 +570,8 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         let badSignature = ToriiAccountOnboardingPlanReceipt(
             body: receipt.body,
             planHash: receipt.planHash,
-            signature: .string(signature.hexUppercased())
+            signature: .string(signature.hexUppercased()),
+            authorityPublicKey: receipt.authorityPublicKey
         )
         XCTAssertThrowsError(
             try ToriiAccountOnboardingReceiptVerifier.verify(
@@ -596,6 +605,60 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
                 .authorityMismatch
             )
         }
+
+        // The carried key must build `body.authority`: another account's key, the same key in
+        // another spelling, and a receipt without the key are refused before the signature.
+        let otherKey = CanonicalNorito.publicKeyMultihash(
+            algorithm: .ed25519,
+            payload: try SigningKey.ed25519(privateKey: Data(repeating: 0x52, count: 32)).publicKey()
+        )
+        let lowercaseKey = String(receipt.authorityPublicKey.prefix(6))
+            + receipt.authorityPublicKey.dropFirst(6).lowercased()
+        XCTAssertNotEqual(lowercaseKey, receipt.authorityPublicKey)
+        for (key, expected) in [
+            (otherKey, ToriiAccountOnboardingReceiptVerificationError.authorityPublicKeyMismatch),
+            (lowercaseKey, .invalidAuthorityPublicKey),
+            ("ed0120", .invalidAuthorityPublicKey),
+            ("", .invalidAuthorityPublicKey),
+        ] {
+            let substituted = ToriiAccountOnboardingPlanReceipt(
+                body: receipt.body,
+                planHash: receipt.planHash,
+                signature: receipt.signature,
+                authorityPublicKey: key
+            )
+            XCTAssertThrowsError(
+                try ToriiAccountOnboardingReceiptVerifier.verify(
+                    substituted,
+                    for: request,
+                    canonicalBodyNorito: canonicalBody,
+                    expectedAuthority: receipt.body.authority,
+                    expectedNetworkId: receipt.body.networkId
+                )
+            ) { error in
+                XCTAssertEqual(
+                    error as? ToriiAccountOnboardingReceiptVerificationError,
+                    expected,
+                    "authority_public_key \(key)"
+                )
+            }
+        }
+
+        var receiptObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt)) as? [String: Any]
+        )
+        XCTAssertEqual(
+            Set(receiptObject.keys),
+            ["body", "plan_hash", "signature", "authority_public_key"]
+        )
+        XCTAssertEqual(receiptObject["authority_public_key"] as? String, receipt.authorityPublicKey)
+        receiptObject.removeValue(forKey: "authority_public_key")
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                ToriiAccountOnboardingPlanReceipt.self,
+                from: JSONSerialization.data(withJSONObject: receiptObject)
+            )
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -1233,10 +1296,23 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
             privateKey: Data(repeating: 0x61, count: 32)
         )
         let authority = try AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName)
+        let authorityKey = CanonicalNorito.publicKeyMultihash(
+            algorithm: .ed25519,
+            payload: try signer.publicKey()
+        )
         let assetDefinitionId = "4rPeAP6jAjiLVZThZYwwPRBuQagt"
+        XCTAssertNoThrow(
+            try ToriiAccountFaucetPolicyV1(
+                faucetAuthority: authority,
+                faucetAuthorityPublicKey: authorityKey,
+                assetDefinitionId: assetDefinitionId,
+                amount: KotodamaQuantity("1")
+            )
+        )
         XCTAssertThrowsError(
             try ToriiAccountFaucetPolicyV1(
                 faucetAuthority: authority,
+                faucetAuthorityPublicKey: authorityKey,
                 assetDefinitionId: assetDefinitionId,
                 amount: KotodamaQuantity("0")
             )
@@ -1244,10 +1320,33 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         XCTAssertThrowsError(
             try ToriiAccountFaucetPolicyV1(
                 faucetAuthority: authority,
+                faucetAuthorityPublicKey: authorityKey,
                 assetDefinitionId: "not-an-asset-definition",
                 amount: KotodamaQuantity("1")
             )
         )
+        // A key that does not build the faucet authority, or the authority's key in another
+        // spelling, is refused at construction.
+        for key in [
+            CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519,
+                payload: try SigningKey.ed25519(privateKey: Data(repeating: 0x62, count: 32)).publicKey()
+            ),
+            String(authorityKey.prefix(6)) + authorityKey.dropFirst(6).lowercased(),
+        ] {
+            XCTAssertThrowsError(
+                try ToriiAccountFaucetPolicyV1(
+                    faucetAuthority: authority,
+                    faucetAuthorityPublicKey: key,
+                    assetDefinitionId: assetDefinitionId,
+                    amount: KotodamaQuantity("1")
+                )
+            ) { error in
+                guard case ToriiClientError.invalidPayload = error else {
+                    return XCTFail("unexpected faucet policy key error: \(error)")
+                }
+            }
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -1406,9 +1505,14 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         let substitutedAuthoritySigner = try SigningKey.ed25519(
             privateKey: Data(repeating: 0x51, count: 32)
         )
+        // Another self-consistent authority and key: the substitution is the authority.
         let substitutedAuthority = try ToriiAccountFaucetPolicyV1(
             faucetAuthority: AccountId.makeI105(
                 publicKey: substitutedAuthoritySigner.publicKey(), algorithm: substitutedAuthoritySigner.algorithm.wireName
+            ),
+            faucetAuthorityPublicKey: CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519,
+                payload: try substitutedAuthoritySigner.publicKey()
             ),
             assetDefinitionId: faucet.assetDefinitionId,
             amount: KotodamaQuantity(faucet.amount)
@@ -1423,11 +1527,13 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         )
         let substitutedAsset = try ToriiAccountFaucetPolicyV1(
             faucetAuthority: policy.faucetAuthority,
+            faucetAuthorityPublicKey: policy.faucetAuthorityPublicKey,
             assetDefinitionId: substitutedAssetId,
             amount: policy.amount
         )
         let substitutedAmount = try ToriiAccountFaucetPolicyV1(
             faucetAuthority: policy.faucetAuthority,
+            faucetAuthorityPublicKey: policy.faucetAuthorityPublicKey,
             assetDefinitionId: policy.assetDefinitionId,
             amount: KotodamaQuantity("26")
         )
@@ -2028,7 +2134,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         {
           "uaid":"uaid:\(uaidHex)",
           "dataspaces":[
-            {"dataspace_id":0,"dataspace_alias":"universal","accounts":["sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"]},
+            {"dataspace_id":0,"dataspace_alias":"universal","accounts":["soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"]},
             {"dataspace_id":11,"dataspace_alias":"cbdc","accounts":[]}
           ]
         }
@@ -2050,7 +2156,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
             query: ToriiUaidBindingsQuery()
         )
         XCTAssertEqual(response.dataspaces.count, 2)
-        XCTAssertEqual(response.dataspaces.first?.accounts.first, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+        XCTAssertEqual(response.dataspaces.first?.accounts.first, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -2067,7 +2173,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
               "manifest_hash":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
               "status":"Active",
               "lifecycle":{"activated_epoch":4096,"expired_epoch":null,"revocation":null},
-              "accounts":["sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"],
+              "accounts":["soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"],
               "manifest":{
                 "version":1,
                 "uaid":"uaid:\(uaidHex)",
@@ -2103,7 +2209,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         XCTAssertEqual(response.items.first?.status, .active)
         XCTAssertEqual(response.items.first?.manifest.version, 1)
         XCTAssertEqual(response.items.first?.manifest.issuedMs, 100)
-        XCTAssertEqual(response.items.first?.accounts.first, "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+        XCTAssertEqual(response.items.first?.accounts.first, "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
     }
 
     func testUaidManifestModelsRequireExactFirstReleaseWireShape() throws {
@@ -2154,8 +2260,8 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
 
     func testUaidPortfolioAndBindingsEnforceUniversalAccountInvariantsWithoutTrimmingLabels() throws {
         let uaid = "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let otherAccount = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+        let account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        let otherAccount = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
         let portfolio = """
         {
           "uaid":"\(uaid)",
@@ -2198,8 +2304,8 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     }
 
     func testUaidPortfolioRejectsLegacyOrMismatchedAssetIdentifiers() throws {
-        let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let otherAccount = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+        let account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        let otherAccount = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
         let definition = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
         let assetId = "\(definition)#\(account)#dataspace:7"
         let valid = """
@@ -2299,7 +2405,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testGetPipelineRecoveryAsync() async throws {
         let payload = """
-        {"format":"pipeline.recovery.v1","height":42,"dag":{"fingerprint":"abcdef","key_count":1},"txs":[{"hash":"0x01","reads":["account/sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"],"writes":["asset/62Fk4FPcMuLvW5QjDGNF2a4jAmjM"]}]}
+        {"format":"pipeline.recovery.v1","height":42,"dag":{"fingerprint":"abcdef","key_count":1},"txs":[{"hash":"0x01","reads":["account/soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"],"writes":["asset/62Fk4FPcMuLvW5QjDGNF2a4jAmjM"]}]}
         """.data(using: .utf8)!
 
         StubURLProtocol.handler = { request in
@@ -2367,7 +2473,6 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         XCTAssertEqual(preflight.admission.maxTxBytes, 1_048_576)
         XCTAssertEqual(preflight.pipeline.signatureBatchMaxEd25519, 64)
         XCTAssertEqual(preflight.pipeline.ivmMaxCyclesUpperBound, 2_000_000)
-        XCTAssertEqual(preflight.pipeline.ivmAdmissionCycleLimit, 1_000_000)
         XCTAssertEqual(preflight.queue.queued, 2)
         XCTAssertEqual(preflight.fees.baseFee, "0.1")
         XCTAssertEqual(
@@ -2382,7 +2487,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     }
 
     func testPipelinePreflightFeesRejectAliasShapedAccountIds() throws {
-        let canonicalAccountId = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+        let canonicalAccountId = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
         let cases: [(String, Any)] = [
             ("fee_sink_account_id", "fees@system"),
             ("sponsor_vault_custody_account_id", "vault@system"),
@@ -2421,10 +2526,10 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         }
     }
 
-    func testPipelinePreflightRequiresPositiveCurrentCycleLimits() throws {
+    func testPipelinePreflightRejectsZeroTraceCeilingAndRetiredCycleLimit() throws {
         let cases = [
             """
-            {"signature_batch_max_ed25519":64,"signature_batch_max_secp256k1":16,"signature_batch_max_pqc":8,"signature_batch_max_bls":16,"overlay_max_instructions":0,"ivm_max_cycles_upper_bound":0,"ivm_admission_cycle_limit":1000000,"ivm_max_decoded_instructions":1048576}
+            {"signature_batch_max_ed25519":64,"signature_batch_max_secp256k1":16,"signature_batch_max_pqc":8,"signature_batch_max_bls":16,"overlay_max_instructions":0,"ivm_max_cycles_upper_bound":0,"ivm_max_decoded_instructions":1048576}
             """,
             """
             {"signature_batch_max_ed25519":64,"signature_batch_max_secp256k1":16,"signature_batch_max_pqc":8,"signature_batch_max_bls":16,"overlay_max_instructions":0,"ivm_max_cycles_upper_bound":2000000,"ivm_admission_cycle_limit":0,"ivm_max_decoded_instructions":1048576}

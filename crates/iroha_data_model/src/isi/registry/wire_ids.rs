@@ -27,7 +27,7 @@ pub(super) struct BuiltInWireId {
     #[cfg(test)]
     pub(super) static_frame_identity: fn() -> Option<&'static str>,
     register: Registrar,
-    validate: fn(&[u8], norito::core::EncodeWorkLimits) -> Result<(), norito::Error>,
+    validate: fn(&[u8]) -> Result<(), norito::Error>,
     decode: fn(&[u8]) -> Result<InstructionBox, norito::Error>,
 }
 macro_rules! built_in_wire_id_with_scope {
@@ -62,7 +62,7 @@ macro_rules! built_in_wire_id_with_scope {
     not(test),
     allow(
         unused_macro_rules,
-        reason = "each form serves the payload shape of a future registration; the slice-tolerant form has no user yet"
+        reason = "each form serves one payload shape and decode policy, and stays defined even when no registration uses it"
     )
 )]
 macro_rules! built_in_wire_id {
@@ -169,6 +169,21 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::game_partition::CancelReservedGameUnitImportV1 => "iroha.game_partition.cancel_import_reservation.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.account.signing_key.v1` addition.
     built_in_wire_id!(crate::isi::account_signing_key::SetAccountSigningKeyV1 => "iroha.account.signing_key.set.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.kaigi.sessions.v1` addition.
+    built_in_wire_id!(crate::isi::kaigi_session::SetKaigiMediaKeyV1 => "iroha.kaigi.media_key.set.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::SetKaigiTariffV1 => "iroha.kaigi.tariff.set.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::FundKaigiUsageV1 => "iroha.kaigi.usage.fund.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::ClaimKaigiUsageV1 => "iroha.kaigi.usage.claim.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::RefundKaigiUsageV1 => "iroha.kaigi.usage.refund.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::PruneKaigiV1 => "iroha.kaigi.prune.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.governance.referenda.v1` addition.
+    built_in_wire_id!(crate::isi::citizen_referendum::CreateCitizenReferendumV1 => "iroha.governance.citizen_referendum.create.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.private_swap.v1` addition.
+    built_in_wire_id!(crate::isi::private_swap::RegisterPrivateSwapPoolV1 => "iroha.private_swap.register_pool.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_swap::UpdatePrivateSwapPoolV1 => "iroha.private_swap.update_pool.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_swap::RegisterPricedSettlementPrepareV1 => "iroha.private_swap.register_priced_prepare.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_swap::RecordPricedSettlementCommitV1 => "iroha.private_swap.record_priced_commit.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_swap::ReleaseExpiredPricedSettlementV1 => "iroha.private_swap.release_expired.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.governance.parliament.anonymous.v1` addition.
     built_in_wire_id!(crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1 => "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1", register, tolerant),
     built_in_wire_id!(crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1 => "iroha.governance.parliament.anonymous.attempt.create.v1", register, tolerant),
@@ -271,6 +286,8 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(game::JoinGameSessionV1 => "iroha.instruction.v1::game::JoinGameSessionV1"),
     built_in_wire_id!(game::StartGameSessionV1 => "iroha.instruction.v1::game::StartGameSessionV1"),
     built_in_wire_id!(game::CommitGameCheckpointV1 => "iroha.instruction.v1::game::CommitGameCheckpointV1"),
+    built_in_wire_id!(game::CommitStockCheckpointV1 => "iroha.instruction.v1::game::CommitStockCheckpointV1", tolerant),
+    built_in_wire_id!(game::SettleStockSessionV1 => "iroha.instruction.v1::game::SettleStockSessionV1", tolerant),
     built_in_wire_id!(game::ChallengeGameSessionV1 => "iroha.instruction.v1::game::ChallengeGameSessionV1"),
     built_in_wire_id!(game::CommitGameInputsV1 => "iroha.instruction.v1::game::CommitGameInputsV1"),
     built_in_wire_id!(game::RevealGameInputsV1 => "iroha.instruction.v1::game::RevealGameInputsV1"),
@@ -347,6 +364,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1 => "iroha.runtime.taira_keyed_state.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1 => "iroha.runtime.taira_read_scope.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1 => "iroha.runtime.taira_parliament_bootstrap.schedule.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1 => "iroha.runtime.parliament_candidate_activation.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1 => "iroha.runtime.child_admin.authorize.v1", register, tolerant),
     built_in_wire_id!(crate::isi::child_runtime::AttestChildRuntimeSupportV1 => "iroha.runtime.child_admin.attest.v1", register, tolerant),
     built_in_wire_id!(crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1 => "iroha.runtime.generic_carrier.stage_artifact.v1", register, tolerant),
@@ -518,6 +536,8 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(privacy::RevokePrivacyZkX509CrlV1 => "iroha.privacy.revoke_zk_x509_crl.v1"),
     built_in_wire_id!(privacy::SubmitPrivacyProofV1 => "iroha.privacy.submit_proof.v1"),
     built_in_wire_id!(privacy::SubmitPrivacyZkX509CertificateV1 => "iroha.privacy.submit_zk_x509_certificate.v1"),
+    built_in_wire_id!(crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1 => "iroha.private_settlement.activate_padded_pool.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1 => "iroha.private_settlement.rotate_padded_pool_policy.v1", register, tolerant),
     built_in_wire_id!(crate::isi::private_settlement::ActivatePrivateSettlementPoolV1 => "iroha.private_settlement.activate_pool.v1", register),
     built_in_wire_id!(crate::isi::private_settlement::RotatePrivateSettlementPoolPolicyV1 => "iroha.private_settlement.rotate_pool_policy.v1", register),
     built_in_wire_id!(crate::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1 => "iroha.private_settlement.register_atomic_prepare.v1", register),
@@ -552,6 +572,8 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(sccp::EndorseSccpFastPauseV1 => "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1"),
     built_in_wire_id!(sccp::AdvanceSccpLightClientV1 => "iroha.instruction.v1::sccp::AdvanceSccpLightClientV1"),
     built_in_wire_id!(sccp::ReportSccpLightClientEquivocationV1 => "iroha.instruction.v1::sccp::ReportSccpLightClientEquivocationV1"),
+    built_in_wire_id!(crate::isi::sccp::FundSccpReconciliationV1 => "iroha.sccp.fund_reconciliation.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::sccp::ProveSccpRotationV1 => "iroha.sccp.prove_rotation.v1", register, tolerant),
     built_in_wire_id!(confidential::PublishPedersenParams => "iroha.instruction.v1::confidential::PublishPedersenParams", register),
     built_in_wire_id!(confidential::SetPedersenParamsLifecycle => "iroha.instruction.v1::confidential::SetPedersenParamsLifecycle", register),
     built_in_wire_id!(confidential::PublishPoseidonParams => "iroha.instruction.v1::confidential::PublishPoseidonParams", register),
@@ -678,7 +700,16 @@ pub(super) fn validate_lifecycle_frame(
             .ok_or(norito::Error::InvalidValue {
                 context: "instruction wire identifier",
             })?;
-    (entry.validate)(frame, limits)
+    // Admit work after wire lookup and before any typed decode. One scope at
+    // dispatch covers every registered validator, including its exact re-encode.
+    norito::core::with_bounded_encode_work(limits, || (entry.validate)(frame)).map_err(|error| {
+        match error {
+            norito::core::BoundedEncodeWorkError::Codec(error) => error,
+            norito::core::BoundedEncodeWorkError::Refused(_) => norito::Error::InvalidValue {
+                context: "instruction canonical comparison work limit",
+            },
+        }
+    })
 }
 
 pub(super) fn decode_lifecycle_frame(

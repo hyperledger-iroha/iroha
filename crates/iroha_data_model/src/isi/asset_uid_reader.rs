@@ -27,42 +27,12 @@ impl SetAssetUidPolicyReaderV1 {
 }
 impl crate::seal::Instruction for SetAssetUidPolicyReaderV1 {}
 
-impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetUidPolicyReaderV1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0;
-        let asset_definition_id = crate::isi::decode_aos_canonical_field::<AssetDefinitionId>(
-            crate::isi::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let controller = crate::isi::decode_aos_canonical_field::<ContractAddress>(
-            crate::isi::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let revision = crate::isi::decode_aos_canonical_field::<u64>(
-            crate::isi::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let enabled = crate::isi::decode_aos_canonical_field::<bool>(
-            crate::isi::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                asset_definition_id,
-                controller,
-                revision,
-                enabled,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(SetAssetUidPolicyReaderV1 {
+    asset_definition_id: AssetDefinitionId,
+    controller: ContractAddress,
+    revision: u64,
+    enabled: bool,
+});
 
 #[cfg(test)]
 mod tests {

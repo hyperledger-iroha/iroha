@@ -1,6 +1,62 @@
 //! Prepare one exact local transcript occurrence before its movement is applied.
 
 use super::*;
+use crate::fastpq::{
+    FastpqCapturedTranscriptSource, FastpqSourceCaptureAccumulator, FastpqSourceCaptureError,
+};
+
+/// One signed call usually contributes exactly one source identity, including
+/// its fee. Keep that immutable record inline until block application. A
+/// second distinct observation uses the complete ordered accumulator, as do
+/// errors, so conflicting sources and sticky failures retain their precedence.
+#[derive(Default)]
+pub(super) enum PendingSources {
+    #[default]
+    Empty,
+    One(FastpqCapturedTranscriptSource),
+    Ordered(FastpqSourceCaptureAccumulator),
+}
+
+impl PendingSources {
+    pub(super) fn record(
+        &mut self,
+        captured: Result<FastpqCapturedTranscriptSource, FastpqSourceCaptureError>,
+    ) {
+        match (self, captured) {
+            (slot @ Self::Empty, Ok(source)) => *slot = Self::One(source),
+            (Self::One(previous), Ok(source)) if *previous == source => {}
+            (Self::Ordered(entries), capture) => entries.record(capture),
+            (slot, capture) => {
+                let mut entries = FastpqSourceCaptureAccumulator::default();
+                if let Self::One(first) = slot {
+                    entries.record(Ok(*first));
+                }
+                entries.record(capture);
+                *slot = Self::Ordered(entries);
+            }
+        }
+    }
+
+    pub(super) fn merge_into(self, block: &mut FastpqSourceCaptureAccumulator) {
+        match self {
+            Self::Empty => {}
+            // The block accumulator still checks seals and earlier fragments.
+            Self::One(source) => block.record(Ok(source)),
+            Self::Ordered(entries) => block.merge(entries),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sources(
+        &self,
+    ) -> Result<BTreeMap<Hash, FastpqCapturedTranscriptSource>, FastpqSourceCaptureError> {
+        match self {
+            Self::Empty => Ok(BTreeMap::new()),
+            Self::One(source) => Ok(BTreeMap::from([(source.entry_hash(), *source)])),
+            Self::Ordered(entries) => entries.sources().cloned().map_err(|error| *error),
+        }
+    }
+}
 
 /// Already allocated transcript and the source facts observed at its preparation boundary.
 /// This private value cannot be transported between transaction owners by a caller.
@@ -103,7 +159,7 @@ impl StateTransaction<'_, '_> {
     }
 
     fn prepare_transfer_occurrence(
-        &self,
+        &mut self,
         authority: &AccountId,
         batch_hash: Hash,
         deltas: Vec<TransferDeltaTranscript>,
@@ -111,12 +167,12 @@ impl StateTransaction<'_, '_> {
         if deltas.is_empty() {
             return None;
         }
-        let authority_digest = crate::fastpq::authority_digest(authority);
+        let authority_digest = self.prepared_transfer_digests.authority_digest(authority);
         let poseidon_preimage_digest = match deltas.as_slice() {
-            [delta] => Some(self.prepared_transfer_digests.digest(
+            [delta] => Some(self.prepared_transfer_digests.digest_occurrence(
                 delta,
                 &batch_hash,
-                &mut Default::default(),
+                self.world.transfer_digest_scratch,
             )),
             _ => None,
         };
@@ -142,7 +198,18 @@ impl StateTransaction<'_, '_> {
                 return Err(Error::InvariantViolation(error.to_string().into()));
             }
         };
-        if self.pending_transfer_transcripts.try_reserve(1).is_err() {
+        // The first ordinary call moves this allocation into the block
+        // unchanged. Do not retain spare occurrence slots at every key.
+        // Subsequent occurrences still get amortized growth.
+        let pending = &mut self.pending_transfer_transcripts;
+        let reserved = if pending.capacity() == 0
+            && self.tx_call_hash == Some(occurrence.transcript.batch_hash)
+        {
+            pending.try_reserve_exact(1)
+        } else {
+            pending.try_reserve(1)
+        };
+        if reserved.is_err() {
             let error = "host cannot retain FASTPQ pending transcript";
             self.refuse_fastpq_source_preparation(error.into());
             return Err(Error::InvariantViolation(error.into()));

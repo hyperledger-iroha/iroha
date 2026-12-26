@@ -151,7 +151,9 @@ extension KagemushaWalletExchangeCallV1 {
   public func ingestSuffixUnloadFinality(requestId: Data, ordinal: KagemushaWalletUInt128V1,
     signedWire: Data, finality: Data) throws -> KagemushaWalletLedgerIngestV1 {
     let identity = try suffixRequestIdentity(requestId), wire = try suffixSignedWire(signedWire)
-    guard (1...1_327_104).contains(finality.count) else { throw KagemushaWalletErrorV1.invalidInput }
+    guard (1...ToriiKagemushaWalletLedgerSelectionV1.finalityMaximumBytes).contains(finality.count) else {
+      throw KagemushaWalletErrorV1.invalidInput
+    }
     let original = Data(finality)
     return try task.withUse {
       let owner = try handle()

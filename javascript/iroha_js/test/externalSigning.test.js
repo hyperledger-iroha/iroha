@@ -13,6 +13,7 @@ import {
   finalizeSignedTransaction,
   hashSignedTransaction,
   prepareExternalSignerTransactionPayload,
+  quoteAndSignTransaction,
   transactionPayloadSigningHash,
 } from "../src/transaction.js";
 import { makeNativeTest } from "./helpers/native.js";
@@ -138,7 +139,7 @@ test("external-signer payloads reuse quoted charge kinds with scaled maxima", as
   const calls = [];
   const client = {
     async quoteFees(draft, options) {
-      calls.push({ authority: draft.payload.authority, options });
+      calls.push({ authority: draft.payload.authority, creationTimeMs: draft.payload.creation_time_ms, options });
       return {
         intent: { payer: "authority", value: { charge_limits: quotedLimits, gas_limit: null } },
         observation: { ledger_time_ms: 1, next_block_height: 2, route_dataspace_id: 0 },
@@ -147,14 +148,15 @@ test("external-signer payloads reuse quoted charge kinds with scaled maxima", as
         decision: {
           status: "accepted",
           value: {
-            debit_source: { kind: "account", value: SERVICE.accountId },
+            debit_source: { kind: "account", value: WALLET.accountId },
             program_revision: null,
           },
         },
       };
     },
   };
-  const canonicalAuth = { accountId: SERVICE.accountId, privateKey: SERVICE.privateKey };
+  // An off-chain signing key can authenticate the request for the wallet.
+  const canonicalAuth = { accountId: WALLET.accountId, privateKey: SERVICE.privateKey };
   const input = {
     networkId: NETWORK_ID,
     authority: WALLET.accountId,
@@ -170,10 +172,25 @@ test("external-signer payloads reuse quoted charge kinds with scaled maxima", as
     ttlMs: 120_000,
     nonce: 42,
   };
-  const prepared = await prepareExternalSignerTransactionPayload(client, input, { canonicalAuth });
+  // The transaction witness must name the wallet controller even with a separate HTTP key.
+  const authorityWitness = {
+    kind: "Single",
+    payload: `ed0120${Buffer.from(WALLET.publicKey).toString("hex").toUpperCase()}`,
+  };
+  await assert.rejects(
+    prepareExternalSignerTransactionPayload(client, input, { canonicalAuth }),
+    /authorityWitness/u,
+  );
+  assert.equal(calls.length, 0);
+  const aliasAuth = { ...canonicalAuth, accountId: "wallet@wonderland" };
+  const prepared = await prepareExternalSignerTransactionPayload(client, input, {
+    canonicalAuth: aliasAuth,
+    authorityWitness,
+  });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].authority, SERVICE.accountId);
-  assert.equal(calls[0].options.canonicalAuth, canonicalAuth);
+  assert.equal(calls[0].authority, WALLET.accountId);
+  assert.equal(calls[0].options.canonicalAuth, aliasAuth);
+  assert.equal(calls[0].options.authorityWitness, authorityWitness);
   assert.deepEqual(prepared.feePayment, {
     payer: "authority",
     chargeLimits: [{ kind: "nexus", assetDefinitionId: XOR, maxAmount: "0.000246914" }],
@@ -191,11 +208,39 @@ test("external-signer payloads reuse quoted charge kinds with scaled maxima", as
 
   const margin = await prepareExternalSignerTransactionPayload(client, input, {
     canonicalAuth,
+    authorityWitness,
     feeLimitMarginBps: 15_001,
   });
   assert.equal(margin.feePayment.chargeLimits[0].maxAmount, "0.000185198");
+
+  // A native timestamp chosen while quoting must survive a wallet edit and
+  // produce the same signed intent as local signing of the original transfer.
+  const editable = { ...input, creationTimeMs: undefined };
+  const preparing = prepareExternalSignerTransactionPayload(client, editable, {
+    canonicalAuth, authorityWitness,
+  });
+  editable.nonce++;
+  const wallet = await preparing;
+  const quotedTime = calls.at(-1).creationTimeMs;
+  assert.ok(Number.isSafeInteger(quotedTime));
+  assert.equal(wallet.payload.creation_time_ms, quotedTime);
+  const key = WALLET.privateKey.slice();
+  const signing = quoteAndSignTransaction(client, {
+    ...input, creationTimeMs: quotedTime, privateKey: key,
+  }, { feeLimitMarginBps: 20_000 });
+  key.fill(0);
+  const local = await signing;
+  const external = finalizeSignedTransaction({
+    networkId: NETWORK_ID,
+    payloadBytes: wallet.payloadBytes,
+    signature: ed25519.sign(wallet.signingHash, WALLET.privateKey),
+    publicKey: WALLET.publicKey,
+    authority: WALLET.accountId,
+  });
+  assert.deepEqual(external.hash, local.hash);
+  assert.deepEqual(external.signedTransaction, local.signedTransaction);
   await assert.rejects(
-    prepareExternalSignerTransactionPayload(client, input, { canonicalAuth, feeLimitMarginBps: 9_999 }),
+    prepareExternalSignerTransactionPayload(client, input, { canonicalAuth, authorityWitness, feeLimitMarginBps: 9_999 }),
     /feeLimitMarginBps/u,
   );
   await assert.rejects(

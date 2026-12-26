@@ -172,7 +172,8 @@ fn sorafs_authority_reads_project_exact_typed_schemas_and_required_canonical_aut
             operation["security"],
             norito::json!([
                 {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [],
-                 "IrohaCanonicalSignature": [], "IrohaCanonicalTimestampMs": []},
+                 "IrohaCanonicalPublicKey": [], "IrohaCanonicalSignature": [],
+                 "IrohaCanonicalTimestampMs": []},
                 {"IrohaCanonicalWitness": []}
             ])
         );

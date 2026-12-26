@@ -6,7 +6,31 @@ type rows preserve 397 populated values and 1,588 complete root, vector, option
 and map frames.
 
 The current fixture SHA-256 is
-`783474c981efdedd1e78699d74612793d1c0d81704bd76d0945b4e2c830a6e89`.
+`9542a3ca00f5d7587e7c00a16273d008c9425a33ad365d1cc1e4f302a7e46afd`.
+
+The populated `FinalizePublicLaneUnbond` instruction commits to the original
+liability starts and retained principal in every pending lot. Its four frame
+forms are produced by `print_staking_monetary_record_fixture_rows`.
+
+The native `print_native_record_capture_v1` producer builds the atomic and
+priced settlement rows from typed values with the current sponsor account
+commitment and signer policy. `RegisterAtomicPrivateSettlementPrepareV1` and
+`FinalizeAtomicPrivateSettlementV1` carry a retained anchor in each delta.
+The optional ordinary-account plan and its digest are absent in these cases.
+`AbortAtomicPrivateSettlementV1` commits to the same deltas through its
+manifest. `AttestRuntimeSupportV1` omits the committee digest. The other
+348 baseline rows are byte-identical to the account commitment capture.
+
+Committee certificates carry suite-tagged signatures (`bls_normal` or
+`ml_dsa65`, `specs/private_settlement.md`). Recapturing with that producer
+changes the atomic Register, Finalize and Abort rows.
+
+The same run builds all five rows of
+`instruction_record_private_swap_identity_frames.json` from the priced fixture.
+The retained anchors change the Prepare, Commit and expiry frames. Pool
+registration and update remain byte-identical. The separate Ironwood row
+also retains all four frames.
+
 The 2026-10-23 native escrow-scope and FI-context maintenance producers add
 `InitializeAssetEscrowReadScopeV1`, `AssertAssetFiContextV1` and
 `AssertAssetFiTransferReceiptV1` from executable canonical encodings. The other
@@ -117,13 +141,11 @@ forms changed with the current source payload; the other 354 cases and all
 nominal and directional identities remain unchanged. The permanent roundtrip
 tests decode and re-encode every frame.
 
-The combined 2026-09-27 native capture validates all 324 instantiated records,
-360 populated cases and 1,440 frames with the current compiled codec. Among the
-existing cases only the five Kaigi private values changed. Their exact retired
-bytes and all four rejection assertions are retained solely in
-`kaigi_retired_scalar_rejections.json` and its dedicated test owner. The separate
-positive Kaigi fixture is removed; populated typed constructors remain the sole
-authority for generating positive private values.
+The five Kaigi private cases use the current typed constructors.
+`kaigi_retired_scalar_rejections.json` replaces the commitment or usage scalar
+in each matching frame with the original noncanonical scalar and updates the
+frame checksum. The root, vector, option and map decoders must all reach the
+specific scalar rejection with the account commitments intact.
 
 The same native test binary captured 1,776 codec identities: eight current
 KAGEMUSHA identities were added and the FASTPQ transition frame changed. The

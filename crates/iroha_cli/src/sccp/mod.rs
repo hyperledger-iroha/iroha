@@ -15,6 +15,7 @@
 //! selected signed genesis, verifier key/hash and manifest, plus `--at-height`, a complete
 //! `--world-snapshot` and its independently selected `--world-schema-hash`. Contiguous native
 //! certificates authenticate that cut; exact World preimages authenticate the deployment pin.
+//! `export-cut` saves such a cut from a peer for an account with `CanReadCertifiedOriginals`.
 //! This does not bypass Parliament registration or the separately enforced launch gates.
 //!
 //! `claim`, `light-client advance` and `light-client bootstrap build` build Ethereum, BSC and TON light-client evidence
@@ -46,8 +47,10 @@ mod reconcile;
 mod record;
 mod recovery;
 mod ton;
+mod ton_history;
 mod ton_state;
 mod transfers;
+mod world_cut;
 
 use eyre::{Result, WrapErr as _, eyre};
 use iroha::{
@@ -58,6 +61,7 @@ use iroha::{
         isi::{InstructionBox, sccp::RecordSccpMessage},
         sccp::{
             light_client::{SccpLcCheckpointV1, SccpLcConsensusSetV1, SccpLightClientV1},
+            params::SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1,
             registry::SccpRouteActivationV1,
         },
     },
@@ -65,8 +69,8 @@ use iroha::{
 use iroha_primitives::numeric::Numeric;
 use iroha_sccp::light_client::profile::SccpLcProfileCatalogV1;
 use iroha_sccp_rpc::builders::{
-    AdvanceBudgetV1, BuildError, LightClientReplayV1, SourceChainBuilder, SourceEventRefV1,
-    SourceEvidenceV1, TairaLightClientView,
+    BuildError, LightClientReplayV1, SourceChainBuilder, SourceEventRefV1, SourceEvidenceV1,
+    TairaLightClientView,
 };
 use iroha_sccp_wallet::journal::SccpEvidenceItemV1;
 
@@ -86,7 +90,7 @@ pub enum Command {
     Info,
     /// List the routes with their revisions, escrows and liabilities.
     Routes,
-    /// Inspect held revisions or prove an authenticated forged destination mint.
+    /// Inspect holds, prove a forged mint or prepare a rotation proof or voluntary contribution.
     #[command(subcommand)]
     Reconcile(reconcile::Command),
     /// Inspect standing pause panels, retained rounds and current eligibility availability.
@@ -121,6 +125,8 @@ pub enum Command {
     Finality(FinalityArgs),
     /// Fetch the catch-up rotation chain from a generation.
     Rotations(RotationsArgs),
+    /// Save the current certified World cut that the authenticated commands take as input.
+    ExportCut(world_cut::Args),
     /// Apply a certified destination control.
     #[command(subcommand)]
     Control(administration::ControlCommand),
@@ -165,6 +171,10 @@ pub struct ClaimArgs {
     /// transaction that emitted `sccp_transfer_to_taira`.
     #[arg(long)]
     pub tx_hash: String,
+    /// Position of the burn's `SccpTransferToTaira` log among the logs of an EVM transaction
+    /// that has more than one.
+    #[arg(long)]
+    pub log_index: Option<u32>,
     /// Comma-separated source endpoints (EVM) or liteservers (TON); omit for the configured list.
     #[arg(long, default_value = "")]
     pub rpc_url: String,
@@ -239,7 +249,7 @@ pub struct DeployArgs {
     /// Route revision the deployment serves (the route's next revision).
     #[arg(long)]
     pub revision: u32,
-    /// Supply cap in XOR.
+    /// Supply cap in the route's asset.
     #[arg(long)]
     pub max_supply: String,
     /// Taira committee generation to pin; the current one when absent.
@@ -374,15 +384,16 @@ pub struct SendArgs {
     #[arg(long, default_value = "")]
     rpc_url: String,
     /// Expected inclusion latency, added to twice the protocol maximum clock-drift bound.
-    #[arg(long, default_value_t = 60_000, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1, value_parser = clap::value_parser!(u64).range(1..))]
     inclusion_margin_ms: u64,
     /// Durable transfer identity and exact-byte recovery choice.
     #[command(flatten)]
     flow: flows::FlowArgs,
-    /// External target network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
+    /// External target network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
+    /// `ton-testnet-kusd`). The network selects the asset: KUSD on the last, XOR on the others.
     #[arg(long)]
     pub network: String,
-    /// XOR amount, for example `1.5`.
+    /// Amount of the route's asset, for example `1.5`.
     #[arg(long)]
     pub amount: String,
     /// Recipient on the target: `0x`-hex (EVM, 20 bytes; mixed case must pass EIP-55), or a TON
@@ -462,6 +473,18 @@ pub fn parse_network(text: &str) -> Result<SccpNetworkV1> {
     SccpNetworkV1::from_profile_key(text)
         .filter(|network| network.is_external())
         .ok_or_else(|| eyre!("`{text}` is not an external SCCP network profile"))
+}
+
+/// Parse the profile key of a chain Taira runs a light client of. A route that shares another
+/// profile's chain has none of its own.
+pub fn parse_source_chain(text: &str) -> Result<SccpNetworkV1> {
+    let network = parse_network(text)?;
+    eyre::ensure!(
+        network.is_source_chain(),
+        "`{text}` is a route on `{0}`; its light client is `{0}`",
+        network.source_chain().profile_key()
+    );
+    Ok(network)
 }
 
 /// Parse a 32-byte hex identifier (optional `0x`).
@@ -572,6 +595,7 @@ impl Run for Command {
             Self::FastPause(command) => command.run(context),
             Self::Evidence(command) => command.run(context),
             Self::Monitor(args) => args.run(context),
+            Self::ExportCut(args) => world_cut::run(context, &args),
             Self::Send(args) => send(context, &args),
             Self::Burn(args) => transfers::burn(context, &args),
             Self::Settle(args) => transfers::settle(context, &args),
@@ -633,13 +657,29 @@ impl Run for Command {
             Self::LcProfile(args) => {
                 let action = lc_profile_action(
                     &SccpLcProfileCatalogV1::compiled(),
-                    parse_network(&args.network)?,
+                    parse_source_chain(&args.network)?,
                     args.version,
                 )?;
                 context.print_data(&vec![action])
             }
         }
     }
+}
+
+/// The route to `network` from Taira's registry, authenticated by the certified cut.
+fn authenticated_route(
+    client: &BlockingClient,
+    original: &origin::AuthenticatedOrigin,
+    network: SccpNetworkV1,
+) -> Result<iroha::data_model::sccp::registry::SccpRouteV1> {
+    let route = client
+        .sccp()
+        .registry()?
+        .into_iter()
+        .find(|route| route.network == network)
+        .ok_or_else(|| eyre!("Taira has no route to {}", network.profile_key()))?;
+    original.verify_route(network, &route)?;
+    Ok(route)
 }
 
 /// The deployment and destination identity of `(network, revision)` from Taira's registry (the
@@ -653,13 +693,7 @@ fn route_deployment(
     iroha::data_model::sccp::deployment::SccpDeploymentV1,
     iroha_sccp::v1::proof::DestinationV1,
 )> {
-    let route = client
-        .sccp()
-        .registry()?
-        .into_iter()
-        .find(|route| route.network == network)
-        .ok_or_else(|| eyre!("Taira has no route to {}", network.profile_key()))?;
-    original.verify_route(network, &route)?;
+    let route = authenticated_route(client, original, network)?;
     let record = match revision {
         Some(revision) => route.revisions.get(&revision),
         None => route
@@ -668,14 +702,52 @@ fn route_deployment(
             .find(|record| record.activation.is_live()),
     }
     .ok_or_else(|| eyre!("the {} route has no such revision", network.profile_key()))?;
-    Ok((
-        record.deployment,
-        iroha_sccp::v1::proof::DestinationV1 {
-            network,
-            route_revision: record.revision,
-            destination_word: record.destination_word,
-        },
-    ))
+    Ok((record.deployment, revision_destination(network, record)))
+}
+
+/// Destination identity of one route revision.
+const fn revision_destination(
+    network: SccpNetworkV1,
+    record: &iroha::data_model::sccp::registry::SccpRouteRevisionV1,
+) -> iroha_sccp::v1::proof::DestinationV1 {
+    iroha_sccp::v1::proof::DestinationV1 {
+        network,
+        route_revision: record.revision,
+        destination_word: record.destination_word,
+    }
+}
+
+/// Revisions whose burns Taira can still have to settle, newest first. A replaced revision
+/// drains as `InboundOnly` while its successor is live.
+fn claimable_revisions(
+    route: &iroha::data_model::sccp::registry::SccpRouteV1,
+) -> impl Iterator<Item = &iroha::data_model::sccp::registry::SccpRouteRevisionV1> {
+    use iroha::data_model::sccp::registry::SccpRouteActivationV1 as Activation;
+    route
+        .revisions
+        .values()
+        .rev()
+        .filter(|record| !matches!(record.activation, Activation::Staged | Activation::Retired))
+}
+
+/// Find the source that has the burn. A transaction belongs to exactly one account, so at most
+/// one of the sources has it. With none, report what each of them answered.
+fn find_burn<T>(
+    sources: impl IntoIterator<Item = T>,
+    mut read: impl FnMut(&T) -> Result<Vec<u8>>,
+) -> Result<(T, Vec<u8>)> {
+    let mut refusals = Vec::new();
+    for source in sources {
+        match read(&source) {
+            Ok(payload) => return Ok((source, payload)),
+            Err(error) => refusals.push(format!("{error:#}")),
+        }
+    }
+    eyre::ensure!(
+        !refusals.is_empty(),
+        "the route has no revision to claim from"
+    );
+    Err(eyre!("reading the burn: {}", refusals.join("; ")))
 }
 
 /// Connect to the EVM deployment of `(network, revision)` through `rpc_url`.
@@ -719,8 +791,7 @@ fn ton_destination(
     else {
         return Err(eyre!("{} is not a TON destination", network.profile_key()));
     };
-    let destination =
-        ton::TonDestination::connect(config, liteservers, deployment.master_account, destination)?;
+    let destination = ton::TonDestination::connect(config, liteservers, &deployment, destination)?;
     let wallet = ton::TonWallet::load(
         destination.lite(),
         wallet.ok_or_else(|| eyre!("TON destinations need `--ton-wallet 0:<hex>`"))?,
@@ -788,7 +859,7 @@ fn source_builder(
     beacon_url: Option<&str>,
 ) -> Result<Box<dyn SourceChainBuilder>> {
     use iroha_sccp_rpc::builders::{bsc::BscBuilder, ton::TonBuilder};
-    let builder: Box<dyn SourceChainBuilder> = match network {
+    let builder: Box<dyn SourceChainBuilder> = match network.source_chain() {
         SccpNetworkV1::EthereumMainnet => Box::new(ethereum_builder(
             config,
             profiles.ethereum,
@@ -801,24 +872,25 @@ fn source_builder(
         )),
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => Box::new(TonBuilder::new(
             *profiles
-                .ton_for(network)
+                .ton_for(network.source_chain())
                 .ok_or_else(|| eyre!("missing TON profile"))?,
             ton::connect_config(network, config, rpc_url)?,
         )),
-        SccpNetworkV1::SoraTaira => {
+        SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
             return Err(eyre!("{} is not a source chain", network.profile_key()));
         }
     };
     Ok(builder)
 }
 
-/// Taira's light client of one network as Torii serves it (§6), read once. The checkpoints the
-/// builders look up are kept, so the evidence is verified locally against exactly the data it
-/// was built from (§7.2 step 5).
+/// Taira's light client of one route's source chain as Torii serves it (§6), read once. The
+/// checkpoints the builders look up are kept, so the evidence is verified locally against exactly
+/// the data it was built from (§7.2 step 5).
 struct ToriiLightClient<'a> {
     original: Option<&'a origin::AuthenticatedOrigin>,
     profiles: iroha_sccp::light_client::profile::SccpChainProfilesV1,
     client: &'a BlockingClient,
+    /// The route whose events the evidence proves.
     network: SccpNetworkV1,
     light_client: SccpLightClientV1,
     sets: Vec<SccpLcConsensusSetV1>,
@@ -826,7 +898,7 @@ struct ToriiLightClient<'a> {
 }
 
 impl<'a> ToriiLightClient<'a> {
-    /// Read the light client of `network` and its stored sets.
+    /// Read the light client of `network`'s source chain and its stored sets.
     fn read(
         client: &'a BlockingClient,
         network: SccpNetworkV1,
@@ -837,8 +909,11 @@ impl<'a> ToriiLightClient<'a> {
             profiles: *profiles,
             client,
             network,
-            light_client: client.sccp().light_client(network)?.light_client,
-            sets: client.sccp().light_client_sets(network)?,
+            light_client: client
+                .sccp()
+                .light_client(network.source_chain())?
+                .light_client,
+            sets: client.sccp().light_client_sets(network.source_chain())?,
             checkpoints: std::cell::RefCell::new(Vec::new()),
         })
     }
@@ -869,16 +944,24 @@ impl<'a> ToriiLightClient<'a> {
         )
     }
 
-    fn retained_trust(&self, now: u64) -> Result<SccpEvidenceItemV1> {
+    /// What the replay of `advances` and `source` needs, for the journal. Only the sets they
+    /// read are kept: a light client retains far more than one record holds.
+    fn retained_trust(
+        &self,
+        advances: &[iroha::data_model::isi::sccp::AdvanceSccpLightClientV1],
+        source: &SourceEvidenceV1,
+        now: u64,
+    ) -> Result<SccpEvidenceItemV1> {
         let original = self
             .original
             .ok_or_else(|| eyre!("source trust was not authenticated to an original cut"))?;
+        let advances = advances.iter().map(|advance| &advance.advance);
         retain_source_trust(SourceTrust {
             network: self.network,
             original_cut: original.receipt_cut(),
             verification_time_ms: now,
             light_client: self.light_client,
-            sets: self.sets.clone(),
+            sets: self.replay().sets_read_by(advances, source, now)?,
             checkpoints: self.checkpoints.borrow().clone(),
         })
     }
@@ -928,7 +1011,7 @@ impl TairaLightClientView for ToriiLightClient<'_> {
         match self
             .client
             .sccp()
-            .light_client_checkpoints(self.network, source_height)
+            .light_client_checkpoints(self.network.source_chain(), source_height)
         {
             Ok(cover) => {
                 let checkpoint = cover.nearest.checkpoint;
@@ -951,9 +1034,9 @@ impl TairaLightClientView for ToriiLightClient<'_> {
     }
 }
 
-/// Build the evidence of `event` against Taira's light client of `network` with the anchor
-/// chosen by the builder (§4.13.5), and verify it locally with the verifier Taira runs before
-/// anything is paid for (§7.2 step 5).
+/// Build the evidence of `event` against Taira's light client of `network`'s source chain with the
+/// anchor chosen by the builder (§4.13.5), and verify it locally with the verifier Taira runs
+/// before anything is paid for (§7.2 step 5).
 fn prove(
     profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
     client: &BlockingClient,
@@ -969,14 +1052,14 @@ fn prove(
     let view = ToriiLightClient::authenticated(client, original, network, profiles)?;
     let now = original.source_verification_time_ms(wall_clock_ms());
     let evidence = iroha_sccp_rpc::builders::build_verified(
-        builder.source_attempts(),
+        builder,
         || builder.evidence(event, &view, now),
         |evidence| view.replay().verify_evidence(evidence, now).map(|_| ()),
-        || builder.rotate_endpoints(),
     )?;
     let verified = view.replay().verify_evidence(&evidence, now)?;
     require_ton_reference(event, &evidence)?;
-    Ok((evidence, verified, view.retained_trust(now)?))
+    let trust = view.retained_trust(&[], &evidence, now)?;
+    Ok((evidence, verified, trust))
 }
 
 fn require_ton_reference(event: &SourceEventRefV1, evidence: &SourceEvidenceV1) -> Result<()> {
@@ -1021,6 +1104,10 @@ fn ton_claim(
     use iroha::data_model::sccp::deployment::SccpDeploymentV1;
     use iroha_sccp::v1::payload::SccpTransferPayloadV1;
     use iroha_sccp_rpc::builders::ton::TonBuilder;
+    eyre::ensure!(
+        args.log_index.is_none(),
+        "--log-index selects an EVM log; a TON burn is named by its transaction"
+    );
     let (lt, hash) = args
         .tx_hash
         .split_once(':')
@@ -1029,22 +1116,26 @@ fn ton_claim(
         .parse()
         .map_err(|_| eyre!("the transaction lt is not a number"))?;
     let hash = parse_word(hash)?;
-    let (SccpDeploymentV1::Ton(deployment), destination) =
-        route_deployment(client, original, network, None)?
-    else {
-        return Err(eyre!("the TON route has no TON deployment"));
-    };
-    let minter = deployment.master_account;
+    let route = authenticated_route(client, original, network)?;
+    let minters = claimable_revisions(&route).filter_map(|record| match record.deployment {
+        SccpDeploymentV1::Ton(deployment) => Some((
+            deployment.master_account,
+            revision_destination(network, record),
+        )),
+        SccpDeploymentV1::Evm(_) => None,
+    });
     let profiles = original.light_client_profiles(client)?;
     let builder = TonBuilder::new(
         *profiles
-            .ton_for(network)
+            .ton_for(network.source_chain())
             .ok_or_else(|| eyre!("missing TON profile"))?,
         ton::connect_config(network, config, &args.rpc_url)?,
     );
-    let payload = builder
-        .transfer_payload(minter, lt, hash, 0)
-        .map_err(|error| eyre!("reading the burn: {error}"))?;
+    let ((minter, destination), payload) = find_burn(minters, |(minter, destination)| {
+        builder
+            .transfer_payload(*minter, lt, hash, 0)
+            .map_err(|error| eyre!("revision {}: {error}", destination.route_revision))
+    })?;
     let decoded = SccpTransferPayloadV1::decode(&payload)
         .map_err(|error| eyre!("the burned payload does not decode: {error}"))?;
     require_claim_route(&decoded, destination)?;
@@ -1071,6 +1162,67 @@ fn ton_claim(
     Ok((revision, payload, evidence))
 }
 
+/// One burn that a transaction reports.
+#[derive(Debug, PartialEq, Eq)]
+struct EvmBurn {
+    /// Position among the logs of the receipt.
+    log_index: u32,
+    emitter: [u8; 20],
+    /// The payload as the log carries it.
+    raw: Vec<u8>,
+    payload: iroha_sccp::v1::payload::SccpTransferPayloadV1,
+}
+
+/// The burn at `log_index`, or the only one. A transaction can burn more than once, and a
+/// claim that quietly took the first would leave the others for its user to discover.
+fn select_burn(
+    logs: Vec<(u32, iroha_sccp_rpc::evm::EvmLog)>,
+    log_index: Option<u32>,
+) -> Result<EvmBurn> {
+    use iroha_sccp::v1::{evm_abi::TransferToTairaLogV1, payload::SccpTransferPayloadV1};
+    let mut burns: Vec<EvmBurn> = logs
+        .into_iter()
+        .filter_map(|(index, log)| {
+            let raw = TransferToTairaLogV1::decode(&log.topics, &log.data)
+                .ok()?
+                .payload;
+            Some(EvmBurn {
+                log_index: index,
+                emitter: log.address,
+                payload: SccpTransferPayloadV1::decode(&raw).ok()?,
+                raw,
+            })
+        })
+        .filter(|burn| log_index.is_none_or(|index| burn.log_index == index))
+        .collect();
+    match (burns.len(), log_index) {
+        (1, _) => Ok(burns.remove(0)),
+        (0, Some(index)) => Err(eyre!("log {index} is no valid SccpTransferToTaira event")),
+        (0, None) => Err(eyre!(
+            "the transaction emitted no valid SccpTransferToTaira log"
+        )),
+        _ => {
+            let choices: Vec<String> = burns
+                .iter()
+                .map(|burn| {
+                    format!(
+                        "{} (nonce {}, amount {}, from 0x{})",
+                        burn.log_index,
+                        burn.payload.nonce,
+                        burn.payload.amount,
+                        hex::encode(burn.emitter)
+                    )
+                })
+                .collect();
+            Err(eyre!(
+                "the transaction has {} burns; claim each with --log-index: {}",
+                burns.len(),
+                choices.join(", ")
+            ))
+        }
+    }
+}
+
 /// `iroha sccp claim` for Ethereum and BSC: the payload comes from the receipt's
 /// `SccpTransferToTaira` log.
 fn evm_claim(
@@ -1080,25 +1232,19 @@ fn evm_claim(
     network: SccpNetworkV1,
     args: &ClaimArgs,
 ) -> Result<(u32, Vec<u8>, recipient_claim::Evidence)> {
-    use iroha_sccp::v1::{evm_abi::TransferToTairaLogV1, payload::SccpTransferPayloadV1};
+    use iroha_sccp::v1::destination_abi::TOPIC_TRANSFER_TO_TAIRA;
     use iroha_sccp_rpc::builders::ethereum::EthereumEventV1;
     let tx_hash = parse_word(&args.tx_hash)?;
-    let receipt = evm::connect_chain_config(config, &args.rpc_url, network)?
-        .transaction_receipt(&tx_hash)
+    let (_, logs) = evm::connect_chain_config(config, &args.rpc_url, network)?
+        .transaction_logs(&tx_hash, TOPIC_TRANSFER_TO_TAIRA)
         .map_err(|error| eyre!("eth_getTransactionReceipt: {error}"))?
         .ok_or_else(|| eyre!("the transaction is not mined"))?;
-    let (log_index, emitter, log) = receipt
-        .logs
-        .iter()
-        .enumerate()
-        .find_map(|(index, log)| {
-            TransferToTairaLogV1::decode(&log.topics, &log.data)
-                .ok()
-                .map(|decoded| (index, log.address, decoded))
-        })
-        .ok_or_else(|| eyre!("the transaction emitted no SccpTransferToTaira log"))?;
-    let payload = SccpTransferPayloadV1::decode(&log.payload)
-        .map_err(|error| eyre!("the burned payload does not decode: {error}"))?;
+    let EvmBurn {
+        log_index,
+        emitter,
+        raw,
+        payload,
+    } = select_burn(logs, args.log_index)?;
     let (iroha::data_model::sccp::deployment::SccpDeploymentV1::Evm(deployment), destination) =
         route_deployment(client, original, network, Some(payload.route_revision))?
     else {
@@ -1111,9 +1257,7 @@ fn evm_claim(
     require_claim_route(&payload, destination)?;
     let event = SourceEventRefV1::Evm {
         tx_hash,
-        event: EthereumEventV1::TransferToTaira {
-            log_index: u32::try_from(log_index).map_err(|_| eyre!("log index overflows"))?,
-        },
+        event: EthereumEventV1::TransferToTaira { log_index },
     };
     let profiles = original.light_client_profiles(client)?;
     let builder = source_builder(
@@ -1129,14 +1273,14 @@ fn evm_claim(
         original,
         network,
         builder.as_ref(),
-        (&event, &log.payload),
+        (&event, &raw),
         if args.self_claim {
             args.max_advances
         } else {
             0
         },
     )?;
-    Ok((payload.route_revision, log.payload, evidence))
+    Ok((payload.route_revision, raw, evidence))
 }
 
 fn require_claim_route(
@@ -1152,10 +1296,11 @@ fn require_claim_route(
     Ok(())
 }
 
-// Keep the ordered intent array explicit: Norito does not implement six-element JSON tuples.
+// Keep the ordered intent array explicit: Norito does not implement seven-element JSON tuples.
 fn claim_intent(
     network: SccpNetworkV1,
     transaction_hash: &str,
+    log_index: Option<u32>,
     account: &iroha::data_model::account::AccountId,
     self_claim: bool,
     register_self: bool,
@@ -1165,6 +1310,7 @@ fn claim_intent(
     let fields = Value::Array(vec![
         to_value(&network)?,
         to_value(transaction_hash)?,
+        to_value(&log_index)?,
         to_value(account)?,
         to_value(&self_claim)?,
         to_value(&register_self)?,
@@ -1182,6 +1328,7 @@ fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
     let default_id = claim_intent(
         network,
         &args.tx_hash,
+        args.log_index,
         &context.config().account,
         args.self_claim,
         args.register_self,
@@ -1240,7 +1387,7 @@ fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
             Action::Advance,
             vec![
                 AdvanceSccpLightClientV1 {
-                    network,
+                    network: network.source_chain(),
                     expected_state_hash: None,
                     advance,
                 }
@@ -1275,12 +1422,10 @@ fn lc_advance<C: RunContext>(context: &mut C, args: &LcAdvanceArgs) -> Result<()
     use iroha::data_model::isi::sccp::AdvanceSccpLightClientV1;
     let configuration = context.sccp_config()?;
     let config = &configuration;
-    let network = parse_network(&args.network)?;
+    let network = parse_source_chain(&args.network)?;
     let client = blocking(context)?;
     let profiles = light_client::active_profiles(&client, *context.config().network_id.as_bytes())?;
     let view = ToriiLightClient::read(&client, network, &profiles)?;
-    let light_client = view.light_client;
-    let budget = AdvanceBudgetV1::for_params(&light_client.params, usize::MAX);
     let builder = source_builder(
         config,
         &profiles,
@@ -1288,16 +1433,10 @@ fn lc_advance<C: RunContext>(context: &mut C, args: &LcAdvanceArgs) -> Result<()
         &args.rpc_url,
         args.beacon_url.as_deref(),
     )?;
-    let now = wall_clock_ms();
-    let advance = iroha_sccp_rpc::builders::build_verified(
-        builder.source_attempts(),
-        || builder.advance(light_client.head.latest_set_id, budget),
-        |advance| view.replay().advance(advance, now).map(|_| ()),
-        || builder.rotate_endpoints(),
-    )?;
+    let advance = recipient_claim::verified_advance(&*builder, &view.replay(), wall_clock_ms())?;
     context.finish(vec![InstructionBox::from(AdvanceSccpLightClientV1 {
         network,
-        expected_state_hash: Some(light_client.state_hash),
+        expected_state_hash: Some(view.light_client.state_hash),
         advance,
     })])
 }
@@ -1311,7 +1450,7 @@ fn lc_bootstrap<C: RunContext>(context: &mut C, args: &LcBootstrapArgs) -> Resul
     };
     let configuration = context.sccp_config()?;
     let config = &configuration;
-    let network = parse_network(&args.network)?;
+    let network = parse_source_chain(&args.network)?;
     let client = blocking(context)?;
     let profiles = light_client::active_profiles(&client, *context.config().network_id.as_bytes())?;
     let builder = source_builder(
@@ -1325,7 +1464,7 @@ fn lc_bootstrap<C: RunContext>(context: &mut C, args: &LcBootstrapArgs) -> Resul
         .ok_or_else(|| eyre!("{} has no light-client defaults", network.profile_key()))?;
     let now = wall_clock_ms();
     let bootstrap = iroha_sccp_rpc::builders::build_verified(
-        builder.source_attempts(),
+        &*builder,
         || builder.bootstrap(),
         |bootstrap| {
             iroha_sccp::light_client::verify_bootstrap_with_profiles(
@@ -1333,7 +1472,6 @@ fn lc_bootstrap<C: RunContext>(context: &mut C, args: &LcBootstrapArgs) -> Resul
             )
             .map(|_| ())
         },
-        || builder.rotate_endpoints(),
     )?;
     let action = SccpGovernanceActionV1::InitializeLightClient(SccpInitializeLightClientActionV1 {
         network,
@@ -1465,6 +1603,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_burn_is_claimable_from_every_revision_that_still_settles() {
+        use iroha::data_model::sccp::{
+            deployment::{
+                SccpCommitteePinV1, SccpDeploymentV1, SccpTonCodeRefV1, SccpTonDeploymentV1,
+            },
+            registry::{SccpRouteActivationV1 as Activation, SccpRouteRevisionV1, SccpRouteV1},
+        };
+        let escrow = iroha::data_model::account::AccountId::new(
+            iroha_crypto::KeyPair::from_seed(vec![21; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let mut route = SccpRouteV1::empty(SccpNetworkV1::TonMainnet, escrow).unwrap();
+        let code = SccpTonCodeRefV1 {
+            hash: [8; 32],
+            depth: 1,
+        };
+        for (revision, activation) in [
+            (1, Activation::Retired),
+            (2, Activation::InboundOnly),
+            (3, Activation::Paused),
+            (4, Activation::Bidirectional),
+            (5, Activation::Staged),
+        ] {
+            let mut record = SccpRouteRevisionV1::staged(
+                revision,
+                SccpDeploymentV1::Ton(SccpTonDeploymentV1 {
+                    master_account: [1; 32],
+                    minter_code: code,
+                    wallet_code: code,
+                    bucket_code: code,
+                }),
+                SccpCommitteePinV1 {
+                    generation: 1,
+                    committee_root: [2; 32],
+                    until_ms: 100,
+                    start_height: 5,
+                },
+                1_000,
+                1,
+            );
+            record.activation = activation;
+            route.revisions.insert(revision, record);
+        }
+        let claimable: Vec<u32> = claimable_revisions(&route).map(|r| r.revision).collect();
+        assert_eq!(claimable, [4, 3, 2]);
+
+        // The burn of the drained revision is found behind the live one.
+        let read = |known: u32| {
+            move |revision: &u32| {
+                eyre::ensure!(
+                    *revision == known,
+                    "revision {revision}: no such transaction"
+                );
+                Ok(vec![7])
+            }
+        };
+        assert_eq!(find_burn(claimable.clone(), read(2)).unwrap(), (2, vec![7]));
+        let missing = find_burn(claimable, read(9)).unwrap_err().to_string();
+        for revision in ["revision 4", "revision 3", "revision 2"] {
+            assert!(missing.contains(revision), "{missing}");
+        }
+        assert!(find_burn(Vec::new(), read(1)).is_err());
+    }
+
+    #[test]
     fn claim_intent_binds_each_ordered_recovery_input() {
         use iroha::data_model::account::AccountId;
         use iroha_crypto::{Algorithm, KeyPair};
@@ -1479,8 +1683,8 @@ mod tests {
                 .clone(),
         );
         let network = SccpNetworkV1::EthereumMainnet;
-        let original = claim_intent(network, "transaction", &account, true, true, 4).unwrap();
-        let fields = norito::json!([network, "transaction", account, true, true, 4]);
+        let original = claim_intent(network, "transaction", None, &account, true, true, 4).unwrap();
+        let fields = norito::json!([network, "transaction", null, account, true, true, 4]);
         assert_eq!(
             original,
             flows::intent(&norito::json::to_vec(&fields).unwrap())
@@ -1489,19 +1693,78 @@ mod tests {
             claim_intent(
                 SccpNetworkV1::BscMainnet,
                 "transaction",
+                None,
                 &account,
                 true,
                 true,
                 4,
             ),
-            claim_intent(network, "other transaction", &account, true, true, 4),
-            claim_intent(network, "transaction", &other_account, true, true, 4),
-            claim_intent(network, "transaction", &account, false, true, 4),
-            claim_intent(network, "transaction", &account, true, false, 4),
-            claim_intent(network, "transaction", &account, true, true, 5),
+            claim_intent(network, "other transaction", None, &account, true, true, 4),
+            claim_intent(network, "transaction", Some(0), &account, true, true, 4),
+            claim_intent(network, "transaction", None, &other_account, true, true, 4),
+            claim_intent(network, "transaction", None, &account, false, true, 4),
+            claim_intent(network, "transaction", None, &account, true, false, 4),
+            claim_intent(network, "transaction", None, &account, true, true, 5),
         ] {
             assert_ne!(original, changed.unwrap());
         }
+    }
+
+    #[test]
+    fn a_claim_takes_the_only_burn_and_asks_which_of_several() {
+        use iroha_sccp::v1::{evm_abi::TransferToTairaLogV1, payload::SccpTransferPayloadV1};
+        let burn = |index: u32, nonce: u64| {
+            let raw = SccpTransferPayloadV1::inbound(
+                SccpNetworkV1::EthereumMainnet,
+                nonce,
+                1,
+                500,
+                vec![0x55; 20],
+                vec![0x66; 34],
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            let (topics, data) = TransferToTairaLogV1 {
+                message_id: [0x47; 32],
+                sender: [0x55; 20],
+                nonce,
+                payload: raw.clone(),
+            }
+            .encode();
+            let log = iroha_sccp_rpc::evm::EvmLog {
+                address: [0x33; 20],
+                topics,
+                data,
+                log_index: Some(u64::from(index) + 90),
+                transaction_index: Some(4),
+                transaction_hash: Some([1; 32]),
+                block_hash: Some([2; 32]),
+                block_number: Some(3),
+                removed: false,
+            };
+            ((index, log), raw)
+        };
+        let ((_, mut foreign), _) = burn(0, 1);
+        foreign.data.push(0);
+        let (first, first_raw) = burn(2, 7);
+        let (second, second_raw) = burn(5, 8);
+        let only = select_burn(vec![(0, foreign.clone()), first.clone()], None).unwrap();
+        assert_eq!((only.log_index, &only.raw), (2, &first_raw));
+        assert_eq!((only.emitter, only.payload.nonce), ([0x33; 20], 7));
+        let several = vec![(0, foreign.clone()), first, second];
+        let error = select_burn(several.clone(), None).unwrap_err().to_string();
+        assert!(
+            error.contains("2 (nonce 7") && error.contains("5 (nonce 8"),
+            "{error}"
+        );
+        let chosen = select_burn(several.clone(), Some(5)).unwrap();
+        assert_eq!((chosen.log_index, chosen.raw), (5, second_raw));
+        // Neither a foreign log nor an absent one can be claimed.
+        for index in [0, 1] {
+            assert!(select_burn(several.clone(), Some(index)).is_err());
+        }
+        assert!(select_burn(vec![(0, foreign)], None).is_err());
     }
 
     #[test]
@@ -1691,6 +1954,20 @@ mod tests {
         assert_eq!(
             parse_network("bsc-mainnet").expect("bsc"),
             SccpNetworkV1::BscMainnet
+        );
+        assert_eq!(
+            parse_network("ton-testnet-kusd").expect("ton testnet KUSD"),
+            SccpNetworkV1::TonTestnetKusd
+        );
+        assert_eq!(
+            parse_source_chain("ton-testnet").expect("ton testnet"),
+            SccpNetworkV1::TonTestnet
+        );
+        let route = parse_source_chain("ton-testnet-kusd").expect_err("a route, not a chain");
+        assert!(
+            route
+                .to_string()
+                .contains("its light client is `ton-testnet`")
         );
         assert!(parse_network("sora-taira").is_err());
         assert!(

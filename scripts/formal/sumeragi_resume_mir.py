@@ -52,8 +52,8 @@ def anchor_frame(mir, core, tip):
     require(instructions(any_key, {**q, predicate: "keyPredicate"}) == ANY_KEY, "any_unanchored frame")
     # The pure iterator closures take only a LocalKey reference or compare
     # public keys against a local Vec. Bind their exact types to the uses.
-    for n, receiver, arg, result in [(0, "&mut ", "&machine::LocalKey", "PublicKey"),
-                                     (1, "&", "&PublicKey", "bool")]:
+    for n, receiver, arg, result in [(0, "&mut ", "&machine::LocalKey", "types::PublicKey"),
+                                     (1, "&", "&types::PublicKey", "bool")]:
         name = "check_anchoring::{closure#" + str(n) + "}"
         sites = set(re.findall(r"\{closure@" + re.escape(INTAKE) + r":\d+:\d+: \d+:\d+\}",
                                "\n".join(x for rows in graph.values() for x in rows)))
@@ -169,8 +169,8 @@ bb5: _5 = copy ((_6 as Some).0: &types::HeightConfig); _11 = &Core.probe_epoch; 
 bb6: switchInt(move _10) -> [0: bb7, otherwise: bb25];
 bb7: _19 = &Core.keys; _18 = <@Vec<machine::LocalKey> as Deref>::deref(move _19) => bb8;
 bb8: _17 = core::slice::<impl [machine::LocalKey]>::iter(copy _18) => bb9;
-bb9: _16 = <std::slice::Iter<'_, machine::LocalKey> as Iterator>::map::<PublicKey, closure0>(move _17, const ZeroSized: closure0) => bb10;
-bb10: _15 = <@Map<std::slice::Iter<'_, machine::LocalKey>, closure0> as Iterator>::collect::<@Vec<PublicKey>>(move _16) => bb11;
+bb9: _16 = <std::slice::Iter<'_, machine::LocalKey> as Iterator>::map::<types::PublicKey, closure0>(move _17, const ZeroSized: closure0) => bb10;
+bb10: _15 = <@Map<std::slice::Iter<'_, machine::LocalKey>, closure0> as Iterator>::collect::<@Vec<types::PublicKey>>(move _16) => bb11;
 bb11: _21 = &((*_5).1: types::Committee); _23 = &_15; _22 = closure1 { keys: move _23 }; _24 = &Core.probe; _20 = anchored::<closure1>(copy _21, move _22, copy _24, copy _4) => bb12;
 bb12: switchInt(move _20) -> [0: bb14, otherwise: bb13];
 bb13: _25 = core::num::<impl u64>::saturating_add(copy _4, const 3_u64) => bb15;
@@ -181,8 +181,8 @@ bb17: _30 = &mut _28; _29 = <std::slice::IterMut<'_, machine::LocalKey> as Itera
 bb18: _31 = discriminant(_29); switchInt(move _31) -> [0: bb21, 1: bb20, otherwise: bb19];
 bb19: unreachable;
 bb20: _32 = move ((_29 as Some).0: &mut machine::LocalKey); _33 = copy ((*_32).3: bool); switchInt(move _33) -> [0: bb17, otherwise: bb22];
-bb21: _37 = &mut Core.probe; _36 = BTreeMap::<PublicKey, u64>::clear(move _37) => bb24;
-bb22: ((*_32).3: bool) = const false; _35 = copy ((*_32).2: u64); _34 = <u64 as Ord>::max(move _35, copy _25) => bb23;
+bb21: _37 = &mut Core.probe; _36 = BTreeMap::<types::PublicKey, u64>::clear(move _37) => bb24;
+bb22: ((*_32).3: bool) = const false; _35 = copy ((*_32).2: u64); _34 = <u64 as std::cmp::Ord>::max(move _35, copy _25) => bb23;
 bb23: ((*_32).2: u64) = move _34; goto -> bb17;
 bb24: drop(_15) => bb25;
 bb25: return;
@@ -190,10 +190,10 @@ bb28: _45 = copy _39 as *const () (PtrToPtr); _46 = copy _45 as usize (Transmute
 bb29: _14 = copy ((*_39).1: types::EpochId); _13 = @Option::<EpochId>::Some(move _14); _12 = &_13; _10 = <@Option<EpochId> as PartialEq>::ne(move _11, move _12) => bb6;"""
 
 ANCHOR_CLOSURES = [
-    """bb0: _3 = &((*_2).0: types::PublicKey); _0 = <PublicKey as Clone>::clone(move _3) => bb1;
+    """bb0: _3 = &((*_2).0: types::PublicKey); _0 = <types::PublicKey as Clone>::clone(move _3) => bb1;
 bb1: return;""",
-    """bb0: _4 = no_retag copy ((*_1).0: &@Vec<types::PublicKey>); _3 = <@Vec<PublicKey> as Deref>::deref(copy _4) => bb1;
-bb1: _0 = core::slice::<impl [PublicKey]>::contains(copy _3, copy _2) => bb2;
+    """bb0: _4 = no_retag copy ((*_1).0: &@Vec<types::PublicKey>); _3 = <@Vec<types::PublicKey> as Deref>::deref(copy _4) => bb1;
+bb1: _0 = core::slice::<impl [types::PublicKey]>::contains(copy _3, copy _2) => bb2;
 bb2: return;""",
 ]
 

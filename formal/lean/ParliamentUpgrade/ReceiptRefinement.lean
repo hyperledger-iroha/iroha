@@ -3,9 +3,15 @@ import ParliamentUpgrade.ReceiptCustody
 /-! Source rule correspondence for the bounded G3 result custody. The same instructions
 are interpreted here and rendered as Rust for whole-item token checking. The observable
 state of a Vec is its elements in their original order. Payload retains the concrete
-stage and state digest through the push. Measurement and fallible allocation are inputs. -/
+stage and state digest through the push. Measurement and fallible allocation are inputs.
+The two concrete Borrow implementations provide the original value or its reference.
+Restoration checks one ordered block supplied by Core. It checks each borrowed prefix
+against its first row and makes no allocation for a second result custody. -/
 
 -- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::pub fn validate(
+-- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::fn check_next(
+-- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::pub fn validate_ordered(
+-- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::fn count_fits(
 -- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::pub fn admit(
 -- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::pub fn fits(
 -- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::pub const fn new(
@@ -69,10 +75,14 @@ def validateCode : List Command := [
   .reject .zeroHeight .zeroHeight,
   .reject (.statusOutside [.Enacted, .Superseded, .ExecutionFailed]) .nonterminal]
 
-def admitCode : List Command := [
+def checkNextCode : List Command := [
   .validate, .reject .otherBlock .otherBlock, .reject .outOfOrder .position,
   .reject .repeated .duplicateAttempt, .measure, .reject .badSize .oversized,
-  .reject .full .capacity, .reserve 1, .push]
+  .reject .full .capacity]
+
+def publishCode : List Command := [.reserve 1, .push]
+
+def admitCode : List Command := checkNextCode ++ publishCode
 
 def fits (n : Nat) : Bool := decide (min n maxU64 < maxCount)
 
@@ -111,6 +121,32 @@ def validation (e : Env α) (r : Raw α) := (run (fun _ => none) e r [] 0 valida
 
 def admit (e : Env α) (r : Raw α) (xs : List (Raw α)) : Result α :=
   run (validation e) e r xs 0 admitCode
+
+def checkNext (e : Env α) (r : Raw α) (xs : List (Raw α)) : Option Failure :=
+  (run (validation e) e r xs 0 checkNextCode).1
+
+/-- The prefix denotes the original borrowed slice ending just before the current row. -/
+def checkPrefixes (e : Env α) (xs : List (Raw α)) : List (Raw α) → Option Failure
+  | [] => none
+  | r :: rest =>
+    match checkNext e r xs with
+    | some err => some err
+    | none => checkPrefixes e (xs ++ [r]) rest
+
+def orderedEnv (first : Raw α) (measure : Raw α → Option Nat) : Env α :=
+  ⟨first.anchor.height, first.anchor.time, measure, fun _ => true⟩
+
+def validateOrdered (measure : Raw α → Option Nat) : List (Raw α) → Option Failure
+  | [] => none
+  | first :: rest => checkPrefixes (orderedEnv first measure) [] (first :: rest)
+
+/-- Live admission from the previous custody, stopping at the first refusal. -/
+def replay (e : Env α) (xs : List (Raw α)) : List (Raw α) → Option Failure
+  | [] => none
+  | r :: rest =>
+    match admit e r xs with
+    | (some err, _) => some err
+    | (none, after) => replay e after rest
 
 private theorem statusChecked (s : Status) :
     [Status.Enacted, .Superseded, .ExecutionFailed].contains s = s.verdict.isSome := by
@@ -155,7 +191,8 @@ theorem admit_refines (e : Env α) (r : Raw α) (xs : List (Raw α)) :
     simp [maxU64, maxFrame]
     omega
   have len : (viewVec xs).length = xs.length := by simp [viewVec]
-  simp only [admit, admitCode, run, ReceiptCustody.admits, Env.block, Raw.view,
+  simp only [admit, admitCode, checkNextCode, publishCode, List.cons_append, List.nil_append,
+    run, ReceiptCustody.admits, Env.block, Raw.view,
     decide_eq_true_eq, len]
   have fit := fits_iff xs.length
   cases h : validation e r <;> cases hf : e.frameLen r <;>
@@ -170,8 +207,41 @@ theorem admit_refines (e : Env α) (r : Raw α) (xs : List (Raw α)) :
 the erased payload. This also establishes the representation relation across a step. -/
 theorem elements_after (e : Env α) (r : Raw α) (xs : List (Raw α)) :
     (admit e r xs).2 = (if (admit e r xs).1 = none then xs ++ [r] else xs) := by
-  simp only [admit, admitCode, run]
+  simp only [admit, admitCode, checkNextCode, publishCode, List.cons_append, List.nil_append, run]
   cases validation e r <;> cases e.frameLen r <;> dsimp only <;> (repeat' split) <;> simp_all
+
+private theorem checkNext_live (e : Env α) (r : Raw α) (xs : List (Raw α))
+    (space : e.reserve 1 = true) : checkNext e r xs = (admit e r xs).1 := by
+  simp only [checkNext, admit, admitCode, checkNextCode, publishCode, List.cons_append,
+    List.nil_append, run, space, if_true]
+  cases validation e r <;> cases e.frameLen r <;> dsimp only <;> (repeat' split) <;> simp_all
+
+/-- Equality includes which check failed. The borrowed read never depends on a fresh
+allocation, so its live counterpart is compared with allocation available. -/
+theorem prefixes_replay (e : Env α) (xs rest : List (Raw α)) (space : e.reserve 1 = true) :
+    checkPrefixes e xs rest = replay e xs rest := by
+  induction rest generalizing xs with
+  | nil => rfl
+  | cons r rest ih =>
+    rw [checkPrefixes, checkNext_live e r xs space, replay]
+    have step := elements_after e r xs
+    cases h : admit e r xs with
+    | mk result after =>
+      cases result with
+      | some err => rfl
+      | none =>
+        simp [h] at step
+        subst after
+        exact ih _
+
+/-- Core supplies one block in original pass order. Every nonempty slice uses the
+first receipt's height and timestamp for all comparisons, including the first row. -/
+theorem ordered_replay (measure : Raw α → Option Nat) (first : Raw α) (rest : List (Raw α)) :
+    validateOrdered measure (first :: rest) =
+      replay (orderedEnv first measure) [] (first :: rest) :=
+  prefixes_replay _ _ _ rfl
+
+theorem empty_ordered (measure : Raw α → Option Nat) : validateOrdered measure [] = none := rfl
 
 theorem step_preserves_reachability (e : Env α) (r : Raw α) (xs : List (Raw α))
     (prior : ReceiptCustody.Reachable (e.block r) (viewVec xs)) :

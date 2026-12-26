@@ -128,8 +128,6 @@ impl IVM {
                 stack_bytes_used,
             },
             entrypoint_pc: self.entrypoint_pc,
-            // TODO: the diagnostic context carries the C10 opcode byte; a baseline rejection
-            // reports its low 16 bits, which have no slot here.
             opcode: match error.as_unmetered() {
                 VmErrorRef::Trap(VmTrap::InvalidOpcode(op)) => u8::try_from(*op).ok(),
                 _ => None,
@@ -162,8 +160,7 @@ impl IVM {
         error: &VMError,
         position: IvmFaultPositionV1,
     ) -> Option<IvmFaultV1> {
-        // The engine that ran this VM's image owns the projection of its failures.
-        let kind = super::engine::fault_kind(self.engine(), error)?;
+        let kind = error.fault_kind()?;
         if let Some(fault) = self.last_diagnostic.and_then(|snapshot| snapshot.fault) {
             return Some(fault);
         }
@@ -274,12 +271,6 @@ impl IVM {
             }
             VmErrorRef::Trap(VmTrap::MissingMaxCycles) => VmTrapKind::MissingMaxCycles,
             VmErrorRef::Trap(VmTrap::MaxCyclesWithoutZk { .. }) => VmTrapKind::MaxCyclesWithoutZk,
-            VmErrorRef::Trap(VmTrap::ProgramVectorLengthTooLarge { .. }) => {
-                VmTrapKind::ProgramVectorLengthTooLarge
-            }
-            VmErrorRef::Trap(VmTrap::InvalidVectorLength { .. }) => VmTrapKind::InvalidVectorLength,
-            VmErrorRef::Trap(VmTrap::VectorExtensionDisabled)
-            | VmErrorRef::Trap(VmTrap::ZkExtensionDisabled) => VmTrapKind::PermissionDenied,
             VmErrorRef::Trap(VmTrap::ArtifactAbiHashMismatch { .. }) => {
                 VmTrapKind::ArtifactAbiHashMismatch
             }

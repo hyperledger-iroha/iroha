@@ -139,18 +139,21 @@ class KagemushaWalletInstalledRuntimeV1 private constructor(
     fun openAsync(originals: KagemushaWalletOpenOriginalsV1,
         signExistingAccount: (ByteArray) -> CompletableFuture<ByteArray>,
         requireCurrent: () -> Unit): CompletableFuture<KagemushaWalletV1> =
-        openFrames(originals.frames(), { runtime.begin(originals) }, signExistingAccount, requireCurrent)
+        openFrames(originals.frames(), originals.accountPublicKey(), { runtime.begin(originals) }, signExistingAccount, requireCurrent)
 
     /** Reopen exact persisted E6 DATA using Native-selected asset and ordinary account/journal
-     * admission. It does not replay or require the expired enrollment session/permit. */
-    fun openEnrolledResult(resultOriginal: ByteArray, accountOriginal: ByteArray,
+     * admission. It does not replay or require the expired enrollment session/permit.
+     * [accountPublicKey] is the account's 32-byte Ed25519 key, checked by Native. */
+    fun openEnrolledResult(resultOriginal: ByteArray, accountOriginal: ByteArray, accountPublicKey: ByteArray,
         signExistingAccount: (ByteArray) -> CompletableFuture<ByteArray>,
         requireCurrent: () -> Unit): CompletableFuture<KagemushaWalletV1> {
-        require(resultOriginal.size in 1..KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES && accountOriginal.size in 1..4096)
-        val original = resultOriginal.copyOf(); val account = accountOriginal.copyOf()
-        return openFrames(listOf(original, account), { runtime.beginEnrolledResult(original, account) }, signExistingAccount, requireCurrent)
+        require(resultOriginal.size in 1..KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES && accountOriginal.size in 1..4096 &&
+            accountPublicKey.size == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES)
+        val original = resultOriginal.copyOf(); val account = accountOriginal.copyOf(); val key = accountPublicKey.copyOf()
+        return openFrames(listOf(original, account, key), key, { runtime.beginEnrolledResult(original, account, key) }, signExistingAccount, requireCurrent)
     }
-    private fun openFrames(frames: List<ByteArray>, begin: () -> KagemushaWalletPendingOpenV1,
+    // The account key is one of the retry-identity frames and is presented again at finish.
+    private fun openFrames(frames: List<ByteArray>, accountPublicKey: ByteArray, begin: () -> KagemushaWalletPendingOpenV1,
         signExistingAccount: (ByteArray) -> CompletableFuture<ByteArray>,
         requireCurrent: () -> Unit): CompletableFuture<KagemushaWalletV1> {
         val result = CompletableFuture<KagemushaWalletV1>()
@@ -186,7 +189,7 @@ class KagemushaWalletInstalledRuntimeV1 private constructor(
                                 accountSignatureOriginal = it.copyOf()
                             }
                             check(originalSignature.contentEquals(exactSignature)) { "account signature original changed" }
-                            wallet = pending.finish(originalSignature.copyOf())
+                            wallet = pending.finish(accountPublicKey.copyOf(), originalSignature.copyOf())
                             completedOpen(); started = false
                             requireCurrent(); requireLive()
                             if (!result.complete(wallet)) { wallet.close(); wallet = null }

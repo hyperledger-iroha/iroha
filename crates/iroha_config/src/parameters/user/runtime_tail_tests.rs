@@ -79,12 +79,6 @@ fn soracloud_runtime_json_deserialize_applies_explicit_overrides() {
                 "bundle_archive_max_total_file_bytes":30000,
                 "start_grace_ms":7500,
                 "stop_grace_ms":9500
-            },
-            "egress":{
-                "default_allow":true,
-                "allowed_hosts":["cdn.sora.test"],
-                "rate_per_minute":120,
-                "max_bytes_per_minute":262144
             }
         }"#;
     let parsed: SoracloudRuntime =
@@ -112,7 +106,6 @@ fn soracloud_runtime_json_deserialize_applies_explicit_overrides() {
         parsed.inrou.bundle_archive_max_total_file_bytes.get(),
         30_000
     );
-    assert!(parsed.egress.default_allow);
 }
 #[test]
 fn soracloud_runtime_parse_rejects_removed_legacy_runtime_section() {
@@ -133,8 +126,8 @@ fn soracloud_runtime_parse_rejects_removed_legacy_runtime_section() {
 }
 #[test]
 fn soracloud_runtime_json_deserialize_rejects_removed_legacy_runtime_field() {
-    let removed_field = ["native", "process"].join("_");
-    let json = r#"{
+    for removed_field in ["native_process", "egress"] {
+        let json = r#"{
             "state_dir":"./runtime/json",
             "reconcile_interval_ms":2500,
             "hydration_concurrency":7,
@@ -151,19 +144,13 @@ fn soracloud_runtime_json_deserialize_rejects_removed_legacy_runtime_field() {
             "inrou":{
                 "start_grace_ms":7500,
                 "stop_grace_ms":9500
-            },
-            "egress":{
-                "default_allow":true,
-                "allowed_hosts":["cdn.sora.test"]
             }
         }"#
-    .replace(
-        "\"__REMOVED_FIELD__\":{}",
-        &format!("\"{removed_field}\":{{}}"),
-    );
-    let error = norito::json::from_json::<SoracloudRuntime>(&json)
-        .expect_err("removed legacy runtime JSON field must be rejected");
-    assert!(error.to_string().contains(&removed_field));
+        .replace("__REMOVED_FIELD__", removed_field);
+        let error = norito::json::from_json::<SoracloudRuntime>(&json)
+            .expect_err("removed legacy runtime JSON field must be rejected");
+        assert!(error.to_string().contains(removed_field));
+    }
 }
 #[test]
 fn nexus_hf_shared_leases_defaults_apply() {
@@ -258,7 +245,7 @@ fn sumeragi_rejects_retired_v1_tables() {
     }
 }
 #[test]
-fn root_rejects_non_bls_consensus_keys() {
+fn root_rejects_ed25519_consensus_keys() {
     let mut table = base_table();
     table.insert(
         "public_key".into(),
@@ -275,7 +262,7 @@ fn root_rejects_non_bls_consensus_keys() {
     assert!(actual::Root::from_toml_source(TomlSource::inline(table)).is_err());
 }
 #[test]
-fn root_rejects_non_bls_trusted_peer_pop_key() {
+fn root_rejects_ed25519_trusted_peer_pop_key() {
     let mut table = base_table();
     let trusted_peers_pop = table
         .get_mut("trusted_peers_pop")
@@ -294,7 +281,49 @@ fn root_rejects_non_bls_trusted_peer_pop_key() {
     assert!(actual::Root::from_toml_source(TomlSource::inline(table)).is_err());
 }
 #[test]
-fn sumeragi_requires_bls_allowed_algorithms() {
+fn root_accepts_ml_dsa_consensus_and_rejects_mixed_trusted_peers() {
+    let mut table = base_table();
+    let bls = table["public_key"].as_str().unwrap().to_owned();
+    let bls_proofs = table["trusted_peers_pop"].as_array().unwrap().clone();
+    let pair = KeyPair::try_from_seed(vec![0x97; 32], Algorithm::MlDsa).unwrap();
+    let public = pair.public_key().to_string();
+    let proof = iroha_crypto::consensus_pop_prove(pair.private_key()).unwrap();
+    table.insert("public_key".into(), Value::String(public.clone()));
+    table.insert(
+        "private_key".into(),
+        Value::String(ExposedPrivateKey(pair.private_key().clone()).to_string()),
+    );
+    let mut entry = Table::new();
+    entry.insert("public_key".into(), Value::String(public));
+    entry.insert("pop_hex".into(), Value::String(hex::encode(proof)));
+    table.insert(
+        "trusted_peers_pop".into(),
+        Value::Array(vec![Value::Table(entry)]),
+    );
+    let root = load_root(table.clone());
+    assert!(
+        root.sumeragi
+            .keys
+            .allowed_algorithms
+            .contains(&Algorithm::MlDsa)
+    );
+
+    table.insert(
+        "trusted_peers".into(),
+        Value::Array(vec![Value::String(format!("{bls}@127.0.0.1:1338"))]),
+    );
+    table
+        .get_mut("trusted_peers_pop")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .extend(bls_proofs);
+    let error = actual::Root::from_toml_source(TomlSource::inline(table))
+        .expect_err("different validator suites in one roster");
+    assert!(format!("{error:?}").contains("one consensus signature suite"));
+}
+#[test]
+fn sumeragi_rejects_ed25519_only_key_policy() {
     let mut table = base_table();
     let sumeragi = table
         .entry("sumeragi")

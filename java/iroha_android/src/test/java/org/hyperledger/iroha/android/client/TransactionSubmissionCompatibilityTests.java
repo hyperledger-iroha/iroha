@@ -19,7 +19,7 @@ import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /** Focused tests for the fresh transaction-submission compatibility guard. */
 public final class TransactionSubmissionCompatibilityTests {
@@ -66,7 +66,7 @@ public final class TransactionSubmissionCompatibilityTests {
   private static void assertIngress(
       final Consumer<HttpClientTransport> submission, final String postPath) {
     final CompatibilityExecutor executor =
-        new CompatibilityExecutor(Collections.singletonList(capabilities(4, expectedSchemaHash())));
+        new CompatibilityExecutor(Collections.singletonList(capabilities(5, expectedSchemaHash())));
 
     submission.accept(transport(executor, null));
 
@@ -80,7 +80,7 @@ public final class TransactionSubmissionCompatibilityTests {
 
   private static void dataModelDriftFailsBeforeTransactionPost() {
     final CompatibilityExecutor executor =
-        new CompatibilityExecutor(Collections.singletonList(capabilities(5, expectedSchemaHash())));
+        new CompatibilityExecutor(Collections.singletonList(capabilities(6, expectedSchemaHash())));
 
     final CompletionException failure =
         expectCompletionFailure(
@@ -94,8 +94,8 @@ public final class TransactionSubmissionCompatibilityTests {
         : "expected typed data-model mismatch";
     final ToriiDataModelMismatchException mismatch =
         (ToriiDataModelMismatchException) failure.getCause();
-    assert mismatch.expected() == 4 : "expected client data-model version 4";
-    assert mismatch.actual() == 5 : "expected advertised data-model version 5";
+    assert mismatch.expected() == 5 : "expected client data-model version 5";
+    assert mismatch.actual() == 6 : "expected advertised data-model version 6";
     assert executor.requests().equals(
             Collections.singletonList("GET /v1/node/capabilities"))
         : "data-model drift must block POST";
@@ -104,7 +104,7 @@ public final class TransactionSubmissionCompatibilityTests {
   private static void schemaDriftFailsBeforeEntrypointPost() {
     final String driftedHash = repeat('0', 32);
     final CompatibilityExecutor executor =
-        new CompatibilityExecutor(Collections.singletonList(capabilities(4, driftedHash)));
+        new CompatibilityExecutor(Collections.singletonList(capabilities(5, driftedHash)));
 
     final CompletionException failure =
         expectCompletionFailure(
@@ -129,7 +129,7 @@ public final class TransactionSubmissionCompatibilityTests {
     final CompatibilityExecutor executor =
         new CompatibilityExecutor(
             Arrays.asList(
-                capabilities(4, expectedSchemaHash()),
+                capabilities(5, expectedSchemaHash()),
                 capabilities(3, expectedSchemaHash())));
     final HttpClientTransport client = transport(executor, null);
 
@@ -160,7 +160,7 @@ public final class TransactionSubmissionCompatibilityTests {
       final SignedTransaction transaction = sampleTransaction(status);
       final CompatibilityExecutor executor =
           new CompatibilityExecutor(
-              Collections.singletonList(capabilities(4, expectedSchemaHash())),
+              Collections.singletonList(capabilities(5, expectedSchemaHash())),
               Arrays.asList(status, 202));
       final HttpClientTransport client =
           transport(
@@ -177,7 +177,7 @@ public final class TransactionSubmissionCompatibilityTests {
           : "redirect/transient response must surface an ambiguous outcome";
       final AmbiguousTransactionSubmissionException ambiguous =
           (AmbiguousTransactionSubmissionException) failure.getCause();
-      assert org.hyperledger.iroha.android.tx.SignedTransactionHasher.hashHex(transaction)
+      assert org.hyperledger.iroha.sdk.tx.SignedTransactionHasher.hashHex(transaction)
           .equals(ambiguous.hashHex()) : "ambiguous outcome must carry canonical hash";
       assert ambiguous.statusCode().isPresent()
           && ambiguous.statusCode().getAsInt() == status : "ambiguous status must be retained";
@@ -207,7 +207,7 @@ public final class TransactionSubmissionCompatibilityTests {
         : "network failure must surface an ambiguous outcome";
     final AmbiguousTransactionSubmissionException ambiguous =
         (AmbiguousTransactionSubmissionException) failure.getCause();
-    assert org.hyperledger.iroha.android.tx.SignedTransactionHasher.hashHex(transaction)
+    assert org.hyperledger.iroha.sdk.tx.SignedTransactionHasher.hashHex(transaction)
         .equals(ambiguous.hashHex()) : "ambiguous outcome must carry canonical hash";
     assert !ambiguous.statusCode().isPresent() : "network failure has no HTTP status";
     assert executor.requests.equals(
@@ -221,7 +221,7 @@ public final class TransactionSubmissionCompatibilityTests {
     final MemoryPendingQueue queue = new MemoryPendingQueue();
     queue.enqueue(sampleTransaction(10));
     final CompatibilityExecutor executor =
-        new CompatibilityExecutor(Collections.singletonList(capabilities(4, expectedSchemaHash())));
+        new CompatibilityExecutor(Collections.singletonList(capabilities(5, expectedSchemaHash())));
 
     transport(executor, queue).submitTransaction(sampleTransaction(11)).join();
 
@@ -293,7 +293,7 @@ public final class TransactionSubmissionCompatibilityTests {
       return new SignedTransaction(
           codec.encodeTransaction(payload),
           filledBytes(64, (byte) (seed + 1)),
-          filledBytes(32, (byte) (seed + 2)),
+          TestAccountIds.ed25519Witness(0x37),
           codec.schemaName());
     } catch (final Exception error) {
       throw new IllegalStateException("failed to encode compatibility test transaction", error);
@@ -403,7 +403,7 @@ public final class TransactionSubmissionCompatibilityTests {
         return CompletableFuture.completedFuture(
             new TransportResponse(
                 200,
-                capabilities(4, expectedSchemaHash()).getBytes(StandardCharsets.UTF_8),
+                capabilities(5, expectedSchemaHash()).getBytes(StandardCharsets.UTF_8),
                 "",
                 Collections.emptyMap(),
                 null,

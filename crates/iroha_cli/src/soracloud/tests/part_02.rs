@@ -392,14 +392,16 @@ fn assert_captured_payload_service_name(
     body
 }
 fn fixture_container() -> SoraContainerManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST)).expect("container fixture")
+    scaffold_container_manifest().expect("container fixture")
 }
 fn fixture_service() -> SoraServiceManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_SERVICE_MANIFEST)).expect("service fixture")
+    scaffold_service_manifest().expect("service fixture")
 }
 fn fixture_agent_apartment() -> AgentApartmentManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_AGENT_APARTMENT_MANIFEST))
-        .expect("agent apartment fixture")
+    json::from_str(include_str!(
+        "../../../../../fixtures/soracloud/agent_apartment_manifest_v1.json"
+    ))
+    .expect("agent apartment fixture")
 }
 fn agent_apartment_status_fixture(
     apartment_name: &str,
@@ -1383,18 +1385,16 @@ fn assert_signed_mutation_omits_inline_signing_material<T: JsonSerialize + ?Size
 #[test]
 fn signed_soracloud_mutation_requests_omit_inline_signing_material() {
     let key_pair = soracloud_fixture_key_pair(0x12);
-    let authority = AccountId::new(key_pair.public_key().clone());
     let config_set = signed_service_config_set_request(
         "web_portal",
         "feature_flags",
         norito::json!({ "enabled": true }),
-        &authority,
         &key_pair,
     )
     .expect("signed service config set request");
     assert_signed_mutation_omits_inline_signing_material(&config_set);
     let config_delete =
-        signed_service_config_delete_request("web_portal", "feature_flags", &authority, &key_pair)
+        signed_service_config_delete_request("web_portal", "feature_flags", &key_pair)
             .expect("signed service config delete request");
     assert_signed_mutation_omits_inline_signing_material(&config_delete);
     let secret = SecretEnvelopeV1 {
@@ -1408,12 +1408,11 @@ fn signed_soracloud_mutation_requests_omit_inline_signing_material() {
         aad_digest: None,
     };
     let secret_set =
-        signed_service_secret_set_request("web_portal", "api_token", secret, &authority, &key_pair)
+        signed_service_secret_set_request("web_portal", "api_token", secret, &key_pair)
             .expect("signed service secret set request");
     assert_signed_mutation_omits_inline_signing_material(&secret_set);
-    let secret_delete =
-        signed_service_secret_delete_request("web_portal", "api_token", &authority, &key_pair)
-            .expect("signed service secret delete request");
+    let secret_delete = signed_service_secret_delete_request("web_portal", "api_token", &key_pair)
+        .expect("signed service secret delete request");
     assert_signed_mutation_omits_inline_signing_material(&secret_delete);
     let app_infra = signed_app_infra_request(
         MutationMode::Deploy,
@@ -1525,28 +1524,413 @@ fn uploaded_model_register_validation_error(
         .expect_err("uploaded-model register request must be rejected")
         .to_string()
 }
+/// Frame instructions as Torii returns them in a mutation draft.
+fn draft_with_instructions(
+    instructions: &[InstructionBox],
+    authority: &AccountId,
+    key_pair: &KeyPair,
+) -> SoracloudMutationDraftResponse {
+    SoracloudMutationDraftResponse {
+        ok: true,
+        authority: authority.clone(),
+        signed_by: key_pair.public_key().clone(),
+        tx_instructions: instructions.iter().map(framed_draft_instruction).collect(),
+    }
+}
+fn framed_draft_instruction(instruction: &InstructionBox) -> SoracloudTxInstruction {
+    let (wire_id, framed) = iroha::data_model::isi::framed_instruction_payload(instruction)
+        .expect("frame one registered instruction");
+    SoracloudTxInstruction {
+        wire_id: wire_id.to_owned(),
+        payload_hex: hex::encode(framed),
+    }
+}
+/// The signatures of one mutation request, in the order in which Torii drafts their instructions.
+fn mock_request_signatures(request: &CapturedHttpRequest) -> Option<Vec<ManifestProvenance>> {
+    if request.method != "POST" || !request.path.starts_with("/v1/soracloud/") {
+        return None;
+    }
+    let request: Value = json::from_slice(&request.body).ok()?;
+    let services = ["deploy_services", "upgrade_services"]
+        .into_iter()
+        .filter_map(|services| request.get(services).and_then(Value::as_array))
+        .flatten()
+        .map(|service| service.get("provenance"));
+    let own = ["provenance", "bundle_provenance", "finalize_provenance"]
+        .into_iter()
+        .filter_map(|name| request.get(name));
+    // Top-level fields depend on the endpoint. Every listed service must be signed.
+    services
+        .chain(own.map(Some))
+        .map(|signature| json::from_value(signature?.clone()).ok())
+        .collect()
+}
 #[test]
-fn decode_soracloud_tx_instructions_accepts_framed_payloads() {
-    use iroha::data_model::{
-        domain::Domain,
-        isi::{Register, framed_instruction_payload},
+fn mock_request_signatures_preserves_service_order_and_requires_each_service_signature() {
+    let key = soracloud_fixture_key_pair(0x32);
+    let sign =
+        |payload: &[u8]| signed_manifest_provenance(&key, payload).expect("sign mock change");
+    let web = sign(b"web");
+    let api = sign(b"api");
+    let app = sign(b"app");
+    let signatures = |path: &str, body: Value| {
+        mock_request_signatures(&CapturedHttpRequest {
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            api_token: None,
+            body: json::to_vec(&body).expect("encode mock request"),
+        })
     };
-    let instruction = InstructionBox::from(Register::domain(Domain::new(
+    let upgrade = "/v1/soracloud/apps/upgrade";
+    let request = norito::json!({
+        "upgrade_services": [{"provenance": web}, {"provenance": api}],
+        "provenance": app,
+    });
+    let incomplete = norito::json!({
+        "deploy_services": [{"provenance": web}, {"name": "api"}],
+        "provenance": app,
+    });
+    let unsigned = norito::json!({"upgrade_services": [{}], "provenance": app});
+    assert_eq!(signatures(upgrade, request), Some(vec![web, api, app]));
+    assert_eq!(signatures(upgrade, incomplete), None);
+    assert_eq!(signatures(upgrade, unsigned), None);
+    assert_eq!(
+        signatures(upgrade, norito::json!({"provenance": null})),
+        None
+    );
+
+    let bundle = sign(b"bundle");
+    let finalize = sign(b"finalize");
+    let upload = norito::json!({
+        "bundle_provenance": bundle,
+        "finalize_provenance": finalize,
+    });
+    assert_eq!(
+        signatures("/v1/soracloud/model/upload/register", upload),
+        Some(vec![bundle, finalize])
+    );
+}
+/// Add the instructions that Torii drafts for `request` to a draft that has none.
+fn mock_complete_draft(
+    path: &str,
+    signatures: Option<Vec<ManifestProvenance>>,
+    response: &mut MockHttpResponse,
+) {
+    let Some(signatures) = signatures.filter(|_| response.status.starts_with('2')) else {
+        return;
+    };
+    let Ok(mut draft) = json::from_slice::<SoracloudMutationDraftResponse>(&response.body) else {
+        return;
+    };
+    if draft.tx_instructions.is_empty() {
+        draft.tx_instructions = mock_soracloud_instructions(path, signatures)
+            .iter()
+            .map(framed_draft_instruction)
+            .collect();
+        response.body = json::to_vec(&draft).expect("encode completed mock draft");
+    }
+}
+/// The instructions that Torii drafts at `path`, one for each signature of the request. No test
+/// inspects their other contents.
+fn mock_soracloud_instructions(
+    path: &str,
+    signatures: Vec<ManifestProvenance>,
+) -> Vec<InstructionBox> {
+    use iroha::data_model::isi::soracloud as isi;
+    let services = signatures.len().saturating_sub(1);
+    let signatures = std::cell::RefCell::new(signatures.into_iter());
+    let provenance = || {
+        let next = signatures.borrow_mut().next();
+        next.expect("one signature for each instruction")
+    };
+    let service_name = || "echo_console".parse::<Name>().expect("service name");
+    let text = || "mock".to_owned();
+    let hash = Hash::new(b"mock");
+    let bundle = || SoraDeploymentBundleV1 {
+        schema_version: SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
+        container: fixture_container(),
+        service: fixture_service(),
+    };
+    let app = || {
+        app_infra_status_fixture_for_name("travel_ops")
+            .apps
+            .remove(0)
+            .manifest
+    };
+    let deploy = || {
+        InstructionBox::from(isi::DeploySoracloudService {
+            bundle: bundle(),
+            initial_service_configs: BTreeMap::new(),
+            initial_service_secrets: BTreeMap::new(),
+            precondition: SoraServiceMutationPreconditionV1::ServiceAbsent,
+            provenance: provenance(),
+        })
+    };
+    let upgrade = || {
+        InstructionBox::from(isi::UpgradeSoracloudService {
+            bundle: bundle(),
+            initial_service_configs: BTreeMap::new(),
+            initial_service_secrets: BTreeMap::new(),
+            precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+                current_revision(),
+            ),
+            provenance: provenance(),
+        })
+    };
+    let instruction = match path {
+        "/v1/soracloud/deploy" => deploy(),
+        "/v1/soracloud/upgrade" => upgrade(),
+        "/v1/soracloud/apps/deploy" => {
+            let mut drafted = (0..services).map(|_| deploy()).collect::<Vec<_>>();
+            drafted.push(
+                isi::DeploySoracloudAppInfra {
+                    manifest: app(),
+                    precondition: SoraAppInfraMutationPreconditionV1::AppAbsent,
+                    provenance: provenance(),
+                }
+                .into(),
+            );
+            return drafted;
+        }
+        "/v1/soracloud/apps/upgrade" => {
+            let mut drafted = (0..services).map(|_| upgrade()).collect::<Vec<_>>();
+            drafted.push(
+                isi::UpgradeSoracloudAppInfra {
+                    manifest: app(),
+                    precondition: SoraAppInfraMutationPreconditionV1::AppAbsent,
+                    provenance: provenance(),
+                }
+                .into(),
+            );
+            return drafted;
+        }
+        "/v1/soracloud/rollback" => isi::RollbackSoracloudService {
+            service_name: service_name(),
+            target_version: text(),
+            precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+                current_revision(),
+            ),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/rollout" => isi::AdvanceSoracloudRollout {
+            service_name: service_name(),
+            rollout_handle: text(),
+            expected_updated_sequence: 1,
+            healthy: false,
+            promote_to_percent: None,
+            governance_tx_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/service/config/set" => isi::SetSoracloudServiceConfig {
+            service_name: service_name(),
+            config_name: text(),
+            value_json: Json::from(norito::json!(null)),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/agent/restart" => isi::RestartSoracloudAgentApartment {
+            apartment_name: "test_apartment".parse().expect("apartment name"),
+            reason: text(),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/training/job/start" => isi::StartSoracloudTrainingJob {
+            service_name: service_name(),
+            model_name: text(),
+            job_id: text(),
+            worker_group_size: 1,
+            target_steps: 1,
+            checkpoint_interval_steps: 1,
+            max_retries: 1,
+            step_compute_units: 1,
+            compute_budget_units: 1,
+            storage_budget_bytes: 1,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/training/job/checkpoint" => isi::CheckpointSoracloudTrainingJob {
+            service_name: service_name(),
+            job_id: text(),
+            completed_step: 1,
+            checkpoint_size_bytes: 1,
+            metrics_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/training/job/retry" => isi::RetrySoracloudTrainingJob {
+            service_name: service_name(),
+            job_id: text(),
+            reason: text(),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/model/artifact/register" => isi::RegisterSoracloudModelArtifact {
+            service_name: service_name(),
+            model_name: text(),
+            training_job_id: text(),
+            weight_artifact_hash: hash,
+            dataset_ref: text(),
+            training_config_hash: hash,
+            reproducibility_hash: hash,
+            provenance_attestation_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/model/weight/register" => isi::RegisterSoracloudModelWeight {
+            service_name: service_name(),
+            model_name: text(),
+            weight_version: text(),
+            training_job_id: text(),
+            parent_version: None,
+            weight_artifact_hash: hash,
+            dataset_ref: text(),
+            training_config_hash: hash,
+            reproducibility_hash: hash,
+            provenance_attestation_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/model/weight/promote" => isi::PromoteSoracloudModelWeight {
+            service_name: service_name(),
+            model_name: text(),
+            weight_version: text(),
+            gate_approved: true,
+            gate_report_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/model/weight/rollback" => isi::RollbackSoracloudModelWeight {
+            service_name: service_name(),
+            model_name: text(),
+            target_version: text(),
+            reason: text(),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/hf/lease/join" => isi::JoinSoracloudHfSharedLease {
+            repo_id: text(),
+            resolved_revision: text(),
+            service_name: service_name(),
+            apartment_name: None,
+            storage_class: StorageClass::Warm,
+            lease_term_ms: 1,
+            lease_asset_definition_id: hf_shared_lease_asset_definition(),
+            base_fee: "1".parse().expect("base fee"),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/hf/lease/leave" => isi::LeaveSoracloudHfSharedLease {
+            repo_id: text(),
+            resolved_revision: text(),
+            storage_class: StorageClass::Warm,
+            lease_term_ms: 1,
+            service_name: None,
+            apartment_name: None,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/hf/lease/renew" => isi::RenewSoracloudHfSharedLease {
+            repo_id: text(),
+            resolved_revision: text(),
+            service_name: service_name(),
+            apartment_name: None,
+            storage_class: StorageClass::Warm,
+            lease_term_ms: 1,
+            lease_asset_definition_id: hf_shared_lease_asset_definition(),
+            base_fee: "1".parse().expect("base fee"),
+            provenance: provenance(),
+        }
+        .into(),
+        other => panic!("no mock draft for {other}"),
+    };
+    vec![instruction]
+}
+#[test]
+fn decode_soracloud_tx_instructions_rejects_instructions_of_other_endpoints() {
+    use iroha::data_model::{domain::Domain, isi::Register};
+    let key_pair = soracloud_fixture_key_pair(0x30);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let foreign = InstructionBox::from(Register::domain(Domain::new(
         iroha_model_base::domain::DomainId::try_new("wonderland", "universal").expect("domain id"),
     )));
-    let (wire_id, framed) =
-        framed_instruction_payload(&instruction).expect("frame registered Soracloud instruction");
-    let key_pair = soracloud_fixture_key_pair(0x31);
-    let response = SoracloudMutationDraftResponse {
-        ok: true,
-        authority: AccountId::new(key_pair.public_key().clone()),
-        signed_by: key_pair.public_key().clone(),
-        tx_instructions: vec![SoracloudTxInstruction {
-            wire_id: wire_id.to_owned(),
-            payload_hex: hex::encode(framed),
-        }],
+    let signature = signed_manifest_provenance(&key_pair, b"mock").expect("sign mock payload");
+    let mock = |path| mock_soracloud_instructions(path, vec![signature.clone()]).remove(0);
+    let deploy = mock("/v1/soracloud/deploy");
+    let rollback = mock("/v1/soracloud/rollback");
+    let decode = |instructions: &[InstructionBox]| {
+        decode_soracloud_tx_instructions(
+            &draft_with_instructions(instructions, &authority, &key_pair),
+            endpoints::DEPLOY,
+            &[&signature],
+        )
     };
-    let decoded = decode_soracloud_tx_instructions(&response).expect("decode framed instructions");
+    assert_eq!(decode(std::slice::from_ref(&deploy)).unwrap().len(), 1);
+    // One valid instruction covers neither a transfer of another module nor another service step.
+    for refused in [
+        vec![foreign.clone()],
+        vec![deploy.clone(), foreign],
+        vec![deploy, rollback],
+    ] {
+        let error = decode(&refused).expect_err("another instruction");
+        assert!(error.to_string().contains("never drafts"), "{error}");
+    }
+}
+/// Torii could otherwise repeat a step, drop one, or replay one that the account signed earlier.
+#[test]
+fn a_draft_holds_exactly_the_changes_that_the_request_signed() {
+    let key_pair = soracloud_fixture_key_pair(0x34);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let sign = |change: &str| {
+        signed_manifest_provenance(&key_pair, change.as_bytes()).expect("sign mock change")
+    };
+    let signed = [sign("web"), sign("api"), sign("app")];
+    let draft = |signatures: &[&ManifestProvenance]| {
+        let signatures = signatures.iter().copied().cloned().collect();
+        mock_soracloud_instructions("/v1/soracloud/apps/upgrade", signatures)
+    };
+    let decode = |instructions: &[InstructionBox]| {
+        decode_soracloud_tx_instructions(
+            &draft_with_instructions(instructions, &authority, &key_pair),
+            endpoints::APP_UPGRADE,
+            &signed.iter().collect::<Vec<_>>(),
+        )
+    };
+    let [web, api, app] = &signed;
+    assert_eq!(decode(&draft(&[web, api, app])).unwrap().len(), 3);
+    let (older, foreign_key) = (sign("older app"), soracloud_fixture_key_pair(0x35));
+    let foreign = signed_manifest_provenance(&foreign_key, b"app").expect("sign foreign change");
+    let mut repeated = draft(&[web, api, app]);
+    repeated.push(repeated[2].clone());
+    for refused in [
+        draft(&[web, app]),
+        draft(&[web, api, api, app]),
+        draft(&[api, web, app]),
+        draft(&[web, api, &older]),
+        draft(&[web, api, &foreign]),
+        repeated,
+    ] {
+        let error = decode(&refused).expect_err("another change").to_string();
+        assert!(error.contains("other changes"), "{error}");
+        assert!(error.contains("No transaction was signed"), "{error}");
+    }
+}
+#[test]
+fn decode_soracloud_tx_instructions_accepts_framed_payloads() {
+    use iroha::data_model::isi::framed_instruction_payload;
+    let key_pair = soracloud_fixture_key_pair(0x31);
+    let signature = signed_manifest_provenance(&key_pair, b"mock").expect("sign mock payload");
+    let instruction =
+        mock_soracloud_instructions("/v1/soracloud/agent/restart", vec![signature.clone()])
+            .remove(0);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let response =
+        draft_with_instructions(std::slice::from_ref(&instruction), &authority, &key_pair);
+    let wire_id = response.tx_instructions[0].wire_id.as_str();
+    let decoded =
+        decode_soracloud_tx_instructions(&response, endpoints::AGENT_RESTART, &[&signature])
+            .expect("decode framed instructions");
     let decoded_instruction = decoded.first().expect("single instruction");
     assert_eq!(decoded.len(), 1);
     let (decoded_wire_id, _) = framed_instruction_payload(decoded_instruction)
@@ -1574,7 +1958,8 @@ fn decode_soracloud_tx_instructions_rejects_raw_wire_payloads() {
             payload_hex: hex::encode(&framed),
         }],
     };
-    let error = decode_soracloud_tx_instructions(&response).expect_err("raw draft rejected");
+    let error = decode_soracloud_tx_instructions(&response, endpoints::UPGRADE, &[])
+        .expect_err("raw draft rejected");
     assert!(
         error
             .to_string()
@@ -1590,7 +1975,7 @@ fn decode_soracloud_tx_instructions_rejects_empty_draft() {
         signed_by: key_pair.public_key().clone(),
         tx_instructions: Vec::new(),
     };
-    let error = decode_soracloud_tx_instructions(&response)
+    let error = decode_soracloud_tx_instructions(&response, endpoints::UPGRADE, &[])
         .expect_err("empty mutation drafts must be rejected");
     assert!(error.to_string().contains("at least one"));
 }
@@ -1988,12 +2373,13 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
     };
 
     let active_hosts = mock_active_inrou_hosts();
-    require_active_inrou_qualification_targets(&qualification, &active_hosts)
+    let targets = qualification.placement_targets();
+    require_active_inrou_qualification_targets(&targets, &active_hosts)
         .expect("every exact qualified validator/peer binding is active");
 
     let mut missing = active_hosts.clone();
     missing.pop();
-    let error = require_active_inrou_qualification_targets(&qualification, &missing)
+    let error = require_active_inrou_qualification_targets(&targets, &missing)
         .expect_err("a missing qualified validator must fail closed");
     assert!(
         error
@@ -2003,7 +2389,7 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
 
     let mut wrong_peer = active_hosts.clone();
     wrong_peer[0].peer_id = wrong_peer[1].peer_id.clone();
-    let error = require_active_inrou_qualification_targets(&qualification, &wrong_peer)
+    let error = require_active_inrou_qualification_targets(&targets, &wrong_peer)
         .expect_err("an active validator bound to another peer must fail closed");
     assert!(
         error
@@ -2013,7 +2399,7 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
 
     let mut reordered = active_hosts;
     reordered.reverse();
-    let error = require_active_inrou_qualification_targets(&qualification, &reordered)
+    let error = require_active_inrou_qualification_targets(&targets, &reordered)
         .expect_err("noncanonical active capability order must fail closed");
     assert!(
         error
@@ -2311,29 +2697,78 @@ fn inrou_preseed_release_requires_exact_eof_acknowledgment() {
     );
 }
 #[cfg(unix)]
+fn preseed_descendant_probe(root: &Path, leader: &str) -> (String, fs::File) {
+    use rustix::fs::{Mode, OFlags, open};
+
+    // A timer started by the helper can expire while the CLI is still checking
+    // its receipt. Instead, observe the lifetime of the descendant's stdout.
+    let pipe = root.join("descendant.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let reader = open(
+        &pipe,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("open descendant probe");
+    let path = pipe.to_str().expect("UTF-8 test path");
+    assert!(!path.contains('\''));
+    // Fork before publishing readiness. After the sentinel, only the sleeper
+    // holds a writer, independent of all three protocol descriptors.
+    let script = format!(
+        "#!/bin/sh\nexec 3>'{path}' || exit 1\n\
+         /bin/sleep 60 </dev/null >&3 2>/dev/null &\n\
+         printf x >&3\nexec 3>&-\n{leader}\n"
+    );
+    (script, reader.into())
+}
+
+#[cfg(unix)]
+fn assert_preseed_descendant_exited(mut reader: fs::File) {
+    use std::io::Read as _;
+
+    let mut byte = [0];
+    reader
+        .read_exact(&mut byte)
+        .expect("helper started its descendant");
+    assert_eq!(byte, [b'x']);
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("expected EOF after preseed descendant cleanup, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn inrou_preseed_drop_cleanup_is_bounded() {
     let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
-    let root = temp_dir("inrou_preseed_bounded_drop");
-    let survivor_marker = root.join("stalled-drop-descendant-survived");
-    let survivor_marker = survivor_marker
-        .to_str()
-        .expect("test survivor marker must be UTF-8");
-    assert!(!survivor_marker.contains('\''));
-    let script = format!(
+    let temp = tempfile::tempdir().expect("bounded drop fixture");
+    let root = temp.path();
+    let (script, reader) = preseed_descendant_probe(
+        root,
         concat!(
-            "#!/bin/sh\n",
             "printf '%s\\n' \"$IROHA_TEST_INROU_PRESEED_RECEIPT\"\n",
             "exec 1>&-\n",
-            "(exec 0<&- 1>&- 2>&-; /bin/sleep 1; /usr/bin/touch '{survivor_marker}') &\n",
             "/bin/sleep 60\n",
         ),
-        survivor_marker = survivor_marker,
     );
     let (helper, helper_digest) =
-        write_test_inrou_preseed_helper(&root, "stalled-drop-preseed-helper.sh", &script);
-    let config = test_inrou_preseed_config(&root, &helper, &helper_digest);
-    let artifact = test_inrou_preseed_artifact(&root, "stalled-drop");
+        write_test_inrou_preseed_helper(root, "stalled-drop-preseed-helper.sh", &script);
+    let config = test_inrou_preseed_config(root, &helper, &helper_digest);
+    let artifact = test_inrou_preseed_artifact(root, "stalled-drop");
     let mut session = start_inrou_operator_preseed_session(Some(&config), &[&artifact], 5)
         .expect("start stalled-drop helper")
         .expect("live stalled-drop preseed session");
@@ -2347,43 +2782,86 @@ fn inrou_preseed_drop_cleanup_is_bounded() {
         started.elapsed() < Duration::from_secs(5),
         "stalled preseed drop exceeded its bounded cleanup window"
     );
-    thread::sleep(Duration::from_millis(1_500));
-    assert!(
-        !Path::new(survivor_marker).exists(),
-        "drop cleanup left an owned preseed descendant alive"
+    assert_preseed_descendant_exited(reader);
+}
+#[cfg(unix)]
+#[test]
+fn inrou_preseed_kills_a_rejected_helper_before_its_input_ends() {
+    let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
+    let temp = tempfile::tempdir().expect("rejected helper fixture");
+    let root = temp.path();
+    // End of input tells the helper that it may release its locks.
+    let released = root.join("released");
+    let (helper, helper_digest) = write_test_inrou_preseed_helper(
+        root,
+        "rejected-preseed-helper.sh",
+        &format!(
+            "#!/bin/sh\necho wrong; read -r _; : > '{}'\n",
+            released.display()
+        ),
     );
+    let config = test_inrou_preseed_config(root, &helper, &helper_digest);
+    let artifact = test_inrou_preseed_artifact(root, "rejected");
+    for _ in 0..60 {
+        let error = start_inrou_operator_preseed_session(Some(&config), &[&artifact], 60)
+            .err()
+            .expect("a wrong receipt fails the session");
+        assert!(
+            format!("{error:#}").contains("failed to decode canonical Inrou preseed ready receipt"),
+            "unexpected error: {error:#}"
+        );
+        assert!(!released.exists(), "the helper saw the end of its input");
+    }
+}
+#[cfg(unix)]
+#[test]
+fn inrou_preseed_failure_leaves_no_descendant_that_was_being_forked() {
+    use crate::owned_process_group::tests::ForkChain;
+
+    let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
+    let temp = tempfile::tempdir().expect("fork chain fixture");
+    let root = temp.path();
+    let mut chain = ForkChain::new();
+    // The second line breaks the ready receipt, so the session ends while its helper forks.
+    let (helper, helper_digest) = write_test_inrou_preseed_helper(
+        root,
+        "forking-preseed-helper.sh",
+        &format!(
+            "#!/bin/sh\nexec /usr/bin/python3 -I -c \"{}\" '{}' 'ready\nextra'\n",
+            ForkChain::PROGRAM,
+            chain.fifo()
+        ),
+    );
+    let config = test_inrou_preseed_config(root, &helper, &helper_digest);
+    let artifact = test_inrou_preseed_artifact(root, "forking");
+    for _ in 0..60 {
+        let error = start_inrou_operator_preseed_session(Some(&config), &[&artifact], 60)
+            .err()
+            .expect("a helper that keeps writing has no valid ready receipt");
+        assert!(
+            format!("{error:#}").contains("newline-terminated ready receipt"),
+            "unexpected error: {error:#}"
+        );
+        chain.wait_started();
+        chain.assert_ended();
+    }
 }
 #[cfg(unix)]
 #[test]
 fn inrou_preseed_cleanup_kills_descendant_after_group_leader_exit() {
     let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
-    let root = temp_dir("inrou_preseed_exited_leader_cleanup");
-    let survivor_marker = root.join("exited-leader-descendant-survived");
-    let survivor_marker = survivor_marker
-        .to_str()
-        .expect("test survivor marker must be UTF-8");
-    assert!(!survivor_marker.contains('\''));
-    let script = format!(
-        concat!(
-            "#!/bin/sh\n",
-            "(exec 0<&- 1>&- 2>&-; /bin/sleep 1; /usr/bin/touch '{survivor_marker}') &\n",
-            "exit 0\n",
-        ),
-        survivor_marker = survivor_marker,
-    );
+    let temp = tempfile::tempdir().expect("exited leader fixture");
+    let root = temp.path();
+    let (script, reader) = preseed_descendant_probe(root, "exit 0");
     let (helper, helper_digest) =
-        write_test_inrou_preseed_helper(&root, "exited-leader-preseed-helper.sh", &script);
-    let config = test_inrou_preseed_config(&root, &helper, &helper_digest);
-    let artifact = test_inrou_preseed_artifact(&root, "exited-leader-cleanup");
+        write_test_inrou_preseed_helper(root, "exited-leader-preseed-helper.sh", &script);
+    let config = test_inrou_preseed_config(root, &helper, &helper_digest);
+    let artifact = test_inrou_preseed_artifact(root, "exited-leader-cleanup");
 
     let _ = start_inrou_operator_preseed_session(Some(&config), &[&artifact], 1)
         .err()
         .expect("exited preseed leader must fail readiness");
-    thread::sleep(Duration::from_millis(1_500));
-    assert!(
-        !Path::new(survivor_marker).exists(),
-        "cleanup skipped the owned process group after reaping its leader"
-    );
+    assert_preseed_descendant_exited(reader);
 }
 #[cfg(unix)]
 #[test]
@@ -2541,6 +3019,14 @@ fn write_test_inrou_guest_images(inrou_dir: &Path, label: &str) {
         .expect("write test inrou rootfs");
     }
 }
+/// Packs `payload` as the only member of an Inrou bundle, at `archive_path`.
+fn pack_test_inrou_bundle(archive_path: &str, mode: u32, payload: &[u8]) -> Vec<u8> {
+    write_gzip_ustar(
+        Vec::new(),
+        &[BundleArchiveFile::new(archive_path, mode, payload)],
+    )
+    .expect("pack test Inrou bundle")
+}
 fn prepare_http_service_bundle(dir: &Path, label: &str) -> PathBuf {
     write_test_inrou_guest_images(&dir.join("http-service/inrou"), label);
     let bundle_file = dir.join("http-service/build/http-service.tgz");
@@ -2554,8 +3040,8 @@ fn prepare_http_service_bundle(dir: &Path, label: &str) -> PathBuf {
     .expect("pack direct HTTP service bundle");
     SyncManifestsArgs {
         app_manifest: None,
-        container: dir.join("container_manifest.json"),
-        service: dir.join("service_manifest.json"),
+        container: Some(dir.join("container_manifest.json")),
+        service: Some(dir.join("service_manifest.json")),
         bundle_file: Some(bundle_file.clone()),
     }
     .run()
@@ -2581,6 +3067,7 @@ impl MockHttpResponse {
 struct CapturedHttpRequest {
     method: String,
     path: String,
+    api_token: Option<String>,
     body: Vec<u8>,
 }
 #[derive(Clone, Debug)]
@@ -2602,8 +3089,8 @@ impl MockHttpServer {
     }
 
     fn start_with_mutation_transition(
-        routes: BTreeMap<String, MockHttpResponse>,
-        initial_routes: BTreeMap<String, MockHttpResponse>,
+        mut routes: BTreeMap<String, MockHttpResponse>,
+        mut initial_routes: BTreeMap<String, MockHttpResponse>,
         mutation_route: Option<String>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
@@ -2621,6 +3108,7 @@ impl MockHttpServer {
         let captured_requests = Arc::clone(&requests);
         let handle = thread::spawn(move || {
             let mut registered_pin_manifests = BTreeMap::<String, Vec<u8>>::new();
+            let mut pin_transaction = None::<String>;
             let mut mutation_requested = false;
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -2630,11 +3118,36 @@ impl MockHttpServer {
                         if request.path.is_empty() {
                             continue;
                         }
-                        let path = request.path.clone();
-                        mutation_requested |= request.method == "POST"
-                            && mutation_route.as_deref() == Some(path.as_str());
+                        // The path names the account, so tests configure this read by its suffix.
+                        let reads_permissions = request.path.ends_with(MOCK_PERMISSIONS_ROUTE);
+                        // Only the node learns the hash of a registration that the CLI signs.
+                        let reads_pin_transaction = pin_transaction.as_ref().is_some_and(|hash| {
+                            request.path
+                                == format!(
+                                    "/v1/pipeline/transactions/status?hash={hash}&scope=global"
+                                )
+                        });
+                        let path = if reads_permissions {
+                            MOCK_PERMISSIONS_ROUTE.to_owned()
+                        } else if reads_pin_transaction {
+                            MOCK_PIN_TRANSACTION_ROUTE.to_owned()
+                        } else {
+                            request.path.clone()
+                        };
+                        if request.method == "POST"
+                            && mutation_route.as_deref() == Some(path.as_str())
+                        {
+                            mutation_requested = true;
+                            if matches!(
+                                path.as_str(),
+                                "/v1/soracloud/apps/deploy" | "/v1/soracloud/apps/upgrade"
+                            ) {
+                                mock_commit_app_status(&mut routes, &request.body);
+                            }
+                        }
                         let fee_quote_response = mock_fee_quote_response(&request);
                         let pin_registration = mock_sorafs_pin_registration(&request);
+                        let signatures = mock_request_signatures(&request);
                         let is_pin_registration =
                             request.method == "POST" && request.path == "/v1/sorafs/pin/register";
                         captured_requests
@@ -2647,9 +3160,27 @@ impl MockHttpServer {
                             initial_routes.get(&path).or_else(|| routes.get(&path))
                         }
                         .cloned();
+                        // Read-only polling fixtures can return one stale snapshot per path.
+                        if mutation_route.is_none() {
+                            initial_routes.remove(&path);
+                        }
+                        let configured_response = configured_response.map(|mut response| {
+                            if let Some(hash) =
+                                pin_transaction.as_ref().filter(|_| reads_pin_transaction)
+                            {
+                                response.body = String::from_utf8(response.body)
+                                    .expect("mock transaction state is UTF-8")
+                                    .replace(MOCK_PIN_TRANSACTION_ROUTE, hash)
+                                    .into_bytes();
+                            }
+                            mock_complete_draft(&path, signatures, &mut response);
+                            response
+                        });
+                        // A route with an error status stands for a failing node. One with `202`
+                        // stands for a node that admits the transaction and answers wrongly.
                         let pin_registration_response = configured_response
                             .as_ref()
-                            .filter(|_| is_pin_registration)
+                            .filter(|response| is_pin_registration && response.status == "200 OK")
                             .and(pin_registration.as_ref())
                             .map(mock_sorafs_pin_registration_response);
                         let pin_registry_response = if configured_response.is_none()
@@ -2681,6 +3212,11 @@ impl MockHttpServer {
                                     (response, "200 OK")
                                 } else if let Some(response) = pin_registry_response {
                                     (response, "200 OK")
+                                } else if reads_permissions {
+                                    (
+                                        mock_permission_page(&[mock_platform_permission()]),
+                                        "200 OK",
+                                    )
                                 } else {
                                     (
                                         MockHttpResponse {
@@ -2697,14 +3233,20 @@ impl MockHttpServer {
                         if status == "202 Accepted" {
                             let registration =
                                 pin_registration.expect("accepted pin registration was decoded");
+                            pin_transaction = Some(registration.tx_hash_hex);
                             registered_pin_manifests.insert(
                                 registration.manifest_digest_hex,
                                 registration.manifest_payload,
                             );
                         }
+                        let semantics = if reads_permissions {
+                            "x-iroha-account-permission-semantics: effective-v1\r\n"
+                        } else {
+                            ""
+                        };
                         if let Err(error) = write!(
                             stream,
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {}\r\n{semantics}Connection: close\r\n\r\n",
                             response.body.len(),
                             response.content_type
                         ) {
@@ -2741,6 +3283,19 @@ impl MockHttpServer {
             .expect("lock captured requests")
             .clone()
     }
+}
+/// End of the path that reads the effective permissions of one account.
+const MOCK_PERMISSIONS_ROUTE: &str = "/permissions/query";
+/// Route key for the state of the last pin registration that the mock node admitted. A configured
+/// body names the transaction with this same text.
+const MOCK_PIN_TRANSACTION_ROUTE: &str = "mock-pin-transaction";
+/// The permission of the platform operator, which the mock node grants to every account.
+fn mock_platform_permission() -> Permission {
+    Permission::new("CanManageSoracloud".into(), Json::new(()))
+}
+fn mock_permission_page(permissions: &[Permission]) -> MockHttpResponse {
+    let page = iroha::collections::Page::last(permissions.to_vec());
+    MockHttpResponse::json(json::to_vec(&page).expect("encode permission page"))
 }
 fn mock_fee_quote_response(request: &CapturedHttpRequest) -> Option<MockHttpResponse> {
     if request.method != "POST"

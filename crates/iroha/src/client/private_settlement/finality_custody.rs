@@ -61,6 +61,8 @@ pub enum FinalityPhase {
     Register,
     Finalize,
     Abort,
+    /// Global finality through the last eligible Finalize height. Carries no outcome.
+    ExpiryBoundary,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
@@ -105,6 +107,8 @@ pub struct PendingFinalityTerminal {
 
 #[derive(Clone, Debug, Default)]
 pub struct PendingFinalityRecord {
+    /// Fee guard retained across lookups of older carriers. Never authorizes Expired or release.
+    pub ordinary_abort_closed: bool,
     pub prefix: Option<PendingFinalityPrefix>,
     pub register: Option<PendingFinalityPin>,
     pub terminal: Option<PendingFinalityTerminal>,
@@ -134,6 +138,7 @@ struct StoredTerminal {
 #[derive(Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha::client::PrivateSettlementPendingFinalityRecordV1")]
 struct StoredRecord {
+    ordinary_abort_closed: bool,
     prefix: Option<StoredPrefix>,
     register: Option<StoredPin>,
     terminal: Option<StoredTerminal>,
@@ -147,6 +152,7 @@ impl StoredRecord {
             })
         }
         Ok(PendingFinalityRecord {
+            ordinary_abort_closed: self.ordinary_abort_closed,
             prefix: self
                 .prefix
                 .map(|stored| {
@@ -201,6 +207,7 @@ fn encode_record(
         }
     }
     let stored = StoredRecord {
+        ordinary_abort_closed: record.ordinary_abort_closed,
         prefix: record
             .prefix
             .as_ref()
@@ -349,6 +356,8 @@ impl BoundPrivateSettlementFinality {
             && (prefix.lookup.height < 2
                 || prefix.checkpoint.height() == 0
                 || prefix.checkpoint.height() > prefix.lookup.height
+                || (prefix.lookup.phase == FinalityPhase::ExpiryBoundary
+                    && prefix.lookup.identity.is_some())
                 || (prefix.lookup.phase == FinalityPhase::Register
                     && prefix.lookup.identity.is_none()))
         {

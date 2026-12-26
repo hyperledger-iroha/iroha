@@ -117,6 +117,12 @@ the identities it depends on.
 | Kernel | Sequencing, framing, atomic publication and restricted recovery |
 | Migration | A bounded implementation between storage definitions, with a cursor schema, metering and deterministic failure behaviour |
 
+The baseline `iroha.parameters.v1` descriptor fixes the original consensus key list
+to `[BlsNormal]`. Its canonical bytes contribute to every selection that includes it.
+Fresh-network defaults also allow `MlDsa`. The signed genesis and subsequent committed
+policy determine which keys a network admits. Changing those defaults must preserve
+the [baseline descriptor](runtime_baseline_catalog.json).
+
 **Native identity.** Machine code differs across compilers and targets, so a native definition's
 descriptor binds its observable semantics (errors, events, metering) and a reference-source closure
 digest: the handler plus every shared helper, generated code and dependency implementation it
@@ -175,13 +181,63 @@ selection_id = H(canonical RootSelection)
 
 - An execution root (the global chain, or a data space with an independently signed root,
   `sumeragi.md` §11) has exactly one selection at each height, derived from the authenticated
-  predecessor State plus the change set scheduled for that height.
+  predecessor State and the ordered changes that activate at that block start.
 - Bindings, installed storage, host semantics and system hooks are root-wide. A data space inside a
   root may only add restrictions on what its routed transactions use.
 - **Closure.** Every dependency of an active definition is active or installed, through services,
   host profiles and migrations. Every active interface has exactly one bound implementation. Every
   live obligation keeps its completion closure (7.2). A change set that would break closure is
   rejected.
+
+### 3.4 Optional signed global foundations
+
+An original global genesis may sign one `SetParameter` that names a founding recipe.
+Its canonical JSON payload is the lowercase hexadecimal ID of the recipe's selection.
+The release compiles each closed recipe from the baseline and these additions alone
+(`runtime/catalog/global_foundation.rs`):
+
+| Parameter | Additions | Change to the baseline | `runtime::catalog` constructor |
+|---|---|---|---|
+| `runtime_private_swap_foundation_v1` | `iroha.private_swap.v1` | five bindings and four empty tables | `private_swap_genesis_parameter_v1` |
+| `runtime_sccp_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2` | two bindings, five rebindings, two empty tables and one verifier hook | `sccp_genesis_parameter_v1` |
+| `runtime_sorafs_reliability_foundation_v1` | `iroha.sorafs.reliability.v1` | seventeen existing SoraFS bindings move to its implementation; no interface or table is added | `sorafs_reliability_genesis_parameter_v1` |
+| `runtime_citizen_referenda_foundation_v1` | `iroha.governance.referenda.v1` | one binding, two rebindings and two empty tables | `citizen_referenda_genesis_parameter_v1` |
+| `runtime_sccp_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.governance.referenda.v1` | three bindings, seven rebindings, four empty tables and one verifier hook | `sccp_citizen_referenda_genesis_parameter_v1` |
+| `runtime_npos_election_foundation_v1` | `iroha.npos.election.v1` | one candidate registration binding selects [weighted elections](npos_election.md) | `npos_election_genesis_parameter_v1` |
+
+A recipe grants no child administrator authority and changes no service profile.
+Omitting every recipe preserves ordinary global genesis. A published recipe is
+frozen, since every replay of a founded network recompiles it. Another composition
+is another recipe under its own identity.
+
+Names of the form `runtime_<name>_foundation_v<number>` are reserved in an original
+genesis. A genesis that signs one this release does not publish is invalid. It never
+starts on the baseline selection instead, so a misspelled recipe or one from another
+release cannot go unnoticed.
+
+A network founded with `runtime_sccp_foundation_v1` or
+`runtime_sccp_citizen_referenda_foundation_v1` can activate SCCP route revisions
+without a governed runtime change (`sccp.md` §4.14.8). Neither recipe selects a profile
+version or authorizes a route. This release compiles no SoraFS authority services
+(`iroha.sorafs.authority_governance.v1`) for a root that has selected the SCCP accounting, whether
+at genesis or by change set. Such a root needs a release that composes them first.
+
+`iroha.governance.referenda.v1` has no such limit. A baseline root, or one founded with
+`runtime_citizen_referenda_foundation_v1`, selects it and `iroha.sorafs.authority_governance.v1` in
+either order and reaches the same World schema.
+
+The original authenticated source, global scope, exact selection and transaction
+coordinate must agree on a pristine overlay. Repetition, a second recipe, a child
+recipe alongside this one, another scope or any other payload is invalid. The
+executed genesis must retain the marker and the same selection. Only original
+publication of the recipe's exact set of native implementations gives its marker
+meaning. The same custom value on a baseline root or one that published those
+implementations by change set is inert. On a root founded with a selection, executor defaults and later
+parameter writes cannot replace or retire its marker. The committed lineage starts
+at the signed selection and requires its published definitions. Subsequent changes
+use the normal governed transition rules. A running root cannot opt in by reset,
+replay of the parameter, or local configuration. It adopts the same addition by an
+ordinary governed change set.
 
 ## 4. Change rules
 
@@ -211,6 +267,13 @@ running release does not implement yet is rejected; there is no interim path.
 - The foundation's baseline profile uses LtHash16 over installed canonical World entries.
   State-level transaction membership, runtime policy and commit topologies are among
   the owners imported when the root adopts the keyed commitment.
+- The release catalog also compiles a candidate for a fresh universal root in
+  `ReleaseCatalog::keyed_genesis_foundation`. It retains the application kernel,
+  services and bindings, selects the keyed commitment, installs the complete State
+  storage and activates `CanReadStateRow`. It needs no import of predecessor data.
+  Its closed publication set excludes the LtHash commitment. The first parent is the
+  empty tree of the selected schema. Production founding still requires the signed
+  genesis to bind this selection and the policies used in its first execution.
 - The universal root can adopt `iroha.keyed-state.radix-blake3.v1` through two
   governed change sets. The first selects the kernel whose descriptor names the
   complete set of existing State storage owners. The second installs those owners
@@ -314,7 +377,8 @@ place so neither storage version is corrupted, and a certified repair resumes or
 sets, restrictions and retirements. The admins of a permissioned data space govern that data
 space's own selection and nothing else. Every rule that decides whether a change set is valid
 (provenance requirements, notice, the checkpoint startup floor) comes from committed State, never
-from node configuration. The notice policy is the committed parameter `runtime_upgrade_policy_v1`.
+from node configuration. Parliament reads notice and the ordinary support window from
+`runtime_upgrade_policy_v1`. A permissioned data space uses its committed administrator policy.
 The provenance policy is the committed parameter `runtime_provenance_policy_v1`: its trusted release
 signers vouch for the build, SBOM and SLSA evidence of what a change set publishes. While it is
 committed, Parliament admits a proposal that schedules a change set only with valid endorsements
@@ -337,14 +401,32 @@ genesis-signed execution policy and the governance authority.
    selection stays active.
 3. **Attest.** Each validator attests on chain that its release executes the exact successor
    selection, bound to the expected predecessor selection, the transition and obligation closure,
-   the kernel and commitment profiles, the committee epoch, the checkpoint it tested and a validity
-   interval. A compact catalog commitment can carry the per-definition detail. Supporting
-   definitions A and B separately does not establish support for their composition.
-4. **Activate.** Governance approval schedules the change set at its effective height. At the
-   start of that height it activates only if every committee member attested for the current
-   committee and the notice elapsed in committed time; otherwise it lapses and never applies.
-   Attestations are revalidated at activation; a committee change requires them again.
-5. **Stop the unsupported.** A node whose release cannot execute the successor selection stops voting
+   the kernel and commitment profiles, the checkpoint it tested and a validity interval. A compact
+   catalog commitment can carry the per-definition detail. Supporting definitions A and B
+   separately does not establish support for their composition. The statement binds the
+   validator key independently of the roster. Admission checks that key against the committee
+   supplied by State. The signed interval must cover the entire support window. For a given
+   change set and validator, the signed pair
+   `(valid_until, tested_checkpoint)` must be lexicographically at least the retained pair.
+   A valid tie replaces the retained statement. A refused relay leaves it intact.
+   The node checks the same admission rules before returning a signed draft.
+   From committed height `t` the first possible transaction is at `t + 1` and the
+   earliest block start that could observe it is `t + 2`. If that height would
+   overflow or fall at or after the exclusive end, the node refuses the draft.
+   A single-height window therefore requires inclusion before its opening.
+4. **Activate.** The effective height `H` opens the support window `[H, H + W)`. At each
+   block start `h` in that window, activation requires elapsed notice in committed time,
+   a valid statement from every key on the committee for `h` and a successor that still
+   applies. A retained statement counts when its key rejoins. A newly seated key with
+   no counting statement must attest. The adoption record (section 13) keeps its committee
+   binding.
+
+   Admission checks the ready committee for the block carrying the instruction. Activation
+   checks the committee scheduled to vote at `h`. Both come from the authenticated schedule
+   in parent State. A missing or pending slot supplies no authority. A newcomer's statement
+   included during `h` can first count at `h + 1` because activation precedes transactions.
+5. **Stop the unsupported.** Each intermediate successor in an ordered batch must also be
+   supported. A node whose release cannot execute a successor selection stops voting
    and executing before the boundary, reports the selection and height in `/status` and telemetry,
    and resumes after its release is replaced. It never classifies a valid upgraded block as invalid.
    Block start returns `StateStorageAdmissionError::UnsupportedRuntime`, whose reason names the
@@ -353,18 +435,33 @@ genesis-signed execution policy and the governance authority.
    `/v1/sumeragi/status` and telemetry. `GET /v1/runtime/release` names an unsupported scheduled
    successor before the boundary.
 
-- **All `n`.** Attestation comes from every validator, not a quorum: of `q = n − f` reports, `f` may
-  be Byzantine, leaving `q − f` honest upgraded validators, fewer than `q`. One Byzantine validator
-  can therefore delay an activation until governance rotates it out. Certificates still carry
-  exactly `n − f` votes.
-- **Scheduling.** Block `H` runs under the predecessor selection plus the change set scheduled for
-  `H`, applied before ordinary execution; a change submitted during `H` takes effect at `H + 1` at
-  the earliest. Compatible scheduled changes are ordered canonically; conflicting preconditions are
-  rejected. Migration, schema selection and State publication are atomic.
+- **All `n`.** Every validator on the activation committee must attest. Among `q = n − f`
+  reports, `f` may be Byzantine, leaving only `q − f` honest upgraded validators. One
+  withholding validator can still block activation through the deadline. Ordinary elections
+  can seat a replacement when an eligible spare exists. The window leaves election rules
+  unchanged. Certificates still carry exactly `n − f` votes.
+- **Support window.** `RuntimeUpgradePolicyV1` requires a positive `u64` field
+  `support_window_blocks` alongside `activation` and `disable`. Ordinary and anonymous
+  Parliament enactment freeze its value `W` in `ChangeSetRecordV1` at scheduling. A child
+  administrator certificate binds its own root's committed policy, including `W`. Proposal
+  admission and scheduling reject overflow of `H + W`. The provisional ordinary default
+  is 10,800 blocks pending owner confirmation. Certified one-time Taira plans and the
+  binding change to the Spartan wallet ledger implementation require `W = 1`. The signed
+  notice and change-set identity keep their existing fields.
+- **Scheduling.** At block start `h`, process scheduled changes with `H ≤ h` in `(H, id)`
+  order. A change with the expected predecessor waits for support or elapsed notice.
+  Once one change waits, all later due changes wait too, even if the selection identity
+  would stay unchanged. A waiting change lapses at its own last height `H + W − 1`.
+  An unblocked change lapses on a predecessor mismatch or a structural rejection,
+  including failure to preserve a live obligation. Waiting publishes no event. A lapse
+  records the identity and height.
+  The keyed State rehearsal lists missing keys when support is the first unmet condition.
+  Migration, schema selection and State publication are atomic.
 - **Notice.** An ordinary change becomes eligible only when it has both waited the minimum number of
   blocks and reached `time ≥ max(proposal_time + notice, approval_time + approval_cushion)`, with
-  times taken from committed block time. The policy in force when the proposal is admitted is frozen
-  for it. Notice is a lower bound: it never bypasses governance and never produces empty blocks.
+  times taken from committed block time. Proposal admission freezes the minimum notice.
+  A later policy change can affect the window until scheduling, without changing that notice.
+  The window never bypasses governance or produces empty blocks.
   Recommended committed defaults, set through the same parameters on both networks:
 
   | Action | Taira | Minamoto |
@@ -392,12 +489,110 @@ genesis-signed execution policy and the governance authority.
   profiles: each peer advertises the host profiles its release implements
   (`iroha_p2p::HostProfileSet`), and a node refuses a peer that lacks one its committed selection
   activates (`RequiredHostProfiles`, refreshed whenever a change set activates).
+  Both sides of an activation present the original signed genesis `execution_policy_hash`,
+  including after checkpoint restart. This field identifies the boot policy. A later selection
+  or fee update never replaces it with a height-dependent digest. A lagging peer that already
+  implements the required profiles can therefore connect and catch up.
 - **Fees.** The predecessor fee-policy cut (`StateTransaction::root_fee_policy`) is preserved across
   transitions.
+
+### Support under the ordinary election
+
+At the committed B−1 snapshot, use
+`sumeragi::schedule::assess_upgrade_rotation(snapshot, id, statement_limit, budget)`
+to inspect one open universal change. This reads the signed NPoS parameters
+and exact funded native boundary. It returns the actual E+2 preparation
+commitment, its ordered seats and the unsupported incumbents absent from
+that target. A separate outcome identifies an insufficient eligible pool.
+Exceeding the caller's retained-statement cap reports the required count
+before traversing statements. The check reads one change and verifies at
+most 62 distinct signatures across the two committees. The cap affects
+only local inspection. The native preparation and all its charges are
+released before the report returns.
+
+For each target key, retained full-window support counts even across an
+intervening absence. A missing key can first submit at B if seated now,
+at B+1 if joining in E+1, or at J on first joining in E+2. These heights
+describe conditional membership. They confer no permission to submit in
+an intervening absence or after expiry. If every missing key can submit
+before J, support can suffice at J even with a single height left. A key
+that first needs to submit at J delays that bound to J+1. Both bounds
+require a block start within E+2 and before H+W. A missing incumbent
+that remains elected can still prevent progress. Read the key list
+alongside the bound.
+
+The report never changes ranking or nominates a replacement. It assumes
+ordinary finality, complete readiness and timely participation. It does
+not predict earlier activation or competing changes. Block start still
+checks the ready authority, elapsed notice, predecessor, obligations and
+release support against committed State.
+
+### Proposed one-election replacement rehearsal
+
+`sumeragi::schedule::rehearse_upgrade_election` answers a read-only question
+for a universal NPoS root. Which peers would ordinary ranking select after
+excluding at most f incumbents missing signed support for one election? It
+does not authorize or install a committee. The existing signed NPoS policy
+has no such exclusion. A Parliament vote to schedule a runtime change alone
+does not authorize withholding a seat.
+
+At boundary B of epoch E, use pristine B−1 State, the authenticated pulse,
+the committed election policy, unchanged E+1 membership and authority
+generation, and the earliest
+scheduled change in (effective height, identity) order. Require the ordinary
+window to have opened by B−1. Verify each incumbent's retained statement
+against that record, the full frozen interval and the carrier committee.
+Reject inconsistent retained support. A tested height is a signed claim,
+not proof that a release was tested. Missing support is neither evidence of
+misconduct nor consent to activation.
+
+Rehearse E+2 with the same seed and canonical ranking, proof of possession,
+tenure and bonded XOR checks. Never shrink the ordinary target or the
+incumbent size to obtain a result. This read scans the scheduled records
+and retained support, checks at most 31 current signatures, and repeats
+the funded election source pass with an exclusion set of at most ten keys.
+Native materialization always supplies its original unfiltered target.
+The diagnostic uses the same charged preparation constructor to validate
+the proposed membership against the exact E+1 authorization. It returns
+only the change identity, at most 31 peers, the carrier interval and the
+canonical proposed transition identity. The latter commits to the
+selecting anchor, seed, eligibility, target epoch and interval, preparing
+authority, ordered keys and possession proofs. The diagnostic releases
+its preparation and all temporary allocation charges before returning.
+It creates no boundary capability or credentials. The pair of identities
+is a comparison result. An owner decision and a separately authenticated
+mandate would still be necessary to authorize even this exact pairing.
+
+Conditional progress requires full E+1 preparation, exact incumbent quorum
+finality, continued custody, a ready authenticated handoff, timely inclusion
+of every newcomer's support and elapsed notice. For the first E+2 height J,
+newcomers can submit at J under the incumbent selection. Activation first
+becomes possible at J+1, requiring J+1 < H+W and a successor that still
+preserves all live obligations. If L is the inclusive last height of E+2,
+the last such carrier is min(L, H+W−1)−1, with checked arithmetic.
+An empty interval has no valid pair of consecutive heights. The
+[isolated Lean lemmas](../formal/lean/tools/UpgradeRehearsal.lean) prove
+maximality and emptiness over natural heights given an already open
+window. They assume the authenticated roster remains unchanged for the
+pair. They do not establish authority or finality. Any delay consumes
+more of the window.
+Insufficient spares or time cannot waive support. Current rules retain the
+selection until ordinary activation or deterministic lapse.
+
+TODO: An owner decision on a separate governed election definition must
+precede a binding implementation. Bind any authorization to the exact
+change, network, root, selection epoch, target interval and original
+authority. Limit authorization to one attempt including cancellation,
+with no automatic renewal or exclusion after it. Resolve censorship risk,
+notice for the exclusion itself and competing changes before adoption.
+Independent data space administrators cannot change the universal roster.
 
 ## 7. Retirement and deletion
 
 ### 7.1 Restrictions
+
+The heights in this table apply only once the restriction belongs to the committed selection.
+A delayed activation leaves earlier blocks under their original selection.
 
 | State | Applies to | Meaning |
 | --- | --- | --- |
@@ -470,6 +665,8 @@ and full disabling follows once completion has drained or been transferred.
 | Multisig proposals | Captured resolved closure; a changed closure requires renewed approval (8.2) |
 | Migrations | Committed cursor, write barrier and resumption; suspension and certified repair (5.4) |
 | AMX participations | Completion capabilities until decision and settlement |
+| Atomic private settlement bundles | Finalize and Abort complete a registered bundle and run under completion-only; a successor keeps both executable until Finalize, Abort or expiry releases its Prepare locks (`runtime/obligations.rs`) |
+| KAGEMUSHA ledger reserves | For `KagemushaWalletLedgerV1`, reserve registration, verifier installation, activation and Load are new work. Unload, its suffix stages, fee claims, load closing, abandonment and the retained certificate, credential and Request complete issued exposure. Ordinary issuance pins the completion dependencies until a selected, authenticated liability index proves a full drain. See [KR2 accounting](kagemusha_first_release_goals.md#ordinary-redemption-accounting). |
 
 Re-enabling never resurrects cancelled transactions or runs skipped triggers.
 
@@ -501,6 +698,9 @@ checkpoint later than the last block that used an old version, nobody needs that
   | Oldest-start recovery window | At least 7 days | At least 30 days |
   | Notice before raising the startup floor | 24 hours | 7 days |
 
+- **Boundary authority.** The executing root must select keyed State to ratify an adoption
+  anchor or raise a startup floor. A World-only store needs replay from genesis and cannot
+  honor the resulting code retirement, even if every validator signs the boundary.
 - **Advancing the floor.** The new floor checkpoint is at least the recovery window old when the
   change takes effect; at least `q` validators have restored from it and caught up; three
   independent custodians hold the checkpoint and every later block; and the outgoing code's release
@@ -690,10 +890,35 @@ functionality that stays live (7.4).
 
 ## 13. Adopting a running network
 
-Taira does not reset. A running network adopts the foundation once, at a checkpoint of its own
-chain that becomes its trust anchor. Accounts, assets, contracts and block history survive.
+A running network adopts the foundation once, at a checkpoint of its own chain that becomes its
+trust anchor. The network's authorization specifies what crosses that boundary. Taira preserved
+accounts, assets, contracts and block history at adoption. Keep the original
+network ID, genesis and complete ledger for updates. A separate Taira network
+may start from a [full-state signed genesis](account_id_commitment.md#92-owner-decision-and-taira)
+only after independent verification of continuity and authorization. Retain
+the original ledger under its original identity. A new network cannot
+authorize a protocol change on either root.
+The current live selection stays immutable. Each incompatible definition
+requires a governed successor and each affected obligation requires a verified
+migration. A passing archive audit by itself grants no authority to install a
+candidate snapshot or change the voting suite.
 
-Taira adopted it at its upgrade checkpoint `H` with iroha a660d601da. That release's one-time import
+Minamoto has not adopted. The owner's decision of 2026-12-13 limits its one-time import to
+[XOR balances and claimability](account_id_commitment.md#93-minamoto). Minamoto keeps its chain
+and certified history. Prove the predecessor World at checkpoint `H`, the selected XOR definition, every
+holding and the independent supply. Verify the commitment mapping and controller access,
+including derived custody and escrow release conditions. Reconcile every holder, scope and
+quantity and the total supply exactly. Any missing or extra row, rounding or loss of access
+blocks adoption.
+
+Verify SORA 2 burns and reconcile applied mints and service reservations. Preserve unpaid
+claims, review cases and all payment exclusions without issuing duplicate XOR. Governance
+must bind these checks and the imported State root to the same anchor. Each validator verifies
+the evidence and independent read-back before attesting. Unrelated predecessor stores are
+outside the import. A reset or silent loss of obligations is prohibited. Delete the one-time
+import and predecessor decoder after adoption.
+
+Taira adopted the foundation at its upgrade checkpoint `H` with iroha a660d601da. That release's one-time import
 read the predecessor's (iroha f31b64d8c5) State at `H` and proved the World against block `H`'s
 certified World root under the predecessor's root rule. It mapped every predecessor field onto a
 storage definition of the baseline catalog and founded the runtime definitions and selection on the
@@ -714,8 +939,8 @@ What persists is the checkpoint:
    kernel's own storage, with the statement of every validator: each derives the record from
    its own store and signs only after checking it against its own certified history, and those
    statements are the authority, so any account relays them
-   ([as built](runtime_upgrades.md#checkpoint-records)). Taira's is ratified once its
-   validators run a release with these records and activate the lifecycle State. New nodes can
+   ([as built](runtime_upgrades.md#checkpoint-records)). Ratification requires the lifecycle
+   State and a keyed commitment at execution. A fresh genesis needs no adoption anchor. New nodes can
    then start from the anchor or a later checkpoint and verify forward instead of trusting
    configuration, once a store records its boundary durably and a checkpoint can be transferred
    (section 14, step 5). The startup re-validation of Taira's signed genesis policy stays until
@@ -775,9 +1000,10 @@ not a date: it happens once everything its first selection needs is implemented 
    profiles, restrictions, completion capabilities, the deferred-kind rules for every obligation the
    adopted State carries (triggers, multisig, AMX), expectations and deferred consent, stable
    rejection codes and event envelopes. Done for the universal root: change sets with proposal
-   through Parliament, the committed notice and provenance policies, all-`n` attestation bound to
-   the committee and signed by each node for its own release, scheduling, activation and lapse at
-   block start, the unsupported-node stop with a reason naming the selection, stable rejection
+   through Parliament, the committed notice and provenance policies, all-`n` attestation that
+   names its validator, is retained across committee changes for continuing members and is
+   signed by each node for its own release, a bounded support window, activation and lapse
+   at block start, the unsupported-node stop with a reason naming the selection, stable rejection
    codes and lifecycle events, handshake host profiles, and native escrow obligations, whose
    continuations and completions run through admission closure and completion-only and which no
   activation strands. Deferred consent (8.2) is selected through the independent
@@ -795,8 +1021,9 @@ not a date: it happens once everything its first selection needs is implemented 
    selection and undo remain intact. Required definitions and storage remain retained; changing
    root-wide kernel, commitment or services profiles still requires draining. A migration's cursor is the kernel's own obligation,
    and the emergency panel suspends a running migration by closing its admission. The lifecycle
-   State is compiled over the baseline, Time, Ironwood and Ironwood-with-Time families, so a
-   root activates it from the selection it executes.
+   State is compiled over the baseline, Time, Ironwood and Ironwood-with-Time families.
+   The catalog also indexes their exact lifecycle and contract bridge replacements under
+   the Parliament and C10 service compositions.
    The independent native escrow capture service now prepares a custody-bound original closure
    before funding, retains it beside the frozen escrow row, and runs direct continuations and
    completions under that context with their original step. Its activation drains earlier custody;
@@ -834,11 +1061,14 @@ not a date: it happens once everything its first selection needs is implemented 
    in the effect's own transaction, so the certified World state root of `R` binds receipt,
    effect and terminal status together, and the block start seals the admitted receipts against
    those rows; the native output graph stays closed. Restore requires exactly one receipt per
-   executed attempt. No compiled services profile composes the service, so G3 application
-   still refuses before effects. Compose the service and qualify the owner. Production
-   qualification remains `None`;
-   candidate certificates never enact, and other proposal effects remain open. Neither this
-   corridor nor the runtime emergency panel gets a temporary substitute on Taira. The panel's containment is implemented
+   executed attempt. The anonymous Parliament addition composes the result service and
+   installs all five tables. Selection alone grants no proposal authority. A production
+   purpose requires qualified ballot authority or the exact retained and activated
+   [network bootstrap](runtime/taira_parliament_bootstrap_v1.md). The latter names a proposer
+   for runtime attempts only. Parliament still decides the proposal and every validator
+   must attest the resulting schedule. General ballot qualification remains `None`.
+   Candidate certificates never enact. Real-peer qualification and other proposal effects
+   remain open. The panel's containment is implemented
    (`runtime_emergency_panel_v1`, `ContainRuntimeV1`, renewal and expiry), with its bound
    ratification case: governance proposals and approvals that address a contained definition
    record review progress, a renewal needs it, and the containment resolves once change sets take
@@ -854,7 +1084,7 @@ not a date: it happens once everything its first selection needs is implemented 
    Taira and deleted with the predecessor's root rule; the upgrade checkpoint as the history
    boundary that Kura checks against the stored block and below which no snapshot is restored;
    the committed checkpoint policy; the adoption anchor and the startup floor as committed
-   records requiring every validator's statement against its own certified history;
+   records requiring a keyed selection and every validator's statement against its own certified history;
    the boundary they set; checkpoint production at the heights the committed policy names and
    retention of what it keeps, in a checkpoint store beside the rolling snapshots; and the
    operator routes and CLI for anchor statements and relaying every validator's statements.
@@ -893,7 +1123,7 @@ not a date: it happens once everything its first selection needs is implemented 
    builds. Done: `iroha3d --check-replay`, which replays a copy of a stopped store with the
    candidate from its newest authenticated snapshot (or signed genesis) and names the first
    differing commitment component or the first missing body; and the operator route
-   (`POST /v1/runtime/upgrades/draft`, `iroha runtime upgrade draft`) that drafts an addition's
+   (`POST /v1/runtime/upgrades/draft`, `iroha ops runtime upgrade draft`) that drafts an addition's
    activation from the node's release catalog, and its counterpart for a migration's steps
    (`POST /v1/runtime/migrations/draft`); and the Taira launcher running `--check-replay`
    and `--check-storage` offline, without reading its runtime-signer descriptors. Still open: the
@@ -902,7 +1132,9 @@ not a date: it happens once everything its first selection needs is implemented 
    the gates of steps 2 to 6 passed. What those steps still lack reaches Taira through later
    releases and, where it changes execution, governed change sets. The keyed commitment reaches
    it through the two certified change sets of `specs/runtime/taira_keyed_state_v1.md`. Then the
-   acceptance journey (1.3).
+   acceptance journey (1.3). The [account ID commitment cutover](account_id_commitment.md#92-owner-decision-and-taira)
+   preserves Taira’s original genesis, elections, signatures and complete ledger. Each validator
+   verifies the restored obligations and certified history before adoption (section 13).
 8. **Later governed upgrades** on the running network, each using only extension contracts that
    already exist: the keyed commitment profile of `sumeragi.md` §16 (G.3), new rebinding
    implementations, specific migrations, the IVM instruction adapter (section 10), and independently
@@ -917,7 +1149,13 @@ registry holds every closure. The deferred-consent addition must account
 explicitly for the triggers and pending proposals registered before it activates, which carry no
 capture; it never infers earlier consent from the current selection.
 
-Minamoto adopts the foundation only after every gate passes on Taira.
+Minamoto adopts the foundation only after every gate passes on Taira, and only after the
+[account ID commitment](account_id_commitment.md) cutover is verified on Taira. Once
+Minamoto's selection contains `AccountId`, its layout cannot change on that network. Publish and
+verify the XOR reconciliation, account mapping, custody evidence, verified SORA 2 burn inventory
+and payment exclusions. Check version 1 remark resolution, ship version 2 remarks in Polkaswap
+and qualify the wallets, SDKs and claim service before adoption. The service must demonstrate
+durable reservation and recovery across its issuance pause (`account_id_commitment.md` §9.3).
 
 ## 15. Gates, costs and decisions
 
@@ -933,12 +1171,19 @@ Gates:
   specified. Deterministic simulator scenarios and named mutation tests cover each new safety or
   liveness rule.
 - For every nesting of unknown and inactive envelopes, every release stops at the same envelope.
-- Stale-committee attestations and interrupted activations are refused or resumed as specified.
+- Departed members' attestations count for nothing, continuing members' attestations survive a
+  committee change, and interrupted activations are refused or resumed as specified.
 - Restriction never strands an obligation: AMX escrow, a migration cursor, a scheduled trigger and a
   multisig proposal each complete, suspend or require renewed approval as specified.
 - No implementation touches storage it did not declare, by test-build access tracing kept apart
   from the undo journal (which cannot record reads, `mv/storage.rs`) and by storage capabilities in
-  production.
+  production. The [family write inventory](runtime_baseline_family_writes.tsv) covers the
+  listed paths of the three consensus-key instructions. The test executes each boxed
+  instruction in a fresh child transaction and counts distinct touched keys before applying
+  it. A repeated write counts even when the value is unchanged. Disabling an indexed key
+  writes the key alone. A deliberately incomplete reverse index exercises the repair write.
+  This evidence cannot establish the read or scan set, exclude unexercised writes or enforce
+  the native bundle's declarations. Those remain release gates.
 - Existing calls, rejections, contract hashes and event consumption, from older SDK and indexer
   builds too, survive an unrelated addition.
 - A node started from a checkpoint reaches the same tip and roots as one that replayed, and a
@@ -1008,7 +1253,7 @@ terminal envelope, at the committed maximum Pipeline and Time growth, covers the
 entire candidate count allowed by the immutable FASTPQ source and output profiles.
 Having room for just one V2 input does not suffice when unchanged candidate
 assembly admits more. This support check preserves candidate feasibility across
-the effective-height boundary without changing the predecessor's admission or
+the activation boundary without changing the predecessor's admission or
 activation rules. A release refuses to sign support for an infeasible successor;
 the existing all-validator attestation requirement still decides activation.
 
@@ -1105,8 +1350,8 @@ window enters V2; V1-only windows retain their existing verification rules.
 #### Finality-reader activation prerequisite
 
 Every finality reader that will advance beyond activation MUST be rebuilt with
-this successor's data-model validation, even where `wire_schema_hash` (`9d96f872` in this
-release) and the IVM ABI (`7531b45d`) match. Wire compatibility does not imply
+this successor's data-model validation, even where the wire schema hash
+and IVM ABI match. Wire compatibility does not imply
 support for selected output semantics. In particular, the predecessor decoder's
 `validate_output_merkle_cache` → lifecycle `validate_state` rejects unavailable
 Time/Pipeline markers, certain typed-store repairs, and rejection-policy traces
@@ -1195,9 +1440,9 @@ transactions after activation; callers must not reinterpret their old receipts.
 
 #### Committed lifecycle activation readiness
 
-Lifecycle selection changes only through the ordinary committed runtime change-set
-path: Parliament approval, frozen notice, every current validator's authenticated
-release-support attestation, then activation at the committed effective height.
+Lifecycle selection changes through an approved change set after its frozen
+notice elapses. Activation requires authenticated support from every validator
+on the committee at the actual activation height inside the committed window.
 Node files and environment variables cannot select protocol activation. The
 `lifecycle_trace` configuration table is rejected. Readiness neither schedules nor
 applies a transition.
@@ -1206,9 +1451,11 @@ applies a transition.
 `network_id`, nullable `v2_activation_height`, `committed_height`, `active`, and
 `consensus_config_fingerprint`. All values derive from one acquired committed
 State view. The runtime's activated change-set lineage must reach its founded
-selection, with original identities, network, heights and activation ordering
-intact. Pending, lapsed and cancelled proposals never supply an activation
-boundary. Missing or inconsistent provenance refuses the response.
+selection, with original identities and network intact. Each activation height `h`
+must lie in its frozen window. Lineage follows `(h, H, id)` order, preserving the
+scheduled order for changes activated together. Pending, lapsed and cancelled
+proposals never supply an activation boundary. Missing or inconsistent provenance
+refuses the response.
 
 The nullable height identifies the governed activation that began the currently
 active uninterrupted lifecycle interval. It is absent until activation commits.

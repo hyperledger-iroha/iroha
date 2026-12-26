@@ -4,6 +4,44 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- `getBlock` returns `createdAt: null` for a block whose time Torii does not know (an empty
+  `created_at`) instead of failing, and refuses any other text that is not an RFC 3339 UTC time.
+
+- The ballot and contract alias methods return an unsigned draft, and their names now say so.
+  `governanceSubmitPlainBallot`, `governanceSubmitZkBallotV1`, `governanceSubmitZkBallotProofV1`
+  and `setContractAlias` are `draftGovernancePlainBallot`, `draftGovernanceZkBallotV1`,
+  `draftGovernanceZkBallotProofV1` and `draftContractAlias`. The old names are gone.
+
+- `encodeValidatorStakingValueV1` and `decodeValidatorStakingValueV1` accept the generations
+  and epoch authorizations of ML-DSA-65 committees: ML-DSA-65 rosters, the `pq_v1` beacon and
+  the version 2 activation of a voting upgrade. They now refuse every authorization that the
+  Rust `ValidatorEpochAuthorizationV1::validate` refuses.
+
+- Support hashing and submitting signed standalone `Executable::ContractCall`
+  transactions in the browser. Validate the contract invocation, gas limit
+  and authority witness using the same rules as signed contract batches.
+
+- Account-ID commitment, series step 6 (specs/account_id_commitment.md sections 5 and 6):
+  `SignedTransaction` carries the authority witness as its fourth field; the browser codec
+  writes `Single { algorithm, key }` and refuses a transaction whose witness is not one
+  structurally valid key that controls the payload authority. Connect `Approve` frames carry
+  `account_public_key`, the approval preimage signs its canonical frame, and approvals are
+  verified against that key (never a key read out of the account ID); `NexusAppClient`
+  refuses an approval that names no key or a key that does not control the account.
+  `buildCanonicalJsonRequest({ sign })` and `ToriiBrowserClient` `canonicalRequestAuth`
+  require `publicKey`, and atomic private settlement sponsor headers require
+  `x-iroha-public-key`. The native host is ABI 34 and admits account keys through
+  `accountPublicKeyAdmit`.
+
+- `ToriiClient` (Node) canonical requests now also send `X-Iroha-Public-Key`, strict padded
+  base64 of the signing key (specs/account_id_commitment.md section 6.3); the signed message
+  is unchanged and Torii treats the header as optional until the account-ID cutover.
+  `buildCanonicalRequestHeaders` sends it only with `includePublicKeyHeader: true`.
+  `ToriiBrowserClient` and `buildCanonicalJsonRequest` never send it, because the deployed edge's
+  CORS allow-list does not name it yet. A caller-supplied copy is treated like `X-Iroha-Account`:
+  it marks a client as credentialed (HTTPS required), and canonical, SoraFS reputation witness,
+  ISO 20022 operator and browser operator requests refuse it.
+
 - Added browser account QR reads and typed Explorer asset rows. Asset detail now reads
   the canonical `value` field returned by Torii.
 
@@ -71,7 +109,7 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 - Runtime upgrades use governed change sets (`specs/live_runtime_upgrades.md` §6) and the manifest API is
   removed. `listRuntimeUpgrades()` returns the `/v1/runtime/upgrades` snapshot (`ToriiRuntimeUpgradesSnapshot`):
-  the committed `selectionIdHex` and `selection`, the attesting `committee` and `committeeDigestHex`, and
+  the committed `selectionIdHex` and `selection`, the attesting `committee`, and
   items typing `idHex`, `effectiveHeight`, `predecessorHex`, `successorHex`, `status` (`Scheduled`, or
   `Activated`, `Lapsed`, `Cancelled` with a height) and `notice`, with the complete record kept losslessly
   as `record`. `proposeRuntimeUpgrade(changeSet, { provenance })` posts `{ change_set, provenance }`: an exact
@@ -436,8 +474,10 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   manifests use numeric version `1` with omitted optional fields. Retired
   defaults, aliases, numeric coercions, case folding, prefixed hashes, and bare
   asset-definition ids are rejected before use.
-- Hard-cut pipeline preflight to its current V1 shape: both IVM cycle limits
-  are required and fee-account fields accept only exact canonical I105 ids.
+- Pipeline preflight preserves the full unsigned 64-bit range of the IVM
+  instruction cap and positive ZK trace ceiling, using `bigint` above the safe
+  integer range. It rejects the retired admission cycle limit. Fee accounts
+  require canonical I105 ids.
   Live mutation fixtures now register universal accounts without domain input.
 - Hard-cut the Node/native signed-transaction boundary to the exact canonical
   `VersionedSignedTransaction` V1 wire. Native builders now emit that wire,

@@ -345,23 +345,73 @@ const _: () = {
     );
 };
 
-/// Measure and account a frame before streaming bytes into the original hasher.
+// Ordinary one-leg and supply frames fit on the stack. This bounds scratch
+// only. Larger bindings still stream under the same checked frame quota.
+const FRAME_SCRATCH_BYTES: usize = 1024;
+
+/// Charge the full canonical frame and its delimiter before emitting either.
 /// A failed write discards the incomplete hash; no output-sized allocation exists.
 pub(super) fn write_delimited_frame<T: norito::NoritoSerialize>(
     value: &T,
     remaining: &mut u64,
     writer: &mut dyn Write,
 ) -> io::Result<()> {
-    let length = reserve_frame(value, remaining)?;
-    writer.write_all(&length.to_le_bytes())?;
-    norito::core::write_canonical_to_writer(value, writer)
-        .map_err(|_| io::ErrorKind::InvalidData.into())
+    // Accounting scopes own the cost and refusal order of the counting pass.
+    if norito::core::encode_work_accounting_active() || norito::core::decode_limits_active() {
+        let length = reserve_frame(value, remaining)?;
+        writer.write_all(&length.to_le_bytes())?;
+        return norito::core::write_canonical_to_writer(value, writer)
+            .map_err(|_| io::ErrorKind::InvalidData.into());
+    }
+
+    // All inputs are immutable projections. A scratch miss or encoding error
+    // leaves both quota and output untouched for the streaming path below.
+    let mut scratch = [0; FRAME_SCRATCH_BYTES];
+    if let Ok(Some(size)) = norito::core::try_canonical_frame_into_scratch(value, &mut scratch) {
+        let length = charge_frame(size, remaining)?;
+        writer.write_all(&length.to_le_bytes())?;
+        return writer
+            .write_all(&scratch[..size])
+            .map_err(|_| io::ErrorKind::InvalidData.into());
+    }
+
+    // For immutable authorization inputs, the checksum pass already measures
+    // the frame. Norito still verifies the length, checksum and layout on output.
+    let _canonical = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let mut measured = false;
+    let mut delimited = false;
+    let result = norito::core::write_frame_with_prefix(
+        value,
+        &mut Encoder::new(writer),
+        |out, frame_len| {
+            measured = true;
+            let length = charge_frame(frame_len, remaining)?;
+            out.write_all(&length.to_le_bytes())?;
+            delimited = true;
+            Ok(())
+        },
+    );
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) if !measured => {
+            // If only the checksum pass failed, preserve the preceding quota
+            // charge and any earlier delimiter I/O failure.
+            let length = reserve_frame(value, remaining)?;
+            writer.write_all(&length.to_le_bytes())?;
+            Err(io::ErrorKind::InvalidData.into())
+        }
+        Err(norito::Error::Io(error)) if !delimited => Err(error),
+        Err(_) => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
+
 fn reserve_frame<T: norito::NoritoSerialize>(value: &T, remaining: &mut u64) -> io::Result<u64> {
-    let length = norito::canonical_frame_len(value)
-        .ok()
-        .and_then(|n| u64::try_from(n).ok())
-        .ok_or(io::ErrorKind::InvalidData)?;
+    let length = norito::canonical_frame_len(value).map_err(|_| io::ErrorKind::InvalidData)?;
+    charge_frame(length, remaining)
+}
+
+fn charge_frame(frame_len: usize, remaining: &mut u64) -> io::Result<u64> {
+    let length = u64::try_from(frame_len).map_err(|_| io::ErrorKind::InvalidData)?;
     let cost = length.checked_add(8).ok_or(io::ErrorKind::InvalidData)?;
     *remaining = remaining
         .checked_sub(cost)
@@ -382,6 +432,11 @@ pub(super) fn fx_context(value: &FxFrame<'_>) -> Option<Hash> {
 // Supply and FX originally hash a single frame without its accounted delimiter.
 fn frame_context_stream<T: norito::NoritoSerialize>(value: &T, limit: u64) -> Option<Hash> {
     let mut remaining = limit;
+    let mut scratch = [0; FRAME_SCRATCH_BYTES];
+    if let Ok(Some(size)) = norito::core::try_canonical_frame_into_scratch(value, &mut scratch) {
+        charge_frame(size, &mut remaining).ok()?;
+        return Some(Hash::new(&scratch[..size]));
+    }
     reserve_frame(value, &mut remaining).ok()?;
     Hash::new_from_writer(|writer| {
         norito::core::write_canonical_to_writer(value, writer)
@@ -619,6 +674,8 @@ mod tests {
             P::GameSessionFunding,
             P::FxEscrowDeposit,
             P::NativeEscrowCustody,
+            P::NativeAmxFunding,
+            P::NativeAmxSettlement,
             P::SorafsReserveCustody,
             P::KagemushaReserveCustody,
             P::FxEscrowRelease,
@@ -663,7 +720,11 @@ mod tests {
                 transcript_authority: source.account().clone(),
                 transcript,
                 source_policy,
-                control_policy: NumericAssetTransferControlPolicy::Enforce,
+                control_policy: if source_policy == P::NativeAmxSettlement {
+                    NumericAssetTransferControlPolicy::NativeAmxSettlement
+                } else {
+                    NumericAssetTransferControlPolicy::Enforce
+                },
                 destination_admission: if index % 2 == 0 {
                     NumericAssetDestinationAdmissionPolicy::ExistingAccount
                 } else {
@@ -857,6 +918,82 @@ mod tests {
     }
 
     #[test]
+    fn direct_payment_digest_reuses_only_the_exact_authorization_frames() {
+        use iroha_data_model::{
+            NetworkId,
+            asset::instructions::TransferAsset,
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+        let (_, destination, wide) = inputs();
+        let source = AssetId::of(destination.definition().clone(), ALICE_ID.clone());
+        let transfer =
+            TransferAsset::asset_quantity(source.clone(), Quantity::one(), BOB_ID.clone());
+        let signed = TransactionBuilder::new(
+            NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
+                b"test genesis",
+            ))),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(vec![], None),
+        )
+        .with_instructions([transfer])
+        .sign(ALICE_KEYPAIR.private_key());
+        let plan = crate::fastpq::PreparedTransferDigests::from_signed(
+            (0..8_u8).map(|n| (Hash::new([n]), &signed)),
+            None,
+        );
+        let direct =
+            NumericAssetMovementAuthorization::transaction_user(&ALICE_ID, "asset transfer");
+        let different =
+            NumericAssetMovementAuthorization::transaction_user(&ALICE_ID, "other purpose");
+        for (index, amount) in [
+            Quantity::one(),
+            Quantity::one(),
+            Quantity::from(2_u32),
+            "0.1".parse().unwrap(),
+            wide,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut legs = [(
+                source.clone(),
+                destination.clone(),
+                TransferDeltaTranscript {
+                    from_account: ALICE_ID.clone(),
+                    to_account: BOB_ID.clone(),
+                    asset_definition: source.definition().clone(),
+                    amount,
+                    from_balance_before: Quantity::from(100_u32),
+                    from_balance_after: Quantity::from(99_u32),
+                    to_balance_before: Quantity::from(index as u64),
+                    to_balance_after: Quantity::from(index as u64 + 1),
+                    from_smt_witness: TransferSmtWitness::default(),
+                    to_smt_witness: TransferSmtWitness::default(),
+                },
+            )];
+            for scope in [
+                AssetBalanceScope::Global,
+                AssetBalanceScope::Dataspace(DataSpaceId::new(23)),
+            ] {
+                legs[0].1 =
+                    AssetId::with_scope(destination.definition().clone(), BOB_ID.clone(), scope);
+                for auth in [&direct, &different] {
+                    let owned = [(
+                        legs[0].0.clone(),
+                        legs[0].1.clone(),
+                        legs[0].2.amount.clone(),
+                    )];
+                    assert_eq!(
+                        auth.transfer_authorization_digest(&plan, &legs),
+                        auth.quantity_authorization_context_owned_reference(&owned, u64::MAX)
+                    );
+                }
+            }
+        }
+        assert!(plan.direct_frame(&ALICE_ID).unwrap().get().is_some());
+    }
+
+    #[test]
     fn mandatory_movement_context_uses_stream_representability_independently_of_small_proof_quotas()
     {
         let (source, destination, amount) = inputs();
@@ -894,6 +1031,149 @@ mod tests {
     }
 
     #[test]
+    fn small_delimited_frame_uses_one_canonical_pass_and_keeps_scoped_measurement() {
+        use norito::core::{WireLayout, WireLayoutGuard, with_decode_limits_scope};
+        use std::cell::Cell;
+
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(name = "iroha_core.test.quantity_authorization.Counted")]
+        struct Counted(Cell<usize>);
+        impl SerializePayload for Counted {
+            fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), norito::Error> {
+                self.0.set(self.0.get() + 1);
+                "transfer".serialize(writer)
+            }
+        }
+
+        let value = Counted(Cell::new(0));
+        let frame = norito::encode_canonical(&value).unwrap();
+        let length = u64::try_from(frame.len()).unwrap();
+        let _ambient = WireLayoutGuard::enter(WireLayout::Dense);
+        let run = || {
+            value.0.set(0);
+            let mut out = Vec::new();
+            let mut remaining = length + 8;
+            write_delimited_frame(&value, &mut remaining, &mut out).unwrap();
+            assert_eq!(remaining, 0);
+            assert_eq!(&out[..8], &length.to_le_bytes());
+            assert_eq!(&out[8..], &frame);
+            assert_eq!(norito::core::effective_layout(), WireLayout::Dense);
+            value.0.get()
+        };
+        assert_eq!(run(), 1);
+        assert_eq!(
+            with_decode_limits_scope(norito::canonical_decode_limits(4096), run),
+            3
+        );
+    }
+
+    #[test]
+    fn scratch_and_stream_charge_identical_delimiters_and_hash_the_complete_frame() {
+        for size in [0, 64, FRAME_SCRATCH_BYTES, FRAME_SCRATCH_BYTES * 4] {
+            let data = vec![0xa5; size];
+            let value = TranscriptFrame("typed-purpose", "bound", &data);
+            let frame = norito::encode_canonical(&value).unwrap();
+            let length = u64::try_from(frame.len()).unwrap();
+            let mut remaining = length + 7;
+            let mut bytes = Vec::new();
+            assert!(write_delimited_frame(&value, &mut remaining, &mut bytes).is_err());
+            assert!(bytes.is_empty());
+            assert_eq!(remaining, length + 7);
+            remaining += 1;
+            write_delimited_frame(&value, &mut remaining, &mut bytes).unwrap();
+            assert_eq!(remaining, 0);
+            assert_eq!(&bytes[..8], &length.to_le_bytes());
+            assert_eq!(&bytes[8..], frame);
+            assert_eq!(frame_context_stream(&value, length + 7), None);
+            assert_eq!(
+                frame_context_stream(&value, length + 8),
+                Some(Hash::new(&frame))
+            );
+        }
+    }
+
+    #[test]
+    fn delimited_frame_rejects_unencodable_input_before_charging_or_writing() {
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(name = "iroha_core.test.quantity_authorization.Unencodable")]
+        struct Unencodable;
+        impl SerializePayload for Unencodable {
+            fn serialize(&self, _: &mut Encoder<'_>) -> Result<(), norito::Error> {
+                Err(norito::Error::LengthMismatch)
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut remaining = 4096;
+        let error = write_delimited_frame(&Unencodable, &mut remaining, &mut out).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(remaining, 4096);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn delimited_frame_preserves_metered_charges_and_refusals() {
+        use norito::core::{
+            BoundedEncodeWorkError, EncodeWorkBudget, EncodeWorkLimits, EncodeWorkRefusal,
+            with_bounded_encode_work, with_cumulative_encode_work,
+        };
+
+        let value = TranscriptFrame("typed-purpose", "bound", &[0x53; 128]);
+        let run = |combined: bool, visits| {
+            let mut out = Vec::new();
+            let mut remaining = 4096;
+            let mut budget = EncodeWorkBudget::new(visits, 10_000);
+            let limits = EncodeWorkLimits {
+                max_frame_bytes: 4096,
+                max_byte_visits: 10_000,
+                max_operations: 10_000,
+                max_depth: 32,
+            };
+            let result = with_cumulative_encode_work(&mut budget, || {
+                with_bounded_encode_work(limits, || {
+                    if combined {
+                        write_delimited_frame(&value, &mut remaining, &mut out)?;
+                    } else {
+                        let length = reserve_frame(&value, &mut remaining)?;
+                        out.write_all(&length.to_le_bytes())?;
+                        norito::core::write_canonical_to_writer(&value, &mut out)?;
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap();
+            let refused = match result {
+                Ok(()) => false,
+                Err(BoundedEncodeWorkError::Refused(EncodeWorkRefusal::ByteVisits)) => true,
+                Err(error) => panic!("unexpected bounded frame error {error:?}"),
+            };
+            (
+                refused,
+                out,
+                remaining,
+                budget.remaining_byte_visits(),
+                budget.remaining_operations(),
+            )
+        };
+        let (refused, _, _, unused, _) = run(false, 10_000);
+        assert!(!refused);
+        let exact = 10_000 - unused;
+        for visits in [0, exact - 1, exact] {
+            let actual = run(true, visits);
+            assert_eq!(actual, run(false, visits));
+            let (refused, out, remaining, _, _) = actual;
+            assert_eq!(refused, visits < exact);
+            if visits == 0 {
+                assert!(out.is_empty());
+                assert_eq!(remaining, 4096);
+            } else {
+                assert!(out.len() >= 8);
+                assert!(remaining < 4096);
+            }
+        }
+    }
+
+    #[test]
     fn delimited_frame_refuses_before_output_and_propagates_writer_failure() {
         #[derive(Default)]
         struct RejectWriter {
@@ -912,10 +1192,24 @@ mod tests {
         let value = TranscriptFrame("typed-purpose", "bound", &payload);
         let length = u64::try_from(norito::canonical_frame_len(&value).unwrap()).unwrap();
         let mut writer = RejectWriter::default();
-        assert!(write_delimited_frame(&value, &mut (length + 7), &mut writer).is_err());
+        let mut remaining = length + 7;
+        let error = write_delimited_frame(&value, &mut remaining, &mut writer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(remaining, length + 7);
         assert_eq!(writer.attempted, 0);
-        assert!(write_delimited_frame(&value, &mut (length + 8), &mut writer).is_err());
+        remaining = length + 8;
+        let error = write_delimited_frame(&value, &mut remaining, &mut writer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(remaining, 0);
         assert_eq!(writer.attempted, 8);
+
+        let mut prefix = [0; 8];
+        remaining = length + 8;
+        let error =
+            write_delimited_frame(&value, &mut remaining, &mut &mut prefix[..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(remaining, 0);
+        assert_eq!(prefix, length.to_le_bytes());
     }
 }
 

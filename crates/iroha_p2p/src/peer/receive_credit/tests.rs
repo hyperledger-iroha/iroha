@@ -1,5 +1,4 @@
-//! Proposed native owner, canonical framing and partial-I/O regressions.
-//! These tests have not been compiled or executed during the active source freeze.
+//! Native ownership, canonical framing and partial-I/O regressions.
 use super::*;
 use crate::network::admission_class_tests::AdmissionFixture as Fixture;
 use iroha_crypto::{Algorithm, KeyPair, encryption::ChaCha20Poly1305};
@@ -17,13 +16,19 @@ pub(super) fn peer(seed: u8) -> Peer {
     )
 }
 pub(super) fn pool(count: usize) -> Arc<Pool> {
-    let frames = InboundFrameByteBudgets::new(256 * 1024, 128 * 1024, 256 * 1024, 2).unwrap();
+    pool_with_maximum(count, 1024)
+}
+pub(super) fn pool_with_maximum(count: usize, maximum: usize) -> Arc<Pool> {
+    pool_with_sources(count, maximum, 2)
+}
+fn pool_with_sources(count: usize, maximum: usize, sources: usize) -> Arc<Pool> {
+    let frames = InboundFrameByteBudgets::new(256 * 1024, 128 * 1024, 256 * 1024, sources).unwrap();
     assert!(frames.install_protected_sources(HashSet::new()));
     Pool::new(
         frames,
         InboundDispatchByteBudgets::new(256 * 1024, 128 * 1024, 4096).unwrap(),
         count,
-        [1024; CLASS_COUNT],
+        [maximum; CLASS_COUNT],
     )
     .unwrap()
 }
@@ -169,6 +174,186 @@ fn issued_grant_already_owns_scratch_dispatch_and_exact_count() {
 }
 
 #[test]
+fn window_grants_a_contiguous_prefix_and_spends_only_the_exact_head() {
+    let p = pool_with_maximum(CREDIT_WINDOW * Class::ORDINARY_HIGH.len(), 8192);
+    let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+    let class = Class::Payload;
+    let i = class.index();
+    let req = |n| request([5; 32], class, n);
+    let data = |n| req(n).with_kind(Kind::Data);
+    assert!(ledger.request(req(2)).is_err(), "gap before the head");
+    for seq in 1..=CREDIT_WINDOW as u64 {
+        ledger.request(req(seq)).unwrap();
+        assert!(ledger.request(req(seq)).is_err(), "duplicate request");
+        assert!(ledger.has_grant_candidate());
+        assert!(ledger.consume(&data(seq)).is_err(), "no grant yet");
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(req(seq).with_kind(Kind::Grant))
+        );
+    }
+    let tail = CREDIT_WINDOW as u64 + 1;
+    assert!(!ledger.has_grant_candidate());
+    assert!(ledger.next_grant().unwrap().is_none());
+    assert!(
+        ledger.request(req(tail)).is_err(),
+        "unspent grants occupy the window"
+    );
+    assert!(
+        ledger.consume(&data(2)).is_err(),
+        "grants cannot be spent out of order"
+    );
+    assert!(ledger.consume(&req(1)).is_err(), "wrong record kind");
+    assert_eq!(ledger.next[i], 1);
+    assert_eq!(used(&ledger.source.partition.counts[i]), CREDIT_WINDOW);
+    let charge = (200 + ENVELOPE_BYTES) * CREDIT_WINDOW;
+    assert_eq!(used(&p.frames.high), charge);
+    assert_eq!(used(&p.frames.high_decode_scratch), charge);
+    assert_eq!(used(&p.dispatch.high), charge);
+
+    let first = ledger.consume(&data(1)).unwrap();
+    assert!(ledger.consume(&data(1)).is_err(), "no replay");
+    ledger.request(req(tail)).unwrap();
+    assert!(
+        ledger.next_grant().unwrap().is_none(),
+        "first still owns the count"
+    );
+    drop(first);
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(req(tail).with_kind(Kind::Grant))
+    );
+    for seq in 2..=tail {
+        drop(ledger.consume(&data(seq)).unwrap());
+    }
+    assert_eq!(ledger.next[i], tail + 1);
+    assert_eq!(used(&ledger.source.partition.counts[i]), 0);
+    assert_eq!(used(&p.frames.high), 0);
+    assert_eq!(used(&p.frames.high_decode_scratch), 0);
+    assert_eq!(used(&p.dispatch.high), 0);
+}
+
+#[test]
+fn low_lookahead_reserves_every_byte_and_never_spends_another_sources_share() {
+    let share = 32 * 1024;
+    let maximum = share / 2 - ENVELOPE_BYTES;
+    let p = pool_with_sources(16, maximum, 2);
+    let i = Class::Low.index();
+    assert_eq!(p.grant_limits[i], share);
+    for class in Class::ALL.into_iter().filter(|c| *c != Class::Low) {
+        assert_eq!(p.grant_limits[class.index()], maximum + ENVELOPE_BYTES);
+    }
+    assert_ne!(p.geometry, pool_with_sources(16, maximum, 4).geometry);
+    let mut ledgers = [1, 2].map(|source| Ledger::new(p.bind(peer(source).id()).unwrap()));
+    let request = |seq, len| Header::request([9; 32], Class::Low, seq, len).unwrap();
+    for ledger in &mut ledgers {
+        assert!(ledger.request(request(1, maximum + 1)).is_err());
+        for n in 1..=3 {
+            ledger.request(request(n, maximum)).unwrap();
+        }
+        for n in 1..=2 {
+            assert_eq!(
+                ledger.next_grant().unwrap(),
+                Some(request(n, maximum).with_kind(Kind::Grant))
+            );
+        }
+        assert_eq!(ledger.unspent_bytes[i], share);
+        assert!(!ledger.has_grant_candidate());
+        assert!(ledger.next_grant().unwrap().is_none());
+    }
+    let budgets = [
+        &p.class_bytes[i],
+        &p.frames.low,
+        &p.frames.low_decode_scratch,
+        &p.dispatch.low,
+    ];
+    assert!(budgets.iter().all(|budget| used(budget) == 2 * share));
+    // Consuming the header opens the byte window. No physical capacity is
+    // returned until delivery and the final consumer releases its guard.
+    let held = ledgers[0]
+        .consume(&request(1, maximum).with_kind(Kind::Data))
+        .unwrap();
+    let message = held.delivered(peer(1), Fixture::Low(42), 33);
+    assert!(ledgers[0].has_grant_candidate());
+    assert!(ledgers[0].next_grant().unwrap().is_none());
+    assert_eq!(used(&p.frames.low_decode_scratch), 2 * share - share / 2);
+    assert_eq!(used(&p.frames.low), 2 * share);
+    drop(message);
+    assert_eq!(
+        ledgers[0].next_grant().unwrap(),
+        Some(request(3, maximum).with_kind(Kind::Grant))
+    );
+    drop(ledgers);
+    assert!(budgets.iter().all(|budget| used(budget) == 0));
+}
+
+#[test]
+fn blocked_request_keeps_smaller_successor_behind_it_and_other_classes_live() {
+    // With 64 possible sources each share is smaller than one full frame.
+    let p = pool_with_sources(6, 1024, 64);
+    assert_eq!(p.grant_limits[Class::Low.index()], 1024 + ENVELOPE_BYTES);
+    let mut ledger = Ledger::new(p.bind(peer(2).id()).unwrap());
+    let first = Header::request([8; 32], Class::Low, 1, 1024).unwrap();
+    let second = Header::request([8; 32], Class::Low, 2, 1).unwrap();
+    ledger.request(first).unwrap();
+    ledger.request(second).unwrap();
+    let blocked = p
+        .frames
+        .low
+        .try_reserve(p.frames.low.max_bytes - ENVELOPE_BYTES - 1, false)
+        .unwrap();
+    assert!(ledger.next_grant().unwrap().is_none());
+    assert!(ledger.has_grant_candidate());
+    assert_eq!(used(&ledger.source.partition.counts[Class::Low.index()]), 0);
+    let safety = request([8; 32], Class::Safety, 1);
+    ledger.request(safety).unwrap();
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(safety.with_kind(Kind::Grant))
+    );
+    drop(blocked);
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(first.with_kind(Kind::Grant))
+    );
+    assert!(
+        !ledger.has_grant_candidate(),
+        "maximum frame fills the byte window"
+    );
+    assert!(ledger.next_grant().unwrap().is_none());
+    let held = ledger.consume(&first.with_kind(Kind::Data)).unwrap();
+    assert!(ledger.has_grant_candidate());
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(second.with_kind(Kind::Grant))
+    );
+    assert_eq!(used(&p.frames.low), 1025 + 2 * ENVELOPE_BYTES);
+    drop(ledger);
+    assert_eq!(used(&p.frames.high), 0);
+    assert_eq!(used(&p.frames.low), 1024 + ENVELOPE_BYTES);
+    drop(held);
+    assert_eq!(used(&p.frames.low), 0);
+}
+
+#[test]
+fn credit_sequences_exhaust_without_wrapping_or_reserving_the_sentinel() {
+    let p = pool(3);
+    let mut ledger = Ledger::new(p.bind(peer(3).id()).unwrap());
+    let i = Class::Control.index();
+    ledger.next[i] = u64::MAX - 1;
+    let req = |n| request([1; 32], Class::Control, n);
+    ledger.request(req(u64::MAX - 1)).unwrap();
+    assert!(ledger.request(req(u64::MAX)).is_err());
+    let grant = ledger.next_grant().unwrap().unwrap();
+    drop(ledger.consume(&grant.with_kind(Kind::Data)).unwrap());
+    assert_eq!(ledger.next[i], u64::MAX);
+    assert!(ledger.request(req(1)).is_err());
+    assert!(ledger.request(req(u64::MAX)).is_err());
+    assert!(!ledger.has_grant_candidate());
+    assert_eq!(used(&ledger.source.partition.counts[i]), 0);
+}
+
+#[test]
 fn continuously_ready_requests_retain_the_weighted_grant_order() {
     let p = pool(3);
     let mut ledger = Ledger::new(p.bind(peer(20).id()).unwrap());
@@ -229,7 +414,7 @@ fn blocked_high_classes_yield_to_both_low_classes_and_resume_in_order() {
             let grant = ledger.next_grant().unwrap().unwrap();
             assert_eq!(grant.class().unwrap(), expected, "cursor {cursor}");
         }
-        assert!(!ledger.has_ungranted_request());
+        assert!(!ledger.has_grant_candidate());
     }
 }
 
@@ -421,11 +606,11 @@ fn canonical_record_rejects_substitution_replay_and_extra_inner_frame() {
     let mut wire = Vec::new();
     run::receive_credit_encode(&value, &mut wire).unwrap();
     let caps = crate::network::TopicFrameCaps::uniform(1024);
-    assert!(run::receive_credit_decode::<Fixture>(&wire, Class::Control, caps).is_ok());
-    assert!(run::receive_credit_decode::<Fixture>(&wire, Class::Payload, caps).is_err());
+    assert!(run::receive_credit_decode::<Fixture>(&wire, Class::Control, caps, None).is_ok());
+    assert!(run::receive_credit_decode::<Fixture>(&wire, Class::Payload, caps, None).is_err());
     let original = wire.clone();
     wire.extend_from_slice(&original);
-    assert!(run::receive_credit_decode::<Fixture>(&wire, Class::Control, caps).is_err());
+    assert!(run::receive_credit_decode::<Fixture>(&wire, Class::Control, caps, None).is_err());
 }
 
 #[test]
@@ -509,8 +694,11 @@ fn enqueue(stream: &mut CreditStream<Cipher, Fixture>, value: Fixture) -> onesho
     receiver
 }
 
-#[tokio::test(start_paused = true)]
-async fn real_partial_duplex_grants_other_classes_past_blocked_body_then_services_body() {
+fn partial_pair() -> (
+    CreditStream<Cipher, Fixture>,
+    CreditStream<Cipher, Fixture>,
+    Arc<Pool>,
+) {
     let a = peer(10);
     let b = peer(11);
     let pa = pool(3);
@@ -548,7 +736,7 @@ async fn real_partial_duplex_grants_other_classes_past_blocked_body_then_service
         32,
     );
     let caps = crate::network::TopicFrameCaps::uniform(1024);
-    let mut sa = CreditStream::<Cipher, Fixture>::new(
+    let sa = CreditStream::<Cipher, Fixture>::new(
         negotiation::OwnedTransport {
             read: Box::new(ra),
             write: Box::new(wa),
@@ -566,7 +754,7 @@ async fn real_partial_duplex_grants_other_classes_past_blocked_body_then_service
         },
     )
     .unwrap();
-    let mut sb = CreditStream::<Cipher, Fixture>::new(
+    let sb = CreditStream::<Cipher, Fixture>::new(
         negotiation::OwnedTransport {
             read: Box::new(rb),
             write: Box::new(wb),
@@ -584,6 +772,52 @@ async fn real_partial_duplex_grants_other_classes_past_blocked_body_then_service
         },
     )
     .unwrap();
+    (sa, sb, pb)
+}
+
+#[tokio::test(start_paused = true)]
+async fn sliding_window_turns_over_with_one_receive_slot_and_seven_byte_io() {
+    let (mut sender, mut receiver, pool) = partial_pair();
+    let total = 2 * CREDIT_WINDOW + 3;
+    let mut posted = 0;
+    let mut received = 0;
+    let mut acks = VecDeque::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received < total || !acks.is_empty() {
+            while posted < total && sender.can_enqueue(Class::Payload) {
+                let value = Fixture::Payload(u8::try_from(posted).unwrap());
+                acks.push_back(enqueue(&mut sender, value));
+                posted += 1;
+            }
+            assert!(acks.len() <= CREDIT_WINDOW);
+            tokio::select! {
+                sent = sender.step() => assert!(sent.unwrap().is_none()),
+                delivered = receiver.step() => {
+                    if let Some(msg) = delivered.unwrap() {
+                        assert!(matches!(msg.payload, Fixture::Payload(n) if usize::from(n) == received));
+                        received += 1;
+                    }
+                }
+            }
+            while let Some(ack) = acks.front_mut() {
+                match ack.try_recv() {
+                    Ok(()) => { acks.pop_front(); }
+                    Err(oneshot::error::TryRecvError::Empty) => break,
+                    Err(oneshot::error::TryRecvError::Closed) => panic!("unflushed post lost"),
+                }
+            }
+        }
+    })
+    .await
+    .expect("all windows drain in order");
+    assert_eq!(posted, total);
+    assert_eq!(used(&pool.frames.high), 0);
+    assert_eq!(used(&pool.dispatch.high), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn real_partial_duplex_grants_other_classes_past_blocked_body_then_services_body() {
+    let (mut sa, mut sb, pb) = partial_pair();
     let mut first_ack = enqueue(&mut sa, Fixture::Payload(1));
     let first = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -750,11 +984,11 @@ async fn grant_release_wakes_streams_only_while_one_waits_for_capacity() {
         matches!(poll_once(&mut idle), Poll::Pending),
         "an idle pool release must not wake every peer task"
     );
-    // A registered waiter is woken by the next release.
+    // A release between the reservation attempt and the first poll must
+    // still wake the registered stream, without eagerly enabling its waker.
+    let registration = BlockedOnRelease::register(&p);
     let waiting = p.changed.notified();
     tokio::pin!(waiting);
-    let registration = BlockedOnRelease::register(&p);
-    waiting.as_mut().enable();
     drop(source.reserve(Class::Lane, 200).expect("free capacity"));
     assert!(
         matches!(poll_once(&mut waiting), Poll::Ready(())),
@@ -801,6 +1035,55 @@ fn sealed_record_is_one_buffer_with_the_canonical_wire_layout() {
 }
 
 #[test]
+fn data_encoding_and_sealing_share_the_reserved_wire_buffer() {
+    let cipher = crypto();
+    for length in [1, 256 * 1024] {
+        let payload = vec![0x5a_u8; length];
+        let canonical = norito::encode_canonical(&payload).unwrap();
+        let header = Header::request([8; 32], Class::Payload, 1, canonical.len())
+            .unwrap()
+            .with_kind(Kind::Data);
+        let encoded = header.bytes().unwrap();
+        let body_start = 4 + encoded.len();
+        let total = body_start + record::encrypted_len::<Cipher>(canonical.len()).unwrap();
+        let prepared =
+            record::PreparedRecord::new::<Cipher>(&header, canonical.len(), |out, prefix| {
+                assert!(out.capacity() >= total);
+                let allocation = out.as_ptr();
+                run::receive_credit_encode_with_prefix(&payload, out, prefix)?;
+                assert_eq!(out.as_ptr(), allocation);
+                assert_eq!(&out[prefix.len()..], canonical.as_slice());
+                Ok(())
+            })
+            .unwrap();
+        let allocation = prepared.bytes().as_ptr();
+        let mut wire = prepared.seal(&cipher).unwrap();
+        assert_eq!(wire.as_ptr(), allocation);
+        assert_eq!(wire.len(), total);
+        assert_eq!(&wire[4..body_start], encoded.as_slice());
+        assert_eq!(
+            record::open(&cipher, &encoded, &mut wire[body_start..]).unwrap(),
+            canonical.as_slice()
+        );
+    }
+}
+
+#[test]
+fn prepared_record_rejects_short_and_long_payloads_after_encoding() {
+    let header = Header::request([9; 32], Class::Payload, 1, 3)
+        .unwrap()
+        .with_kind(Kind::Data);
+    for actual in [2, 4] {
+        let result = record::PreparedRecord::new::<Cipher>(&header, 3, |out, prefix| {
+            out.extend_from_slice(prefix);
+            out.resize(prefix.len() + actual, 0);
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Format)));
+    }
+}
+
+#[test]
 fn reader_places_every_sealed_body_for_aligned_in_place_decoding() {
     let buffer = vec![0_u8; 512];
     for align in [1_usize, 2, 4, 8, 16, 32, 64] {
@@ -816,5 +1099,428 @@ fn reader_places_every_sealed_body_for_aligned_in_place_decoding() {
                 );
             }
         }
+    }
+}
+
+fn low_request(sequence: u64, length: usize) -> Header {
+    Header::request([7; 32], Class::Low, sequence, length).unwrap()
+}
+
+#[test]
+fn paired_grant_funds_both_records_before_either_header_and_spends_in_order() {
+    let p = pool_with_maximum(4, 8192);
+    let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+    let i = Class::Low.index();
+    let req = low_request(1, 4096).with_kind(Kind::RequestRun);
+    let data = |seq| low_request(seq, 4096).with_kind(Kind::Data);
+    ledger.request(req).unwrap();
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(req.with_kind(Kind::GrantPair))
+    );
+    assert!(!ledger.has_grant_candidate());
+    assert!(ledger.request(req).is_err());
+    assert!(ledger.consume(&data(2)).is_err());
+    let charge = 4096 + ENVELOPE_BYTES;
+    let budgets = [
+        &p.class_bytes[i],
+        &p.frames.low,
+        &p.frames.low_decode_scratch,
+        &p.dispatch.low,
+    ];
+    assert_eq!(ledger.unspent_bytes[i], 2 * charge);
+    assert_eq!(used(&ledger.source.partition.counts[i]), 2);
+    assert!(budgets.iter().all(|budget| used(budget) == 2 * charge));
+
+    let first = ledger.consume(&data(1)).unwrap();
+    assert_eq!(ledger.unspent_bytes[i], charge);
+    assert!(ledger.consume(&data(1)).is_err());
+    assert!(
+        ledger
+            .consume(&low_request(2, 4095).with_kind(Kind::Data))
+            .is_err()
+    );
+    let second = ledger.consume(&data(2)).unwrap();
+    assert_eq!(first.scope, GrantScope::Run);
+    assert_eq!(second.scope, GrantScope::Run);
+    assert_eq!(ledger.unspent_bytes[i], 0);
+    assert!(ledger.consume(&data(2)).is_err());
+    assert!(
+        ledger
+            .return_advance(data(2).with_kind(Kind::Return))
+            .is_err()
+    );
+    assert!(budgets.iter().all(|budget| used(budget) == 2 * charge));
+    drop((first, second));
+    assert_eq!(used(&ledger.source.partition.counts[i]), 0);
+    assert!(budgets.iter().all(|budget| used(budget) == 0));
+}
+
+#[test]
+fn closing_a_pair_releases_only_the_unspent_grant_across_reconnect() {
+    let p = pool(4);
+    let sender = peer(1);
+    let mut ledger = Ledger::new(p.bind(sender.id()).unwrap());
+    let req = low_request(1, 200).with_kind(Kind::RequestRun);
+    ledger.request(req).unwrap();
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(req.with_kind(Kind::GrantPair))
+    );
+    let delivery = ledger
+        .consume(&req.with_kind(Kind::Data))
+        .unwrap()
+        .delivered(sender.clone(), Fixture::Low(1), 33);
+    let charge = 200 + ENVELOPE_BYTES;
+    assert_eq!(used(&p.frames.low), 2 * charge);
+    assert_eq!(used(&p.frames.low_decode_scratch), charge);
+    drop(ledger);
+    let replacement = p.bind(sender.id()).unwrap();
+    assert_eq!(used(&p.frames.low), charge);
+    assert_eq!(used(&p.dispatch.low), charge);
+    assert_eq!(used(&p.frames.low_decode_scratch), 0);
+    let counts = &replacement.partition.counts[Class::Low.index()];
+    assert_eq!(used(counts), 1);
+    drop(delivery);
+    assert_eq!(used(counts), 0);
+    assert_eq!(used(&p.frames.low), 0);
+    assert_eq!(used(&p.dispatch.low), 0);
+}
+
+#[test]
+fn only_an_exact_unused_advance_can_be_returned_once() {
+    let p = pool_with_maximum(4, 8192);
+    let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+    let req = low_request(1, 4096).with_kind(Kind::RequestRun);
+    ledger.request(req).unwrap();
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(req.with_kind(Kind::GrantPair))
+    );
+    let held = ledger.consume(&req.with_kind(Kind::Data)).unwrap();
+    let next = low_request(2, 4096);
+    for invalid in [
+        low_request(1, 4096),
+        low_request(3, 4096),
+        low_request(2, 4095),
+        Header::request([8; 32], Class::Low, 2, 4096).unwrap(),
+        Header::request([7; 32], Class::Safety, 2, 4096).unwrap(),
+    ] {
+        assert!(
+            ledger
+                .return_advance(invalid.with_kind(Kind::Return))
+                .is_err()
+        );
+    }
+    assert!(ledger.return_advance(next).is_err());
+    assert_eq!(used(&p.frames.low), 2 * (4096 + ENVELOPE_BYTES));
+    ledger.return_advance(next.with_kind(Kind::Return)).unwrap();
+    assert_eq!(used(&p.frames.low), 4096 + ENVELOPE_BYTES);
+    assert!(ledger.return_advance(next.with_kind(Kind::Return)).is_err());
+    assert!(ledger.consume(&next.with_kind(Kind::Data)).is_err());
+    ledger.request(next).unwrap();
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(next.with_kind(Kind::Grant))
+    );
+    assert!(ledger.return_advance(next.with_kind(Kind::Return)).is_err());
+    drop(ledger);
+    assert_eq!(used(&p.frames.low), 4096 + ENVELOPE_BYTES);
+    drop(held);
+    assert_eq!(used(&p.frames.low), 0);
+}
+
+#[test]
+fn crossing_request_replaces_only_the_advance_even_before_first_data() {
+    for length in [4096, 7000] {
+        let p = pool_with_maximum(4, 8192);
+        let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+        let first = low_request(1, 4096).with_kind(Kind::RequestRun);
+        ledger.request(first).unwrap();
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(first.with_kind(Kind::GrantPair))
+        );
+        let next = low_request(2, length);
+        ledger.request(next).unwrap();
+        assert_eq!(used(&p.frames.low), 4096 + ENVELOPE_BYTES);
+        assert!(ledger.request(next).is_err());
+        drop(ledger.consume(&first.with_kind(Kind::Data)).unwrap());
+        assert!(ledger.consume(&next.with_kind(Kind::Data)).is_err());
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(next.with_kind(Kind::Grant))
+        );
+        drop(ledger.consume(&next.with_kind(Kind::Data)).unwrap());
+        assert_eq!(used(&p.frames.low), 0);
+    }
+}
+
+#[test]
+fn requesting_a_later_sequence_commits_the_advance_to_fifo_delivery() {
+    let p = pool_with_maximum(6, 8192);
+    let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+    let first = low_request(1, 4096).with_kind(Kind::RequestRun);
+    let second = low_request(2, 4096);
+    let third = low_request(3, 2048);
+    ledger.request(first).unwrap();
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(first.with_kind(Kind::GrantPair))
+    );
+    ledger.request(third).unwrap();
+    assert!(
+        ledger
+            .return_advance(second.with_kind(Kind::Return))
+            .is_err()
+    );
+    assert!(ledger.request(second).is_err());
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(third.with_kind(Kind::Grant))
+    );
+    drop(ledger.consume(&first.with_kind(Kind::Data)).unwrap());
+    assert!(ledger.consume(&third.with_kind(Kind::Data)).is_err());
+    drop(ledger.consume(&second.with_kind(Kind::Data)).unwrap());
+    drop(ledger.consume(&third.with_kind(Kind::Data)).unwrap());
+    assert_eq!(used(&p.frames.low), 0);
+}
+
+#[test]
+fn advance_headroom_preserves_one_maximum_low_frame_across_all_sources() {
+    let maximum = 32 * 1024 - ENVELOPE_BYTES;
+    let p = pool_with_sources(16, maximum, 4);
+    let i = Class::Low.index();
+    let cap = p.class_bytes[i].max_bytes;
+    let share = (cap - maximum - ENVELOPE_BYTES) / 4;
+    let length = share - ENVELOPE_BYTES;
+    let mut ledgers = [1, 2, 3, 4].map(|n| Ledger::new(p.bind(peer(n).id()).unwrap()));
+    for ledger in &mut ledgers {
+        let first = low_request(1, length + 1).with_kind(Kind::RequestRun);
+        ledger.request(first).unwrap();
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(first.with_kind(Kind::Grant))
+        );
+        drop(ledger.consume(&first.with_kind(Kind::Data)).unwrap());
+
+        let next = low_request(2, length).with_kind(Kind::RequestRun);
+        ledger.request(next).unwrap();
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(next.with_kind(Kind::GrantPair))
+        );
+        drop(ledger.consume(&next.with_kind(Kind::Data)).unwrap());
+    }
+    assert_eq!(used(&p.class_bytes[i]), share * 4);
+    let held = ledgers[0].source.reserve(Class::Low, maximum).unwrap();
+    assert_eq!(used(&p.class_bytes[i]), cap);
+    drop(ledgers);
+    assert_eq!(used(&p.class_bytes[i]), maximum + ENVELOPE_BYTES);
+    drop(held);
+    assert_eq!(used(&p.class_bytes[i]), 0);
+}
+
+#[test]
+fn unavailable_advance_count_or_dispatch_downgrades_without_reserving_a_successor() {
+    for count in [3, 8] {
+        let p = pool_with_maximum(count, 8192);
+        let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+        let i = Class::Low.index();
+        let charge = 4096 + ENVELOPE_BYTES;
+        // Either one Low count slot or only one record's dispatch bytes remain.
+        let blocked = (count == 8).then(|| {
+            p.dispatch
+                .low
+                .try_reserve(p.dispatch.low.max_bytes - charge, false)
+                .unwrap()
+        });
+        let first = low_request(1, 4096).with_kind(Kind::RequestRun);
+        ledger.request(first).unwrap();
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(first.with_kind(Kind::Grant))
+        );
+        drop(blocked);
+        assert_eq!(used(&ledger.source.partition.counts[i]), 1);
+        assert_eq!(used(&p.frames.low), charge);
+        assert_eq!(used(&p.frames.low_decode_scratch), charge);
+        assert_eq!(used(&p.dispatch.low), charge);
+        assert!(!ledger.has_grant_candidate());
+        drop(ledger.consume(&first.with_kind(Kind::Data)).unwrap());
+        let second = low_request(2, 4096);
+        assert!(ledger.consume(&second.with_kind(Kind::Data)).is_err());
+        ledger.request(second).unwrap();
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(second.with_kind(Kind::Grant))
+        );
+    }
+}
+
+#[test]
+fn an_already_queued_successor_gets_its_own_ordinary_grant() {
+    let p = pool_with_maximum(8, 8192);
+    let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+    let first = low_request(1, 4096).with_kind(Kind::RequestRun);
+    let second = low_request(2, 4096);
+    ledger.request(first).unwrap();
+    ledger.request(second).unwrap();
+    for req in [first, second] {
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(req.with_kind(Kind::Grant))
+        );
+    }
+    assert!(ledger.next_grant().unwrap().is_none());
+    assert!(
+        ledger
+            .return_advance(second.with_kind(Kind::Return))
+            .is_err()
+    );
+    let a = ledger.consume(&first.with_kind(Kind::Data)).unwrap();
+    let b = ledger.consume(&second.with_kind(Kind::Data)).unwrap();
+    assert_eq!(a.scope, GrantScope::PublicGossip);
+    assert_eq!(b.scope, GrantScope::Class);
+}
+
+#[test]
+fn paired_sequences_never_reserve_the_sentinel_or_wrap() {
+    let p = pool_with_maximum(8, 8192);
+    let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+    let i = Class::Low.index();
+    ledger.next[i] = u64::MAX - 2;
+    let first = low_request(u64::MAX - 2, 4096).with_kind(Kind::RequestRun);
+    let last = low_request(u64::MAX - 1, 4096);
+    ledger.request(first).unwrap();
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(first.with_kind(Kind::GrantPair))
+    );
+    drop(ledger.consume(&first.with_kind(Kind::Data)).unwrap());
+    // A malformed crossing request cannot displace the last valid credit.
+    assert!(ledger.request(last.with_kind(Kind::RequestRun)).is_err());
+    drop(ledger.consume(&last.with_kind(Kind::Data)).unwrap());
+    assert_eq!(ledger.next[i], u64::MAX);
+    assert!(ledger.request(low_request(u64::MAX, 4096)).is_err());
+    assert!(ledger.request(low_request(1, 4096)).is_err());
+    assert_eq!(used(&p.frames.low), 0);
+}
+
+#[test]
+fn a_run_returns_only_an_exact_suffix_and_cannot_retract_committed_data() {
+    for boundary in 2..=4 {
+        let p = pool_with_maximum(8, 8192);
+        let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+        let i = Class::Low.index();
+        let charge = 4096 + ENVELOPE_BYTES;
+        let req = low_request(1, 4096).with_kind(Kind::RequestRun);
+        ledger.request(req).unwrap();
+        assert_eq!(
+            ledger.next_grant().unwrap(),
+            Some(req.with_kind(Kind::GrantRun))
+        );
+        let budgets = [
+            &p.class_bytes[i],
+            &p.frames.low,
+            &p.frames.low_decode_scratch,
+            &p.dispatch.low,
+        ];
+        assert_eq!(used(&ledger.source.partition.counts[i]), 4);
+        assert!(budgets.iter().all(|b| used(b) == 4 * charge));
+        assert!(ledger.return_advance(req.with_kind(Kind::Return)).is_err());
+        assert!(
+            ledger
+                .return_advance(low_request(boundary, 4095).with_kind(Kind::Return))
+                .is_err()
+        );
+        assert_eq!(ledger.unspent_bytes[i], 4 * charge);
+        // A heartbeat can overtake an already queued Data record.
+        let handback = low_request(boundary, 4096).with_kind(Kind::Return);
+        ledger.return_advance(handback).unwrap();
+        assert!(ledger.return_advance(handback).is_err());
+        assert!(
+            ledger
+                .return_advance(low_request(2, 4096).with_kind(Kind::Return))
+                .is_err()
+        );
+        if boundary > 2 {
+            assert!(ledger.request(low_request(2, 4096)).is_err());
+        }
+        let kept = boundary as usize - 1;
+        assert_eq!(ledger.granted[i], kept);
+        assert_eq!(ledger.unspent_bytes[i], kept * charge);
+        assert_eq!(used(&ledger.source.partition.counts[i]), kept);
+        assert!(budgets.iter().all(|b| used(b) == kept * charge));
+        for seq in 1..boundary {
+            let owner = ledger
+                .consume(&low_request(seq, 4096).with_kind(Kind::Data))
+                .unwrap();
+            assert_eq!(owner.scope, GrantScope::Run);
+        }
+        assert!(ledger.consume(&handback.with_kind(Kind::Data)).is_err());
+        assert!(budgets.iter().all(|b| used(b) == 0));
+        assert_eq!(ledger.next[i], boundary);
+    }
+}
+
+#[test]
+fn incomplete_second_pair_rolls_back_every_lease() {
+    let p = pool_with_maximum(8, 8192);
+    let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+    let i = Class::Low.index();
+    let charge = 4096 + ENVELOPE_BYTES;
+    let held = p
+        .dispatch
+        .low
+        .try_reserve(p.dispatch.low.max_bytes - 3 * charge, false)
+        .unwrap();
+    let first = low_request(1, 4096).with_kind(Kind::RequestRun);
+    ledger.request(first).unwrap();
+    assert_eq!(
+        ledger.next_grant().unwrap(),
+        Some(first.with_kind(Kind::GrantPair))
+    );
+    drop(held);
+    assert_eq!(ledger.granted[i], 2);
+    assert_eq!(ledger.unspent_bytes[i], 2 * charge);
+    assert_eq!(used(&ledger.source.partition.counts[i]), 2);
+    for budget in [
+        &p.class_bytes[i],
+        &p.dispatch.low,
+        &p.frames.low,
+        &p.frames.low_decode_scratch,
+    ] {
+        assert_eq!(used(budget), 2 * charge);
+    }
+}
+
+#[test]
+fn a_run_shares_one_advance_budget_and_never_funds_the_sentinel() {
+    let maximum = 32 * 1024 - ENVELOPE_BYTES;
+    let p = pool_with_sources(16, maximum, 4);
+    let limit = p.advance_charge / 3 - ENVELOPE_BYTES;
+    let i = Class::Low.index();
+    for (start, length, kind) in [
+        (1, limit + 1, Kind::GrantPair),
+        (u64::MAX - 3, limit, Kind::GrantPair),
+        (u64::MAX - 4, limit, Kind::GrantRun),
+    ] {
+        let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());
+        ledger.next[i] = start;
+        let req = low_request(start, length).with_kind(Kind::RequestRun);
+        ledger.request(req).unwrap();
+        assert_eq!(ledger.next_grant().unwrap(), Some(req.with_kind(kind)));
+        let count = if kind == Kind::GrantRun { 4 } else { 2 };
+        for seq in start..start + count {
+            drop(
+                ledger
+                    .consume(&low_request(seq, length).with_kind(Kind::Data))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(ledger.next[i], start + count);
+        assert_eq!(ledger.unspent_bytes[i], 0);
+        assert_eq!(used(&p.frames.low), 0);
     }
 }

@@ -49,24 +49,11 @@ async fn governance_manifest_allows_multisig_propose_envelope_from_live_signer()
     let multisig_key = checked_random_queue_keypair();
     let multisig_id = AccountId::new(multisig_key.public_key().clone());
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("static domain");
-    let mut multisig_metadata = Metadata::default();
-    multisig_metadata.insert(
-        crate::smartcontracts::isi::multisig::spec_key(),
-        Json::new(MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1), (cosigner_id.clone(), 1)]),
-            quorum: nonzero!(2_u16),
-            transaction_ttl_ms: nonzero!(
-                iroha_executor_data_model::isi::multisig::DEFAULT_MULTISIG_TTL_MS
-            ),
-        }),
-    );
     let domain = Domain::new(domain_id.clone()).build(&signer_id);
     let signer = Account::new(signer_id.clone()).build(&signer_id);
     let cosigner = Account::new(cosigner_id.clone()).build(&cosigner_id);
     let validator = Account::new(validator_id.clone()).build(&validator_id);
-    let multisig = Account::new(multisig_id.clone())
-        .with_metadata(multisig_metadata)
-        .build(&multisig_id);
+    let multisig = Account::new(multisig_id.clone()).build(&multisig_id);
     let world = World::with([domain], [signer, cosigner, validator, multisig], []);
     // Explicit Global metadata belongs to this admission component fixture;
     // it does not authenticate signed genesis, native history or publication.
@@ -314,7 +301,12 @@ async fn lane_compliance_policy_blocks_transactions() {
         .lane_manifest_admission_snapshot(
             LaneId::SINGLE,
             DataSpaceId::UNIVERSAL,
-            &BTreeSet::from([LaneId::SINGLE]),
+            &ManifestEligibility {
+                lane: LaneId::SINGLE,
+                dataspace: DataSpaceId::UNIVERSAL,
+                lanes: BTreeSet::from([LaneId::SINGLE]),
+                verified: Default::default(),
+            },
         )
         .expect("actual current manifest cut");
     let registry =
@@ -384,7 +376,12 @@ async fn lane_compliance_policy_blocks_transactions() {
         .lane_manifest_admission_snapshot(
             LaneId::SINGLE,
             DataSpaceId::UNIVERSAL,
-            &BTreeSet::from([LaneId::SINGLE]),
+            &ManifestEligibility {
+                lane: LaneId::SINGLE,
+                dataspace: DataSpaceId::UNIVERSAL,
+                lanes: BTreeSet::from([LaneId::SINGLE]),
+                verified: Default::default(),
+            },
         )
         .expect("actual manifest cut after revocation");
     let registry =
@@ -1026,27 +1023,28 @@ fn foreign_privacy_retirement_survives_error_and_unwind_after_both_replacements(
             let (waiter_pool, registration) = privacy_refund_registration(&foreign_pool, &observer);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut retired = QueuePrivacyRetirements::default();
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                if publish {
-                    queue
-                        .sync_nexus_routing_with_state(&state, &mut retired)
-                        .unwrap();
-                } else {
-                    drop(
+                state.with_lane_admission_view(|view| {
+                    if publish {
                         queue
-                            .admission_privacy_registry_for(
-                                &manifests,
-                                &state.ivm_execution_budget(),
-                                &mut retired,
-                            )
-                            .unwrap(),
-                    );
-                }
-                assert_eq!(observer.wakes.load(Ordering::SeqCst), 0);
-                assert!(foreign_pool.reserved_bytes() > 0);
-                assert!(state.try_lock_lane_lifecycle_work_admission().is_err());
-                assert!(!unwind, "intentional post-replacement unwind");
-                Err::<(), _>("intentional post-replacement error")
+                            .sync_nexus_routing_with_view(view, &mut retired)
+                            .unwrap();
+                    } else {
+                        drop(
+                            queue
+                                .admission_privacy_registry_for(
+                                    &manifests,
+                                    &state.ivm_execution_budget(),
+                                    &mut retired,
+                                )
+                                .unwrap(),
+                        );
+                    }
+                    assert_eq!(observer.wakes.load(Ordering::SeqCst), 0);
+                    assert!(foreign_pool.reserved_bytes() > 0);
+                    assert!(state.try_lock_lane_lifecycle_work_admission().is_err());
+                    assert!(!unwind, "intentional post-replacement unwind");
+                    Err::<(), _>("intentional post-replacement error")
+                })
             }));
             if unwind {
                 assert!(result.is_err());

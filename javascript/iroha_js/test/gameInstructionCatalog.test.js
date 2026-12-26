@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   noritoEncodeInstructionBoxArchive, noritoDecodeInstructionBoxArchive,
+  encodeGameInstructionArchiveV1, decodeGameInstructionArchiveV1,
   noritoEncodeGameValueV1, noritoDecodeGameValueV1,
 } from "../src/norito.js";
 import {
@@ -30,6 +31,15 @@ const examples = {
     session_id, checkpoint,
     frontier: { ...commitment, signatures: checkpoint.signatures },
   },
+  CommitStockCheckpointV1: {
+    session_id,
+    checkpoint: {
+      checkpoint: checkpoint.checkpoint,
+      signatures: [{ slot: 0, signature: "01".repeat(3309) }],
+      replay: [1, 2, 3],
+    },
+    frontier: null,
+  },
   ChallengeGameSessionV1: { session_id, epoch: 2, slot: 0, signature },
   CommitGameInputsV1: { input: {
     session_id, epoch: 2, start_tick: 0, slot: 0,
@@ -38,6 +48,7 @@ const examples = {
   RevealGameInputsV1: { reveal: row("GameInputRevealV1").value },
   AdvanceGameDeadlineV1: { session_id },
   SettleGameSessionV1: { session_id, proof, outcome: row("GameOutcomeV1").value },
+  SettleStockSessionV1: { session_id, proof, outcome: row("GameOutcomeV1").value },
   ExpireGameSessionV1: { session_id },
   StakeGameItemV1: row("StakeGameItemV1").value,
   RegisterExecutionProofProfileV1: { profile_id: proof.profile_id },
@@ -49,7 +60,9 @@ for (const [name, value] of Object.entries(examples)) {
     const input = structuredClone(value), snapshot = structuredClone(input);
     const bare = noritoEncodeGameValueV1(name, input);
     const wire = noritoEncodeInstructionBoxArchive({ [name]: input }, 753);
+    assert.deepEqual(encodeGameInstructionArchiveV1({ [name]: input }), wire);
     const decoded = noritoDecodeInstructionBoxArchive(wire, 753);
+    assert.deepEqual(decodeGameInstructionArchiveV1(wire), decoded);
     assert.deepEqual(decoded[name], noritoDecodeGameValueV1(name, bare));
     assert.deepEqual(noritoEncodeGameValueV1(name, decoded[name]), bare);
     assert.deepEqual(noritoEncodeInstructionBoxArchive(decoded, 753), wire);
@@ -65,6 +78,15 @@ for (const [name, value] of Object.entries(examples)) {
     );
   });
 }
+
+test("identical settlement bodies retain distinct committed wire identities", () => {
+  const body = examples.SettleGameSessionV1;
+  const game = encodeGameInstructionArchiveV1({ SettleGameSessionV1: body });
+  const stock = encodeGameInstructionArchiveV1({ SettleStockSessionV1: body });
+  assert.notDeepEqual(game, stock);
+  assert.deepEqual(decodeGameInstructionArchiveV1(game), { SettleGameSessionV1: body });
+  assert.deepEqual(decodeGameInstructionArchiveV1(stock), { SettleStockSessionV1: body });
+});
 
 test("native checkpoint frontier preserves ordered signatures and shared field error context", () => {
   for (const field of ["checkpoint", "frontier"]) {

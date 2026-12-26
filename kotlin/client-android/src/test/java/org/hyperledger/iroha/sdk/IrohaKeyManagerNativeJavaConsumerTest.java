@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Tag;
 class IrohaKeyManagerNativeJavaConsumerTest {
     @Test
     void defaultManagerGeneratesLoadsAndSignsWithMlDsa() throws Exception {
-        assertTrue(NativeSignerBridge.isNativeAvailable(), "fresh connect_norito_bridge ABI 33 is required");
+        assertTrue(NativeSignerBridge.isNativeAvailable(), "fresh connect_norito_bridge ABI 34 is required");
         IrohaKeyManager manager = IrohaKeyManager.withDefaultProviders();
         KeyPair pair = manager.generateOrLoad("ml-dsa", KeySecurityPreference.SOFTWARE_ONLY);
         assertEquals(SigningAlgorithm.ML_DSA, manager.signingAlgorithm());

@@ -133,6 +133,45 @@ fn exact_canonical_projection_owns_original_pool_until_last_drop() {
 }
 
 #[test]
+fn prepaid_record_matches_stream_at_nested_length_boundaries() {
+    let lanes = SumeragiLaneState::default();
+    for size in [0, 127, 128, 4095, 4096, 16383, 16384] {
+        let writes = vec![ExecKv {
+            key: vec![42; 128],
+            value: vec![23; size],
+        }];
+        let mut source = projection(&lanes);
+        source.ordinary_writes = OrdinaryWritesRef(&writes);
+        let mut expected = Vec::new();
+        norito::core::write_canonical_to_writer(&source, &mut expected).unwrap();
+        let length = norito::canonical_frame_len(&source).unwrap();
+        assert_eq!(expected.len(), length);
+        let budget = AllocationBudget::new(length + 1);
+        let encode = |capacity| {
+            let mut backing = ChargedBuffer::new(capacity, &budget).unwrap();
+            let ptr = backing.spare_capacity_mut().as_ptr().cast::<u8>();
+            encode_prepaid_record(&source, backing).inspect(|bytes| {
+                assert_eq!(ptr, bytes.as_slice().as_ptr());
+                assert_eq!(bytes.as_slice(), expected);
+                assert_eq!(budget.reserved_bytes(), length);
+            })
+        };
+        drop(encode(length).unwrap());
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            drop(encode(length).unwrap());
+        });
+        assert!(encode(length - 1).is_err());
+        assert!(matches!(
+            encode(length + 1),
+            Err(NativeContextArchiveError::Codec(
+                norito::Error::LengthMismatch
+            ))
+        ));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn occupied_original_pool_refuses_then_retries_exact_projection_and_read() {
     let dir = tempfile::tempdir().unwrap();
     let lanes = SumeragiLaneState::default();
@@ -240,6 +279,88 @@ fn interrupted_unlinked_stage_rewrites_only_from_original_bytes() {
         original.canonical_bytes()
     );
     assert!(!stage_path(dir.path()).exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn promotion_preserves_a_target_created_during_staging() {
+    // Create the competing name only after the initial absence check.
+    struct ConcurrentRecord<'a> {
+        target: &'a Path,
+        competing: &'a [u8],
+    }
+    const ORIGINAL: &[u8] = b"original prepared intent";
+    impl packed::StoredContent for ConcurrentRecord<'_> {
+        fn len(&self) -> usize {
+            ORIGINAL.len()
+        }
+        fn write_to(&self, file: &mut impl Write) -> io::Result<()> {
+            file.write_all(ORIGINAL)?;
+            fs::write(self.target, self.competing)
+        }
+        fn verify(&self, _: &mut impl Read) -> io::Result<()> {
+            panic!("publication must never replace the competing name")
+        }
+    }
+
+    for competing in [ORIGINAL, b"different intent".as_slice()] {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = archive(dir.path(), AllocationBudget::new(4096), 4096);
+        let target = RecordName::intent(2, hash(), false);
+        let stage = RecordName::intent(2, hash(), true);
+        let base = dir.path().join("native-contexts");
+        let path = base.join(target.as_str());
+        let result = publish_stored(
+            &writer.directory,
+            &target,
+            &stage,
+            &ConcurrentRecord {
+                target: &path,
+                competing,
+            },
+            ORIGINAL,
+        );
+        assert_eq!(fs::read(path).unwrap(), competing);
+        let staged = base.join(stage.as_str());
+        if competing == ORIGINAL {
+            result.unwrap();
+            assert!(!staged.exists());
+        } else {
+            assert!(result.is_err());
+            assert_eq!(fs::read(staged).unwrap(), ORIGINAL);
+        }
+    }
+}
+
+#[test]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn exclusive_promotion_retires_stage_before_canonical_readback() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    struct Stored<'a>(&'a Path);
+    impl packed::StoredContent for Stored<'_> {
+        fn len(&self) -> usize {
+            1
+        }
+        fn write_to(&self, file: &mut impl Write) -> io::Result<()> {
+            file.write_all(b"x")
+        }
+        fn verify(&self, file: &mut impl Read) -> io::Result<()> {
+            assert!(!self.0.exists());
+            verify_stream(file, b"x")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let writer = archive(dir.path(), AllocationBudget::new(4096), 4096);
+    let target = RecordName::new(2, hash(), false);
+    let stage = RecordName::new(2, hash(), true);
+    let staged = stage_path(dir.path());
+    fs::write(&staged, b"interrupted").unwrap();
+    let before = fs::metadata(&staged).unwrap();
+    publish_stored(&writer.directory, &target, &stage, &Stored(&staged), b"x").unwrap();
+    let after = fs::metadata(canonical_path(dir.path())).unwrap();
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_eq!(after.nlink(), 1);
 }
 
 #[test]
@@ -390,6 +511,22 @@ fn interruption_after_native_rename_retries_the_same_single_link_original() {
         original.canonical_bytes()
     );
     assert!(!stage_path(dir.path()).exists());
+}
+
+#[cfg(windows)]
+impl NativeContextArchive {
+    /// Keep the original directory pinned, but require the next real namespace
+    /// check to compare it to a different, independently opened NTFS directory.
+    pub(crate) fn expect_substituted_namespace_for_test(&mut self, namespace: &'static str) {
+        assert!(!self.writable);
+        self.recheck_namespace().unwrap();
+        let other = open_archive_directory_named(&self.root, namespace, false).unwrap();
+        assert_ne!(
+            self.directory.identity().unwrap(),
+            other.identity().unwrap()
+        );
+        self.namespace = namespace;
+    }
 }
 
 #[test]

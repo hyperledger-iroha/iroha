@@ -16,7 +16,7 @@ theorem recordOpening_rows {s s' p} (h : recordOpening s p = some s') :
 
 theorem opened_rows {w w' : World State} {a i o} (h : (openLock a i o).run w = .ok ((),w')) :
     rows w i.id = none ∧ rows w' = Escrow.put (rows w) i.id (some (opening w.fam (source a o) i)) := by
-  obtain ⟨p,hp,_,_,_,_,s,hs,rfl⟩ := open_ok.mp h
+  obtain ⟨p,hp,_,_,_,s,hs,rfl⟩ := open_ok.mp h
   obtain ⟨hn,hr,_⟩ := prepareOpen_shape hp
   exact ⟨hn,by simpa [rows,hr,opening] using recordOpening_rows hs⟩
 
@@ -26,7 +26,7 @@ theorem mutated_rows {w w' : World State} {a c id m}
       successor r w.fam.escrow.context.now m = some r' ∧
       rows w' = Escrow.put (rows w) r'.id (some r') := by
   obtain ⟨p,hp,_,_,r,hr,s,hs,rfl⟩ := mutate_ok.mp h
-  obtain ⟨_,_,_,hrow,_,_,_,hlocked,_⟩ := plan_ok.mp hp
+  obtain ⟨_,_,_,hrow,_,_,_,_,hlocked,_⟩ := plan_ok.mp hp
   exact ⟨_,r,hrow,hlocked,hr,write_rows hs⟩
 
 /-- A single committed instruction of either lock corridor. -/

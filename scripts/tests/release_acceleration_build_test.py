@@ -94,25 +94,27 @@ def test_canonical_builder_rejects_targets_outside_its_unix_delivery_matrix(tmp_
 
 
 @pytest.mark.parametrize("dockerfile", ("Dockerfile", "Dockerfile.cross", "Dockerfile.musl"))
-@pytest.mark.parametrize("missing", (None, *range(13), "link"))
-def test_docker_shipping_admission_requires_backend_and_independent_key(tmp_path: Path, dockerfile: str, missing):
+@pytest.mark.parametrize("missing", (None, *range(13), "link", "absent", "dangling"))
+def test_docker_shipping_inventory_accepts_only_complete_or_absent_bundle(tmp_path: Path, dockerfile: str, missing):
     # Inventory only; none of these synthetic bytes has cryptographic authority.
     source = (ROOT / dockerfile).read_text()
-    start = source.index("for input in ")
-    end = source.index("done;", start) + len("done;")
+    start = source.index("cuda_inputs=0;")
+    end = source.index("esac;", start) + len("esac;")
     admission = source[start:end].replace("\\\n", "\n")
     names = admission.split("for input in ", 1)[1].split("; do", 1)[0].split()
     assert len(names) == 13 and len(set(names)) == 13
     cuda = tmp_path / "crates/ivm/cuda"
     cuda.mkdir(parents=True)
     for index, name in enumerate(names):
-        if missing != index:
+        if missing != index and missing not in ("absent", "dangling"):
             (cuda / name).write_bytes(b"synthetic inventory only")
+    if missing == "dangling":
+        (cuda / names[0]).symlink_to(cuda / "missing")
     if missing == "link":
         (cuda / names[0]).unlink()
         (cuda / names[0]).symlink_to(cuda / names[1])
     result = subprocess.run(["/bin/sh", "-ec", admission], cwd=tmp_path, capture_output=True)
-    assert (result.returncode == 0) is (missing is None)
+    assert (result.returncode == 0) is (missing in (None, "absent"))
     assert all(token not in source for token in ("ivm-cuda", "IVM_CUDA_TRUSTED_KEY_SHA256", "IVM_CUDA_PTX_MODE"))
 
 
@@ -123,3 +125,70 @@ def test_canonical_shipping_uses_source_approval_even_with_wrong_ambient_key(tmp
     assert cargo is not None and cargo["key"] == ambient
     assert cargo["mode"] is None
     assert "ivm-cuda" not in cargo["args"][cargo["args"].index("--features") + 1]
+
+
+@pytest.mark.parametrize("change", (None, "absent", "misnamed", "symlink", "partial", "unexpected", "broken"))
+def test_cpu_release_needs_complete_sources_and_no_bundle(tmp_path: Path, change):
+    from scripts import release_artifact_contract as contract
+    write_cuda_approval_source(tmp_path, present=False)
+    cuda = tmp_path / "crates/ivm/cuda"
+    cuda.mkdir()
+    for source in (ROOT / "crates/ivm/cuda").glob("*.cu"):
+        shutil.copyfile(source, cuda / source.name)
+    if change == "absent":
+        (cuda / "aes.cu").unlink()
+    elif change == "misnamed":
+        (cuda / "aes.cu").rename(cuda / "wrong.cu")
+    elif change == "symlink":
+        (cuda / "aes.cu").unlink()
+        (cuda / "aes.cu").symlink_to("sha3.cu")
+    elif change == "partial":
+        (cuda / "aes.ptx").write_bytes(b"incomplete")
+    elif change == "unexpected":
+        (cuda / "provenance.new").write_bytes(b"unapproved")
+    elif change == "broken":
+        (cuda / "unexpected.ptx").symlink_to("absent")
+    target = "x86_64-unknown-linux-gnu"
+    if change is None:
+        assert contract.require_release_cuda_source_inputs(tmp_path, target) is None
+    else:
+        with pytest.raises(contract.ReleaseArtifactError, match="CUDA"):
+            contract.require_release_cuda_source_inputs(tmp_path, target)
+
+
+@pytest.mark.parametrize("change", (None, "key", "manifest", "features"))
+def test_cpu_prebuilt_retains_driver_feature_without_claiming_hardware(change):
+    from scripts import release_artifact_contract as contract
+    record = {"ivm_features": ["cuda", "default", "metal"],
+              "cuda_trusted_key_sha256": None, "cuda_bundle_sha256": None}
+    if change == "key":
+        record["cuda_trusted_key_sha256"] = CUDA_KEY_SHA256
+    elif change == "manifest":
+        record["cuda_bundle_sha256"] = "1" * 64
+    elif change == "features":
+        record["ivm_features"].remove("cuda")
+
+    def validate():
+        contract.validate_release_acceleration(
+            "x86_64-unknown-linux-gnu", record,
+            trusted_cuda_key_sha256=None, cuda_bundle_sha256=None,
+        )
+
+    if change is None:
+        validate()
+    else:
+        with pytest.raises(contract.ReleaseArtifactError):
+            validate()
+
+
+@pytest.mark.parametrize("dockerfile", ("Dockerfile", "Dockerfile.cross"))
+@pytest.mark.parametrize("jobs", ("", "3"))
+def test_docker_leaves_empty_job_override_to_cargo(dockerfile, jobs):
+    source = (ROOT / dockerfile).read_text()
+    line, = (s.strip() for s in source.splitlines() if "export CARGO_BUILD_JOBS" in s)
+    assignment = line[:line.index("fi;") + 3]
+    result = subprocess.run(
+        ["/bin/sh", "-eu", "-c", assignment + ' printf "%s" "${CARGO_BUILD_JOBS-unset}"'],
+        env={"CARGO_BUILD_JOBS": jobs}, text=True, capture_output=True, check=True,
+    )
+    assert result.stdout == (jobs or "unset")

@@ -5,7 +5,8 @@
 //! TODO: Qualify native OS resolver allocations against the complete process RSS envelope on
 //! each platform; the OS can allocate internally before Rust can bound answer iteration.
 
-use super::{MAX_DNS_ADDRESSES_PER_HOST, is_public_ip};
+use super::MAX_DNS_ADDRESSES_PER_HOST;
+use iroha_crypto::is_public_ip;
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     sync::{Arc, Mutex, OnceLock, mpsc},

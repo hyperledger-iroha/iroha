@@ -52,7 +52,7 @@ def _run_helper(tmp_path: Path, mode: str) -> tuple[subprocess.CompletedProcess,
         env=environment,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=60,  # Only stops a hang. The script starts one process per sentinel.
         check=False,
     )
     return result, [json.loads(line) for line in log.read_text().splitlines()]

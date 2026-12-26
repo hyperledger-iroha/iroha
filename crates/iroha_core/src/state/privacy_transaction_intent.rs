@@ -62,12 +62,19 @@ impl StateTransaction<'_, '_> {
         };
         let transaction_hash = transaction.hash();
         let call_hash = Hash::from(transaction.hash_as_entrypoint());
-        if self.execution_callback_active()
-            || transaction.network_id() != Some(self.network_id())
-            || transaction.verify_signature().is_err()
-            || self.current_tx_hash != Some(transaction_hash)
-            || self.tx_call_hash != Some(call_hash)
-        {
+        if self.execution_callback_active() || transaction.network_id() != Some(self.network_id()) {
+            return Err(fail());
+        }
+        if let Err(error) = transaction.verify_signature() {
+            // This node's own refusal (an absent implementation, or a signed message it could
+            // not encode) defers the transaction instead of committing a rejection other nodes
+            // do not (`specs/account_id_commitment.md` section 9.4, B5).
+            return Err(match crate::tx::signature_deferral(&error) {
+                Some(deferral) => self.defer_execution(deferral),
+                None => fail(),
+            });
+        }
+        if self.current_tx_hash != Some(transaction_hash) || self.tx_call_hash != Some(call_hash) {
             return Err(fail());
         }
         let entrypoint_hash = self.current_network_entrypoint_hash.ok_or_else(fail)?;
@@ -501,6 +508,101 @@ mod tests {
             consume(&mut transaction, &submission),
             Err(PrivacyTransactionIntentConsumptionErrorV1::NotDirectOccurrence)
         );
+    }
+    /// A root source whose signed message this node could not encode defers the transaction
+    /// instead of committing the binder's rejection (`specs/account_id_commitment.md` section
+    /// 9.4, B5).
+    #[test]
+    fn privacy_source_binding_defers_when_this_node_cannot_encode_its_source() {
+        let state = state();
+        let (signed, _submission, _index) = signed(&state, 0);
+        // Admission leaves the identities memoized; only the signature check encodes.
+        let _ = signed.hash();
+        let mut block = state.block(BlockHeader::new(
+            core::num::NonZeroU64::MIN,
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut transaction = block.transaction();
+        bind(&mut transaction, &signed);
+        let exhausted = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: usize::MAX,
+        };
+        let mut outcome = None;
+        let _ = norito::core::with_bounded_encode_work(exhausted, || {
+            outcome = Some(transaction.bind_privacy_transaction_source_v1(&signed));
+            Ok(())
+        });
+        assert!(outcome.expect("the binder ran").is_err());
+        let retained = transaction
+            .take_execution_deferral()
+            .expect("the local refusal reaches its retry owner");
+        assert_eq!(
+            retained.reason(),
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        );
+    }
+
+    /// Deriving the intent of a signed privacy action and executing it re-encode the action. A
+    /// refusal of this node must reach the retry owner. A refused source is a verdict.
+    #[test]
+    fn privacy_intent_and_submission_encoding_refusals_stay_retryable() {
+        use crate::{execution_attempt::sweep_encode_work, smartcontracts::Execute as _};
+        let state = state();
+        let (original, submission, _index) = signed(&state, 0);
+        let mut block = state.block(BlockHeader::new(
+            core::num::NonZeroU64::MIN,
+            None,
+            None,
+            0,
+            0,
+        ));
+        sweep_encode_work(|limits| {
+            let mut transaction = block.transaction();
+            bind(&mut transaction, &original);
+            let mut attempt = None;
+            let completed = norito::core::with_bounded_encode_work(limits, || {
+                let derived =
+                    crate::privacy::signed_privacy_transaction_intent_binding_v1(&original);
+                let accepted = derived.is_ok()
+                    && submission
+                        .clone()
+                        .execute(&ALICE_ID, &mut transaction)
+                        .is_ok();
+                attempt = Some((accepted, transaction.ensure_execution_ready()));
+                Ok(())
+            });
+            let (accepted, ready) = attempt.expect("the submission ran");
+            assert!(!accepted, "the sample proof is not valid");
+            assert_eq!(
+                ready.err().map(|retained| retained.reason()),
+                completed
+                    .is_err()
+                    .then_some(ivm::error::ExecutionDeferral::ActiveMemoryCapacity)
+            );
+            completed.is_err()
+        });
+
+        let mut transaction = block.transaction();
+        let unlimited = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: usize::MAX,
+        };
+        let refused = norito::core::with_bounded_encode_work(unlimited, || {
+            let _ = norito::core::refuse_encode_source();
+            transaction
+                .ensure_execution_ready()
+                .expect("a refused source completes the attempt");
+            Ok(())
+        });
+        assert!(refused.is_err());
     }
 
     #[test]

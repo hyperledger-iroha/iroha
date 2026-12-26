@@ -309,7 +309,8 @@ fn interrupted_directory_creation_repairs_every_ancestor_on_retry() {
             .map(|path| (FsStep::SyncDir, path.to_owned()))
             .collect();
         assert!(events.0.lock().unwrap().ends_with(&repaired));
-        assert_eq!(repaired.last().unwrap().1, Path::new("/"));
+        let root = &repaired.last().unwrap().1;
+        assert!(root.has_root() && root.parent().is_none());
         assert!(leaf.is_dir());
         let existing = Events::default();
         establish_dir(&existing, leaf).unwrap();

@@ -169,14 +169,7 @@ impl<'a> DeserializePayload<'a> for NumericSpec {
 }
 impl FastJsonWrite for NumericSpec {
     fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"scale\":");
-        if let Some(scale) = self.scale {
-            scale.json_serialize(out);
-        } else {
-            out.push_str("null");
-        }
-        out.push('}');
+        json::write_json_unbounded(self, out);
     }
     fn write_json_to(
         &self,
@@ -198,30 +191,19 @@ impl JsonDeserialize for NumericSpec {
         let mut visitor = json::MapVisitor::new(parser)?;
         let mut scale: Option<Option<u32>> = None;
         while let Some(key) = visitor.next_key()? {
-            match key {
-                json::KeyRef::Borrowed("scale") => {
-                    if scale.is_some() {
-                        return Err(json::Error::duplicate_field("scale"));
-                    }
-                    let value = visitor.parse_value::<Option<u32>>()?;
-                    scale = Some(value);
-                }
-                json::KeyRef::Owned(ref key) if key == "scale" => {
-                    if scale.is_some() {
-                        return Err(json::Error::duplicate_field("scale"));
-                    }
-                    let value = visitor.parse_value::<Option<u32>>()?;
-                    scale = Some(value);
-                }
-                _ => visitor.skip_value()?,
+            if key.as_str() != "scale" {
+                visitor.skip_value()?;
+                continue;
             }
+            if scale.is_some() {
+                return Err(json::Error::duplicate_field("scale"));
+            }
+            scale = Some(visitor.parse_value()?);
         }
         visitor.finish()?;
-        NumericSpec::try_from_scale(scale.unwrap_or(None)).map_err(|error| {
-            json::Error::InvalidField {
-                field: "scale".into(),
-                message: error.to_string(),
-            }
+        NumericSpec::try_from_scale(scale.flatten()).map_err(|error| json::Error::InvalidField {
+            field: "scale".into(),
+            message: error.to_string(),
         })
     }
 }
@@ -574,16 +556,12 @@ impl Numeric {
     /// Try to view mantissa as u128 (fails on negative or too-wide values).
     #[inline]
     pub fn try_mantissa_u128(&self) -> Option<u128> {
-        if self.mantissa.is_negative() {
-            None
-        } else {
-            self.mantissa.to_string().parse::<u128>().ok()
-        }
+        self.mantissa.try_to_u128()
     }
     /// Try to view mantissa as i128 (fails if too wide).
     #[inline]
     pub fn try_mantissa_i128(&self) -> Option<i128> {
-        self.mantissa.to_string().parse::<i128>().ok()
+        self.mantissa.inner().to_i128()
     }
     /// Return scale of number
     #[inline]
@@ -1367,7 +1345,19 @@ impl Numeric {
     /// telemetry and approximate presentation metrics. Consensus and ledger
     /// code must retain the exact decimal representation.
     #[must_use]
+    #[allow(clippy::float_arithmetic)]
     pub fn to_f64_lossy(&self) -> f64 {
+        // Both 32-bit operands convert exactly. One division rounds the exact
+        // decimal ratio once, just like parsing it. Nonzero results are normal
+        // (at least 1e-9 in magnitude), and canonical zero stays positive.
+        if let Some(mantissa) = self
+            .mantissa
+            .try_to_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            && let Some(denominator) = 10_u32.checked_pow(self.scale)
+        {
+            return f64::from(mantissa) / f64::from(denominator);
+        }
         self.to_string()
             .parse()
             .expect("every bounded canonical Numeric value is representable as a finite f64")
@@ -2086,6 +2076,37 @@ impl From<u128> for Quantity {
 
 impl SerializePayload for Quantity {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), Error> {
+        // Keep both measured fields whenever a caller accounts for codec work.
+        if !norito::core::encode_work_accounting_active()
+            && !norito::core::decode_limits_active()
+            && norito::core::effective_decode_flags()
+                .unwrap_or_else(norito::core::default_encode_flags)
+                == norito::core::WireLayout::Compact.code()
+            && let Some(mantissa) = self.mantissa().try_to_u64()
+        {
+            // Preserve NumericScaleHelperView's nesting check. Its two compact
+            // field lengths fit one byte each for a single unsigned limb.
+            let _depth = norito::core::EncodeValueDepthGuard::enter()?;
+            // BigInt uses zero bytes for zero. A positive value needs one sign
+            // bit beyond its magnitude, including a ninth byte at 2^63.
+            let width = if mantissa == 0 {
+                0
+            } else {
+                u8::try_from(1 + (u64::BITS - mantissa.leading_zeros()) / 8)
+                    .expect("a signed u64 magnitude fits nine bytes")
+            };
+            // [mantissa frame length][u32 LE width][signed LE bytes][4][u32 LE scale]
+            let mut payload = [0_u8; 1 + 4 + 9 + 1 + 4];
+            payload[0] = 4 + width;
+            payload[1..5].copy_from_slice(&u32::from(width).to_le_bytes());
+            payload[5..13].copy_from_slice(&mantissa.to_le_bytes());
+            let scale_start = 5 + usize::from(width);
+            payload[scale_start] = 4;
+            payload[scale_start + 1..scale_start + 5].copy_from_slice(&self.scale().to_le_bytes());
+            writer.write_all(&payload[..scale_start + 5])?;
+            norito::core::note_compact_len_emitted();
+            return Ok(());
+        }
         self.0.serialize(writer)
     }
     fn encoded_len_exact(&self) -> Option<usize> {
@@ -2117,17 +2138,27 @@ impl<'a> norito::core::DecodeFromSlice<'a> for Quantity {
         Ok((quantity, used))
     }
 }
-impl FastJsonWrite for Quantity {
-    fn write_json(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        json::write_json_display_to(self, out)
-    }
+// Numeric wrappers have distinct validation rules, but their JSON output is
+// exactly the inner scalar, including how it writes to a bounded sink.
+macro_rules! impl_numeric_json_writer {
+    ($wrapper:ty) => {
+        impl norito::json::FastJsonWrite for $wrapper {
+            fn write_json(&self, out: &mut String) {
+                self.0.write_json(out);
+            }
+
+            fn write_json_to(
+                &self,
+                out: &mut dyn norito::json::JsonWriteSink,
+            ) -> Result<(), norito::json::BoundedJsonError> {
+                self.0.write_json_to(out)
+            }
+        }
+    };
 }
+pub(crate) use impl_numeric_json_writer;
+
+impl_numeric_json_writer!(Quantity);
 impl JsonDeserialize for Quantity {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let mut preflight = *parser;
@@ -2436,17 +2467,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for XorQuantity {
         Ok((value, used))
     }
 }
-impl FastJsonWrite for XorQuantity {
-    fn write_json(&self, out: &mut String) {
-        self.0.write_json(out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        self.0.write_json_to(out)
-    }
-}
+impl_numeric_json_writer!(XorQuantity);
 impl JsonDeserialize for XorQuantity {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let quantity = Quantity::json_deserialize(parser)?;
@@ -3071,7 +3092,7 @@ impl<'a> DeserializePayload<'a> for Numeric {
 }
 impl FastJsonWrite for Numeric {
     fn write_json(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_json_unbounded(self, out);
     }
     fn write_json_to(
         &self,
@@ -3082,53 +3103,38 @@ impl FastJsonWrite for Numeric {
 }
 impl JsonDeserialize for Numeric {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        let parsed = value
-            .parse::<Numeric>()
-            .map_err(|err| json::Error::InvalidField {
-                field: "numeric".into(),
-                message: format!("invalid numeric `{value}`: {err}"),
-            })?;
-        if parsed.to_string() != value {
-            return Err(json::Error::InvalidField {
-                field: "numeric".into(),
-                message: format!("noncanonical numeric `{value}`"),
-            });
-        }
-        Ok(parsed)
+        crate::json::parse_canonical_number(&parser.parse_string()?, "numeric")
     }
 }
 impl From<u32> for Numeric {
     fn from(value: u32) -> Self {
-        Self::new(BigInt::from(i128::from(value)), 0)
+        Self::new(value, 0)
     }
 }
 impl From<u64> for Numeric {
     fn from(value: u64) -> Self {
-        Self::new(BigInt::from(i128::from(value)), 0)
+        Self::new(value, 0)
     }
 }
 impl From<i64> for Numeric {
     fn from(value: i64) -> Self {
-        Self::new(BigInt::from(i128::from(value)), 0)
+        Self::new(value, 0)
     }
 }
 impl TryFrom<Numeric> for u32 {
     type Error = TryFromNumericError;
     fn try_from(value: Numeric) -> Result<Self, Self::Error> {
-        value
-            .to_string()
-            .parse::<u32>()
-            .map_err(|_| TryFromNumericError)
+        u32::try_from(u64::try_from(value)?).map_err(|_| TryFromNumericError)
     }
 }
 impl TryFrom<Numeric> for u64 {
     type Error = TryFromNumericError;
     fn try_from(value: Numeric) -> Result<Self, Self::Error> {
-        value
-            .to_string()
-            .parse::<u64>()
-            .map_err(|_| TryFromNumericError)
+        // Canonical integers have scale zero, including normalized zero.
+        if value.scale != 0 {
+            return Err(TryFromNumericError);
+        }
+        value.mantissa.try_to_u64().ok_or(TryFromNumericError)
     }
 }
 impl Ord for Numeric {
@@ -3434,6 +3440,166 @@ mod schema_ {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod quantity_payload_tests {
+    use super::*;
+    use norito::core::{
+        BoundedEncodeWorkError, DecodeFlagsGuard, DecodeLimits, EncodeValueDepthGuard,
+        EncodeWorkBudget, EncodeWorkLimits, EncodeWorkRefusal, Encoder, MAX_VALUE_NESTING_DEPTH,
+        WireLayout, with_bounded_encode_work, with_cumulative_encode_work,
+        with_decode_limits_scope,
+    };
+
+    #[test]
+    fn compact_quantity_matches_numeric_at_signed_byte_boundaries() {
+        let mut mantissas = vec![0, 1, u64::MAX];
+        for bit in (7..64).step_by(8) {
+            let boundary = 1_u64 << bit;
+            mantissas.extend([boundary - 1, boundary, boundary + 1]);
+        }
+        let mut largest = [0xff; MAX_MANTISSA_BYTES];
+        largest[MAX_MANTISSA_BYTES - 1] = 0x7f;
+        let values = mantissas.into_iter().map(BigInt::from).chain([
+            BigInt::from(1_u128 << 64),
+            BigInt::from_twos_bytes(&largest).unwrap(),
+        ]);
+        for mantissa in values {
+            for scale in [0, 1, MAX_DECIMAL_SCALE] {
+                let numeric = Numeric::new(mantissa.clone(), scale);
+                let quantity = Quantity::from_canonical_numeric(numeric.clone()).unwrap();
+                for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                    let _flags = DecodeFlagsGuard::enter(layout.code());
+                    let mut expected = Vec::new();
+                    numeric.serialize(&mut Encoder::new(&mut expected)).unwrap();
+                    let mut actual = Vec::new();
+                    quantity
+                        .serialize(&mut Encoder::for_buffer(&mut actual))
+                        .unwrap();
+                    assert_eq!(actual, expected, "{quantity} in {layout:?}");
+                    assert_eq!(quantity.encoded_len_exact(), Some(expected.len()));
+                    norito::codec::verify_exact_payload_with_layout(&quantity, &expected, layout)
+                        .unwrap();
+                    let decoded: Quantity = norito::decode_canonical_with_layout(
+                        &norito::encode_canonical_with_layout(&quantity, layout).unwrap(),
+                        layout,
+                    )
+                    .unwrap();
+                    assert_eq!(decoded, quantity);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn immutable_quantity_stream_matches_generic_fields_across_scratch_boundaries() {
+        let values: Vec<_> = [0, 128, u128::from(u64::MAX), 1_u128 << 64]
+            .into_iter()
+            .cycle()
+            .take(256)
+            .map(Quantity::from)
+            .collect();
+        let numbers: Vec<_> = values.iter().map(|q| q.as_numeric().clone()).collect();
+        let mut expected = Vec::new();
+        numbers
+            .serialize(&mut Encoder::for_buffer(&mut expected))
+            .unwrap();
+        let mut actual = Vec::new();
+        Encoder::new(&mut actual)
+            .write_immutable_payload(&values)
+            .unwrap();
+        assert_eq!(actual, expected);
+        norito::codec::verify_exact_payload(&values, &expected).unwrap();
+        *expected.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            norito::codec::verify_exact_payload(&values, &expected),
+            Err(Error::NonCanonicalEncoding)
+        ));
+    }
+
+    #[test]
+    fn quantity_preserves_numeric_meter_charges_and_refusals() {
+        let quantity = Quantity::from(u64::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 256,
+            max_byte_visits: 1024,
+            max_operations: 256,
+            max_depth: MAX_VALUE_NESTING_DEPTH,
+        };
+        let measure = |value: &dyn SerializePayload| {
+            let mut budget = EncodeWorkBudget::new(limits.max_byte_visits, limits.max_operations);
+            let mut bytes = Vec::new();
+            with_cumulative_encode_work(&mut budget, || {
+                with_bounded_encode_work(limits, || value.serialize(&mut Encoder::new(&mut bytes)))
+            })
+            .unwrap()
+            .unwrap();
+            (
+                bytes,
+                budget.remaining_byte_visits(),
+                budget.remaining_operations(),
+            )
+        };
+        assert_eq!(measure(&quantity), measure(quantity.as_numeric()));
+        let short = EncodeWorkLimits {
+            max_operations: 2,
+            ..limits
+        };
+        assert!(matches!(
+            with_bounded_encode_work(short, || quantity
+                .serialize(&mut Encoder::new(&mut Vec::new()))),
+            Err(BoundedEncodeWorkError::Refused(
+                EncodeWorkRefusal::Operations
+            ))
+        ));
+        #[derive(Default, Debug, PartialEq)]
+        struct Writes(Vec<Vec<u8>>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let trace = |value: &dyn SerializePayload| {
+            let mut writes = Writes::default();
+            value.serialize(&mut Encoder::new(&mut writes)).unwrap();
+            writes
+        };
+        let compact = trace(&quantity);
+        assert_eq!(compact.0.len(), 1);
+        let generic = trace(quantity.as_numeric());
+        assert_eq!(compact.0[0], generic.0.concat());
+        with_decode_limits_scope(DecodeLimits::new(8, 128, 32, 512, 8), || {
+            assert_eq!(trace(&quantity), generic);
+        });
+        let values: [&dyn SerializePayload; 2] = [&quantity, quantity.as_numeric()];
+        for value in values {
+            assert!(matches!(
+                norito::core::encoded_payload_len_bounded(value, compact.0[0].len() - 1),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::Other
+            ));
+        }
+    }
+
+    #[test]
+    fn compact_quantity_preserves_numeric_nesting_limit() {
+        fn nested(depth: usize) -> Result<(), Error> {
+            if depth == 0 {
+                return Quantity::one().serialize(&mut Encoder::new(&mut std::io::sink()));
+            }
+            let _depth = EncodeValueDepthGuard::enter()?;
+            nested(depth - 1)
+        }
+        nested(MAX_VALUE_NESTING_DEPTH - 1).unwrap();
+        assert!(matches!(
+            nested(MAX_VALUE_NESTING_DEPTH),
+            Err(Error::NestingDepthExceeded { .. })
+        ));
+    }
+}
 
 #[cfg(test)]
 #[path = "schema_identity/numeric.rs"]

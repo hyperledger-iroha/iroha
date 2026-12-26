@@ -35,7 +35,7 @@ Ensure the following before requesting beta access (adapted from the T0 kit in
    - Relay identity keys held by a qualified deployment-owned signer.
    - Latest opt-out catalogue merged into the orchestrator configuration (see
      the SNNet-9 compliance block embedded in
-     `fixtures/documentation/soranet_testnet_operator_kit/03-config-example.toml`).
+     `fixtures/documentation/soranet_testnet_operator_kit/03-orchestrator.json`).
    - Jurisdictional attestations captured for every region you serve.
 3. **Telemetry**
    - Prometheus/OTLP exporters for `sorafs.fetch.*`, `soranet_privacy_*`, and
@@ -63,8 +63,8 @@ sections:
 
 - `02-checklist.md` — tick every prerequisite (hardware, compliance, guard
   rotation smoke, telemetry dry run).
-- `03-config-example.toml` — overlay your relay IDs, guard seeds, exit bonding,
-  and telemetry endpoints while preserving the supplied defaults.
+- `03-relay.entry.json` and `03-orchestrator.json` — replace the placeholders with
+  your keys, guard snapshot and region while preserving the supplied defaults.
 - `04-telemetry.md` — replace sample screenshots with captures from your live
   dashboards/alerts.
 - `05-incident-playbook.md` — record your local escalation contacts and
@@ -92,7 +92,8 @@ The beta gate requires a 14-day window of measurements:
      remediation plan before reapplying.
 2. **Guard rotation proof**
    - Provide the rotation transcript emitted by
-     `cargo test -p sorafs_orchestrator -- --ignored guard_rotation_smoke` or
+     `cargo test -p sorafs_orchestrator --lib a_fetch_follows_a_rotation_and_repeats_only_a_circuit_it_broke`
+     (it must say `1 passed`) or
      the equivalent CI artefact keyed by your relay ID.
 3. **Exit bonding evidence**
    - Include the signed bond manifest and treasury acknowledgement referenced in

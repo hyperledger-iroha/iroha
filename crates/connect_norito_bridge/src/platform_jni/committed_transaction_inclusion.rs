@@ -107,9 +107,13 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_CommittedTra
     })
 }
 
+/// Exported only under its JNI long name: the argument descriptor `([B[B[BJ[B[B[B)` is
+/// mangled into the symbol, so a Kotlin declaration with other parameters fails to link with
+/// `UnsatisfiedLinkError` instead of passing the wrong arguments
+/// (`specs/account_id_commitment.md` section 6.7).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_CommittedTransactionInclusionBridge_nativeFinalizeCommittedTransactionQuery(
+pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_CommittedTransactionInclusionBridge_nativeFinalizeCommittedTransactionQueryWithAuthorityKey___3B_3B_3BJ_3B_3B_3B(
     env: jni::EnvUnowned<'_>,
     _class: jni::objects::JClass<'_>,
     network_id: JByteArray<'_>,
@@ -117,6 +121,7 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_CommittedTra
     transaction_hash: JByteArray<'_>,
     creation_time_ms: jni::sys::jlong,
     nonce: JByteArray<'_>,
+    authority_public_key: JByteArray<'_>,
     signature: JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
     crate::platform_jni::with_java_env(env, |env| {
@@ -135,6 +140,11 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_CommittedTra
         let Some(nonce) = read_java_byte_array_bounded(env, &nonce, "queryNonce", 32) else {
             return std::ptr::null_mut();
         };
+        let Some(authority_public_key) =
+            read_java_byte_array_bounded(env, &authority_public_key, "authorityPublicKey", 32)
+        else {
+            return std::ptr::null_mut();
+        };
         let Some(signature) = read_java_byte_array_bounded(env, &signature, "querySignature", 64)
         else {
             return std::ptr::null_mut();
@@ -148,7 +158,7 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_CommittedTra
                     creation_time_ms,
                     &nonce,
                 )?;
-                finalize_query(payload, &signature)
+                finalize_query(payload, &authority_public_key, &signature)
             })
         else {
             return std::ptr::null_mut();

@@ -26,8 +26,39 @@ MANIFEST = ROOT / "formal" / "lean" / "sumeragi_anchors.json"
 # and rules. The same handler can discharge obligations for several models.
 MODELS = {
     DRIVER_MODEL: wiring_anchors(),
+    "Sumeragi.BodyRetention": {
+        "crates/iroha_core/src/sumeragi/driver/custody.rs": (
+            "impl RecordLock {", "impl SignedViews {", "pub fn releasable(",
+            "pub fn new(custody: BodyCustody)", "pub(super) fn attach(", "pub fn store(", "pub fn retire_through(",
+            "pub fn record_routed(", "pub fn superseded(", "pub fn durable(",
+        ),
+        "crates/iroha_core/src/sumeragi/driver/mod.rs": (
+            "pub fn set_body_custody(", "fn release_bodies(",
+        ),
+        "machine/mod": ("pub fn keeps_body(", "pub fn restored_body_signing_ceiling("),
+        "machine/restart": ("pub fn new(",),
+        "machine/prepare_replay": ("pub(super) fn recover_prepare(", "fn stored_prepare("),
+        "crates/iroha_core/src/sumeragi/records.rs": ("fn load(&self, instance:",),
+    },
+    "Sumeragi.PrepareReplay": {
+        "crates/iroha_core/src/sumeragi/driver/mod.rs": (
+            "pub fn complete(", "pub fn poll(", "fn acknowledge_dispatched_prepare(",
+        ),
+        "api": ("pub fn bound(n: usize,", "pub(crate) const fn prepare_replay_slots("),
+        "machine/mod": ("fn finish_call(", "fn footprint("),
+        "safety": ("pub struct SafetyRecord {", "pub fn prepare_signature_verifies(", "fn verifies_prepare("),
+        "machine/prepare_replay": (
+            "pub fn retain_first_prepare(", "pub fn dispatched_prepare(", "pub fn acknowledge_prepare(",
+            "pub fn request_prepare_replay(", "pub(super) fn retire_prepare_replay(",
+            "pub(super) fn receive_prepare_replay(", "pub(super) fn replay_prepare(",
+        ),
+        "machine/intake": ("pub(super) fn on_message(",),
+        "machine/timers": ("fn rebroadcast(",),
+    },
     "Sumeragi.KuraAppend": {
         "crates/iroha_core/src/block.rs": (
+            "pub struct ValidBlock {", "impl Clone for ValidBlock {",
+            "fn validate_with_profile<'state>(", "fn execute_and_record_canonical_outputs_in_context(",
             "impl AsRef<SignedBlock> for ValidBlock {", "impl From<ValidBlock> for SignedBlock {",
             "pub(crate) fn with_commit_certificate(", "pub fn commit_unchecked(",
             "pub(super) fn from_execution(block: ValidBlock,",
@@ -48,10 +79,21 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn accept(", "fn receive("),
     },
     "Sumeragi.AvailabilitySafety": {
+        "crypto": ("pub trait AvailabilityWorkers: Crypto + Sync {", "fn availability_workers("),
+        "crates/iroha_core/src/sumeragi/crypto.rs": (
+            "fn with_availability_pool(", "fn can_fan_out(", "fn visit_rows(",
+            "impl AvailabilityWorkers for BlsCrypto {",
+            "fn availability_workers(", "fn verify_individual(", "fn verify(&self, pk:",
+        ),
+        "crates/iroha_core/src/sumeragi/crypto/funded.rs": (
+            "fn set_availability_pool(", "impl AvailabilityWorkers for FundedBlsCommittee {",
+            "fn availability_workers(", "fn lookup(&self, key:", "fn verify(&self, pk:",
+        ),
+        "types": ("pub fn signature_len(",),
         "availability": ("fn validate(", "fn shape(", "fn codec_shape("),
         "availability/artifact": (
             "fn content_end(", "fn unsigned_content(", "fn content_digest(", "fn row_digest(",
-            "fn statement(", "fn verify_availability<", "fn verify_manifest<",
+            "fn ordered_rows<", "fn statement(", "fn verify_availability<", "fn verify_manifest<",
             "impl VerifiedAvailability<'_> {", "impl VerifiedManifest<'_> {",
         ),
         "availability/artifact/acquisition": ("fn prepare(", "fn push(", "fn reconstruct(", "fn complete("),
@@ -256,7 +298,8 @@ MODELS = {
     },
     "Sumeragi.AvailabilityEncoder": {
         "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
-            "fn new(payload:", "fn encode_into(", "fn encode_with_backend(", "fn encode_parity_rows(",
+            "fn new(payload:", "fn next_interleaved_chunk(", "fn encode_into(", "fn encode_with_backend(",
+            "fn encode_parity_rows(",
         ),
         "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": ("fn encode_funded(",),
         "crates/iroha_primitives/src/erasure/rs16.rs": ("fn prepare(", "fn interpolation_row("),
@@ -355,11 +398,12 @@ MODELS = {
         "topology": ("fn skipped_leader_keys(", "fn skipped_leaders("),
         "availability/artifact/author": ("fn prepare(", "fn complete("),
         "availability/artifact/custody": ("fn check_header(", "fn prepare(", "fn complete("),
-        "availability/artifact": ("fn verify_manifest<", "fn check_payload(", "fn check_codeword("),
+        "availability/artifact": ("fn ordered_rows<", "fn verify_manifest<", "fn check_payload(", "fn check_codeword("),
         "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": ("fn encode_funded(",),
         "crates/iroha_core/src/sumeragi/availability_schedule.rs": ("fn resolve_source(",),
     },
     "Sumeragi.AvailabilityLiveness": {
+        "availability/artifact": ("fn ordered_rows<",),
         "availability/artifact/acquisition": (
             "fn is_local_refusal(", "fn push(", "fn complete(", "fn reconstruct(",
         ),
@@ -369,6 +413,7 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn receive(",),
     },
     "Sumeragi.AvailabilityBroadcast": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn new(payload:", "fn next_interleaved_chunk("),
         "crypto": ("fn verify_qc(",),
         "machine/proposal": ("fn put_body(", "fn try_prepare("),
         "machine/votes": ("fn record_vote(", "fn try_commit("),
@@ -379,6 +424,25 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/driver/persist.rs": ("fn done(",),
         "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs": ("fn next_row_index(", "fn chunk("),
         "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn send(",),
+    },
+    # DetachedSignatures proves slot-wise checking and exact lengths after
+    # authenticated selection. The backend relation is a hypothesis. Keep
+    # suite constants and every caller binding the statement under review.
+    "Sumeragi.DetachedSignatures": {
+        "types/signatures": (
+            "pub const ML_DSA_SIGNATURE_LEN:", "pub const MAX_ML_DSA_SIGNATURES:",
+            "pub const MAX_SIGNATURE_BUNDLE_BYTES:", "fn pq_length(",
+        ),
+        "crates/iroha_crypto/src/lib.rs": (
+            "pub const ML_DSA_65_PUBLIC_KEY_BYTES:", "pub const ML_DSA_65_SIGNATURE_BYTES:",
+        ),
+        "types": ("pub fn is_mldsa(", "pub fn new(mut keys: Vec<PublicKey>)"),
+        "crypto": ("fn verify_qc(", "fn verify_tc_inner(", "fn form_qc(", "fn form_tc("),
+        "crypto/mldsa": ("pub fn verify(", "pub fn aggregate(", "pub fn verify_aggregate(", "pub fn verify_aggregate_multi("),
+        "crates/iroha_crypto/src/consensus_signatures.rs": (
+            "const VOTE:", "const POP:", "pub fn consensus_pop_verify(",
+            "pub fn consensus_verify_mldsa(", "pub fn consensus_sign_mldsa(", "pub fn of_preimage(",
+        ),
     },
     "Sumeragi.Committee": {
         "types": ("fn fault_threshold(", "fn quorum(", "fn keys_of(", "fn is_well_formed(&self, n:"),
@@ -423,7 +487,7 @@ MODELS = {
         ),
         "machine/sync": ("fn wanted_body_hash(", "fn on_body("),
         "machine/votes": ("fn record_vote(",),
-        "availability/artifact": ("fn verify_manifest<", "fn verify_availability<", "fn check_payload("),
+        "availability/artifact": ("fn ordered_rows<", "fn verify_manifest<", "fn verify_availability<", "fn check_payload("),
         "availability/artifact/custody": ("fn reconstruct(", "fn check_header("),
         "availability/artifact/author": ("fn prepare(",),
         "machine/round": ("fn commit_height(", "fn install_commit(", "fn applied_config_updates("),
@@ -437,13 +501,27 @@ MODELS = {
     },
     "Sumeragi.LaneSafety": {
         "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
-            "fn load(", "fn expand_from_view<", "impl MergeWorkIdentity {", "impl MergeIdentityIndex {",
+            "fn merge_window_closed(",
+            "fn load(", "fn expand_from_view<", "fn own_input_covered(",
+            "impl<'policy> Admissibility<'policy> {", "impl MergeWorkIdentity {",
+            "impl MergeIdentityIndex {", "impl Expansion<'_> {", "impl MergeBudget {",
+            "fn apply(", "fn checks_before_identity(",
         ),
         "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
         "crates/iroha_data_model/src/sumeragi_lanes.rs": ("fn is_stale(",),
     },
     "Sumeragi.LaneLiveness": {
-        "crates/iroha_core/src/sumeragi/lanes/merge.rs": ("fn propose<", "fn block_capacity(", "fn load("),
+        "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
+            "fn merge_window_closed(", "fn in_merge_rotation(",
+            "fn propose<", "fn block_capacity(", "impl MergeBudget {", "fn load(",
+        ),
+        "crates/iroha_core/src/sumeragi/lanes/global.rs": (
+            "fn merge_rotation_width(", "fn proposal_ceiling(", "fn proposal_tip(",
+        ),
+        "crates/iroha_core/src/sumeragi/lanes/runner.rs": ("fn reconcile(self: &Arc<Self>)",),
+        "crates/iroha_core/src/sumeragi/lanes/executor.rs": ("fn build(",),
+        "crates/iroha_core/src/sumeragi/lanes/routing.rs": ("fn global_candidate(",),
+        "crates/iroha_core/src/sumeragi/lanes/proposal_reads.rs": ("fn reserve_direct_inputs(",),
         "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
         "crates/iroha_data_model/src/sumeragi_lanes.rs": (
             "fn validate(&self) -> Result<(), SumeragiLanePolicyError>", "fn is_stale(",
@@ -451,6 +529,9 @@ MODELS = {
     },
     "Sumeragi.Rotation": {
         "topology": ("fn from_parts(", "fn leader(&self, view:", "fn modulo("),
+    },
+    "Sumeragi.Demotion": {
+        "topology": ("pub fn skip_is_evidence(", "pub(crate) fn demoted_set_by<T>(", "pub fn demotion_window("),
     },
     "Sumeragi.Synchronization": {
         "machine/votes": ("fn on_qc(",),
@@ -490,7 +571,36 @@ MODELS = {
             "fn timeout_at(&self, level:",
         ),
     },
+    # The model takes authenticated offers, binding cells, degree-bounded
+    # interpolation and eventual honest delivery as explicit hypotheses.
+    "Sumeragi.PqBeacon": {
+        "crates/iroha_model_base/src/topology.rs": (
+            "const MIN_VALIDATORS_PER_HEIGHT:", "const MAX_FAULTS_PER_HEIGHT:",
+            "const MAX_VALIDATORS_PER_HEIGHT:", "fn is_valid_committee_size(",
+        ),
+        "crates/iroha_data_model/src/sumeragi_finality/pq_beacon.rs": (
+            "fn new(instance:", "fn threshold(", "fn quorum(", "fn key(",
+            "fn dealer_domain(", "fn deal_message(", "fn verify_signature(",
+            "fn check_row(", "fn receipt_message(", "fn receipt_challenge(",
+            "fn verify_deal(", "fn validate_freeze(", "fn freeze(",
+            "fn check_custody(", "fn verify_opening(",
+        ),
+        "crates/iroha_data_model/src/sumeragi_finality/pq_beacon/sharing.rs": (
+            "fn width(", "fn triangle(", "fn index(", "fn mul(", "fn inverse(",
+            "fn horner_step(", "fn tag(", "fn check(", "fn reconstruct(",
+        ),
+        "crates/iroha_core/src/sumeragi/pq_beacon/ceremony.rs": (
+            "fn checked_custody(", "fn receive(", "fn restore(", "fn release(",
+        ),
+        "crates/iroha_core/src/sumeragi/pq_beacon.rs": (
+            "fn from_parent(", "fn accept(", "fn outcome(",
+        ),
+    },
     "Sumeragi.Durability": {
+        "safety": (
+            "const BLS_SIGNATURE_SUITE:", "const ML_DSA_SIGNATURE_SUITE:", "fn signature_suite(",
+            "pub fn encode(&self, crypto:", "pub fn decode(crypto:",
+        ),
         "machine/mod": ("fn persist(",),
         "machine/restart": ("fn restore_round(",),
         "machine/intake": ("fn check_anchoring(",),
@@ -527,7 +637,10 @@ MODELS = {
         "topology": ("fn initial_stage(",),
     },
     "Sumeragi.CompiledValidateHeight": {
+        "availability/artifact": ("pub const MAX_AVAILABILITY_FRAME_BYTES:",),
+        "types": ("pub const MAX_PUBLIC_KEY_LEN:",),
         "pacemaker": (
+            "pub const FRAME_OVERHEAD:",
             "const fn minimum_transport_frame_bytes(", "fn validate_chain(", "fn validate_height(",
             "fn validate_height_parts(",
         ),
@@ -602,7 +715,7 @@ MODELS = {
         "machine/restart": ("fn restore_round(",),
         "machine/timeout": ("fn build_timeout(",),
         "machine/votes": ("fn record_vote(",),
-        "safety": ("fn timeout_view(", "fn resume_view(", "fn prepare_signature_verifies("),
+        "safety": ("fn timeout_view(", "fn resume_view(", "fn prepare_signature_verifies(", "fn verifies_prepare("),
     },
     "Sumeragi.NativeNoticeOrigin": {
         "crates/iroha_core/src/sumeragi/driver/exec.rs": (
@@ -685,6 +798,7 @@ MODELS = {
     "Sumeragi.CompiledBuildState": {
         "machine/propose": ("fn request_build(", "fn build_tick(", "fn on_payload_built(",
                             "fn wait_for_work(", "fn on_control_witness_built(",
+                            "fn on_payload_authored(",
                             "fn on_payload_ready(", "fn propose_block("),
         "machine/round": ("fn reset_view(", "fn enter_height(", "fn commit_height(",
                           "fn flush_pending_apply("),
@@ -755,7 +869,7 @@ MODELS = {
     "Sumeragi.CompiledRecordCheck": {
         "safety": (
             "fn check_consistency(", "fn decode(", "fn read_record(", "fn prepare_signature_verifies(",
-            "fn proposal_signature_verifies(",
+            "fn verifies_prepare(", "fn proposal_signature_verifies(",
         ),
         "message": ("fn check_qc(", "fn check_tc("),
         "types": ("fn is_well_formed(&self) -> bool",),
@@ -809,6 +923,121 @@ MODELS = {
         "machine/restart": ("fn restore_round(",),
     },
 }
+
+RULE_REASON = "rule without its own Rust pin"
+
+# Why a module under formal/lean/Sumeragi has no entry in MODELS. "compared by <script>"
+# names the script that matches the module's Rust text with the source tree.
+REASONS = (
+    "compared by sumeragi_driver_refinement.py",
+    "compared by sumeragi_signing_refinement.py",
+    "compared by sumeragi_timeout_refinement.py",
+    # A translator writes the file from compiler output and its --check compares the two.
+    "generated program",
+    # Closed instances, controls, readers of replay transcripts and the axiom audit.
+    "witness or fixture",
+    # Every statement is about definitions of registered, compared or generated modules.
+    "composition of registered modules",
+    # The node does not implement the rule, or the module states a bound on any rule.
+    "design only",
+    # The module defines, interprets or assumes a Rust rule that no script compares with
+    # its text. This is also the entry for a module whose kind is in doubt.
+    RULE_REASON,
+)
+
+# Every module that MODELS does not register, by reason. --check fails if a module is in
+# neither table or in both, and if an entry has no file.
+UNREGISTERED = {
+    reason: tuple(f"Sumeragi.{name}" for name in names.split())
+    for reason, names in {
+        "compared by sumeragi_driver_refinement.py": """
+            AppliedNotice CertificateBitmap CommitApply CommitInstall CommitWorker CrashApplication
+            DelayedApply DriverBarrier DriverCommitLock DriverFeedback DriverOutbox DriverPersistence
+            DriverPrepareSigning DriverTick DriverTimeoutReservation DriverTransport DriverVoteFrame
+            DriverVoteRoute ExecutorPrepare ExecutorPublication HeightResume KuraDurability KuraReopen
+            ReceiveVote RouteCertificate RouteInstall TipWindow VoteIngress VotePool VotePreimage
+        """,
+        "compared by sumeragi_signing_refinement.py": """
+            CommitSelection PrepareReservation SigningRefinement
+        """,
+        "compared by sumeragi_timeout_refinement.py": """
+            TimeoutTableRefinement TimerConfiguration ViewDeadline
+        """,
+        "generated program": """
+            ArithmeticPrograms CompiledAppliedProgram CompiledBodyProgram CompiledBuildStateProgram
+            CompiledCacheWritersProgram CompiledCertCacheProgram CompiledCollectProgram
+            CompiledCommitHeightProgram CompiledCommitRouteProgram CompiledCommitStageProgram
+            CompiledDispatchProgram CompiledEnterProgram CompiledExecQueueProgram CompiledFlushProgram
+            CompiledFormTcProgram CompiledFormationProgram CompiledInstallProgram CompiledIntakeProgram
+            CompiledJustifyProgram CompiledLearnProgram CompiledOnVoteProgram CompiledOwnProposalProgram
+            CompiledPlanProgram CompiledPlanValidationProgram CompiledPoolProgram CompiledRecordCheckProgram
+            CompiledResendProgram CompiledRestoreProgram CompiledRestoreViewProgram CompiledResumeProgram
+            CompiledSignerKeysProgram CompiledSigningProgram CompiledSigningTraceProgram
+            CompiledTcVerifierProgram CompiledTimeoutLinkProgram CompiledTimeoutPoolProgram
+            CompiledValidateHeightProgram CompiledVerifiedTcProgram CompiledVerifierProgram
+            CompiledViewInvariantProgram CompiledWantedProgram CompiledWindowProgram InputProgram
+            ProfileSitesEnterReleaseProgram TmoEncoderProgram
+        """,
+        "witness or fixture": """
+            ApplyReplay AvailabilityExample AvailabilityWitness CompiledAgreementWitness
+            CompiledCycleWitness CompiledFormTcWitness CompiledIntakeCacheWitness CompiledProgressWitness
+            CompiledRulesRestartWitness CompiledRulesRestoredWitness CompiledRulesWitness
+            CompiledTimeoutPoolWitness DriverPrepareWitness DriverReplay EntryCasesWitness
+            FourValidatorExample JoinedReplay LaneSafetyWitness LivenessWitness NativeApplyControls
+            NativeNoticeOriginWitness OwnProposalWitness ProofAudit RestartSigningWitness
+            RestoredRecordRulesWitness RestoredViewInvariantWitness RouteControls SafetyWitness
+            SigningTraceInvariantsWitness StoreReplay TcOverflowWitness TimeoutPoolLinksWitness
+            TipWindowControls Trace TraceAgreement TraceControls VerifierContractsWitness
+            VotePoolSharesWitness VoteReplay VoteReplayWire WitnessBase WitnessSession
+        """,
+        "composition of registered modules": """
+            Availability CompiledApplied CompiledCollect CompiledCommitHeight CompiledExecQueue
+            CompiledInstall CompiledPlan CompiledPlanValidation CompiledResume CompiledSignerKeys
+            CompiledWanted CompiledWindow InputIR
+        """,
+        "design only": """
+            Exclusion ExclusionFormation ExclusionRecovery ExclusionTrace RetentionLowerBound
+        """,
+        RULE_REASON: """
+            AppliedWindow ApplyHeader ArchiveRetry ArithmeticIR Bootstrap CertifiedApply CertifiedStore
+            CommitteeCycle CommitteeHandoff CompiledAgreement CompiledBody CompiledCommitRoute
+            CompiledContinue CompiledCycle CompiledDispatch CompiledFlush CompiledFormationRoutes
+            CompiledProgress CompiledRouteAgreement CompiledRules CompiledSafety CompiledVerifiedTc
+            CrashFeedback DispatchSemantics DriverCommitPublication DriverCoupled DriverFairness
+            DriverFileWorker DriverOrdering DriverPrepare DriverPreparePublication DriverPublication
+            DriverRecordOrigin DriverTickService DriverTimeoutRelease EntryCasesCore FeedbackAgreement
+            Finality FormationReentry HonestSafety HybridAccounting HybridGroups HybridOrigin IngressQuorum
+            InputMachine NativeApply NodeApplication NodeTiming NoritoChecksum OwnProposalGate
+            PacemakerRefinement PipelineTiming ProfileSites ProfileSitesBitmap ProfileSitesEnter
+            ProfileSitesSync PublicationAgreement PublishedVote QuorumArithmetic ReceivedQuorum
+            RouteFeedback RouteOccurrence RouteOrigin StoreAuthority TcOverflow TimeoutPoolLinks
+            TimerCooldown VerifierContracts VoteAuthentication VoteExchange VoteOrigin VotePoolAgreement
+            WorkerEmission
+        """,
+    }.items()
+}
+
+
+def coverage(lean: Path) -> list[str]:
+    """List modules that neither table explains, that both do, or that have no file."""
+    problems = [f"unknown reason for unregistered modules: {reason}" for reason in UNREGISTERED if reason not in REASONS]
+    reasons: dict[str, list[str]] = {}
+    for reason, names in UNREGISTERED.items():
+        for name in names:
+            reasons.setdefault(name, []).append(reason)
+    present = {
+        ".".join(path.relative_to(lean).with_suffix("").parts) for path in (lean / "Sumeragi").rglob("*.lean")
+    }
+    for name in sorted(present - MODELS.keys() - reasons.keys()):
+        problems.append(f"{name}: in neither MODELS nor UNREGISTERED; register it or give the reason")
+    for name in sorted((MODELS.keys() | reasons.keys()) - present):
+        problems.append(f"missing Lean module {name}")
+    for name in sorted(MODELS.keys() & reasons.keys()):
+        problems.append(f"{name}: both registered in MODELS and listed in UNREGISTERED")
+    for name, given in sorted(reasons.items()):
+        if len(given) > 1:
+            problems.append(f"{name}: listed in UNREGISTERED more than once: {', '.join(given)}")
+    return problems
 
 
 def reviewed_sources(prefix: str = "") -> dict[str, dict[str, str]]:
@@ -866,6 +1095,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         prefix = "Sumeragi.Availability" if args.check_availability else ""
+        if not args.check_availability and not args.refresh:
+            if problems := coverage(ROOT / "formal/lean"):
+                print("\n".join(problems), file=sys.stderr)
+                return 1
         actual = reviewed_sources(prefix)
         if args.refresh:
             MANIFEST.write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n", encoding="utf-8")

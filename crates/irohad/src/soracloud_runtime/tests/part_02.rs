@@ -26,17 +26,6 @@ fn assert_no_inrou_transaction_paths(parent: &Path, root_name: &str) -> Result<(
     }
     Ok(())
 }
-fn create_inrou_application_bundle_archive_for_linux_test() -> Result<Vec<u8>> {
-    let files = [
-        BundleArchiveFile::new("bin/sh", 0o755, b"#!/bin/sh\nexec /bin/sh \"$@\"\n"),
-        BundleArchiveFile::new(
-            "app/inrou-health.py",
-            0o755,
-            INROU_HEALTH_SERVER_PY.as_bytes(),
-        ),
-    ];
-    Ok(write_gzip_ustar(Vec::new(), &files)?)
-}
 #[derive(Clone, Debug)]
 struct PortableInrouGuestImageSourceFile {
     logical_path: Vec<String>,
@@ -319,18 +308,6 @@ fn create_portable_inrou_operator_preseed_artifact(
         content_cid: encode_content_cid(stored.manifest_cid()),
     };
     Ok((store, artifact))
-}
-fn portable_smoke_required_env_path(name: &str) -> Result<PathBuf> {
-    let value = std::env::var(name)
-        .wrap_err_with(|| format!("missing required environment variable `{name}`"))?;
-    let path = PathBuf::from(value);
-    if !path.is_file() {
-        eyre::bail!(
-            "environment variable `{name}` must point to an existing file, got {}",
-            path.display()
-        );
-    }
-    Ok(path)
 }
 #[derive(Clone)]
 struct RemoteManifestFixture {
@@ -1030,6 +1007,102 @@ fn operator_preseed_bundle_hydration_requires_exact_iroha_hash() -> Result<()> {
     )?);
     Ok(())
 }
+#[cfg(unix)]
+#[test]
+fn a_shutdown_ends_a_started_hydration_and_blames_no_service() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let store = test_operator_preseed_store(&temp_dir);
+    let payload = b"application-bundle";
+    let (plan, manifest) = build_sorafs_manifest(payload)?;
+    ingest_operator_preseed_payload(&store, &plan, &manifest, payload)?;
+    let services = BTreeMap::from([("web_portal".to_owned(), 1_u64 << 20)]);
+    for shuts_down in [false, true] {
+        let manager = SoracloudRuntimeManager::new(
+            test_runtime_manager_config(temp_dir.path().join(format!("state-{shuts_down}"))),
+            test_state(),
+        )
+        .with_operator_preseed_store(
+            Arc::clone(&store),
+            qualified_test_operator_preseed_manifests(&store),
+        )?;
+        let task = RequiredArtifactHydration {
+            cache_path: temp_dir.path().join(format!("bundle-{shuts_down}")),
+            artifact_hash: Hash::new(payload),
+            artifact_path: "/bundle".to_owned(),
+            preseeded_services: services.clone(),
+            hydrated_services: BTreeMap::new(),
+        };
+        if shuts_down {
+            manager.shutdown_signal.send();
+        }
+        manager.hydrate_for_services(&[], &task, &services, true);
+        assert_eq!(task.cache_path.exists(), !shuts_down);
+        assert_eq!(manager.failures.lock().count(), 0);
+    }
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn live_preseed_publishes_complete_qualification_without_mutating_inflight_reads() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let store = test_operator_preseed_store(&temp_dir);
+    let first = b"already-qualified";
+    let (plan, manifest) = build_sorafs_manifest(first)?;
+    let existing = ingest_operator_preseed_payload(&store, &plan, &manifest, first)?;
+    let manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(temp_dir.path().join("runtime-state")),
+        test_state(),
+    )
+    .with_operator_preseed_store(
+        Arc::clone(&store),
+        BTreeSet::from([*existing.manifest_digest()]),
+    )?;
+    let view = manager.operator_preseed_store.as_ref().unwrap();
+    let pinned = view.snapshot();
+    let next = b"newly-ingested";
+    let (plan, manifest) = build_sorafs_manifest(next)?;
+    let pending = ingest_operator_preseed_payload(&store, &plan, &manifest, next)?;
+    let cache = temp_dir.path().join("bundle");
+    let cached = temp_dir.path().join("previous-cache");
+    fs::write(&cached, next)?;
+    let hash = Hash::new(next);
+    assert!(!manager.cached_artifact_has_operator_preseed_qualification(&cached, hash, 1 << 20)?);
+    assert!(!manager.hydrate_operator_preseed_payload_to_cache(hash, &cache, 1 << 20)?);
+    assert!(!cache.exists());
+
+    let both = qualified_test_operator_preseed_manifests(&store);
+    let mut missing = both.clone();
+    missing.insert([0xff; 32]);
+    assert!(view.publish(missing).is_err());
+    assert!(
+        view.publish(BTreeSet::from([*pending.manifest_digest()]))
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&pinned, &view.snapshot()));
+
+    view.publish(both.clone()).map_err(eyre::Report::msg)?;
+    assert!(
+        pinned
+            .manifest_by_digest(pending.manifest_digest())?
+            .is_none()
+    );
+    assert!(
+        pinned
+            .manifest_by_digest(existing.manifest_digest())?
+            .is_some()
+    );
+    assert!(manager.cached_artifact_has_operator_preseed_qualification(&cached, hash, 1 << 20)?);
+    assert!(manager.hydrate_operator_preseed_payload_to_cache(hash, &cache, 1 << 20)?);
+    assert_eq!(fs::read(&cache)?, next);
+    view.publish(both).map_err(eyre::Report::msg)?;
+    assert!(manager.hydrate_operator_preseed_payload_to_cache(
+        Hash::new(first),
+        &cache,
+        1 << 20
+    )?);
+    assert_eq!(fs::read(&cache)?, first);
+    Ok(())
+}
 #[test]
 fn operator_preseed_cache_requires_both_digests_and_qualified_length() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
@@ -1276,6 +1349,17 @@ fn operator_preseed_inrou_directory_hydration_requires_exact_manifest_binding() 
             fs::read(bundle_root.path().join("inrou").join(path))?,
             expected
         );
+    }
+
+    manager.shutdown_signal.send();
+    assert_report_contains(
+        &manager
+            .hydrate_published_inrou_guest_image_artifact(&bundle_root, &bundle, &plan)
+            .expect_err("a shutdown must not wait for a guest image"),
+        "the daemon is shutting down",
+    );
+    for (path, _) in files {
+        assert!(!bundle_root.path().join("inrou").join(path).exists());
     }
     Ok(())
 }
@@ -1648,6 +1732,9 @@ fn sorafs_materialization_preserves_unrelated_existing_files() -> Result<()> {
     let target_root = temp_dir.path().join("dataset");
     fs::create_dir(&target_root)?;
     fs::write(target_root.join("keep.txt"), b"unrelated")?;
+    let nested = target_root.join("nested");
+    fs::create_dir(&nested)?;
+    fs::write(nested.join("keep.bin"), [0, 1, 255])?;
     let payload = b"fresh payload";
     let files = vec![hydrated_file(
         &["nested", "artifact.bin"],
@@ -1656,6 +1743,7 @@ fn sorafs_materialization_preserves_unrelated_existing_files() -> Result<()> {
     )];
     materialize_sorafs_payload_files(payload, &files, &target_root, 8, 1_024, 1_024)?;
     assert_eq!(fs::read(target_root.join("keep.txt"))?, b"unrelated");
+    assert_eq!(fs::read(nested.join("keep.bin"))?, [0, 1, 255]);
     assert_eq!(
         fs::read(target_root.join("nested").join("artifact.bin"))?,
         payload
@@ -2347,7 +2435,8 @@ fn remote_hydration_provider_session_fails_closed_when_advert_expires() -> Resul
             cache
                 .try_write()
                 .expect("provider advert fixture cache is uncontended")
-                .prune_stale(old_advert.expires_at.saturating_add(1)),
+                .prune_stale(old_advert.expires_at.saturating_add(1))
+                .unwrap(),
             1
         );
         resume_sender
@@ -2598,6 +2687,32 @@ fn committed_remote_hydration_rejects_case_variant_digest_and_chunker() -> Resul
     );
     Ok(())
 }
+#[test]
+fn a_shutdown_ends_remote_hydration() -> Result<()> {
+    let provider_id = [0x95; 32];
+    let fixture = build_remote_manifest_fixture(b"remote-hydration-at-shutdown", provider_id, 1)?;
+    let server = spawn_remote_hydration_fixture(std::slice::from_ref(&fixture))?;
+    let cache = test_provider_cache(&server.base_url, provider_id)?;
+    let state = test_state();
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        Arc::clone(&state),
+    )
+    .with_test_remote_stream_token_operator(*state.network_id_ref())
+    .with_sorafs_provider_cache(cache);
+    let source = remote_hydration_source_for_fixture(&fixture);
+    let hydrate = || {
+        manager.read_committed_remote_sorafs_payload(
+            std::slice::from_ref(&source),
+            Hash::new(&fixture.payload),
+        )
+    };
+    assert_eq!(hydrate().as_deref(), Some(fixture.payload.as_slice()));
+    manager.shutdown_signal.send();
+    assert_eq!(hydrate(), None);
+    Ok(())
+}
 fn ed25519_public_key_payload(public_key: &PublicKey) -> Result<[u8; 32]> {
     let (algorithm, payload) = public_key
         .try_to_bytes()
@@ -2768,9 +2883,6 @@ fn test_runtime_manager_config(state_dir: PathBuf) -> SoracloudRuntimeManagerCon
     config.inrou.portable_vm_uid = std::num::NonZeroU32::new(70_000);
     config.inrou.portable_vm_gid = std::num::NonZeroU32::new(70_000);
     config.inrou.trusted_guest_artifact = Some(sample_published_inrou_guest_image_artifact(0x41));
-    config.egress.default_allow = false;
-    config.egress.rate_per_minute = std::num::NonZeroU32::new(60);
-    config.egress.max_bytes_per_minute = std::num::NonZeroU64::new(1_048_576);
     config.submission.signer = Some(
         iroha_config::parameters::actual::SoracloudRuntimeMutationSignerBinding {
             handle: "test://soracloud/runtime-primary".to_owned(),
@@ -2781,6 +2893,18 @@ fn test_runtime_manager_config(state_dir: PathBuf) -> SoracloudRuntimeManagerCon
             policy_digest: [0xA7; 32],
         },
     );
+    config
+}
+fn test_reconciling_runtime_config(state_dir: PathBuf) -> SoracloudRuntimeManagerConfig {
+    let mut config = test_runtime_manager_config(state_dir);
+    // A Windows node can reconcile deterministic services and apartments
+    // only without an Inrou host identity or guest.
+    if cfg!(windows) {
+        config.inrou.enabled = false;
+        config.inrou.portable_vm_uid = None;
+        config.inrou.portable_vm_gid = None;
+        config.inrou.trusted_guest_artifact = None;
+    }
     config
 }
 fn test_runtime_manager_config_with_trusted_guest(
@@ -2814,6 +2938,21 @@ fn test_runtime_handle(
         ivm_runtime_cache: Arc::new(SoracloudPreparedRuntimeCache::from_config(&manager.config)),
     }
 }
+/// Check a cache in a process that does not shut down.
+fn artifact_cache_check<'a>(
+    root: &'a Path,
+    budgets: &'a iroha_config::parameters::actual::SoracloudRuntimeCacheBudgets,
+) -> ArtifactCacheCheck<'a> {
+    static NEVER_SENT: std::sync::LazyLock<ShutdownSignal> =
+        std::sync::LazyLock::new(ShutdownSignal::new);
+    ArtifactCacheCheck {
+        root,
+        budgets,
+        shutdown: &NEVER_SENT,
+    }
+}
+/// Accepts nothing, like a ledger whose fee sponsor does not cover the instruction.
+struct RefusingRuntimeMutationSink;
 #[derive(Default)]
 struct RecordingRuntimeMutationSink {
     instructions: parking_lot::Mutex<Vec<InstructionBox>>,
@@ -2898,15 +3037,19 @@ impl RecordingRuntimeMutationSink {
             .count()
     }
     fn submitted_inrou_host_withdrawals(&self) -> usize {
+        self.withdrawn_inrou_host_adverts().len()
+    }
+    /// `advertised_at_ms` named by each submitted withdrawal, in submission order.
+    fn withdrawn_inrou_host_adverts(&self) -> Vec<u64> {
         self.instructions
             .lock()
             .iter()
-            .filter(|instruction| {
+            .filter_map(|instruction| {
                 instruction
                     .as_any()
                     .downcast_ref::<iroha_data_model::isi::soracloud::WithdrawSoracloudInrouHost>()
-                    .is_some()
+                    .map(|withdrawal| withdrawal.advertised_at_ms)
             })
-            .count()
+            .collect()
     }
 }

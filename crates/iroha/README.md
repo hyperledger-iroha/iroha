@@ -24,6 +24,53 @@ mandatory. Cleartext loopback pools do not load trust roots or follow redirects.
 * Read Torii collections with one filter, sort and cursor language
 * Request data based on Iroha Queries from a Peer
 
+### Replaying a closed Parliament ballot
+
+The [verifier example](examples/parliament_ballot_verify.rs) can retain public
+finality proofs while checking a closed board. Use a dedicated private directory
+for capture. The second invocation needs only public evidence and independently
+trusted chain and network identifiers.
+
+```text
+parliament_ballot_verify --save-finality DIR CLIENT.toml CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION
+parliament_ballot_verify --offline CHAIN_LABEL NETWORK_ID DIR CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION
+```
+
+Omit `--save-finality DIR` for a live read without capture. Each file, starting
+with `height-00001.nrt`, holds one canonical Norito finality proof and is never
+overwritten. A failed run may leave a partial archive. Use a fresh directory
+for a new capture. Keep client configuration and wallet files out of the archive.
+Both commands check the entire chain through closure and report the block count
+for the opening-to-closure interval. Supply independently authenticated board
+files for other scopes as trailing arguments where needed. Voter eligibility
+and assignments require separate evidence under the
+[ballot design](../../specs/parliament_private_ballot_design.md).
+
+### Client examples
+
+For account sharing, pass the complete I105 literal to
+`iroha::qr::QrCode::utf8` at `EcLevel::M`. To request a payment, construct
+`iroha::qr::payment::PaymentQrV1` with the wallet's network ID, recipient
+I105 and `PaymentFields`. Call `render(chain_discriminant)` for a symbol or
+`encode(chain_discriminant)` for its digits. Pass the configured network ID
+and discriminant to `PaymentQrV1::decode`. The [payment request](../../specs/payment_qr.md)
+is unsigned and requires payer review.
+
+`Client::execute_taira_bfv_program(&policy, b"public fixture")` runs a
+registered affine or programmed BFV policy using the configured Taira owner
+account. Supply the active `RamLfeProgramPolicy` from a trusted view of the
+same genesis. The client encrypts the input, signs the exact request and
+checks the resolver's ML-DSA-87 receipt, network, expiry and input and output
+hashes locally. The result contains the original `receipt` and canonical
+Norito `output_ciphertext` bytes. This diagnostic BFV profile provides no
+confidentiality. Use disposable keys and synthetic public data only.
+
+`Client::post_taira_ram_lfe_affine([u8; 32])` signs a public test challenge
+with the configured Taira account. The client checks the genesis, challenge,
+RNS-BGV profile, all 32 affine outputs, ciphertext level and Galois count.
+Use synthetic inputs only. The response provides no proof of execution,
+security qualification or settlement receipt.
+
 `Client::resolve_account_alias_rekey_authenticated(alias, anchor)` resolves an
 alias only when its current controller is the pinned account or a native rekey
 descendant. Ordinary alias reassignment breaks continuity. The signed request
@@ -33,6 +80,11 @@ read from the configured ledger reader, not an independently verified finality
 proof. The `_with_readers` variant uses explicitly selected readers with one
 finite deadline and retries only unavailable transports; refusals, malformed
 responses and exact absence stop immediately.
+
+`Client::status().latest_ledger_height()` reads one header from
+`/v1/ledger/headers?limit=1` even when telemetry is disabled. The blocking
+client exposes the same method. Use the height to bound a scan. Settlement
+still requires independently authenticated finality and execution evidence.
 
 `Client::get_explorer_transaction_proof(entrypoint_hash)` reads selective Explorer
 evidence with the configured native account signature. Every response status has a 16 MiB body ceiling. Typed native decoding checks the network,
@@ -74,8 +126,11 @@ exactly the payout row and runtime-selection cell needed by the native wallet.
 See the [bridge evidence contract](../connect_norito_bridge/README.md#fee-payout-state-evidence)
 for its exact grants and three-original acknowledgement inputs.
 
-`AccountClient::native_payment` composes that verification with submission and
-durable recovery. Supply a `NativePaymentRequest` with the complete intent and
+`AccountClient::native_payment` supplies the configured account and transport to
+[the shared payment engine](../iroha_payment/README.md), which combines receipt
+verification with submission and durable recovery. It accepts one payer-owned Global movement without escrow
+legs. A settlement that also funds an escrow requires the composite settlement
+path and does not open a payment return allowance. Supply a `NativePaymentRequest` with the complete intent and
 fee authorization, durable `WorkflowStorage`, an `Arc<FileNativePaymentFinality>`,
 and an independently rooted `SumeragiFinalityVerifier`. Open finality custody in
 its own directory with a caller-retained encryption key and explicit byte allowance.
@@ -91,8 +146,13 @@ replacement payment.
 `NativePaymentFullReturnRequest` derives one receiver-owned reverse payment
 from a verified original. It preserves the original receipt and requires
 separate authorization, fees and successful execution evidence for the return.
-Partial returns are unsupported until consensus enforces a cumulative return
-allowance. An ISO return report alone does not authorize a reverse movement.
+For a partial return, use `NativePaymentPartialReturnRequest::new` with the
+verified original, a stable nonzero part number, the exact amount, expiry and fee
+authorization. Reuse that part number across gateways and restarts for one
+return. Changing the amount under the same part changes the signed intent and
+prevents recovery of the old receipt under the new terms. Consensus enforces
+the original principal as the combined ceiling for full and partial returns.
+An ISO return report alone never authorizes a reverse movement.
 
 `PaymentInbox` demonstrates the durable bank boundary over the existing
 `WorkflowStorage` compare-and-store contract. Use a dedicated
@@ -173,6 +233,14 @@ remove every `X-API-Token` spelling from generic header defaults; clearing
 and the fresh operator signature authorize separate gates. Transport replacement
 preserves an existing absolute request deadline.
 
+For Parliament, each signerless submission, public board read and public attempt
+read uses a fresh HTTP transport. It keeps the client's origin restrictions,
+trust roots, routing policy and deadline. Registration and other signed requests
+stay on the account transport. An injected backend must implement
+`HttpTransport::isolated_ballot_transport` to support these three public routes.
+The SDK refuses them before dispatch if isolation is unavailable. Separate
+connections still expose network addresses and timing to peers.
+
 `Config::http_transport_policy` defaults to `HttpTransportPolicy::Ordinary`.
 Generated owned localnets select `DirectLoopback` explicitly. It requires cleartext
 HTTP to exact `localhost`, an IPv4 loopback address, or `::1`, with no URL
@@ -181,6 +249,14 @@ native certificate-store loading; `localhost` resolves to loopback addresses. Th
 policy remains fixed through cloning, authority views and `to_builder()`, and
 validates every HTTP request before dispatch, including injected transports. Remote
 clients retain ordinary HTTP/HTTPS handling. This policy has no environment override.
+
+The built-in blocking transport uses a fixed-length reader for private settlement
+availability shares and leg uploads larger than 1 MiB at the exact cleartext
+loopback routes without a prefix or query. This limits bursts of socket-buffer
+use during parallel proof uploads. The bytes, `Content-Length`, headers, transport
+policy and deadline stay unchanged. Torii authenticates the full body before
+settlement admission. A connection closed earlier may surface as an upload
+error. A lost response never authorizes the transport to replay a POST.
 
 Bind account operations with `client.account_client()?` and privileged operations
 with `client.operator_client(operator_key_pair)?`. Synchronous applications use
@@ -415,6 +491,75 @@ receive on the same subscription. Blocking calls reject execution inside an asyn
 runtime. Custom stream connectors implement `StreamTransport` and `StreamSocket`;
 the SDK retains request signing, protocol checks, deadlines and typed decoding.
 
+## Kaigi calls
+
+`iroha::kaigi` runs the client side of a call: who is in it, encrypted media,
+admission to a relay, and payment for service. Media secrets stay off the ledger.
+
+**Take a seat.** Make a `KaigiMediaIdentity` for each call and send its
+`install(call)` instruction in the same transaction as `JoinKaigi` or
+`CreateKaigi`. It puts the hash of a fresh media key on the ledger. No account key
+is needed while the call runs, so multisig and hardware-backed accounts can take
+part. Members are named by the account that first took the seat, also after a rekey.
+
+**Follow the membership.** Keep one
+[`CertifiedKaigiMediaRoster`](src/kaigi/certified.rs) per endpoint and call. Pass a
+fresh independently verified Global block and the trusted selected schema to
+`refresh` until it shows this member's seat. Members may read the call while they are
+in it and need no other grant. An application with its own proof of committed rows can
+use `KaigiMediaRoster::from_call`.
+
+**Talk.** [`KaigiLive`](src/kaigi/live.rs) runs the call: it reads the membership again
+with every block, makes and replaces keys, and sends and receives through a
+`KaigiChannel`.
+
+```rust,ignore
+let mut live = KaigiLive::new(roster, identity, channel);
+live.start_speaking()?;
+loop {
+    tokio::select! {
+        event = live.next() => match event {
+            Some(KaigiLiveEvent::Heard(heard)) => play(heard.speaker, heard.media),
+            Some(KaigiLiveEvent::Ended(why)) => break show(why),
+            Some(other) => show_state(other),
+            None => break,
+        },
+        Some((block, schema)) = verified_blocks.recv() => live.follow(block, schema),
+        Some(audio) = microphone.recv() => live.speak(&audio)?,
+    }
+}
+```
+
+A join, a departure or a changed media key replaces every group key. Members who
+stay need no new handshake. While a membership read is under way, media goes on under the
+previous roster for at most ten seconds. After a proof that fails or a node that refuses,
+`Unverified` reports that media stands still, and it resumes by itself with the next
+successful read. The lower layers are public as well: [`KaigiRoom`](src/kaigi/room.rs)
+does the same without input or output, `KaigiMediaOffer` and `KaigiMediaSession` serve
+a pair, and [`group`](src/kaigi/group.rs) one speaker's stream.
+
+**Reach a hub.** With the feature `kaigi-soranet`,
+[`KaigiRelayChannel`](src/kaigi/soranet.rs) carries the call over a SoraNet relay and a
+Kaigi hub, and changes relays when one fails. The call host runs a `KaigiRouteDesk`: it
+answers a member's signed request with a one-use ticket for one relay, and ends the
+sessions of members who left. Members reach the desk through a `KaigiHostLine` that the
+application provides. After `Ended(Over)` the host calls
+`live.into_channel().end_call()`, which ends every session at once. The `iroha_kaigi_route` crate has the hub.
+
+**Pay for service.** A member funds a deposit, and
+[`KaigiUsagePayer`](src/kaigi/usage.rs) signs cumulative vouchers for the time in
+which authenticated frames arrived. `KaigiUsagePayee` checks them for the host and
+builds the claim. The ledger pays the least of the acknowledged, the metered and
+the funded amount. A voucher says how long service lasted and nothing about its
+quality.
+
+Keys carry at most 64 MiB for at most five minutes, by committed time and by a local
+clock. Media uses ChaCha20-Poly1305 with a key per frame, after an X25519 exchange
+that the media keys sign. This is not post-quantum encryption, whichever media key
+is used. The transport sees addresses, times, sizes and media public keys. The
+ledger shows its readers which accounts are in a call, in either privacy mode. This
+module has no media codec.
+
 ## Subscription drafts
 
 Subscription preparation returns a typed `SubscriptionDraft`; its payload variant
@@ -472,8 +617,8 @@ HTTPS uses the ordinary transport; explicit HTTP is restricted to direct loopbac
 The example retains the request and a dispatch record before its one POST, then
 the canonical response and closed outcome. Missing completion after dispatch
 remains unknown. It neither retries automatically nor replaces enrollment/key
-identity. Build and test it with `cargo iroha-fast -- build -p iroha --example
-kagemusha_enrollment_once` and `cargo iroha-fast -- test -p iroha --example
+identity. Build and test it with `scripts/cargo_fast.sh -- build -p iroha --example
+kagemusha_enrollment_once` and `scripts/cargo_fast.sh -- test -p iroha --example
 kagemusha_enrollment_once`; `--help` lists the six explicit arguments.
 
 We highly recommend looking at the sample [`iroha_cli`](../iroha_cli) binary
@@ -511,9 +656,17 @@ retains exact carrier identities and a bounded completion locator, whose evidenc
 is reverified from authenticated custody or the network after restart. Separate bounded finality custody retains
 the original payment's authenticated prefix and pinned outcome evidence, so a
 cold restart can continue beyond one proof-read allowance. It remains bound to
-the original genesis, payment and exact carrier; its encrypted bytes alone grant
-no outcome authority. A rejected duplicate carrier remains
-rejected even when original business success is recovered. Status-only expiry,
+the original genesis, payment and exact carrier. Encrypted bytes alone grant
+no outcome authority. Within a single read, identical
+complete checkpoints may share one verified block. Each carrier and business
+pin still has its identity and outcome checked independently. For the next
+height, the SDK retains the original HTTP proof with its decoded proposal until
+the selected verifier authenticates the parent, committee, schedule and
+availability. Only a successful checkpoint write advances shared progress.
+Same-height proofs still require independent certificate verification. An
+enclosing decoder budget retains every original verification charge. A rejected
+duplicate carrier remains rejected even when original business success is
+recovered. Status-only expiry,
 local read limits and failed reads never authorize a new payment identity.
 Before signing or dispatching restored bytes, the operation checks their exact
 payment and fee authorization against the retained request; journal digests alone
@@ -521,13 +674,16 @@ grant no monetary authority. See
 [`specs/zk_durable_workflow.md`](../../specs/zk_durable_workflow.md) for the exact
 first-release layout, scope and online recovery contract.
 
-`NativePaymentFullReturnRequest` derives one receiver-owned ID from an opaque
-verified original and prepares its exact full reverse payment.
-`AccountClient::native_payment_return` uses separate finality custody for the
-reverse payment, reuses the same durable operation and
-exposes the same `submit`, `resume` and read-only `recover` boundary. It returns
-`VerifiedPaymentReturn`, retaining both successful receipts. Partial
-returns require a future consensus-owned cumulative allowance.
+`NativePaymentFullReturnRequest` and `NativePaymentPartialReturnRequest`
+derive receiver-owned identities from a verified original. A partial return
+also binds the receiver's part number.
+Call `open_finality` on either request to open a record for its exact terms
+and fees. Use `AccountClient::native_payment_return` with an independent verifier
+or `AccountClient::native_payment_return_with_session` to reuse a verified
+prefix. Each return keeps its own workflow identity and finality record.
+Both operations support `submit`, `resume` and read-only `recover`.
+`VerifiedPaymentReturn` retains both successful receipts. A return needs its
+own explicit authorization and cannot serve as another return's original.
 
 `AccountClient::private_settlement` accepts already prepared confidential
 settlement materials, durable workflow storage, caller-key

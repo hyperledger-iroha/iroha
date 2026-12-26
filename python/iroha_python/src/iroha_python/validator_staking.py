@@ -15,12 +15,7 @@ from norito.header import COMPACT_LEN
 
 from .address import (
     AccountAddress,
-    AddressClass,
-    AddressHeader,
-    ControllerPayload,
     CurveId,
-    MultisigControllerPayload,
-    MultisigMember,
     asset_definition_id_from_bytes,
     asset_definition_id_to_bytes,
 )
@@ -59,7 +54,7 @@ class StakingScopeV1(_Value):
 
 @dataclass(frozen=True)
 class StakingAssetScopeV1(_Value):
-    """Global scope (None) or one exact dataspace balance bucket."""
+    """Global scope (None) or one exact data space balance bucket."""
 
     dataspace: int | None
 
@@ -121,7 +116,7 @@ StakingMonetaryPreconditionV1 = (
 
 @dataclass(frozen=True)
 class StakingMonetaryPlanV1(_Value):
-    """Exact positive transfer and operation-specific signed precondition."""
+    """Positive global XOR transfer with at most nine decimal places and its signed precondition."""
 
     network_scope: StakingScopeV1
     valid_until_height: int
@@ -133,7 +128,7 @@ class StakingMonetaryPlanV1(_Value):
 
 @dataclass(frozen=True)
 class StakingFeeRewardClaimV1(_Value):
-    """Complete reserved fee credit and the exact beneficiary/lifecycle sequence."""
+    """Full reserved fee credit and the original beneficiary's claim count across owner revisions."""
 
     lifecycle_seal: bytes
     beneficiary_id: str
@@ -155,7 +150,7 @@ class StakingRewardClaimPlanV1(_Value):
 
 @dataclass(frozen=True)
 class StakingValidatorGenerationV1(_Value):
-    """Ordered BLS roster under one generation; not an authority proof."""
+    """Strictly ordered BLS-normal or ML-DSA-65 roster; not an authority proof."""
 
     network_id: NetworkId
     generation: int
@@ -171,8 +166,17 @@ class StakingInstalledBeaconV1(_Value):
 
 
 @dataclass(frozen=True)
+class StakingPqBeaconV1:
+    """Complete ML-DSA commitments and reveals; no installed threshold credential."""
+
+
+@dataclass(frozen=True)
 class StakingEpochAuthorizationV1(_Value):
-    """Exact epoch bounds and decision under one explicit signing generation."""
+    """Exact epoch bounds and decision under one explicit signing generation.
+
+    ``beacon`` is None for the signed-genesis bootstrap. Version 2 marks the one
+    scheduled change from BLS-normal to ML-DSA-65 voting.
+    """
 
     version: int
     network_id: NetworkId
@@ -181,7 +185,7 @@ class StakingEpochAuthorizationV1(_Value):
     last_height: int
     authority_generation: int
     authority_id: bytes
-    beacon: StakingInstalledBeaconV1 | None
+    beacon: StakingInstalledBeaconV1 | StakingPqBeaconV1 | None
     previous_authorization_id: bytes
     transition_id: bytes
     decision: str
@@ -280,20 +284,28 @@ _PRECONDITIONS = (
     StakingMonetarySlashV1,
 )
 _DECISIONS = ("genesis", "activate", "retain", "retain_and_cancel")
+# Exact public key widths of the two validator voting suites.
+_GENERATION_KEY_BYTES = {"bls_normal": 48, "ml-dsa": 1952}
+_VOTING_UPGRADE_VERSION = 2
+# A position here is the `iroha_crypto::Algorithm` wire tag
+# (crates/iroha_crypto/src/algorithm.rs): `_key_encode` writes it and `_key_decode`
+# reads it, so new algorithms are appended. Accounts are written, read and ordered
+# through the account-ID owner (`iroha_torii_client._account_id`), whose table
+# holds the same tags.
 _ALGORITHMS = (
     "ed25519",
     "secp256k1",
     "bls_normal",
     "bls_small",
     "ml-dsa",
-    "ml-dsa-87",
-    "aigis-sig2-sm3",
     "gost3410-2012-256-paramset-a",
     "gost3410-2012-256-paramset-b",
     "gost3410-2012-256-paramset-c",
     "gost3410-2012-512-paramset-a",
     "gost3410-2012-512-paramset-b",
     "sm2",
+    "ml-dsa-87",
+    "aigis-sig2-sm3",
 )
 _CURVES = tuple(CurveId.from_algorithm(name) for name in _ALGORITHMS)
 _SCHEMAS = {
@@ -443,8 +455,8 @@ def _normalize(kind, value):
         if type(value) not in _PRECONDITIONS:
             raise TypeError("expected typed monetary precondition")
     elif kind == "beacon":
-        if value is not None and type(value) is not StakingInstalledBeaconV1:
-            raise TypeError("expected exact installed beacon or None")
+        if value is not None and type(value) not in (StakingInstalledBeaconV1, StakingPqBeaconV1):
+            raise TypeError("expected exact installed beacon, PQ beacon or None")
     elif kind == "decision":
         if value not in _DECISIONS:
             raise ValueError("unknown epoch decision")
@@ -453,23 +465,22 @@ def _normalize(kind, value):
     return value
 
 
-def _same_asset(left, right):
-    return left.definition == right.definition and left.scope == right.scope
+def _positive_xor_amount(amount: KotodamaQuantity) -> bool:
+    return amount.mantissa > 0 and amount.scale <= 9
+
+
+def _same_global_asset(left, right):
+    return (
+        left.definition == right.definition
+        and left.scope.dataspace is None
+        and right.scope.dataspace is None
+    )
 
 
 def _account_order(text):
-    controller = AccountAddress.from_i105(text).controller
-    if isinstance(controller, ControllerPayload):
-        return (0, (_CURVES.index(controller.curve), controller.public_key))
-    return (
-        1,
-        controller.version,
-        controller.threshold,
-        tuple(
-            (_CURVES.index(member.curve), member.public_key, member.weight)
-            for member in controller.members
-        ),
-    )
+    # Rust ``AccountId`` orders by its 50 ID bytes (specs/account_id_commitment.md
+    # section 2.3).
+    return AccountAddress.from_i105(text).canonical_bytes()
 
 
 def _asset_order(asset):
@@ -486,23 +497,27 @@ def _validate(value):
         raise ValueError("preparation expiry offset must be positive")
     if (
         type(value) in (StakingPrepareRegistrationV1, StakingPrepareBondV1)
-        and value.amount.mantissa == 0
+        and not _positive_xor_amount(value.amount)
     ):
-        raise ValueError("preparation amount must be positive")
+        raise ValueError("preparation amount must be positive XOR with at most nine decimal places")
     if type(value) is StakingMonetaryPlanV1:
         if (
             value.valid_until_height == 0
-            or value.amount.mantissa == 0
-            or not _same_asset(value.source_asset, value.destination_asset)
+            or value.precondition.activation_height == 0
+            or not _positive_xor_amount(value.amount)
+            or not _same_global_asset(value.source_asset, value.destination_asset)
         ):
             raise ValueError("invalid staking monetary plan")
+        if type(value.precondition) is StakingMonetarySlashV1:
+            exposure = value.precondition.slashable_exposure
+            amount = value.amount
+            if exposure.mantissa * 10**amount.scale < amount.mantissa * 10**exposure.scale:
+                raise ValueError("slash exceeds retained exposure")
     elif type(value) is StakingFeeRewardClaimV1:
         if (
             not any(value.lifecycle_seal)
-            or value.amount.mantissa == 0
-            or value.source_asset.scope.dataspace is not None
-            or value.destination_asset.scope.dataspace is not None
-            or not _same_asset(value.source_asset, value.destination_asset)
+            or not _positive_xor_amount(value.amount)
+            or not _same_global_asset(value.source_asset, value.destination_asset)
         ):
             raise ValueError("invalid fee reward custody or amount")
     elif type(value) is StakingRewardClaimPlanV1:
@@ -514,14 +529,57 @@ def _validate(value):
         previous_key = None
         for peer in value.validators:
             algorithm, key = parse_public_key_multihash(peer.public_key)
-            if algorithm != "bls_normal" or len(key) != 48:
-                raise ValueError("validator generation requires BLS-normal keys")
+            if len(key) != _GENERATION_KEY_BYTES.get(algorithm):
+                raise ValueError("validator generation requires BLS-normal or ML-DSA-65 keys")
+            if previous_key is not None and len(previous_key) != len(key):
+                raise ValueError("validator generation requires one signing suite")
             if previous_key is not None and previous_key >= key:
                 raise ValueError("validator generation requires strictly ordered keys")
             previous_key = key
     elif type(value) is StakingEpochAuthorizationV1:
-        if value.version != 1 or value.first_height == 0 or value.last_height < value.first_height:
-            raise ValueError("invalid epoch authorization")
+        _validate_epoch_authorization(value)
+
+
+def _validate_epoch_authorization(value) -> None:
+    """Mirror ``ValidatorEpochAuthorizationV1::validate``."""
+
+    def fail(field: str) -> NoReturn:
+        raise ValueError("invalid epoch authorization: " + field)
+
+    beacon, decision = value.beacon, value.decision
+    if value.version != 1 and not (
+        value.version == _VOTING_UPGRADE_VERSION
+        and decision == "activate"
+        and type(beacon) is not StakingPqBeaconV1
+        and value.epoch >= 3
+    ):
+        fail("version")
+    if not any(value.authority_id):
+        fail("authority_id")
+    if value.first_height == 0 or value.last_height < value.first_height:
+        fail("height interval")
+    if type(beacon) is StakingInstalledBeaconV1 and not (
+        any(beacon.session_id) and any(beacon.transcript_hash)
+    ):
+        fail("beacon")
+    if decision == "genesis":
+        if type(beacon) is StakingInstalledBeaconV1:
+            fail("beacon")
+        if (
+            value.epoch != 0
+            or value.authority_generation != 0
+            or value.first_height != 1
+            or any(value.previous_authorization_id)
+            or any(value.transition_id)
+        ):
+            fail("genesis")
+        return
+    if beacon is None:
+        fail("beacon")
+    if value.epoch == 0 or value.first_height == 1 or not any(value.previous_authorization_id):
+        fail("predecessor")
+    if (decision == "retain") == any(value.transition_id):
+        fail("transition_id")
 
 
 def _uint(value, bits):
@@ -584,53 +642,16 @@ def _key_decode(payload):
 
 
 def _account_encode(text):
-    controller = AccountAddress.from_i105(text).controller
-    if isinstance(controller, ControllerPayload):
-        return _uint(0, 32) + _record(
-            [_key_encode(_ALGORITHMS[_CURVES.index(controller.curve)], controller.public_key)]
-        )
-    members = [
-        _record(
-            [
-                _key_encode(_ALGORITHMS[_CURVES.index(member.curve)], member.public_key),
-                _uint(member.weight, 16),
-            ]
-        )
-        for member in controller.members
-    ]
-    policy = _record(
-        [
-            _uint(controller.version, 8),
-            _uint(controller.threshold, 16),
-            _uint(len(members), 64) + _record(members),
-        ]
-    )
-    return _uint(1, 32) + _record([policy])
+    # The Rust owner admitted the 50 ID bytes when it parsed the literal.
+    from iroha_torii_client._account_id import encode_account_id_norito
+
+    return encode_account_id_norito(AccountAddress.from_i105(text).canonical_bytes())
 
 
 def _account_decode(payload):
-    tag, body = _variant(payload)
-    (part,) = _parts(body, 1)
-    if tag == 0:
-        algorithm, key = parse_public_key_multihash(_key_decode(part))
-        controller = ControllerPayload.single_key(key, algorithm)
-        class_ = AddressClass.SINGLE_KEY
-    elif tag == 1:
-        version, threshold, member_bytes = _parts(part, 3)
-        members = []
-        for item in _vector(member_bytes, 65535):
-            key, weight = _parts(item, 2)
-            algorithm, raw = parse_public_key_multihash(_key_decode(key))
-            members.append(
-                MultisigMember(CurveId.from_algorithm(algorithm), raw, _decode("u16", weight))
-            )
-        controller = MultisigControllerPayload(
-            _decode("u8", version), _decode("u16", threshold), tuple(members)
-        )
-        class_ = AddressClass.MULTI_SIG
-    else:
-        raise ValueError("unknown account controller")
-    return AccountAddress(AddressHeader.new(0, class_, 1), controller).to_i105()
+    from iroha_torii_client._account_id import decode_account_id_norito
+
+    return AccountAddress.from_canonical_bytes(decode_account_id_norito(payload)).to_i105()
 
 
 def _encode(kind, value):
@@ -644,7 +665,7 @@ def _encode(kind, value):
         return (
             _uint(0, 32)
             if value.dataspace is None
-            else _uint(1, 32) + _record([_uint(value.dataspace, 64)])
+            else _uint(1, 32) + _record([_record([_uint(value.dataspace, 64)])])
         )
     if kind in _SCHEMAS:
         return _record(
@@ -684,7 +705,11 @@ def _encode(kind, value):
     if kind == "precondition":
         return _uint(_PRECONDITIONS.index(type(value)), 32) + _record([value.to_norito()])
     if kind == "beacon":
-        return _uint(0, 32) if value is None else _uint(1, 32) + _record([value.to_norito()])
+        if value is None:
+            return _uint(0, 32)
+        if type(value) is StakingPqBeaconV1:
+            return _uint(2, 32)
+        return _uint(1, 32) + _record([value.to_norito()])
     if kind == "decision":
         return _uint(_DECISIONS.index(value), 32)
     raise TypeError("unknown staking value")
@@ -700,7 +725,11 @@ def _decode(kind, payload):
         if tag != 1:
             raise ValueError("unknown scope")
         (part,) = _parts(body, 1)
-        return kind(_decode("network" if kind is StakingScopeV1 else "u64", part))
+        if kind is StakingScopeV1:
+            return kind(_decode("network", part))
+        # AssetBalanceScope wraps DataSpaceId, itself a single-field record.
+        (identifier,) = _parts(part, 1)
+        return kind(_decode("u64", identifier))
     if kind in _SCHEMAS:
         return kind(
             *(
@@ -776,6 +805,8 @@ def _decode(kind, payload):
         tag, body = _variant(payload)
         if tag == 0 and not body:
             return None
+        if tag == 2 and not body:
+            return StakingPqBeaconV1()
         if tag != 1:
             raise ValueError("unknown or noncanonical beacon binding")
         (part,) = _parts(body, 1)
@@ -788,7 +819,10 @@ def _decode(kind, payload):
     raise TypeError("unknown staking value")
 
 
-__all__ = [kind.__name__ for kind in _SCHEMAS] + ["StakingMonetaryPreconditionV1"]
+__all__ = [kind.__name__ for kind in _SCHEMAS] + [
+    "StakingMonetaryPreconditionV1",
+    "StakingPqBeaconV1",
+]
 
 
 _PREPARATION_FRAMES = {
@@ -903,7 +937,7 @@ def validate_staking_preparation_v1(
             and type(plan.precondition) is StakingMonetaryUnbondV1
             and plan.destination_asset.account == intent.staker
         )
-        if not matched or plan.precondition.activation_height == 0:
+        if not matched:
             fail("monetary_intent")
         assets.extend((plan.source_asset, plan.destination_asset))
     else:

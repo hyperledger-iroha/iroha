@@ -224,18 +224,19 @@ fn short_view<'a>(
 fn lifecycle_implementation(selection: &RootSelectionV1) -> Option<DefinitionId> {
     let owners = iroha_data_model::runtime::lifecycle_binding_owners(selection)?;
     let catalog = crate::runtime::release_catalog().ok()?;
-    if owners.parliament != catalog.parliament_binding_owner(selection.services_profile) {
+    let DefinitionDescriptorV1::Implementation(bundle) =
+        catalog.definitions.get(&owners.lifecycle)?
+    else {
+        return None;
+    };
+    if bundle.services_profile != selection.services_profile
+        || !catalog.supports_lifecycle_bindings(selection)
+    {
         return None;
     }
     if let Some(spartan) = owners.spartan {
-        let original = catalog.definitions.get(&owners.lifecycle)?;
-        let DefinitionDescriptorV1::Implementation(bundle) = original else {
-            return None;
-        };
         let compiled = catalog.spartan_predecessors.get(&owners.lifecycle)?;
-        if bundle.services_profile != selection.services_profile
-            || spartan != compiled.implementation
-        {
+        if spartan != compiled.implementation {
             return None;
         }
         // The rebound wallet ledger retains its predecessor interface. The other three
@@ -740,7 +741,7 @@ mod tests {
 
     /// Stage approved records while the fixture still has a World-only commitment. Each
     /// native activation updates its own certified cut, including the keyed State import.
-    fn certified_taira_bootstrap(activate_spartan: bool) -> (CertifiedTestChain, RootSelectionV1) {
+    fn certified_candidate_bootstrap(followups: &[&str]) -> (CertifiedTestChain, RootSelectionV1) {
         use crate::runtime::{
             catalog::additions, ironwood::test_activation::schedule_change, keyed_state,
             state_scope_permission,
@@ -765,7 +766,7 @@ mod tests {
             .iter()
             .map(|(id, descriptor)| (*id, descriptor.clone()))
             .collect();
-        let last_activation = if activate_spartan { 8 } else { 7 };
+        let last_activation = 7 + u64::try_from(followups.len()).unwrap();
         for height in 4..=last_activation {
             let change = match height {
                 4 | 5 => {
@@ -778,8 +779,8 @@ mod tests {
                 .unwrap(),
                 7 => {
                     assert_eq!(
-                        selection.id().unwrap(),
-                        iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
+                        selection.id().unwrap().to_string(),
+                        crate::runtime::catalog::tests::CANDIDATE_SCOPED
                     );
                     catalog
                         .activation(
@@ -792,9 +793,24 @@ mod tests {
                         )
                         .unwrap()
                 }
+                _ if followups[usize::try_from(height - 8).unwrap()]
+                    == crate::runtime::stock_replay::MIGRATION =>
+                {
+                    catalog
+                        .migration_step(
+                            crate::runtime::stock_replay::MIGRATION,
+                            crate::runtime::catalog::MigrationStep::Start,
+                            &selection,
+                            &published,
+                            network,
+                            height,
+                            [1; 32],
+                        )
+                        .unwrap()
+                }
                 _ => catalog
                     .activation(
-                        additions::KAGEMUSHA_SPARTAN.module,
+                        followups[usize::try_from(height - 8).unwrap()],
                         &selection,
                         &published,
                         network,
@@ -816,11 +832,11 @@ mod tests {
     }
 
     #[test]
-    fn scoped_taira_bootstrap_produces_a_lifecycle_witness_with_the_parliament_owner() {
+    fn scoped_candidate_bootstrap_produces_a_lifecycle_witness_with_the_parliament_owner() {
         use iroha_data_model::runtime::lifecycle_binding_owners;
 
         let catalog = crate::runtime::release_catalog().unwrap();
-        let (chain, selection) = certified_taira_bootstrap(false);
+        let (chain, selection) = certified_candidate_bootstrap(&[]);
         let owners = lifecycle_binding_owners(&selection).unwrap();
         let owner = owners.lifecycle;
         let parliament = owners.parliament.unwrap();
@@ -872,7 +888,9 @@ mod tests {
 
     #[test]
     fn scoped_spartan_produces_a_lifecycle_witness_with_the_exact_compiled_owner() {
-        let (chain, selection) = certified_taira_bootstrap(true);
+        let (chain, selection) = certified_candidate_bootstrap(&[
+            crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,
+        ]);
         let owners = iroha_data_model::runtime::lifecycle_binding_owners(&selection).unwrap();
         let spartan = owners.spartan.unwrap();
         assert_eq!(lifecycle_implementation(&selection), Some(owners.lifecycle));
@@ -921,6 +939,120 @@ mod tests {
         let mut wrong_profile = selection;
         wrong_profile.services_profile = catalog.lifecycle.services_profile;
         assert_eq!(lifecycle_implementation(&wrong_profile), None);
+    }
+
+    #[test]
+    fn stock_replay_witness_keeps_the_exact_scoped_spartan_pair() {
+        use crate::runtime::{catalog::additions, stock_replay};
+        use iroha_data_model::runtime::lifecycle_binding_owners;
+
+        let (chain, selection) = certified_candidate_bootstrap(&[
+            additions::RUNTIME_LIFECYCLE.module,
+            additions::KAGEMUSHA_SPARTAN.module,
+            stock_replay::MIGRATION,
+            additions::STOCK_REPLAY.module,
+        ]);
+        let owners = lifecycle_binding_owners(&selection).unwrap();
+        assert!(owners.kernel.is_some());
+        let stock = owners.stock.unwrap();
+        let spartan = owners.spartan.unwrap();
+        assert_eq!(lifecycle_implementation(&selection), Some(owners.lifecycle));
+        for wire in iroha_data_model::runtime::STOCK_REPLAY_WIRE_IDS {
+            let mut partial = selection.clone();
+            partial.bindings.retain(|binding| binding.wire_id != wire);
+            assert_eq!(lifecycle_implementation(&partial), None);
+        }
+        let frames = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+        let paid = paid_read(
+            chain.state(),
+            &frames,
+            12,
+            13,
+            32 * 1024 * 1024,
+            false,
+            false,
+        )
+        .unwrap();
+        let oracle = lifecycle_activation_witness(&chain.state().view(), 12, 13).unwrap();
+        assert_same_witness(paid.as_ref(), &oracle);
+        for owner in [stock, spartan] {
+            let mut crossed = selection.clone();
+            crossed
+                .bindings
+                .iter_mut()
+                .find(|binding| binding.implementation == owner)
+                .unwrap()
+                .interface = owners.lifecycle;
+            assert!(lifecycle_binding_owners(&crossed).is_some());
+            assert_eq!(lifecycle_implementation(&crossed), None);
+        }
+        let mut hidden = selection;
+        hidden
+            .bindings
+            .retain(|binding| binding.implementation != stock);
+        assert_eq!(lifecycle_implementation(&hidden), None);
+    }
+
+    #[test]
+    fn scoped_c10_and_kernel_keep_the_exact_lifecycle_witness_after_parliament() {
+        use crate::runtime::catalog::additions::{CONTRACT_LIFECYCLE, IVM_C10, RUNTIME_LIFECYCLE};
+        let (chain, selection) = certified_candidate_bootstrap(&[
+            IVM_C10.module,
+            RUNTIME_LIFECYCLE.module,
+            CONTRACT_LIFECYCLE.module,
+        ]);
+        let owners = iroha_data_model::runtime::lifecycle_binding_owners(&selection).unwrap();
+        assert_eq!(lifecycle_implementation(&selection), Some(owners.lifecycle));
+        let frames = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+        let paid = paid_read(
+            chain.state(),
+            &frames,
+            11,
+            12,
+            32 * 1024 * 1024,
+            false,
+            false,
+        )
+        .unwrap();
+        let oracle = lifecycle_activation_witness(&chain.state().view(), 11, 12).unwrap();
+        assert_same_witness(paid.as_ref(), &oracle);
+
+        for family in [IVM_C10, RUNTIME_LIFECYCLE, CONTRACT_LIFECYCLE] {
+            let mut wrong = selection.clone();
+            let wire = family.instructions[0];
+            let binding = wrong
+                .bindings
+                .iter_mut()
+                .find(|b| b.wire_id == wire)
+                .unwrap();
+            let expected = binding.implementation;
+            binding.interface = owners.lifecycle;
+            assert_eq!(lifecycle_implementation(&wrong), None);
+            let mut crossed = selection.clone();
+            let foreign = crate::runtime::release_catalog()
+                .unwrap()
+                .lifecycle
+                .bindings[0]
+                .implementation;
+            for binding in &mut crossed.bindings {
+                if binding.implementation == expected {
+                    binding.implementation = foreign;
+                }
+            }
+            *crossed
+                .active
+                .iter_mut()
+                .find(|id| **id == expected)
+                .unwrap() = foreign;
+            crossed.active.sort_unstable();
+            assert!(iroha_data_model::runtime::lifecycle_binding_owners(&crossed).is_some());
+            assert_eq!(lifecycle_implementation(&crossed), None);
+        }
+        let mut hidden = selection;
+        hidden
+            .bindings
+            .retain(|b| !IVM_C10.instructions.contains(&b.wire_id.as_str()));
+        assert_eq!(lifecycle_implementation(&hidden), None);
     }
 
     #[test]

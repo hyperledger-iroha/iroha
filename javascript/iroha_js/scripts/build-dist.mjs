@@ -89,8 +89,11 @@ export function syncDirectory(directory) {
   }
 }
 
-function syncFile(path) {
-  const descriptor = openSync(path, constants.O_RDONLY);
+/** Flush an existing staged file without creating or truncating it. */
+export function syncFile(path) {
+  // Windows FlushFileBuffers requires a handle opened with write access.
+  const flags = process.platform === "win32" ? constants.O_RDWR : constants.O_RDONLY;
+  const descriptor = openSync(path, flags);
   try {
     fsyncSync(descriptor);
   } finally {

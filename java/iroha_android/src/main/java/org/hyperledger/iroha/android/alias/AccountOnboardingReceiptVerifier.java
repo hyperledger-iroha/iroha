@@ -3,15 +3,10 @@ package org.hyperledger.iroha.android.alias;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Objects;
-import java.util.Optional;
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
-import org.bouncycastle.crypto.signers.Ed25519Signer;
 import org.hyperledger.iroha.android.address.AccountAddress;
-import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission;
 import org.hyperledger.iroha.android.crypto.IrohaHash;
-import org.hyperledger.iroha.android.crypto.NativeSignerBridge;
-import org.hyperledger.iroha.android.crypto.SigningAlgorithm;
 import org.hyperledger.iroha.android.model.NetworkId;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /** Canonical hash and onboarding-authority signature verification for stateless receipts. */
 public final class AccountOnboardingReceiptVerifier {
@@ -29,7 +24,11 @@ public final class AccountOnboardingReceiptVerifier {
     return IrohaHash.prehash(preimage);
   }
 
-  /** Verifies the receipt against the exact local network and authority. */
+  /**
+   * Verifies the receipt against the exact local network and authority: the pinned network and
+   * authority, the body hash, the binding of the carried authority key to {@code body.authority},
+   * then the signature under that key ({@code specs/account_id_commitment.md} section 6.2).
+   */
   public static boolean verify(
       final AccountOnboardingPlanReceiptV1 receipt,
       final NetworkId expectedNetworkId,
@@ -52,16 +51,28 @@ public final class AccountOnboardingReceiptVerifier {
         || !MessageDigest.isEqual(carriedHash, canonicalHash(receipt.body()))) {
       return false;
     }
-    final byte[] signature = decodeHex(receipt.signature());
-    if (signature == null) return false;
-    return verifyAuthoritySignature(receipt.body().authority(), carriedHash, signature);
+    return verifyAuthoritySignature(
+        receipt.body().authority(), receipt.authorityPublicKey(), carriedHash, receipt.signature());
   }
 
-  /** Verifies an exact digest/message against the single-key authority encoded by an I105 account. */
+  /**
+   * Verifies an exact digest/message under {@code authorityPublicKey} (a canonical multihash),
+   * after checking that the single-key account it builds is {@code authority}
+   * ({@code specs/account_id_commitment.md} sections 5.1 and 6.2). A key that does not bind the
+   * authority is refused before the signature is read. The binding and the signature check are
+   * the canonical Kotlin owner's.
+   */
   public static boolean verifyAuthoritySignature(
-      final String authority, final byte[] message, final String signatureHex) {
-    final byte[] signature = decodeHex(signatureHex);
-    return signature != null && verifyAuthoritySignature(authority, message, signature);
+      final String authority,
+      final String authorityPublicKey,
+      final byte[] message,
+      final String signatureHex) {
+    try {
+      return org.hyperledger.iroha.sdk.alias.AccountOnboardingReceiptVerifier
+          .verifyAuthoritySignature(authority, authorityPublicKey, message, signatureHex);
+    } catch (final RuntimeException ignored) {
+      return false;
+    }
   }
 
   /** Compares universal account identities independently of the I105 display discriminant. */
@@ -85,21 +96,16 @@ public final class AccountOnboardingReceiptVerifier {
     }
   }
 
-  static boolean verifyAuthoritySignature(
-      final String authority, final byte[] message, final byte[] signature) {
-    try {
-      final AccountAddress address = AccountAddress.fromI105(authority, null);
-      final Optional<AccountAddress.SingleKeyPayload> signatory =
-          address.singleKeyPayloadIgnoringCurveSupport();
-      if (!signatory.isPresent()) return false;
-      final AccountAddress.SingleKeyPayload key = signatory.get();
-      if (key.curveId() == 0x01) {
-        return verifyEd25519(key.publicKey(), message, signature);
-      }
-      return verifyNative(key.curveId(), key.publicKey(), message, signature);
-    } catch (final Exception ignored) {
-      return false;
-    }
+  /**
+   * Verifies {@code transaction}'s signature over its payload under the key of its single-key
+   * authority witness, after checking that the witness binds {@code authority}
+   * ({@code specs/account_id_commitment.md} sections 5.1 and 5.2). A multisig witness is refused;
+   * no key is read out of the account id.
+   */
+  static boolean verifyTransactionSignature(
+      final String authority, final SignedTransaction transaction) {
+    return org.hyperledger.iroha.sdk.alias.AccountOnboardingReceiptVerifier
+        .verifyTransactionSignature(authority, transaction);
   }
 
   /** Requires a valid receipt for the exact local network and authority. */
@@ -125,71 +131,5 @@ public final class AccountOnboardingReceiptVerifier {
           "account onboarding receipt does not match the exact normalized request");
     }
     return requireValid(receipt, expectedNetworkId, expectedAuthority);
-  }
-
-  private static boolean verifyEd25519(
-      final byte[] publicKey, final byte[] message, final byte[] signature) {
-    if (!Ed25519PublicKeyAdmission.isValid(publicKey)) return false;
-    try {
-      final Ed25519Signer verifier = new Ed25519Signer();
-      verifier.init(false, new Ed25519PublicKeyParameters(publicKey, 0));
-      verifier.update(message, 0, message.length);
-      return verifier.verifySignature(signature);
-    } catch (final RuntimeException ignored) {
-      return false;
-    }
-  }
-
-  private static boolean verifyNative(
-      final int curveId,
-      final byte[] publicKey,
-      final byte[] message,
-      final byte[] signature) {
-    final SigningAlgorithm algorithm = signingAlgorithm(curveId);
-    if (algorithm == null || !NativeSignerBridge.isNativeAvailable()) return false;
-    try {
-      return NativeSignerBridge.verifyDetached(algorithm, publicKey, message, signature);
-    } catch (final RuntimeException ignored) {
-      return false;
-    }
-  }
-
-  private static SigningAlgorithm signingAlgorithm(final int curveId) {
-    switch (curveId) {
-      case 0x02:
-        return SigningAlgorithm.ML_DSA;
-      case 0x03:
-        return SigningAlgorithm.BLS_NORMAL;
-      case 0x04:
-        return SigningAlgorithm.SECP256K1;
-      case 0x05:
-        return SigningAlgorithm.BLS_SMALL;
-      case 0x0A:
-        return SigningAlgorithm.GOST_2012_256_A;
-      case 0x0B:
-        return SigningAlgorithm.GOST_2012_256_B;
-      case 0x0C:
-        return SigningAlgorithm.GOST_2012_256_C;
-      case 0x0D:
-        return SigningAlgorithm.GOST_2012_512_A;
-      case 0x0E:
-        return SigningAlgorithm.GOST_2012_512_B;
-      case 0x0F:
-        return SigningAlgorithm.SM2;
-      default:
-        return null;
-    }
-  }
-
-  private static byte[] decodeHex(final String value) {
-    if (value == null || value.isEmpty() || (value.length() & 1) != 0) return null;
-    final byte[] result = new byte[value.length() / 2];
-    for (int index = 0; index < result.length; index++) {
-      final int high = Character.digit(value.charAt(index * 2), 16);
-      final int low = Character.digit(value.charAt(index * 2 + 1), 16);
-      if (high < 0 || low < 0) return null;
-      result[index] = (byte) ((high << 4) | low);
-    }
-    return result;
   }
 }

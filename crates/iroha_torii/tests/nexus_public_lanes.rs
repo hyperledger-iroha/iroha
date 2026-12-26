@@ -99,6 +99,10 @@ async fn nexus_public_lane_endpoints_list_records() {
         Value::from(validator.to_string())
     );
     assert_eq!(
+        json["items"][0]["metadata"]["operator_commission_bps"],
+        Value::from(500_u64)
+    );
+    assert_eq!(
         json["items"][0]["total_stake"],
         Value::from("1250".to_string())
     );
@@ -110,6 +114,22 @@ async fn nexus_public_lane_endpoints_list_records() {
     .unwrap();
     let shares = read_json(resp.into_body()).await;
     assert_eq!(shares["total"], Value::from(2));
+    let mut starts = shares["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|share| {
+            let lots = share["lots"].as_array().unwrap();
+            assert_eq!(lots.len(), 1);
+            assert_eq!(lots[0]["amount"], share["bonded"]);
+            (
+                lots[0]["liability_start_height"].as_u64().unwrap(),
+                lots[0]["amount"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    starts.sort_unstable();
+    assert_eq!(starts, [(1, "1000"), (3, "250")]);
     let resp = fixtures::request(
         &router,
         with_loopback_connect_info(fixtures::get_request(&format!(
@@ -178,7 +198,9 @@ fn public_lane_fixture() -> PublicLaneFixture {
     staking.stake_asset_id = asset_definition_id.clone();
     staking.stake_escrow_account_id = escrow_id.clone();
     staking.slash_sink_account_id = escrow_id.clone();
-    let mut metadata = Metadata::default();
+    let mut terms = Metadata::default();
+    terms.insert("operator_commission_bps".parse().unwrap(), 500_u32);
+    let mut metadata = terms.clone();
     metadata.insert(
         Name::from_str("alias").expect("alias key"),
         Json::from("validator-01"),
@@ -223,7 +245,7 @@ fn public_lane_fixture() -> PublicLaneFixture {
         validator: validator_id.clone(),
         staker: delegator_id.clone(),
         amount: Quantity::from(250_u32),
-        metadata: Metadata::default(),
+        metadata: terms,
         monetary_plan: PublicLaneMonetaryPlanV1 {
             network_scope: PublicLaneMonetaryScopeV1::Network(chain.network_id()),
             valid_until_height: 2,

@@ -4,6 +4,20 @@ use iroha_crypto::{Ed25519BatchScratch, Ed25519EquationEvidence, Ed25519ParsedPu
 use rayon::prelude::*;
 use std::num::NonZeroUsize;
 
+/// One chunk's batch verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChunkVerdict {
+    /// Every equation of the chunk holds.
+    Verified,
+    /// The equation at this position, relative to the start of the chunk, is the chunk's first
+    /// failing equation; the detail is its verifier's.
+    Failed(usize, String),
+    /// The batch did not finish and no individual check established a failing equation (a
+    /// local refusal, such as a scratch allocation): no member has a verdict, and each is
+    /// verified on its own (review round 3A, A1).
+    Unverified,
+}
+
 /// A failed chunk reports its first invalid signature, relative to the start of that chunk.
 pub(super) fn verify<'a>(
     messages: &[&'a [u8]],
@@ -12,7 +26,7 @@ pub(super) fn verify<'a>(
     batch_cap: NonZeroUsize,
     pool: Option<&rayon::ThreadPool>,
     issue: Option<&(dyn Fn(usize) -> Option<Ed25519EquationEvidence> + Sync)>,
-) -> Vec<Result<(), (usize, String)>> {
+) -> Vec<ChunkVerdict> {
     let cap = batch_cap.get();
     let chunks = messages.len().div_ceil(cap);
     // Caller-local accounting scopes cannot cross a thread handoff. They use
@@ -47,15 +61,24 @@ pub(super) fn verify<'a>(
                 scratch,
             )
         };
-        verified.map_err(|err| {
-            iroha_crypto::ed25519_first_bad_preparsed_deterministic_with_scratch(
+        #[cfg(test)]
+        let verified = if crate::tx::admission_work::batch_refused(public_keys) {
+            Err(iroha_crypto::Error::BadSignature)
+        } else {
+            verified
+        };
+        match verified {
+            Ok(()) => ChunkVerdict::Verified,
+            Err(_) => iroha_crypto::ed25519_first_bad_preparsed_deterministic_with_scratch(
                 messages,
                 signatures,
                 public_keys,
                 scratch,
             )
-            .unwrap_or_else(|| (0, err.to_string()))
-        })
+            .map_or(ChunkVerdict::Unverified, |(first_bad, detail)| {
+                ChunkVerdict::Failed(first_bad, detail)
+            }),
+        }
     };
     if let Some(pool) = pool.filter(|_| chunks > 1) {
         // Indexed collection preserves the sender's chunk boundaries and error order.
@@ -105,12 +128,12 @@ mod tests {
                 Some(&pool),
                 None,
             );
-            assert_eq!(results, vec![Ok(()); n.div_ceil(cap.get())]);
+            assert_eq!(results, vec![ChunkVerdict::Verified; n.div_ceil(cap.get())]);
         }
         let strict =
             |index: usize| keys[index].verify_equation_for_evidence(&values[index], sigs[index]);
         let results = verify(&messages, &sigs, &keys, cap, Some(&pool), Some(&strict));
-        assert_eq!(results, vec![Ok(()); 3]);
+        assert_eq!(results, vec![ChunkVerdict::Verified; 3]);
         norito::core::with_decode_limits_scope(
             norito::core::DecodeLimits::new(1024, 1024, 1024, 1024, 16),
             || {
@@ -144,9 +167,54 @@ mod tests {
         assert_eq!(
             parallel
                 .into_iter()
-                .map(|r| r.unwrap_err().0)
+                .map(|verdict| match verdict {
+                    ChunkVerdict::Failed(first_bad, _) => first_bad,
+                    other => panic!("a chunk with a bad signature failed: {other:?}"),
+                })
                 .collect::<Vec<_>>(),
             [2, 0, 2]
         );
+    }
+
+    /// A chunk whose batch is refused although every equation holds (a local refusal such as
+    /// a scratch allocation) leaves every member unverified, whatever the cap, the worker pool
+    /// or the available evidence; it never names a failing member (review round 3A, A1).
+    #[test]
+    fn a_refused_batch_of_valid_equations_gives_no_member_a_verdict() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let key = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let parsed =
+            iroha_crypto::ed25519_parse_public_key(key.public_key().try_to_bytes().unwrap().1)
+                .unwrap();
+        let values = (0..5u8).map(|n| [n; 32]).collect::<Vec<_>>();
+        let signed = values
+            .iter()
+            .map(|m| Signature::new(key.private_key(), m))
+            .collect::<Vec<_>>();
+        let messages = values.iter().map(<[_; 32]>::as_slice).collect::<Vec<_>>();
+        let sigs = signed.iter().map(Signature::payload).collect::<Vec<_>>();
+        let keys = vec![parsed; values.len()];
+        let evidence =
+            |index: usize| keys[index].verify_equation_for_evidence(&values[index], sigs[index]);
+        let evidence: &(dyn Fn(usize) -> Option<Ed25519EquationEvidence> + Sync) = &evidence;
+        let _refused = crate::tx::admission_work::RefuseBatches::for_key(&parsed);
+        for cap in [1, 2, 5] {
+            let cap = NonZeroUsize::new(cap).unwrap();
+            let chunks = values.len().div_ceil(cap.get());
+            for (pool, issue) in [
+                (None, None),
+                (Some(&pool), None),
+                (Some(&pool), Some(evidence)),
+            ] {
+                assert_eq!(
+                    verify(&messages, &sigs, &keys, cap, pool, issue),
+                    vec![ChunkVerdict::Unverified; chunks],
+                    "cap {cap}"
+                );
+            }
+        }
     }
 }

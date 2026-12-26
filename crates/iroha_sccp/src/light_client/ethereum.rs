@@ -21,7 +21,7 @@
 //! parent-linked headers from `B` to `E`) or `HistoryContract` (EIP-2935 account and storage
 //! proof under `E`'s state root, `1 <= E - B <= 8191`). Then `B`'s header RLP (whose keccak is
 //! its hash), the receipt MPT under `B`'s receipts root, a successful receipt, and the selected
-//! `SccpTransferToTaira` log or run of `SccpVoided` logs.
+//! transfer, finalized mint, void range or adjacent checkpoint and rotation logs.
 //!
 //! **Fork bound:** every slot an update names must lie at or before the compiled
 //! `supported_until` epoch; later evidence fails closed until a release extends the profile.
@@ -86,14 +86,16 @@ use crate::{
         SyncCommittee, sync_committee_period_at_slot,
     },
     ethereum_source::{
-        EthereumExecutionError, EthereumExecutionHeaderFieldsV1, EthereumMptRoleV1,
+        EthereumExecutionError, EthereumExecutionHeaderFieldsV1, EthereumLogRef, EthereumMptRoleV1,
         EthereumNativeLightClientBootstrapV1, EthereumNativeLightClientUpdateV1,
-        EthereumNativeMptProofV1, EthereumNativeSyncCommitteeV1, decode_account,
-        decode_execution_header, decode_storage_word,
+        EthereumNativeMptProofV1, EthereumNativeSyncCommitteeV1, EthereumReceiptRef,
+        decode_account, decode_execution_header, decode_storage_word,
     },
     v1::{
         constants::MAX_VOID_FROZEN_RANGE_EVM,
-        evm_abi::{AbiError, FinalizedLogV1, TransferToTairaLogV1, VoidedLogV1},
+        evm_abi::{
+            AbiError, FinalizedLogV1, TransferToTairaLogV1, VoidedLogV1, decode_rotation_logs,
+        },
         hashes::{keccak256, payload_hash, word_u64},
         network::tag,
     },
@@ -290,9 +292,12 @@ pub enum EthereumEventSelectorV1 {
     Void(EthereumLogRangeV1),
     /// One `SccpFinalized` mint log.
     Finalized(EthereumLogRefV1),
+    /// A `SccpCommitteeRotated` log immediately following the same contract's
+    /// `SccpCheckpointed` log for the installing handoff.
+    Rotation(EthereumLogRefV1),
 }
 
-/// Ethereum inbound, finalized-mint or void proof.
+/// Ethereum inbound, finalized-mint, rotation or void proof.
 #[derive(
     Clone,
     Debug,
@@ -1205,8 +1210,7 @@ pub(super) fn open_receipt<'a>(
     receipts_root: [u8; 32],
     transaction_index: u32,
     proof: &'a EthereumNativeMptProofV1,
-    memory: &LcMemory<'_>,
-) -> Result<crate::ethereum_source::EthereumReceiptOwner<'a>, SccpLcAttemptErrorV1> {
+) -> Result<EthereumReceiptRef<'a>, SccpLcError> {
     // Canonical RLP u32 key is at most five bytes, including its scalar prefix.
     let bytes = transaction_index.to_be_bytes();
     let leading = bytes.iter().take_while(|byte| **byte == 0).count();
@@ -1230,47 +1234,75 @@ pub(super) fn open_receipt<'a>(
         EthereumMptRoleV1::Receipt,
     )
     .map_err(execution)?;
-    let receipt = memory
-        .native()
-        .finish(crate::ethereum_source::decode_receipt_native(
-            value,
-            memory.native(),
-        ))
-        .map_err(|error| match error {
-            crate::native_memory::AttemptError::Protocol(error) => {
-                SccpLcAttemptErrorV1::Protocol(execution(error))
-            }
-            crate::native_memory::AttemptError::Allocation(error) => error.into(),
-        })?;
+    let receipt = EthereumReceiptRef::decode(value).map_err(execution)?;
     if !receipt.success {
-        return Err(SccpLcError::from(EthereumLcError::FailedReceipt).into());
+        return Err(EthereumLcError::FailedReceipt.into());
     }
     Ok(receipt)
 }
 
-fn log_at<'a, 'wire>(
-    receipt: &'a crate::ethereum_source::EthereumReceiptOwner<'wire>,
+/// The logs from `first` on, each required to exist. One walk serves a whole range.
+fn logs_from<'a>(
+    receipt: &EthereumReceiptRef<'a>,
+    first: u32,
+) -> impl FnMut() -> Result<EthereumLogRef<'a>, SccpLcError> {
+    let logs = receipt.log_count();
+    let mut index = first;
+    let mut rest = receipt.logs_from(usize::try_from(first).unwrap_or(usize::MAX));
+    move || {
+        let log = rest
+            .next()
+            .ok_or(EthereumLcError::LogIndexOutOfRange { index, logs })?;
+        index = index.saturating_add(1);
+        Ok(log)
+    }
+}
+
+fn log_at<'a>(
+    receipt: &EthereumReceiptRef<'a>,
     index: u32,
-) -> Result<&'a crate::ethereum_source::EthereumLogRef<'wire>, SccpLcError> {
-    usize::try_from(index)
-        .ok()
-        .and_then(|position| receipt.logs.get(position))
-        .ok_or_else(|| {
-            EthereumLcError::LogIndexOutOfRange {
-                index,
-                logs: receipt.logs.len(),
-            }
-            .into()
-        })
+) -> Result<EthereumLogRef<'a>, SccpLcError> {
+    logs_from(receipt, index)()
 }
 
 /// Select the SCCP event of `receipt` named by `selector` (shared with BSC).
 pub(super) fn select_event(
-    receipt: &crate::ethereum_source::EthereumReceiptOwner<'_>,
+    receipt: &EthereumReceiptRef<'_>,
     selector: EthereumEventSelectorV1,
     locator: SccpSourceLocatorV1,
+    source_time_ms: u64,
 ) -> Result<SccpNativeEventV1, SccpLcError> {
     match selector {
+        EthereumEventSelectorV1::Rotation(reference) => {
+            // Every installation, including a cached handoff, emits its own
+            // checkpoint immediately before the rotation. Never search across calls.
+            let previous = reference
+                .log_index
+                .checked_sub(1)
+                .ok_or(EthereumLcError::Event(AbiError::PayloadMismatch))?;
+            let mut next = logs_from(receipt, previous);
+            let (checkpoint, rotation) = (next()?, next()?);
+            if rotation.address != checkpoint.address {
+                return Err(EthereumLcError::Event(AbiError::PayloadMismatch).into());
+            }
+            let (installed, checkpoint_id) = decode_rotation_logs(
+                checkpoint.topics(),
+                checkpoint.data,
+                rotation.topics(),
+                rotation.data,
+            )
+            .map_err(EthereumLcError::Event)?;
+            Ok(SccpNormalizedEventV1::Rotation {
+                emitter: SccpSourceEmitterV1::Evm(rotation.address),
+                generation: installed.generation,
+                committee_root: installed.committee_root,
+                until_ms: installed.until_ms,
+                start_height: installed.start_height,
+                checkpoint_id,
+                source_time_ms,
+                locator,
+            })
+        }
         EthereumEventSelectorV1::Finalized(reference) => {
             let log = log_at(receipt, reference.log_index)?;
             let decoded =
@@ -1301,7 +1333,7 @@ pub(super) fn select_event(
 }
 
 fn select_voids(
-    receipt: &crate::ethereum_source::EthereumReceiptOwner<'_>,
+    receipt: &EthereumReceiptRef<'_>,
     range: EthereumLogRangeV1,
     locator: SccpSourceLocatorV1,
 ) -> Result<SccpNativeEventV1, SccpLcError> {
@@ -1312,12 +1344,9 @@ fn select_voids(
     let emitter = log_at(receipt, range.first_log_index)?.address;
     let mut first = None;
     let mut consecutive = true;
+    let mut next = logs_from(receipt, range.first_log_index);
     for offset in 0..range.log_count {
-        let index = range
-            .first_log_index
-            .checked_add(offset)
-            .ok_or(EthereumLcError::VoidRangeInvalid)?;
-        let log = log_at(receipt, index)?;
+        let log = next()?;
         if log.address != emitter {
             return Err(EthereumLcError::VoidRangeInvalid.into());
         }
@@ -1350,7 +1379,7 @@ fn select_voids(
     })
 }
 
-/// Verify an Ethereum inbound, finalized-mint or void proof.
+/// Verify an Ethereum inbound, finalized-mint, rotation or void proof.
 pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     profile: &EthereumChainProfileV1,
     view: &V,
@@ -1359,7 +1388,7 @@ pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     taira_now_ms: u64,
 ) -> Result<SccpVerifiedProofV1, SccpLcError> {
     let mut output = SccpLcDeltaV1::default();
-    let event = verify_proof_native(
+    let (event, _) = verify_proof_native(
         profile,
         view,
         light_client,
@@ -1383,7 +1412,7 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized, D: DeltaWriter>(
     taira_now_ms: u64,
     memory: &LcMemory<'_>,
     output: &mut D,
-) -> Result<SccpNativeEventV1, SccpLcAttemptErrorV1>
+) -> Result<(SccpNativeEventV1, SccpLcPointV1), SccpLcAttemptErrorV1>
 where
     D::Error: Into<SccpLcAttemptErrorV1>,
 {
@@ -1413,23 +1442,28 @@ where
     };
     let event_block = decode_execution_header(&proof.event_header).map_err(execution)?;
     verify_ancestry(&ctx, params, &event_block, &anchor, &proof.ancestry)?;
-    recorder.record(header_checkpoint(&event_block)?)?;
+    let event_checkpoint = header_checkpoint(&event_block)?;
+    recorder.record(event_checkpoint)?;
     let receipt = open_receipt(
         event_block.receipts_root,
         proof.transaction_index,
         &proof.receipt_proof,
-        memory,
     )?;
     let locator = SccpSourceLocatorV1 {
         source_height: event_block.number,
         block_hash: event_block.hash,
         index_in_block: proof.transaction_index,
     };
-    let event = select_event(&receipt, proof.event, locator)?;
+    let event = select_event(
+        &receipt,
+        proof.event,
+        locator,
+        event_checkpoint.source_time_ms,
+    )?;
     for checkpoint in recorder.into_records() {
         output.checkpoint(checkpoint).map_err(Into::into)?;
     }
-    Ok(event)
+    Ok((event, point(&event_checkpoint)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1694,9 +1728,7 @@ mod tests {
         locator: iroha_data_model::sccp::inbound::SccpSourceLocatorV1,
     ) -> Result<super::SccpNormalizedEventV1, super::SccpLcError> {
         let bytes = crate::ethereum_source::encode_receipt(receipt, &[0; 256]);
-        let memory = super::LcMemory::detached();
-        let receipt = crate::ethereum_source::decode_receipt_native(&bytes, memory.native())
-            .map_err(super::execution)?;
+        let receipt = super::EthereumReceiptRef::decode(&bytes).map_err(super::execution)?;
         super::select_voids(&receipt, range, locator).map(super::SccpNativeEventV1::into_detached)
     }
     use super::*;
@@ -2319,6 +2351,104 @@ mod tests {
     }
 
     #[test]
+    fn rotation_proof_binds_the_adjacent_checkpoint_in_a_batched_receipt() {
+        use crate::{
+            light_client::{
+                SccpSourceProofV1, profile::SccpChainProfilesV1, verify_proof_with_profiles,
+            },
+            test_support::ethereum::rotation_logs,
+        };
+        use iroha_data_model::sccp::deployment::SccpCommitteePinV1;
+
+        let chain = SyntheticBeaconChainV1::mainnet();
+        let now = chain.slot_unix_ms(slot(300));
+        let memory = installed(&chain, now);
+        let installed = SccpCommitteePinV1 {
+            generation: 3,
+            committee_root: [3; 32],
+            until_ms: now + 1000,
+            start_height: 101,
+        };
+        let first = SccpCommitteePinV1 {
+            generation: 2,
+            start_height: 88,
+            ..installed
+        };
+        let mut logs = rotation_logs(EMITTER, &first, [4; 32]);
+        logs.extend(rotation_logs(EMITTER, &installed, [5; 32]));
+        let (header, receipt_proof) = inbound_block(&chain, logs.clone());
+        let proof = SccpSourceProofV1::Ethereum(EthereumSourceProofV1 {
+            anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(
+                chain.finality_update_for(execution_of(&header), slot(200)),
+            )),
+            ancestry: EthereumAncestryV1::SameBlock,
+            event_header: header,
+            transaction_index: 1,
+            receipt_proof,
+            event: EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index: 3 }),
+        });
+        let frame = proof.to_bytes().unwrap();
+        assert_eq!(SccpSourceProofV1::from_frame(frame.as_bytes()), Ok(proof));
+        let verified = verify_proof_with_profiles(
+            SccpChainProfilesV1::genesis(),
+            &memory,
+            NETWORK,
+            &frame,
+            now,
+        )
+        .unwrap();
+        let pool = iroha_allocation::AllocationBudget::new(32 << 20);
+        {
+            let prepared = crate::light_client::prepared::PreparedLcFrameV1::proof(
+                frame.as_bytes(),
+                4 << 20,
+                &pool,
+            )
+            .unwrap();
+            let native = prepared
+                .verify_proof(SccpChainProfilesV1::genesis(), &memory, NETWORK, now)
+                .unwrap();
+            assert_eq!(native.finality.source_height, 1_000);
+            assert_eq!(
+                native.finality.block_hash,
+                verified.event.locator().block_hash
+            );
+            assert_eq!(native.event.into_detached(), verified.event);
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(verified.event.emitter(), &SccpSourceEmitterV1::Evm(EMITTER));
+        assert_eq!(verified.event.locator().index_in_block, 1);
+        assert!(matches!(verified.event, SccpNormalizedEventV1::Rotation {
+            generation: 3, committee_root, until_ms, start_height: 101, checkpoint_id, source_time_ms, ..
+        } if committee_root == installed.committee_root && until_ms == installed.until_ms
+            && checkpoint_id == [5; 32] && source_time_ms == chain.slot_unix_ms(slot(150))));
+
+        let select = |logs: Vec<EthereumLogV1>, log_index| {
+            let wire = crate::ethereum_source::encode_receipt(&successful_receipt(logs), &[0; 256]);
+            let receipt = EthereumReceiptRef::decode(&wire).unwrap();
+            select_event(
+                &receipt,
+                EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index }),
+                LOCATOR,
+                now,
+            )
+        };
+        assert!(select(logs.clone(), 0).is_err());
+        assert!(select(logs.clone(), 2).is_err());
+        let mut foreign = logs.clone();
+        foreign[2].address = [9; 20];
+        assert!(select(foreign, 3).is_err());
+        let mut extra_call = logs.clone();
+        extra_call.insert(3, voided_log(EMITTER, [0; 32], 7));
+        assert!(select(extra_call, 4).is_err());
+        logs.remove(2);
+        assert!(
+            select(logs, 2).is_err(),
+            "no checkpoint for the second rotation"
+        );
+    }
+
+    #[test]
     fn finalized_proof_binds_receipt_emitter_nonce_and_exact_taira_units() {
         let chain = SyntheticBeaconChainV1::mainnet();
         let now = chain.slot_unix_ms(slot(300));
@@ -2649,10 +2779,48 @@ mod tests {
             receipts_root,
         }));
         assert_eq!(
-            open_receipt(header.receipts_root, 0, &proof, &LcMemory::detached())
-                .map(|_| ())
-                .map_err(|error| detached_error(&error)),
+            open_receipt(header.receipts_root, 0, &proof).map(|_| ()),
             Err(EthereumLcError::FailedReceipt.into())
+        );
+    }
+
+    #[test]
+    fn every_burn_of_a_large_batch_can_be_claimed() {
+        // A further burn by the same contract costs under 10,000 gas, so one
+        // transaction below the EIP-7825 cap can burn for over a thousand
+        // recipients. Each burn emits its ERC-20 transfer and the source event.
+        const BURNS: u32 = 1_200;
+        let erc20 = EthereumLogV1 {
+            address: EMITTER,
+            topics: vec![[0xdd; 32], [0; 32], [0; 32]],
+            data: vec![0; 32],
+        };
+        let mut logs = Vec::new();
+        for _ in 0..BURNS {
+            logs.push(erc20.clone());
+            logs.push(transfer_log(EMITTER, &transfer()));
+        }
+        let (root, proof) = receipt_root_and_proof(&[successful_receipt(logs)], 0);
+        let receipt = open_receipt(root, 0, &proof).expect("within one proof node");
+        let select = |log_index| {
+            select_event(
+                &receipt,
+                EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index }),
+                LOCATOR,
+                0,
+            )
+        };
+        for log_index in [1, 1_023, 1_025, 2 * BURNS - 1] {
+            assert!(select(log_index).is_ok(), "{log_index}");
+        }
+        assert!(select(1_024).is_err(), "an ERC-20 transfer is no burn");
+        assert_eq!(
+            select(2 * BURNS).map(|_| ()),
+            Err(EthereumLcError::LogIndexOutOfRange {
+                index: 2 * BURNS,
+                logs: 2 * BURNS as usize,
+            }
+            .into())
         );
     }
 

@@ -130,17 +130,52 @@ fn byte_element_slices_match_the_sequence_writer_in_every_destination() {
 }
 
 #[test]
+fn dense_slices_write_each_run_from_the_source() {
+    struct Runs<'a> {
+        count: Option<&'a [u8]>,
+        bytes: &'a [u8],
+    }
+    impl Write for Runs<'_> {
+        fn write(&mut self, run: &[u8]) -> std::io::Result<usize> {
+            if let Some(count) = self.count.take() {
+                assert_eq!(run, count);
+            } else {
+                let (expected, tail) = self.bytes.split_at(self.bytes.len().min(BYTE_ELEMENT_RUN));
+                assert!(std::ptr::eq(run, expected));
+                self.bytes = tail;
+            }
+            Ok(run.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    let bytes = sample(2 * BYTE_ELEMENT_RUN + 1);
+    let mut prefix = Vec::new();
+    write_seq_len(&mut prefix, bytes.len() as u64).unwrap();
+    let mut runs = Runs {
+        count: Some(&prefix),
+        bytes: &bytes,
+    };
+    serialize_to_writer(&ElementSlice(&bytes), &mut runs).unwrap();
+    assert!(runs.count.is_none() && runs.bytes.is_empty());
+}
+
+#[test]
 fn byte_element_slices_keep_every_charge_and_refusal_of_the_sequence_writer() {
-    for flags in layouts() {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
         let _flags = DecodeFlagsGuard::enter(flags);
-        for len in [0, 1, 2, 7, 40, 41, 300, 600] {
+        for len in [0, 1, 2, 7, 40, 41, 255, 256, 257, 300, 600] {
             let bytes = sample(len);
             let exact = encoded_payload_len(&ElementSlice(&bytes)).unwrap();
             assert_eq!(
                 exact,
                 encoded_payload_len(&ElementSequence(&bytes)).unwrap()
             );
-            // A bounded count takes the framer, so the allowance is consumed identically.
+            // Counting the framed bytes must consume the same allowance.
             for maximum in [exact.saturating_sub(1), exact] {
                 let slice = encoded_payload_len_bounded(&ElementSlice(&bytes), maximum);
                 let sequence = encoded_payload_len_bounded(&ElementSequence(&bytes), maximum);
@@ -188,17 +223,24 @@ fn byte_element_slices_keep_every_charge_and_refusal_of_the_sequence_writer() {
 
 #[test]
 fn framed_byte_runs_refuse_a_run_longer_than_their_block() {
-    let run = sample(BYTE_ELEMENT_RUN);
-    for compact in [false, true] {
+    let run = sample(BYTE_ELEMENT_RUN + 1);
+    let mut out = Vec::new();
+    assert!(write_byte_block::<2, 4>(&mut Encoder::for_buffer(&mut out), &run[..5]).is_err());
+    assert!(write_byte_block::<9, 4>(&mut Encoder::for_buffer(&mut out), &run[..5]).is_err());
+    assert!(out.is_empty());
+    for flags in layouts() {
+        let compact = flags == header_flags::COMPACT_LEN;
         let stride = if compact { 2 } else { 9 };
-        let mut out = Vec::new();
-        // A block that cannot hold the run writes nothing.
-        let refused =
-            frame_byte_run::<8>(&mut Encoder::for_buffer(&mut out), &run[..5], compact).is_err();
-        assert_eq!((refused, out.len()), (true, 0));
+        assert!(write_framed_byte_run(&mut Encoder::for_buffer(&mut out), &run, flags).is_err());
+        assert!(out.is_empty());
+        let mut counter = encode_writers::LengthCountingWriter::default();
+        assert!(
+            write_framed_byte_run(&mut Encoder::for_counting(&mut counter), &run, flags).is_err()
+        );
+        assert_eq!(counter.finish().unwrap(), 0);
         for len in [0, 1, 40, 41, 128, 129, BYTE_ELEMENT_RUN] {
             let mut framed = Vec::new();
-            write_framed_byte_run(&mut Encoder::for_buffer(&mut framed), &run[..len], compact)
+            write_framed_byte_run(&mut Encoder::for_buffer(&mut framed), &run[..len], flags)
                 .unwrap();
             let mut expected = Vec::new();
             for &byte in &run[..len] {
@@ -212,13 +254,77 @@ fn framed_byte_runs_refuse_a_run_longer_than_their_block() {
             assert_eq!(framed, expected, "compact {compact}, len {len}");
             // A counting destination is told the framed length without the framed bytes.
             let mut counter = encode_writers::LengthCountingWriter::default();
-            write_framed_byte_run(
-                &mut Encoder::for_counting(&mut counter),
-                &run[..len],
-                compact,
-            )
-            .unwrap();
+            write_framed_byte_run(&mut Encoder::for_counting(&mut counter), &run[..len], flags)
+                .unwrap();
             assert_eq!(counter.finish().unwrap(), len * stride);
+        }
+    }
+}
+
+#[test]
+fn compact_marker_requires_a_complete_byte_run() {
+    let _flags = DecodeFlagsGuard::enter(header_flags::COMPACT_LEN);
+    let bytes = sample(BYTE_ELEMENT_RUN + 1);
+    let slice = ElementSlice(&bytes);
+    let iter = ElementSequence(&bytes);
+    for value in [&slice as &dyn SerializePayload, &iter] {
+        // The count fits. The destination then accepts only part of a run.
+        for completed in [0, 1] {
+            let _context = EncodeContextGuard::enter();
+            let mut out = vec![0; 8 + completed * BYTE_ELEMENT_RUN * 2 + 1];
+            let mut dest = out.as_mut_slice();
+            assert!(value.serialize(&mut Encoder::new(&mut dest)).is_err());
+            assert!(dest.is_empty());
+            assert_eq!(compact_len_used(), completed == 1);
+        }
+    }
+}
+
+#[test]
+fn byte_slice_lookahead_preserves_partial_charges_and_output() {
+    use EncodeWorkRefusal::{ByteVisits, Operations};
+
+    let _flags = DecodeFlagsGuard::enter(header_flags::COMPACT_LEN);
+    let bytes = sample(2 * BYTE_ELEMENT_RUN + 2);
+    let slice = ElementSlice(&bytes);
+    let iter = ElementSequence(&bytes);
+    // Count, scratch and one lookahead byte precede the runs. Each full run
+    // adds 256 pushes, fixed-width framing and a compact write.
+    let body = 2 * BYTE_ELEMENT_RUN;
+    let visits_per_run = BYTE_ELEMENT_RUN + (2 * BYTE_ELEMENT_RUN) * 9 + body;
+    let first = 8 + BYTE_ELEMENT_RUN + 1 + visits_per_run;
+    let second = first + visits_per_run;
+    let first_ops = 3 + BYTE_ELEMENT_RUN + 2;
+    let second_ops = first_ops + BYTE_ELEMENT_RUN + 2;
+    for value in [&slice as &dyn SerializePayload, &iter] {
+        for (visits, operations, reason, written, left) in [
+            (300, 100, ByteVisits, 8, (0, 62)),
+            (300, 38, Operations, 8, (0, 0)),
+            (first, first_ops - 1, Operations, 8, (body, 0)),
+            (first, first_ops, Operations, 8 + body, (0, 0)),
+            (first, first_ops + 1, ByteVisits, 8 + body, (0, 1)),
+            (second + 1, second_ops, Operations, 8 + 2 * body, (1, 0)),
+        ] {
+            let mut out = Vec::new();
+            let mut budget = EncodeWorkBudget::new(visits, operations);
+            let result = with_cumulative_encode_work(&mut budget, || {
+                let limits = EncodeWorkLimits {
+                    max_frame_bytes: usize::MAX,
+                    max_byte_visits: usize::MAX,
+                    max_operations: usize::MAX,
+                    max_depth: 8,
+                };
+                with_bounded_encode_work(limits, || {
+                    value.serialize(&mut Encoder::for_buffer(&mut out))
+                })
+            })
+            .unwrap();
+            assert!(
+                matches!(result, Err(BoundedEncodeWorkError::Refused(actual)) if actual == reason)
+            );
+            assert_eq!(out.len(), written);
+            assert_eq!(budget.remaining_byte_visits(), left.0);
+            assert_eq!(budget.remaining_operations(), left.1);
         }
     }
 }
@@ -257,6 +363,7 @@ fn byte_element_count_allowance_matches_generic_measurement() {
 
 #[test]
 fn byte_element_sequence_iterator_cardinality_errors_are_preserved() {
+    #[derive(Clone)]
     struct Lying<'a>(&'a [u8], usize);
     impl Iterator for Lying<'_> {
         type Item = u8;
@@ -271,14 +378,45 @@ fn byte_element_sequence_iterator_cardinality_errors_are_preserved() {
             self.1
         }
     }
-    let bytes = sample(5);
-    for reported in [4, 6] {
-        let mut out = Vec::new();
-        let result = write_element_sequence::<u8, _>(
-            &mut Encoder::for_buffer(&mut out),
-            Lying(&bytes, reported),
-        );
-        assert!(matches!(result, Err(Error::LengthMismatch)), "{reported}");
+    let bytes = sample(258);
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let dense = is_dense_layout_code(flags);
+        // A short iterator flushes its tail. An extra item fails before flushing.
+        // Dense runs flush at byte 256, framed runs on the next accepted byte.
+        for (actual, reported, written) in [
+            (5, 4, 0),
+            (5, 6, 5),
+            (256, 255, 0),
+            (257, 256, if dense { 256 } else { 0 }),
+            (258, 257, 256),
+            (255, 256, 255),
+            (256, 257, 256),
+            (257, 258, 257),
+        ] {
+            let iter = Lying(&bytes[..actual], reported);
+            let mut counter = LengthCountingWriter::default();
+            let mut out = Vec::new();
+            for mut writer in [
+                Encoder::for_buffer(&mut out),
+                Encoder::for_counting(&mut counter),
+            ] {
+                assert!(matches!(
+                    write_element_sequence::<u8, _>(&mut writer, iter.clone()),
+                    Err(Error::LengthMismatch)
+                ));
+            }
+            let mut expected = Vec::new();
+            write_seq_len(&mut expected, reported as u64).unwrap();
+            for &byte in &bytes[..written] {
+                if !dense {
+                    write_len_with_flags(&mut expected, 1, flags).unwrap();
+                }
+                expected.push(byte);
+            }
+            assert_eq!(out, expected, "flags {flags:#x}, {actual} of {reported}");
+            assert_eq!(counter.finish().unwrap(), expected.len());
+        }
     }
 }
 
@@ -327,6 +465,39 @@ macro_rules! byte_arrays {
     };
 }
 byte_arrays!(0, 1, 2, 32, 64, 1952, 3309);
+
+#[test]
+fn byte_array_decoder_requires_the_exact_element_type_even_for_empty_arrays() {
+    assert!(byte_array_decoder::<u8, 0>().is_some());
+    assert!(byte_array_decoder::<GenericByte, 0>().is_none());
+    assert!(byte_array_decoder::<i8, 3>().is_none());
+    assert!(byte_array_decoder::<GenericByte, 3>().is_none());
+}
+
+#[test]
+fn archived_byte_arrays_record_only_their_prefix_at_a_nested_offset() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let expected = [0, 128, 255_u8];
+        let mut frame = vec![0xaa, 0xbb];
+        serialize_to_buffer(&expected, &mut frame).unwrap();
+        let end = frame.len();
+        frame.push(0xcc);
+
+        let _payload = PayloadCtxGuard::enter(&frame);
+        let tail = &frame[2..];
+        let empty = borrowed_archived_marker::<[u8; 0]>(tail);
+        assert_eq!(<[u8; 0]>::try_deserialize(empty).unwrap(), [0_u8; 0]);
+        assert_eq!(payload_ctx_max_access(), Some(0));
+        let archived = borrowed_archived_marker::<[u8; 3]>(tail);
+        assert_eq!(<[u8; 3]>::try_deserialize(archived).unwrap(), expected);
+        assert_eq!(payload_ctx_max_access(), Some(end));
+        assert_eq!(
+            <[u8; 3]>::decode_from_slice(tail).unwrap(),
+            (expected, end - 2)
+        );
+    }
+}
 
 /// Compare the canonical byte path with the generic per-element decoder.
 fn assert_same_sequence_decode(bytes: &[u8], limits: DecodeLimits) {
@@ -456,6 +627,28 @@ fn byte_element_array_decode_preserves_every_malformed_rejection() {
                 format!("{slow:?}"),
                 "input {input:02x?}"
             );
+        }
+    }
+}
+
+#[test]
+fn invalid_byte_array_element_records_its_prefix_without_charging_its_body() {
+    for flags in layouts() {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let mut bytes = encode_everywhere(&[0x11_u8, 0x22]);
+        let second = bytes.len() / 2;
+        let prefix_end = bytes.len() - 1;
+        bytes[second] = 2;
+        bytes.push(0x33);
+        for input in [&bytes[..prefix_end], &bytes[..prefix_end + 1], &bytes[..]] {
+            with_payload_ctx_flags(input, flags, || {
+                let limits = DecodeLimits::new(0, 2, 0, 0, 0);
+                let (result, usage) =
+                    with_decode_limits_measured(limits, || <[u8; 2]>::decode_from_slice(input));
+                assert!(matches!(result, Err(Error::LengthMismatch)));
+                assert_eq!(payload_ctx_max_access(), Some(prefix_end));
+                assert_eq!(usage.total_allocated_bytes(), 0);
+            });
         }
     }
 }

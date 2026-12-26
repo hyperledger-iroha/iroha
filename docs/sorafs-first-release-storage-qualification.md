@@ -62,11 +62,11 @@ manifest and must release reservations so a valid retry succeeds.
 Run from the Iroha checkout, sharing the active worktree's warm Cargo lane:
 
 ```sh
-cargo iroha-fast -- test -p sorafs_node --test pin_workflows publication_roundtrip:: -- --nocapture
-cargo iroha-fast -- test -p sorafs_orchestrator --features cli-orchestrator --bin sorafs_cli deployment_integrity_tests:: -- --nocapture
-cargo iroha-fast -- test -p sorafs_orchestrator --features cli-orchestrator --test sorafs_cli storage_prepare -- --nocapture
-cargo iroha-fast -- test -p sorafs_orchestrator --features cli-orchestrator --test sorafs_cli deploy_ -- --nocapture
-cargo iroha-fast -- test -p sorafs_car --features manifest --lib gateway::tests:: -- --nocapture
+scripts/cargo_fast.sh -- test -p sorafs_node --test pin_workflows publication_roundtrip:: -- --nocapture
+scripts/cargo_fast.sh -- test -p sorafs_orchestrator --features cli-orchestrator --bin sorafs_cli deployment_integrity_tests:: -- --nocapture
+scripts/cargo_fast.sh -- test -p sorafs_orchestrator --features cli-orchestrator --test sorafs_cli storage_prepare -- --nocapture
+scripts/cargo_fast.sh -- test -p sorafs_orchestrator --features cli-orchestrator --test sorafs_cli deploy_ -- --nocapture
+scripts/cargo_fast.sh -- test -p sorafs_car --features manifest --lib gateway::tests:: -- --nocapture
 ```
 
 Historical Cargo evidence recorded September 6, 2026: the three native provider tests passed, with the
@@ -83,7 +83,7 @@ or if the current directory differs from the CAR; it never silently substitutes 
 ```sh
 SORAFS_QUALIFICATION_DIST=/absolute/matching/dist \
 SORAFS_QUALIFICATION_PACKAGE=/absolute/native/package \
-cargo iroha-fast -- test -p sorafs_node --test pin_workflows \
+scripts/cargo_fast.sh -- test -p sorafs_node --test pin_workflows \
   publication_roundtrip::sora_cars_release_car_roundtrips_real_provider_storage -- --exact --ignored --nocapture
 ```
 
@@ -206,7 +206,7 @@ SHA-256 is `689d7d274831356e0565ab7bfb8acdf64180bb6419a5d59ef7ed8c19ceb37c4b`.
 The full daemon command remains a separate gate:
 
 ```sh
-cargo iroha-fast -- test -p irohad_lib --lib sorafs_provider_ingest_runtime::https_source::tests:: -- --nocapture
+scripts/cargo_fast.sh -- test -p irohad_lib --lib sorafs_provider_ingest_runtime::https_source::tests:: -- --nocapture
 ```
 
 After the shared-admission change, a separate immutable exact-source harness passed all 39 tests
@@ -265,7 +265,7 @@ They deliberately use refusing fixture authorities and do not start a daemon or 
 socket. Run this filter to include both the leaf and composition tests:
 
 ```sh
-cargo iroha-fast -- test -p irohad_lib --lib sorafs_provider_ingest_runtime::https_source -- --nocapture
+scripts/cargo_fast.sh -- test -p irohad_lib --lib sorafs_provider_ingest_runtime::https_source -- --nocapture
 ```
 
 The retained historical daemon Cargo gate passed, including all six composition tests. This

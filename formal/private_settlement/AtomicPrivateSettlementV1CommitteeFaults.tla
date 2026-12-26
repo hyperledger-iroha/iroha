@@ -27,15 +27,26 @@ semantics.  Votes can only be introduced by exact committee members.  An
 equivocator may sign both modeled digests, but one equivocator cannot certify
 the non-bundle digest.
 
+With PerLegAuditGating = TRUE each leg stages and collects Prepare votes as
+soon as that leg is audited, as validators do; other legs may still be
+collecting.  With FALSE every leg waits until the whole bundle is audited
+(the sponsor's barrier ordering), a subset of the per-leg behaviours used only
+where the per-leg state space is too large to enumerate.
+
 Crash actions take the relevant committee processor, coordinator, or global
 processor offline.  APSDurabilityTemporal checks every transition and requires
-all durable values to survive, except for the specified staged-lock release on
-finalization, abort, or expiry.  The complete Prepare barrier is an exact
+all durable values to survive; a staged reservation may shrink only after a
+terminal outcome is committed.  The complete Prepare barrier is an exact
 bundle identity replicated to every global validator before any Commit QC can
 be certified.
-Finalization, abort, and expiry release that live registration; each Commit QC
-retains its binding to the same identity.  The two mutation constants are
-FALSE in every positive configuration.
+Finalization, sponsor abort (accepted until finalization, including after
+every Commit QC), and expiry release that live registration in one global
+transition; each Commit QC retains its binding to the same identity.  They do
+not release the committees' local staged reservations: ReconcileLocalStage
+does that later, per leg, only after the terminal outcome is committed and
+while that committee is online, so a crash can fall between the two.  The
+sponsor wallet's reservation is released only after a committed abort or
+expiry.  The mutation constants are FALSE in every positive configuration.
 ***************************************************************************)
 
 CONSTANTS
@@ -55,8 +66,12 @@ CONSTANTS
   MaxGlobalCrashes,
   AllowAbort,
   AllowExpiry,
+  PerLegAuditGating,
   DropDurableStageOnCommitteeCrash,
-  CommitWithoutPrepareRegistration
+  CommitWithoutPrepareRegistration,
+  ReleaseStageWithoutTerminalOutcome,
+  ApplyAfterAbort,
+  ReleaseWalletWithoutTerminalOutcome
 
 Legs == 1..LegCount
 Validators == 1..CommitteeSize
@@ -75,7 +90,8 @@ NetworkModes == {"Deliver", "Impaired"}
 CanonicalFaultValidator == 1
 CommitteeBoundaries == {"Sidecar", "StagedDelta", "PrepareQC", "CommitQC"}
 CoordinatorBoundaries ==
-  {"PrepareQC", "PrepareRegistration", "CommitQC", "KuraAppend"}
+  {"PrepareQC", "PrepareRegistration", "CommitQC", "KuraAppend",
+   "TerminalOutcome"}
 GlobalBoundaries ==
   {"PrepareRegistration", "KuraAppend", "WSVApplication", "ReceiptPublication"}
 
@@ -115,8 +131,12 @@ Init ==
   /\ MaxCommitteeCrashes \in Nat
   /\ MaxCoordinatorCrashes \in Nat
   /\ MaxGlobalCrashes \in Nat
+  /\ PerLegAuditGating \in BOOLEAN
   /\ DropDurableStageOnCommitteeCrash \in BOOLEAN
   /\ CommitWithoutPrepareRegistration \in BOOLEAN
+  /\ ReleaseStageWithoutTerminalOutcome \in BOOLEAN
+  /\ ApplyAfterAbort \in BOOLEAN
+  /\ ReleaseWalletWithoutTerminalOutcome \in BOOLEAN
   /\ st = [
        phase |-> "Collecting",
        validatorStatus |->
@@ -145,6 +165,8 @@ Init ==
        applyCount |-> 0,
        receiptDurable |-> FALSE,
        replayRejected |-> FALSE,
+       abortRecorded |-> FALSE,
+       walletReleased |-> FALSE,
        validatorFaultsRemaining |->
          [leg \in Legs |-> MaxValidatorFaultsPerLeg],
        auditorFaultsRemaining |->
@@ -169,6 +191,15 @@ FaultyValidators(leg) ==
 
 ProtocolActive == st.phase \notin TerminalFailurePhases /\ st.phase # "Finalized"
 
+(* A leg may stage and collect Prepare votes once it is itself audited:
+   committee.rs and sidecar_store.rs check only that leg's lifecycle.  In the
+   barrier ordering it waits until the whole bundle is audited. *)
+LegPrepareOpen(leg) ==
+  /\ leg \in st.auditApproved
+  /\ IF PerLegAuditGating
+       THEN st.phase \in {"Collecting", "Audited"}
+       ELSE st.phase = "Audited"
+
 (* Faults are introduced at the first protocol-visible point where they can
    affect delivery or voting.  Injecting the same fault earlier is trace-
    equivalent because no deadline or wall-clock observation exists here; a
@@ -176,7 +207,7 @@ ProtocolActive == st.phase \notin TerminalFailurePhases /\ st.phase # "Finalized
 ValidatorVotePending(leg) ==
   \/ /\ st.phase = "Collecting"
      /\ leg \notin st.sidecarDurable
-  \/ /\ st.phase = "Audited"
+  \/ /\ LegPrepareOpen(leg)
      /\ leg \notin st.prepareQc
   \/ /\ st.phase = "Prepared"
      /\ leg \notin st.commitQc
@@ -186,7 +217,7 @@ ChannelDeliveryPending(channel, leg) ==
      /\ st.phase = "Collecting"
      /\ leg \notin st.sidecarDurable
   \/ /\ channel = "Prepare"
-     /\ st.phase = "Audited"
+     /\ LegPrepareOpen(leg)
      /\ leg \notin st.prepareQc
   \/ /\ channel = "Commit"
      /\ st.phase = "Prepared"
@@ -242,9 +273,8 @@ Durable staging precedes every Prepare vote and QC.
 
 DurablyStageDelta(leg) ==
   /\ ProtocolActive
-  /\ st.phase = "Audited"
+  /\ LegPrepareOpen(leg)
   /\ st.committeeOnline[leg]
-  /\ leg \in st.auditApproved
   /\ leg \notin st.stagedDurable
   /\ st' = [st EXCEPT
        !.stagedDurable = @ \cup {leg}
@@ -252,7 +282,7 @@ DurablyStageDelta(leg) ==
 
 DeliverPrepareVotes(leg) ==
   /\ ProtocolActive
-  /\ st.phase = "Audited"
+  /\ LegPrepareOpen(leg)
   /\ st.committeeOnline[leg]
   /\ st.networkMode["Prepare"][leg] = "Deliver"
   /\ leg \in st.stagedDurable
@@ -264,7 +294,7 @@ DeliverPrepareVotes(leg) ==
 
 EquivocatePrepare(leg) ==
   /\ ProtocolActive
-  /\ st.phase = "Audited"
+  /\ LegPrepareOpen(leg)
   /\ st.committeeOnline[leg]
   /\ st.networkMode["Prepare"][leg] = "Deliver"
   /\ leg \in st.stagedDurable
@@ -279,7 +309,7 @@ EquivocatePrepare(leg) ==
 
 CertifyPrepareQc(leg) ==
   /\ ProtocolActive
-  /\ st.phase = "Audited"
+  /\ LegPrepareOpen(leg)
   /\ st.committeeOnline[leg]
   /\ leg \in st.stagedDurable
   /\ leg \notin st.prepareQc
@@ -425,13 +455,20 @@ DeliverGlobalVotes ==
        !.globalVotes = @ \cup AvailableGlobalValidators
      ]
 
+(* The receipt planner refuses a bundle with an abort record or without its
+   exact live staged-lock rows.  Local staged reservations are not touched
+   here; ReconcileLocalStage releases them later.  The ApplyAfterAbort
+   mutation ignores both refusals. *)
 ApplyGlobalStateTransaction ==
-  /\ ProtocolActive
-  /\ st.phase = "CommitCertified"
+  /\ IF ApplyAfterAbort
+       THEN st.phase \in {"CommitCertified", "Aborted"}
+       ELSE /\ ProtocolActive
+            /\ st.phase = "CommitCertified"
+            /\ st.prepareRegistration = CompletePrepareRegistration
+            /\ ~st.abortRecorded
   /\ st.globalOnline
   /\ st.carrierDurable
   /\ st.commitQc = Legs
-  /\ st.prepareRegistration = CompletePrepareRegistration
   /\ \A leg \in Legs: st.commitBinding[leg] = CompleteBundleIdentity
   /\ Cardinality(st.globalVotes) >= GlobalQuorum
   /\ st.applyCount = 0
@@ -440,7 +477,6 @@ ApplyGlobalStateTransaction ==
        !.appliedLegs = Legs,
        !.replayMarkerDurable = TRUE,
        !.applyCount = 1,
-       !.stagedDurable = {},
        !.prepareRegistration = EmptyPrepareRegistration,
        !.phase = "Finalized"
      ]
@@ -458,24 +494,45 @@ RejectReplay ==
   /\ ~st.replayRejected
   /\ st' = [st EXCEPT !.replayRejected = TRUE]
 
-AbortInvalidBundle ==
+(* The sponsor's abort carrier.  It is accepted until a receipt exists,
+   including after every Commit QC: the abort planner refuses only an
+   existing receipt or a different abort record. *)
+AbortBeforeFinality ==
   /\ AllowAbort
   /\ ProtocolActive
-  /\ st.phase \in {"Collecting", "Audited", "Prepared"}
+  /\ st.phase \in {"Collecting", "Audited", "Prepared", "CommitCertified"}
+  /\ ~st.abortRecorded
   /\ st' = [st EXCEPT
        !.phase = "Aborted",
-       !.stagedDurable = {},
+       !.abortRecorded = TRUE,
        !.prepareRegistration = EmptyPrepareRegistration
      ]
 
+(* Block-start expiry removes the staged-lock rows of an expired bundle. *)
 ExpireBundle ==
   /\ AllowExpiry
   /\ ProtocolActive
   /\ st' = [st EXCEPT
        !.phase = "Expired",
-       !.stagedDurable = {},
        !.prepareRegistration = EmptyPrepareRegistration
      ]
+
+(* Local reconciliation: the committee persists the authenticated terminal
+   outcome and then releases that leg's staged reservation. *)
+ReconcileLocalStage(leg) ==
+  /\ (st.phase \in TerminalPhases \/ ReleaseStageWithoutTerminalOutcome)
+  /\ st.committeeOnline[leg]
+  /\ leg \in st.stagedDurable
+  /\ st' = [st EXCEPT !.stagedDurable = @ \ {leg}]
+
+(* The sponsor wallet releases the inputs it reserved for the bundle only
+   after an authenticated abort or expiry outcome.  After finalization those
+   inputs are spent and stay reserved. *)
+ReleaseWallet ==
+  /\ (st.phase \in TerminalFailurePhases \/ ReleaseWalletWithoutTerminalOutcome)
+  /\ st.coordinatorOnline
+  /\ ~st.walletReleased
+  /\ st' = [st EXCEPT !.walletReleased = TRUE]
 
 (***************************************************************************
 Independent validator, auditor, and authenticated-channel faults.  Each leg
@@ -556,6 +613,9 @@ CoordinatorBoundaryReached(boundary) ==
      /\ st.commitQc # {}
   \/ /\ boundary = "KuraAppend"
      /\ st.carrierDurable
+  \/ /\ boundary = "TerminalOutcome"
+     /\ st.phase \in TerminalFailurePhases
+     /\ ~st.walletReleased
 
 GlobalBoundaryReached(boundary) ==
   \/ /\ boundary = "PrepareRegistration"
@@ -624,6 +684,7 @@ ProtocolStep ==
        \/ DeliverCommitVotes(leg)
        \/ EquivocateCommit(leg)
        \/ CertifyCommitQc(leg)
+       \/ ReconcileLocalStage(leg)
   \/ SealCompleteBundleDigest
   \/ RegisterCompletePrepareBundle
   \/ OpenCommitWithoutPrepareRegistration
@@ -632,6 +693,7 @@ ProtocolStep ==
   \/ ApplyGlobalStateTransaction
   \/ PublishReceipt
   \/ RejectReplay
+  \/ ReleaseWallet
 
 FaultStep ==
   \/ \E leg \in Legs, kind \in {"Unavailable", "Byzantine"}:
@@ -668,7 +730,7 @@ Next ==
   \/ FaultStep
   \/ RecoveryStep
   \/ CrashStep
-  \/ AbortInvalidBundle
+  \/ AbortBeforeFinality
   \/ ExpireBundle
   \/ TerminalIdle
 
@@ -709,6 +771,8 @@ TypeOK ==
   /\ st.applyCount \in 0..1
   /\ st.receiptDurable \in BOOLEAN
   /\ st.replayRejected \in BOOLEAN
+  /\ st.abortRecorded \in BOOLEAN
+  /\ st.walletReleased \in BOOLEAN
   /\ st.validatorFaultsRemaining \in
        [Legs -> 0..MaxValidatorFaultsPerLeg]
   /\ st.auditorFaultsRemaining \in
@@ -747,6 +811,12 @@ APSAuthenticatedCommitteeVotes ==
   /\ \A leg \in Legs:
        st.commitVotes[leg]["Equivocated"] \subseteq
          {CanonicalFaultValidator}
+
+(* Each leg is staged only after its own audit, and audited only after its
+   own certified sidecar. *)
+APSAuditBeforeStage ==
+  /\ st.stagedDurable \subseteq st.auditApproved
+  /\ st.auditApproved \subseteq st.sidecarDurable
 
 APSQuorumAuthenticity ==
   /\ \A leg \in st.prepareQc:
@@ -812,13 +882,15 @@ APSAtMostOnceAndReplay ==
           /\ st.appliedLegs = {}
           /\ st.applyCount = 0
 
+(* Abort and expiry leave no global effect.  Local staged reservations may
+   outlive the outcome until reconciliation; APSStagedReleaseOnlyAfterTerminal
+   and APSTerminalOutcomeIsFinal constrain them. *)
 APSTerminalFailureIsByteSilent ==
   st.phase \in TerminalFailurePhases =>
     /\ st.appliedLegs = {}
     /\ ~st.replayMarkerDurable
     /\ st.applyCount = 0
     /\ ~st.receiptDurable
-    /\ st.stagedDurable = {}
     /\ st.prepareRegistration = EmptyPrepareRegistration
 
 APSReceiptFollowsAtomicState ==
@@ -827,15 +899,34 @@ APSReceiptFollowsAtomicState ==
     /\ st.appliedLegs = Legs
     /\ st.replayMarkerDurable
     /\ st.applyCount = 1
-    /\ st.stagedDurable = {}
     /\ st.prepareRegistration = EmptyPrepareRegistration
     /\ \A leg \in Legs: st.commitBinding[leg] = CompleteBundleIdentity
+
+(* A committed abort record excludes any application, replay marker and
+   receipt: exactly one terminal outcome exists. *)
+APSSingleTerminalOutcome ==
+  st.abortRecorded =>
+    /\ st.phase = "Aborted"
+    /\ st.appliedLegs = {}
+    /\ ~st.replayMarkerDurable
+    /\ st.applyCount = 0
+    /\ ~st.receiptDurable
+
+(* The wallet releases its reserved inputs only after a committed abort or
+   expiry, so a released input can never also be spent by this bundle. *)
+APSWalletReleaseOnlyAfterTerminalFailure ==
+  st.walletReleased =>
+    /\ st.phase \in TerminalFailurePhases
+    /\ st.appliedLegs = {}
+    /\ st.applyCount = 0
+    /\ ~st.receiptDurable
 
 Safety ==
   /\ TypeOK
   /\ APSOrderedUniqueLegs
   /\ APSExactCommitteesAndFaultBound
   /\ APSAuthenticatedCommitteeVotes
+  /\ APSAuditBeforeStage
   /\ APSQuorumAuthenticity
   /\ APSAllPrepareAndCommitBarriers
   /\ APSPrepareRegistrationAndCommitBinding
@@ -844,13 +935,17 @@ Safety ==
   /\ APSAtMostOnceAndReplay
   /\ APSTerminalFailureIsByteSilent
   /\ APSReceiptFollowsAtomicState
+  /\ APSSingleTerminalOutcome
+  /\ APSWalletReleaseOnlyAfterTerminalFailure
 
 (* Durability is a property of every transition, not only states following an
-   explicit modeled crash. Finalization, abort, and expiry may release staged
-   locks and the Prepare registration; every other durable edge is monotonic. *)
+   explicit modeled crash.  Finalization, abort, and expiry may release the
+   Prepare registration; a staged reservation may shrink only from a state in
+   which a terminal outcome is already committed; every other durable edge is
+   monotonic. *)
 DurableStep ==
   /\ st.sidecarDurable \subseteq st'.sidecarDurable
-  /\ (st'.phase \notin TerminalPhases =>
+  /\ (st.phase \notin TerminalPhases =>
        st.stagedDurable \subseteq st'.stagedDurable)
   /\ st.prepareQc \subseteq st'.prepareQc
   /\ st.commitQc \subseteq st'.commitQc
@@ -865,8 +960,39 @@ DurableStep ==
   /\ (st.replayMarkerDurable => st'.replayMarkerDurable)
   /\ st.applyCount <= st'.applyCount
   /\ (st.receiptDurable => st'.receiptDurable)
+  /\ (st.abortRecorded => st'.abortRecorded)
+  /\ (st.walletReleased => st'.walletReleased)
 
 APSDurabilityTemporal == [][DurableStep]_vars
+
+(* A local staged reservation is released only from a state in which a
+   terminal outcome is already committed, by its live committee, and never
+   by a crash. *)
+StagedReleaseStep ==
+  \A leg \in st.stagedDurable \ st'.stagedDurable:
+    /\ st.phase \in TerminalPhases
+    /\ st'.phase = st.phase
+    /\ st.committeeOnline[leg]
+    /\ st'.committeeOnline[leg]
+
+APSStagedReleaseOnlyAfterTerminal == [][StagedReleaseStep]_vars
+
+(* Once a terminal outcome is committed, no step changes it: no new
+   certificate, registration, carrier, application or abort, whatever local
+   reservations remain. *)
+TerminalOutcomeIsFinalStep ==
+  st.phase \in TerminalPhases =>
+    /\ st'.phase = st.phase
+    /\ st'.prepareQc = st.prepareQc
+    /\ st'.commitQc = st.commitQc
+    /\ st'.prepareRegistration = st.prepareRegistration
+    /\ st'.carrierDurable = st.carrierDurable
+    /\ st'.appliedLegs = st.appliedLegs
+    /\ st'.replayMarkerDurable = st.replayMarkerDurable
+    /\ st'.applyCount = st.applyCount
+    /\ st'.abortRecorded = st.abortRecorded
+
+APSTerminalOutcomeIsFinal == [][TerminalOutcomeIsFinalStep]_vars
 
 (* Every modeled crash and restart preserves the exact replicated Prepare
    registration. Protocol terminal actions may clear it, but none also toggles
@@ -912,11 +1038,22 @@ BoundedLivenessAssumptions ==
   /\ GlobalAvailableValidators >= GlobalQuorum
   /\ ExpiryHeight > InitialHeight
 
+(* Finalization, receipt publication, replay rejection and release of every
+   local staged reservation are all eventually reached. *)
 APSEventuallyFinalizedAndPublished ==
   BoundedLivenessAssumptions =>
-    <> (st.phase = "Finalized" /\ st.receiptDurable /\ st.replayRejected)
+    <> (/\ st.phase = "Finalized"
+        /\ st.receiptDurable
+        /\ st.replayRejected
+        /\ st.stagedDurable = {})
 
 APSExpiryEventuallyRejectsReplay ==
   (st.phase = "Expired") ~> st.replayRejected
+
+APSLocalStageEventuallyReleased ==
+  (st.phase \in TerminalPhases) ~> (st.stagedDurable = {})
+
+APSWalletEventuallyReleased ==
+  (st.phase \in TerminalFailurePhases) ~> st.walletReleased
 
 =============================================================================

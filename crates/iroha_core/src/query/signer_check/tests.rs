@@ -359,3 +359,58 @@ fn refused_signed_binding_retains_original_attempt_and_spends_round() {
         Some(Error::Invalid)
     );
 }
+
+#[test]
+fn native_signer_reads_the_bound_single_key_ed25519_witness() {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    let signer = key(7);
+    let single = AccountId::new(signer.public_key().clone());
+    validate_native_signatory_v1(&single).unwrap();
+    let secp256k1 = iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Secp256k1).unwrap();
+    assert!(validate_native_signatory_v1(&AccountId::new(secp256k1.public_key().clone())).is_err());
+    let policy = MultisigPolicy::new(
+        1,
+        vec![MultisigMember::new(signer.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(policy.clone());
+    assert!(validate_native_signatory_v1(&multisig).is_err());
+
+    let network = iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+        Hash::new(b"native-signer-key"),
+    ));
+    let builder = |authority: AccountId| {
+        TransactionBuilder::new(
+            network,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([iroha_data_model::isi::Log::new(
+            iroha_data_model::level::Level::INFO,
+            "native signer".to_owned(),
+        )])
+    };
+    let signed = builder(single).sign(signer.private_key());
+    assert_eq!(native_signer_key(&signed).unwrap(), *signer.public_key());
+    let bundled = builder(multisig).sign_multisig_with_policy(&policy, [signer.private_key()]);
+    assert!(matches!(
+        native_signer_key(&bundled),
+        Err(Error::Transaction)
+    ));
+    let attacker = iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+    let forged = crate::unit_test_support::forged_witness_transaction(&signed, &attacker);
+    assert!(matches!(
+        native_signer_key(&forged),
+        Err(Error::Transaction)
+    ));
+    // The signed profile reads the bound single-key view: the honest envelope passes it, and
+    // the forgery input and a bundle on the single-key authority do not.
+    assert!(native_signed_transaction_frame_attempt_v1(&signed).is_ok());
+    assert!(native_signed_transaction_frame_attempt_v1(&forged).is_err());
+    let mut relayed = signed.clone();
+    relayed.set_multisig_signatures(
+        iroha_data_model::transaction::signed::MultisigSignatures::new(Vec::new()),
+    );
+    assert!(native_signed_transaction_frame_attempt_v1(&relayed).is_err());
+    assert!(native_signed_transaction_frame_attempt_v1(&bundled).is_err());
+}

@@ -219,7 +219,7 @@ mod tests {
         let b = LocalWallet::new(net(b"issuer b"))?;
         assert_eq!(a.account.public_key().algorithm(), Algorithm::Ed25519);
         assert_eq!(
-            a.beneficiary.try_signatory().map(|key| key.algorithm()),
+            a.beneficiary.single_key_algorithm().ok(),
             Some(Algorithm::Ed25519)
         );
         for c in [&a.artifact, &a.enrollment, &a.policy] {

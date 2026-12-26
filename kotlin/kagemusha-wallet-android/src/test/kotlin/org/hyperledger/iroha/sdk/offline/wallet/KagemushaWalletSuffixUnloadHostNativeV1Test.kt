@@ -6,6 +6,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLedgerSelectionV1
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
@@ -19,7 +20,7 @@ class KagemushaWalletSuffixUnloadHostNativeV1Test {
 
     @BeforeEach
     fun requireCurrentNativeBridge() {
-        assertTrue(NativeSignerBridge.isNativeAvailable(), "The supplied current ABI-33 bridge must load")
+        assertTrue(NativeSignerBridge.isNativeAvailable(), "The supplied current ABI-34 bridge must load")
         assertEquals(1, KagemushaWalletNativeV1.revision())
     }
 
@@ -113,8 +114,18 @@ class KagemushaWalletSuffixUnloadHostNativeV1Test {
         assertEquals(593_952, KagemushaWalletSuffixUnloadV1.SIGNED_WIRE_MAX_BYTES)
         assertEquals(544_800, KagemushaWalletSuffixUnloadV1.INSTRUCTION_MAX_BYTES)
         val wire = ByteArray(KagemushaWalletSuffixUnloadV1.SIGNED_WIRE_MAX_BYTES)
-        val finality = ByteArray(1_327_104)
+        val managedMax = ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES
+        assertEquals(2_113_536, managedMax)
+        val source = ByteArray(managedMax)
+        val managed = suffixFinalityOriginal(source)
+        assertEquals(managedMax, managed.size)
+        source[0] = 1
+        assertEquals(0, managed[0].toInt())
+        assertFailsWith<IllegalArgumentException> { suffixFinalityOriginal(empty) }
+        assertFailsWith<IllegalArgumentException> { suffixFinalityOriginal(ByteArray(managedMax + 1)) }
+        val finality = ByteArray(NativeWalletFinalityBoundsV1().ledgerBytes)
         refused(-2, KagemushaWalletNativeV1.suffixUnloadAttemptOutcome(0, request, 513, 0, wire))
+        refused(-2, KagemushaWalletNativeV1.suffixUnloadIngestFinality(0, 1, request, 513, 0, wire, managed))
         refused(-2, KagemushaWalletNativeV1.suffixUnloadIngestFinality(0, 1, request, 513, 0, wire, finality))
         refused(-1, KagemushaWalletNativeV1.suffixUnloadAttemptOutcome(0, request, 0, 0, empty))
         refused(-1, KagemushaWalletNativeV1.suffixUnloadAttemptOutcome(0, request, 0, 0, ByteArray(wire.size + 1)))

@@ -402,12 +402,15 @@ impl Run for AttestArgs {
         // The node decides support and signs with its own validator key; the operator only
         // relays the attestation (`specs/live_runtime_upgrades.md` §6, "Attest").
         let draft = client.post_runtime_attest_upgrade_json(&hex::encode(id))?;
-        context.finish(drafted_attestation(&draft)?)
+        let change = iroha::data_model::runtime::lifecycle::ChangeSetId(id);
+        context.finish(drafted_attestation(&draft, *client.network_id(), change)?)
     }
 }
-/// The one root-scoped runtime support instruction a node drafted.
+/// Verify the single signed, root-scoped instruction before the operator relays it.
 fn drafted_attestation(
     draft: &norito::json::Value,
+    network: iroha::data_model::NetworkId,
+    change: iroha::data_model::runtime::lifecycle::ChangeSetId,
 ) -> Result<Vec<iroha::data_model::isi::InstructionBox>> {
     use iroha::data_model::isi::child_runtime::AttestChildRuntimeSupportV1;
     use iroha::data_model::isi::runtime_upgrade::AttestRuntimeSupportV1;
@@ -437,24 +440,29 @@ fn drafted_attestation(
     let instruction = iroha::data_model::isi::decode_instruction_from_pair(wire_id, &payload)
         .map_err(|error| eyre!("malformed drafted attestation: {error}"))?;
     use iroha::data_model::runtime::lifecycle::RootScopeV1;
-    let scope_matches = instruction
+    let signed = instruction
         .as_any()
         .downcast_ref::<AttestRuntimeSupportV1>()
-        .is_some_and(|value| value.attestation.attestation.root == RootScopeV1::Universal)
-        || instruction
-            .as_any()
-            .downcast_ref::<AttestChildRuntimeSupportV1>()
-            .is_some_and(|value| {
-                matches!(
-                    value.attestation.attestation.root,
-                    RootScopeV1::DataSpace(_)
-                )
-            });
-    if !scope_matches {
+        .map(|value| &value.attestation)
+        .filter(|signed| signed.attestation.root == RootScopeV1::Universal)
+        .or_else(|| {
+            instruction
+                .as_any()
+                .downcast_ref::<AttestChildRuntimeSupportV1>()
+                .map(|value| &value.attestation)
+                .filter(|signed| matches!(signed.attestation.root, RootScopeV1::DataSpace(_)))
+        })
+        .ok_or_else(|| {
+            eyre!("the drafted support instruction differs from its signed root scope")
+        })?;
+    if signed.attestation.network != network || signed.attestation.change_set != change {
         return Err(eyre!(
-            "the drafted support instruction differs from its authenticated root scope"
+            "the drafted support differs from the requested network or change set"
         ));
     }
+    signed
+        .verify()
+        .map_err(|error| eyre!("invalid validator support signature: {error}"))?;
     Ok(vec![instruction])
 }
 #[derive(clap::Subcommand, Debug)]
@@ -590,8 +598,14 @@ mod tests {
     struct Captured {
         printed: Option<String>,
         submitted: Option<Executable>,
+        client: Option<iroha::client::Client>,
     }
     impl RunContext for Captured {
+        fn client_from_config(&self) -> Result<iroha::client::Client> {
+            self.client
+                .clone()
+                .ok_or_else(|| eyre!("unexpected request"))
+        }
         fn config(&self) -> &iroha::config::Config {
             panic!("the upgrade commands build their instructions locally")
         }
@@ -752,22 +766,53 @@ mod tests {
             },
             runtime::lifecycle::SupportAttestationV1,
         };
+        use iroha::http::{HttpTransport, Method, Response, TransportFuture, TransportRequest};
+
+        #[derive(Debug)]
+        struct DraftResponse(Vec<u8>);
+        impl HttpTransport for DraftResponse {
+            fn send_blocking(&self, request: TransportRequest) -> Result<Response<Vec<u8>>> {
+                assert_eq!(request.method, Method::POST);
+                assert!(
+                    request
+                        .url
+                        .path()
+                        .starts_with("/v1/runtime/upgrades/attest/")
+                );
+                Ok(Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(self.0.clone())?)
+            }
+
+            fn send(&self, request: TransportRequest) -> TransportFuture<'_> {
+                Box::pin(async move { self.send_blocking(request) })
+            }
+        }
         let key =
             iroha::crypto::KeyPair::from_seed(vec![52; 32], iroha::crypto::Algorithm::Ed25519);
-        let change = change_set();
+        let other_network = iroha::data_model::NetworkId::from_genesis_hash(
+            iroha::crypto::HashOf::from_untyped_unchecked(iroha::crypto::Hash::prehashed(
+                [0x23; 32],
+            )),
+        );
         for root in [
             RootScopeV1::Universal,
             RootScopeV1::DataSpace(iroha_model_base::topology::DataSpaceId::new(
                 (1_u64 << 43) + 1,
             )),
         ] {
+            let change = ChangeSetV1 {
+                root,
+                ..change_set()
+            };
+            let id = change.id().unwrap();
             let signed = SupportAttestationV1 {
                 network: change.network,
                 root,
-                change_set: change.id().unwrap(),
+                change_set: id,
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: [5; 32],
                 tested_checkpoint: 2,
                 valid_from: 9,
                 valid_until: 10,
@@ -776,27 +821,53 @@ mod tests {
             }
             .sign(key.private_key())
             .unwrap();
-            for child_wire in [false, true] {
+            let draft = |child_wire: bool, attestation| {
                 let instruction: InstructionBox = if child_wire {
-                    AttestChildRuntimeSupportV1 {
-                        attestation: signed.clone(),
-                    }
-                    .into()
+                    AttestChildRuntimeSupportV1 { attestation }.into()
                 } else {
-                    AttestRuntimeSupportV1 {
-                        attestation: signed.clone(),
-                    }
-                    .into()
+                    AttestRuntimeSupportV1 { attestation }.into()
                 };
                 let (wire_id, payload) =
                     iroha::data_model::isi::framed_instruction_payload(&instruction).unwrap();
                 let payload_hex = hex::encode(payload);
-                let draft = norito::json!({
+                norito::json!({
                     "tx_instructions": [{"wire_id": wire_id, "payload_hex": payload_hex}]
-                });
-                let expected = child_wire == matches!(root, RootScopeV1::DataSpace(_));
-                assert_eq!(drafted_attestation(&draft).is_ok(), expected);
+                })
+            };
+            let child = matches!(root, RootScopeV1::DataSpace(_));
+            let valid = draft(child, signed.clone());
+            // The operator must never submit a different signed response, even if it
+            // has the right instruction kind and a valid validator signature.
+            for (network, requested, accept) in [
+                (change.network, id, true),
+                (other_network, id, false),
+                (change.network, ChangeSetId([0; 32]), false),
+            ] {
+                let mut config = crate::fallback_config();
+                config.network_id = network;
+                let mut builder = iroha::client::Client::builder(config);
+                builder.operator_key_pair = Some(key.clone());
+                let response = DraftResponse(norito::json::to_vec(&valid).unwrap());
+                let client = builder
+                    .http_transport(std::sync::Arc::new(response))
+                    .build()
+                    .unwrap();
+                let mut context = Captured {
+                    client: Some(client),
+                    ..Captured::default()
+                };
+                let result = AttestArgs {
+                    id: hex::encode(requested.0),
+                }
+                .run(&mut context);
+                assert_eq!(result.is_ok(), accept, "{result:?}");
+                assert_eq!(context.submitted.is_some(), accept);
             }
+            let wrong_wire = draft(!child, signed.clone());
+            assert!(drafted_attestation(&wrong_wire, change.network, id).is_err());
+            let mut tampered = signed;
+            tampered.attestation.release[0] ^= 1;
+            assert!(drafted_attestation(&draft(child, tampered), change.network, id).is_err());
         }
     }
 

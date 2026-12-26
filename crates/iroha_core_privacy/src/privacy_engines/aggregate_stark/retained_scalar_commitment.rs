@@ -3,12 +3,14 @@
 
 use super::*;
 
-pub(crate) const CUT_LEVEL_V1: usize = 12;
+// Keep the original 4096-leaf first-pass tile, failure boundary and small-tree
+// replay policy. Each full tile yields 32 aligned roots at level seven.
+const TILE_ROWS_V1: usize = super::super::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_FRAMES_V1;
+pub(crate) const CUT_LEVEL_V1: usize = 7;
 const CUT_ROWS_V1: usize = 1 << CUT_LEVEL_V1;
-const _: () =
-    assert!(CUT_ROWS_V1 == super::super::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_FRAMES_V1);
+const _: () = assert!(TILE_ROWS_V1 == 4096 && CUT_ROWS_V1 == 128);
 
-/// Private original roots of aligned 4096-leaf subtrees.
+/// Private original roots of aligned 128-leaf subtrees in trees of at least 4096 leaves.
 pub(crate) struct RetainedScalarCutV1 {
     rows: usize,
     roots: Vec<PrivacyOuterDigestV1>,
@@ -17,7 +19,7 @@ pub(crate) struct RetainedScalarCutV1 {
 
 impl RetainedScalarCutV1 {
     fn new_v1(rows: usize) -> Result<Self, AggregateStarkErrorV1> {
-        if rows < CUT_ROWS_V1 || !rows.is_power_of_two() {
+        if rows < TILE_ROWS_V1 || !rows.is_power_of_two() {
             return Err(AggregateStarkErrorV1::InvalidLayout);
         }
         let count = rows / CUT_ROWS_V1;
@@ -35,10 +37,32 @@ impl RetainedScalarCutV1 {
         })
     }
 
+    /// Record the complete ordered cut of one original tile before compaction.
+    pub(super) fn capture_v1(
+        &mut self,
+        first: usize,
+        nodes: &[PrivacyOuterDigestV1],
+    ) -> Result<(), AggregateStarkErrorV1> {
+        if nodes.len() != TILE_ROWS_V1 / CUT_ROWS_V1
+            || first != self.roots.len()
+            || self.roots.capacity() != self.rows / CUT_ROWS_V1
+            || first
+                .checked_add(nodes.len())
+                .is_none_or(|end| end > self.roots.capacity())
+        {
+            return Err(AggregateStarkErrorV1::InvalidProofShape);
+        }
+        self.roots.extend_from_slice(nodes);
+        Ok(())
+    }
+
     /// Allocation payload; callers separately charge their inline option slots.
     pub(crate) fn allocation_bound_v1(rows: usize) -> Result<usize, AggregateStarkErrorV1> {
         if rows == 0 || !rows.is_power_of_two() {
             return Err(AggregateStarkErrorV1::InvalidLayout);
+        }
+        if rows < TILE_ROWS_V1 {
+            return Ok(0);
         }
         (rows / CUT_ROWS_V1)
             .checked_mul(core::mem::size_of::<PrivacyOuterDigestV1>())
@@ -46,7 +70,9 @@ impl RetainedScalarCutV1 {
     }
 
     pub(crate) fn allocated_payload_bytes_v1(&self) -> Result<usize, AggregateStarkErrorV1> {
-        if self.roots.len() != self.rows / CUT_ROWS_V1 || self.roots.capacity() != self.roots.len()
+        if self.rows < TILE_ROWS_V1
+            || self.roots.len() != self.rows / CUT_ROWS_V1
+            || self.roots.capacity() != self.roots.len()
         {
             return Err(AggregateStarkErrorV1::InvalidProofShape);
         }
@@ -149,7 +175,7 @@ fn fill_v1(
     failure.map_or(Ok(()), |(_, error)| Err(error))
 }
 
-/// Hash bounded leaf tiles once, optionally retaining their original roots.
+/// Hash bounded leaf tiles once, optionally retaining their original subtree roots.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_v1(
     context: TransparentStarkDigestContextV1,
@@ -160,22 +186,27 @@ pub(super) fn commit_v1(
     leaf: impl Fn(usize) -> Result<PrivacyOuterDigestV1, AggregateStarkErrorV1> + Sync,
 ) -> Result<(StreamingMerkleCommitmentV1, Option<RetainedScalarCutV1>), AggregateStarkErrorV1> {
     let mut acc = StreamingMerkleAccumulatorV1::new(context, node_role, rows, opening_indices)?;
-    let mut cut = if retain && rows >= CUT_ROWS_V1 {
+    let mut cut = if retain && rows >= TILE_ROWS_V1 {
         Some(RetainedScalarCutV1::new_v1(rows)?)
     } else {
         None
     };
-    let mut tile = streaming_commitment::DigestTileV1::new(rows.min(CUT_ROWS_V1))?;
+    let mut tile = streaming_commitment::DigestTileV1::new(rows.min(TILE_ROWS_V1))?;
     while acc.next_leaf < rows {
         let first = acc.next_leaf;
         fill_v1(&mut tile, first, &leaf)?;
-        let level =
-            streaming_commitment::reduce_tile_at_level_v1(&mut acc, &mut tile.0, first, 0, None)?;
-        if let Some(cut) = cut.as_mut() {
-            if level != CUT_LEVEL_V1 || cut.roots.len() != first / CUT_ROWS_V1 {
-                return Err(AggregateStarkErrorV1::InvalidProofShape);
-            }
-            cut.roots.push(tile.0[0]);
+        let level = streaming_commitment::reduce_tile_at_level_v1(
+            &mut acc,
+            &mut tile.0,
+            first,
+            0,
+            cut.as_mut().map(streaming_commitment::TileCutV1::Scalar),
+        )?;
+        if let Some(cut) = &cut
+            && (level != TILE_ROWS_V1.ilog2() as usize
+                || cut.roots.len() != (first + TILE_ROWS_V1) / CUT_ROWS_V1)
+        {
+            return Err(AggregateStarkErrorV1::InvalidProofShape);
         }
         acc.append_subtree_v1(level, tile.0[0])?;
         tile.clear_v1();
@@ -201,7 +232,7 @@ pub(super) fn open_v1(
     leaf: impl Fn(usize) -> Result<PrivacyOuterDigestV1, AggregateStarkErrorV1> + Sync,
 ) -> Result<StreamingMerkleCommitmentV1, AggregateStarkErrorV1> {
     let Some(cut) = cut else {
-        if rows >= CUT_ROWS_V1 {
+        if rows >= TILE_ROWS_V1 {
             return Err(AggregateStarkErrorV1::InvalidProofShape);
         }
         let commitment = commit_v1(context, node_role, rows, opening_indices, false, leaf)?.0;

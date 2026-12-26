@@ -283,6 +283,25 @@ impl HistoryProducerOwner {
         .ok_or_else(|| self.owner_capacity())
     }
 
+    /// The same four output phases for a page of one block row. One row and its
+    /// continuation stay far below 64 KiB in every phase, so the rest of the grant can
+    /// decode that row's block.
+    #[cfg(feature = "app_api")]
+    pub(crate) fn block_feed_first_row_reserve(&self) -> Result<usize, Error> {
+        const ONE_ROW_PHASE_BYTES: usize = 64 * 1024;
+        let envelope = self.budget.envelope;
+        [
+            envelope.route_body_bytes.min(ONE_ROW_PHASE_BYTES),
+            envelope.accumulator_retained_bytes.min(ONE_ROW_PHASE_BYTES),
+            envelope.candidate_allocation_bytes.min(ONE_ROW_PHASE_BYTES),
+            envelope.route_body_bytes.min(ONE_ROW_PHASE_BYTES),
+            crate::explorer::EXPLORER_HISTORY_RESPONSE_METADATA_BYTES,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(|| self.owner_capacity())
+    }
+
     #[cfg(test)]
     pub(crate) fn allocation_limit_for_test(&self) -> usize {
         self.budget.allocation_limits.max_total_allocated_bytes()
@@ -469,6 +488,34 @@ impl HistoryProducerOwner {
         crate::response_memory_custody::json(bytes, self).map_err(|_| self.owner_capacity())
     }
 
+    /// [`Self::json_with_limit`], except that `Ok(None)` reports that `payload`
+    /// exceeds `limit` itself, so the caller can answer with a smaller payload.
+    ///
+    /// Only the route's own bound gives `None`: when `limit` exceeds this
+    /// owner's response capacity, the capacity is the bound that refuses, and
+    /// that refusal stays the owner's capacity error, like every other
+    /// refusal. The bounded writer stops at the bound, so nothing beyond it is
+    /// allocated.
+    pub(crate) fn json_within_limit<T: norito::json::JsonSerialize + ?Sized>(
+        &self,
+        payload: &T,
+        limit: usize,
+    ) -> Result<Option<axum::response::Response>, Error> {
+        let route_bound = limit <= self.response_bytes();
+        let encoded = match self.scope(|| {
+            norito::json::to_json_bounded_boxed(payload, limit.min(self.response_bytes()))
+        }) {
+            Ok(encoded) => encoded,
+            Err(norito::json::BoundedJsonError::BodyTooLarge) if route_bound => return Ok(None),
+            Err(_) => return Err(self.owner_capacity()),
+        };
+        let bytes = crate::response_memory_custody::owned(encoded, self)
+            .map_err(|_| self.owner_capacity())?;
+        crate::response_memory_custody::json(bytes, self)
+            .map(Some)
+            .map_err(|_| self.owner_capacity())
+    }
+
     /// Stream one single-line canonical JSON event into exact native response backing.
     /// The returned data owns this same complete query reservation through its last slice.
     pub(crate) fn sse_data<T: norito::json::JsonSerialize + ?Sized>(
@@ -510,6 +557,20 @@ mod tests {
         )
         .unwrap();
         HistoryProducerOwner::from_reservation(&reservation).unwrap()
+    }
+
+    #[test]
+    fn json_within_limit_reports_only_the_route_bound_as_too_large() {
+        let payload = "x".repeat(100);
+        // 102 bytes of JSON: within a 102-byte bound, outside a 101-byte one.
+        let owner = owner(48_000_000);
+        assert!(owner.json_within_limit(&payload, 102).unwrap().is_some());
+        assert!(owner.json_within_limit(&payload, 101).unwrap().is_none());
+        // A bound above the owner's capacity: the capacity refuses, and that is
+        // the owner's error, never `None`.
+        let capacity = owner.response_bytes();
+        let large = "x".repeat(capacity);
+        assert!(owner.json_within_limit(&large, capacity + 64).is_err());
     }
 
     #[test]

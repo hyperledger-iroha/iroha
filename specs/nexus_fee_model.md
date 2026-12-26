@@ -22,12 +22,27 @@ that block's admission, charge, output receipt or execution-policy commitment.
 Restore rebuilds the projection from the original parameter bytes. Missing policy
 is permitted only before H1; ordinary execution and quoting reject absence.
 
+A fresh `GenesisBuilder` authors the recipe's fee declaration when the caller
+does not supply one. Editing an unsigned manifest preserves its existing
+declaration or replaces it once, for example to bind generated custody.
+The builder retains the manifest's account discriminant across edits. It
+validates the original declaration under the original root scope before
+accepting a replacement for the selected scope. A missing, malformed or
+wrong-network declaration cannot be repaired by rebuilding. The builder rejects
+multiple explicit fee assignments, including identical values in different
+batches, before constructing the parameter snapshot. Validators independently
+check that signed H1 contains exactly one original declaration and that its
+payload matches the executed parameter.
+
 Global execution burns the exact signed network XOR currency. A data space root
 burns its own registered, currency restricted to that data space and requires positive base
 and gas rates. Public claim exemptions and public sponsor vaults cannot authorize
 private-root fees. The typed sink remains the receiver for SCCP and SoraCloud fee
 transfers; alias changes cannot redirect it. Currency and sponsor custody are
-immutable after H1. Authorized changes of rates, sink and Global claim exemptions
+immutable after H1. Only an initial genesis with empty committed history may
+use Global scope before the signed metadata slot is installed. Replaying a
+height-one header restores neither this exception nor permission to change
+currency or sponsor custody. Authorized changes of rates, sink and Global claim exemptions
 apply from the next block. Signed fee limits, sponsor authorization, rejection
 charging and conservation rules remain mandatory.
 
@@ -133,8 +148,8 @@ dataspace may name one exact default program with
 active revision permits it. It does not change the program/revision named in a
 signed transaction.
 
-Each program has isolated per-asset vault allocations backed by the configured
-`nexus.fees.sponsor_vault_custody_account_id`. Funding moves assets into
+Each program has isolated per-asset vault allocations backed by the committed
+`root_fees_v1.sponsor_vault_custody_account_id`. Funding moves assets into
 custody and credits only the exact program vault. The program record contains
 one mandatory, immutable `payout_account`; creation rejects an account that is
 not registered, and that account cannot be unregistered while the program is

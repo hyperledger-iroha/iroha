@@ -1,12 +1,14 @@
 import ParliamentUpgrade.Enactment
 
 /-! Generated from the G3 Rust functions by scripts/formal/parliament_g3_refinement.py.
-The projection retains the subject row, attempt verdict, receipt, and admission into this
+The runtime-upgrade projection retains the subject row, attempt verdict, receipt, and admission into this
 block's custody. Host models fallible reads and storage calls on a single immutable input
 world. The residual native admission, hashing, row-key fidelity, isolation/drop/commit of the
 three mv maps, and framing of unrelated State fields are primitive contracts. Publication
 models normal returns under exclusive ownership, including all explicit refusal paths.
-The projected state omits block poisoning, other journals, event streams, and process unwind. -/
+The projected state omits block poisoning, other journals, event streams, and process unwind.
+The SCCP branch has a separate projection of its proposal, certificate and effect guards.
+Board recovery and the native SCCP effect are external observations on the same child. -/
 
 -- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs::pub fn enact_at_ms(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous.rs::fn execution_is_due(
@@ -27,6 +29,10 @@ The projected state omits block poisoning, other journals, event streams, and pr
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn enact(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass.rs::fn stored_attempt(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass.rs::fn store_pass_attempt(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn sccp_proposal<
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn authenticate<
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn enact(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn of(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn require_result_profile(
 -- Rust: crates/iroha_core/src/state.rs::pub fn apply(mut self: Box<Self>)
@@ -145,7 +151,7 @@ def rustNative (h : Host) (c : Context) (action : Action) (row : Option Record) 
     | .reject => return .rejected h.dirtyRow
     | .accept => pure ()
     if row.isSome then return .rejected h.dirtyRow
-    let record : Record := ⟨change, .scheduled, proposed, height, now, notice, []⟩
+    let record : Record := ⟨change, .scheduled, proposed, height, now, notice, c.supportWindow change, []⟩
     pure (.ok (some record))
   | .cancel _ => do
     let some record := rustScheduled row | return .rejected h.dirtyRow
@@ -156,6 +162,35 @@ def rustNative (h : Host) (c : Context) (action : Action) (row : Option Record) 
 
 -- The stored attempt is cloned from the requested World key.
 -- Storage writes the attempt under that same key. The due index is outside the projection.
+-- Only a terminal SCCP attempt updates its proposal, in the same child.
+
+structure SccpChecks where
+  dueCertificate : Bool
+  networkRiskPipeline : Bool
+  originalProposal : Bool
+  stillProposed : Bool
+  bindings : Bool
+  restoredBodies : Bool
+  sameCertificate : Bool
+  checkedCertificate : Bool
+  originalOpening : Bool
+  certificateId : Bool
+
+def rustSccpProposal (c : Context) (p : Purpose) (s : SccpChecks) : Bool :=
+  s.networkRiskPipeline && (match p with | .qualified _ => rustProduction c p | _ => false) &&
+    s.originalProposal
+
+def rustSccpAuthenticate (c : Context) (p : Purpose) (s : SccpChecks) : Bool :=
+  s.dueCertificate && rustSccpProposal c p s && s.stillProposed && s.bindings &&
+    s.restoredBodies && s.sameCertificate && s.checkedCertificate &&
+    s.originalOpening && s.certificateId
+
+/-- On the matching-head branch, a failed child preflight aborts the pass
+even if the effect returned a semantic verdict. -/
+def rustSccpEnact (authority effect storage execution : Bool) : Option Verdict :=
+  if storage && execution then some (if authority && effect then .enacted else .failed)
+  else none
+
 -- Context.selected is the committed root's result-service query.
 -- An unavailable result profile returns an error before preparing any effect.
 

@@ -102,14 +102,23 @@ fn commitment(number: &[u8], blinding: u8) -> PhoneNumberCommitmentV1 {
     )
 }
 
+fn sha3_384(bytes: Vec<u8>) -> [u8; 48] {
+    use sha3::{Digest as _, Sha3_384};
+    Sha3_384::digest(bytes).into()
+}
+
+fn provider_key(seed: u8) -> KeyPair {
+    KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa87).unwrap()
+}
+
 /// The first provider of the fixture policy.
 fn provider() -> KeyPair {
-    ed25519(0x11)
+    provider_key(0x11)
 }
 
 /// The second provider of the fixture policy.
 fn second_provider() -> KeyPair {
-    ed25519(0x22)
+    provider_key(0x22)
 }
 
 /// A provider policy with the given keys, each active from its registration.
@@ -256,8 +265,8 @@ fn valid_evidence_is_admitted_and_reports_exactly_what_it_established() {
 }
 
 #[test]
-fn evidence_under_an_mldsa65_provider_key_is_admitted() {
-    let pair = KeyPair::try_random_with_algorithm(Algorithm::MlDsa).unwrap();
+fn evidence_under_an_mldsa87_provider_key_is_admitted() {
+    let pair = KeyPair::try_random_with_algorithm(Algorithm::MlDsa87).unwrap();
     let policy = provider_policy_with(&[&pair]);
     let record = PhoneControlChallengeV1 {
         provider: key_id(&pair),
@@ -265,7 +274,7 @@ fn evidence_under_an_mldsa65_provider_key_is_admitted() {
     };
     let evidence = issue(&record, &pair, ISSUED_AT_MS);
     evidence.verify(&policy, &context(), ISSUED_AT_MS).unwrap();
-    // The same statement signed by an Ed25519 key is not this provider's.
+    // The same statement signed by another ML-DSA-87 key is not this provider's.
     let forged = PhoneControlEvidenceV1 {
         credential: sign_raw(evidence.credential.credential.clone(), &provider()),
         ..evidence
@@ -541,7 +550,7 @@ fn provider_signature_is_over_the_documented_message() {
     let record = norito::encode_canonical(&evidence.challenge).unwrap();
     assert_eq!(
         evidence.challenge.id().unwrap().as_hash(),
-        &Hash::new(
+        &sha3_384(
             [
                 b"iroha.ram_lfe.v1.phone_control.challenge".as_slice(),
                 &record
@@ -1160,7 +1169,7 @@ fn revoked_provider_key_admits_no_credential_and_evicts_by_ledger_time() {
 
 #[test]
 fn credential_of_an_unregistered_provider_is_refused() {
-    let stranger = ed25519(0x33);
+    let stranger = provider_key(0x33);
     let record = PhoneControlChallengeV1 {
         provider: key_id(&stranger),
         ..challenge()
@@ -1196,7 +1205,7 @@ fn provider_key_transitions_only_narrow_what_is_admitted() {
     let mut policy = provider_policy_with(&[&provider()]);
 
     // Registration: a key is trusted from its registration on, once.
-    let late = ed25519(0x44);
+    let late = provider_key(0x44);
     assert_eq!(
         policy.register_key(late.public_key().clone(), ISSUED_AT_MS - 1, ISSUED_AT_MS),
         Err(transition(
@@ -1243,7 +1252,7 @@ fn provider_key_transitions_only_narrow_what_is_admitted() {
         Err(transition("a key cannot retire before it becomes active"))
     );
     assert_eq!(
-        policy.retire_key(&key_id(&ed25519(0x55)), ISSUED_AT_MS, ISSUED_AT_MS),
+        policy.retire_key(&key_id(&provider_key(0x55)), ISSUED_AT_MS, ISSUED_AT_MS),
         Err(PhoneControlError::UnknownProviderKey)
     );
     // The transition time bounds the retirement from below: the consensus
@@ -1378,7 +1387,7 @@ fn provider_key_transitions_only_narrow_what_is_admitted() {
         Err(PhoneControlError::DuplicateProviderKey)
     );
     assert_eq!(
-        policy.revoke_key(&key_id(&ed25519(0x55)), 0),
+        policy.revoke_key(&key_id(&provider_key(0x55)), 0),
         Err(PhoneControlError::UnknownProviderKey)
     );
     policy.validate().unwrap();
@@ -2180,7 +2189,7 @@ fn revoked_keys_keep_their_slots_for_ever() {
         limit: PHONE_CONTROL_V1_MAX_PROVIDER_KEYS,
     });
     let register = |policy: &mut PhoneControlProviderPolicyV1, seed: usize, now_ms: u64| {
-        let pair = ed25519(u8::try_from(seed).unwrap());
+        let pair = provider_key(u8::try_from(seed).unwrap());
         policy
             .register_key(pair.public_key().clone(), now_ms, now_ms)
             .map(|_| ())
@@ -2190,7 +2199,7 @@ fn revoked_keys_keep_their_slots_for_ever() {
     let mut policy = provider_policy_with(&[]);
     for seed in 1..=PHONE_CONTROL_V1_MAX_PROVIDER_KEYS {
         register(&mut policy, seed, REGISTERED_AT_MS).unwrap();
-        let id = key_id(&ed25519(u8::try_from(seed).unwrap()));
+        let id = key_id(&provider_key(u8::try_from(seed).unwrap()));
         policy.revoke_key(&id, REGISTERED_AT_MS).unwrap();
     }
     policy.validate().unwrap();
@@ -2212,11 +2221,11 @@ fn revoked_keys_keep_their_slots_for_ever() {
         );
     }
     let record = PhoneControlChallengeV1 {
-        provider: key_id(&ed25519(1)),
+        provider: key_id(&provider_key(1)),
         ..challenge()
     };
     assert_eq!(
-        issue(&record, &ed25519(1), ISSUED_AT_MS).verify(&policy, &context(), ISSUED_AT_MS),
+        issue(&record, &provider_key(1), ISSUED_AT_MS).verify(&policy, &context(), ISSUED_AT_MS),
         Err(PhoneControlError::ProviderKeyRevoked)
     );
 
@@ -2226,8 +2235,8 @@ fn revoked_keys_keep_their_slots_for_ever() {
     for seed in 1..=PHONE_CONTROL_V1_MAX_PROVIDER_KEYS {
         register(&mut policy, seed, REGISTERED_AT_MS).unwrap();
     }
-    let retired = key_id(&ed25519(1));
-    let revoked = key_id(&ed25519(2));
+    let retired = key_id(&provider_key(1));
+    let revoked = key_id(&provider_key(2));
     policy
         .retire_key(&retired, REGISTERED_AT_MS, REGISTERED_AT_MS)
         .unwrap();
@@ -2308,7 +2317,7 @@ fn provider_policy_rejects_malformed_records_and_is_bounded() {
     let mut full = provider_policy_with(&[]);
     for seed in 0..PHONE_CONTROL_V1_MAX_PROVIDER_KEYS {
         let seed = u8::try_from(seed + 1).unwrap();
-        full.register_key(ed25519(seed).public_key().clone(), REGISTERED_AT_MS, 0)
+        full.register_key(provider_key(seed).public_key().clone(), REGISTERED_AT_MS, 0)
             .unwrap();
     }
     full.validate().unwrap();
@@ -2316,7 +2325,7 @@ fn provider_policy_rejects_malformed_records_and_is_bounded() {
     assert_eq!(PHONE_CONTROL_V1_MAX_PROVIDER_KEYS, 32);
     let capacity = Err(PhoneControlError::ProviderKeyCapacity { limit: 32 });
     assert_eq!(
-        full.register_key(ed25519(0xEE).public_key().clone(), REGISTERED_AT_MS, 0)
+        full.register_key(provider_key(0xEE).public_key().clone(), REGISTERED_AT_MS, 0)
             .map(|_| ()),
         capacity
     );
@@ -2326,13 +2335,13 @@ fn provider_policy_rejects_malformed_records_and_is_bounded() {
     let revoked = full.keys[1].id().unwrap();
     full.revoke_key(&revoked, 0).unwrap();
     assert_eq!(
-        full.register_key(ed25519(0xEE).public_key().clone(), REGISTERED_AT_MS, 0)
+        full.register_key(provider_key(0xEE).public_key().clone(), REGISTERED_AT_MS, 0)
             .map(|_| ()),
         capacity
     );
     let mut oversized = full.clone();
     oversized.keys.push(PhoneControlProviderKeyV1 {
-        public_key: ed25519(0xEE).public_key().clone(),
+        public_key: provider_key(0xEE).public_key().clone(),
         active_from_ms: 0,
         state: PhoneControlProviderKeyStateV1::Active,
     });
@@ -2346,7 +2355,7 @@ fn provider_policy_commitment_is_the_documented_framing_and_binds_every_field() 
     let frame = norito::encode_canonical(&policy).unwrap();
     assert_eq!(
         commitment.as_hash(),
-        &Hash::new(
+        &sha3_384(
             [
                 b"iroha.ram_lfe.v1.phone_control.provider_policy".as_slice(),
                 &frame
@@ -2392,7 +2401,10 @@ fn provider_policy_commitment_is_the_documented_framing_and_binds_every_field() 
         .revoke_key(&key_id(&provider()), ISSUED_AT_MS - 1)
         .unwrap();
     variants.push(("keys", other));
-    variants.push(("keys", provider_policy_with(&[&provider(), &ed25519(0x66)])));
+    variants.push((
+        "keys",
+        provider_policy_with(&[&provider(), &provider_key(0x66)]),
+    ));
 
     let mut seen = vec![commitment];
     for (field, variant) in &variants {
@@ -2730,7 +2742,7 @@ fn specification_states_the_lifecycle_and_the_bounds_the_code_enforces() {
     assert!(section.contains(&format!(
         "at most {PHONE_CONTROL_V1_MAX_PROVIDER_KEYS} keys"
     )));
-    assert!(section.contains("Ed25519 or ML-DSA-65"));
+    assert!(section.contains("Provider keys must use ML-DSA-87"));
     // The rules that keep a key record while anything depends on it.
     assert!(section.contains("A retirement is never backdated"));
     assert!(section.contains(
@@ -2812,16 +2824,18 @@ fn phone_control_model_vectors_are_pinned() {
                 .as_hash()
                 .as_ref(),
         ),
-        // Ed25519 signing is deterministic, so the credential signature is a vector too.
-        hex::encode(evidence.credential.signature.payload()),
+        // ML-DSA uses fresh signing randomness. Pin the input and verify the signature separately.
+        hex::encode(sha3_384(
+            evidence.credential.credential.signing_message().unwrap(),
+        )),
     ];
     assert_eq!(
         vectors,
         [
-            "3338b95d19c1b1100933eb069ecb12050367b89d052a9160241c43afbc2c2f6d",
-            "174293f35117021322b6c26462c35eb9661d7d12d5207313545412d344be8869",
-            "aca66e5781ee62ba262aa73036dfde0dc14203fb87ed83f0146b71a73d227d41",
-            "5f412b9065dbc4679491aadd4057a21aa954c3d337f629c5200c8b60c350f4453a7480296bbc625b111361a08711978e318ed5ff7f3619961cc0393d4cd0b10c",
+            "064202859d9b18c96dc5970e959f7e2feb9283fb6912de0b21cb6bb2b3e5f020e1179bb51b3a035957feac20a72cc490",
+            "6f809feb0f9afa1b376ff146fbf004120a9557efd8004d09dc36ce5e8edf0efaa5f8efa773c73377924b248fd4ac7ee0",
+            "1a68a5d6c5bbf917415bf5b5695757b7e1588263b812139315cf2aa74e14bf38c0439c5bdbd4f9d193357d29d6f7dffd",
+            "29028b95999a78428571cf472c29e6ff62372116812eb31dd01552286d0e7cc4417668b3babdacd6e666d25734ce8566",
         ]
     );
 }

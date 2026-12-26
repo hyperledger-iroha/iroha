@@ -94,6 +94,19 @@ impl NativeAmxLegPreparations {
         }
     }
 
+    /// Lend the original paid wire for a fresh byte comparison during output sealing.
+    /// This supplies no evidence about any later graph or its execution authority.
+    pub(crate) fn proposal_wire(&self) -> Option<&[u8]> {
+        Some(self.payload.charged_source(&self.pool)?.as_slice())
+    }
+
+    /// Pin the original immutable, charged wire through ordered execution.
+    /// This shares its allocation while the bank lends mutable leg slots.
+    pub(crate) fn proposal_wire_owner(&self) -> Option<PayloadBytes> {
+        self.proposal_wire()?;
+        Some(self.payload.clone())
+    }
+
     /// A same-content substituted source or foreign pool is never reusable.
     /// State authority is reacquired by the native validator on every execution attempt.
     pub(crate) fn matches_original(
@@ -340,6 +353,11 @@ impl<'attempt> NativeAmxLegExecution<'attempt> {
             if !slot.leg.belongs_to(budget) {
                 return Err(LegExecutionError::Invariant);
             }
+            #[cfg(test)]
+            super::retry_probe::dispatch(
+                (slot.occurrence.frame, slot.occurrence.frame_len),
+                slot.leg.canonical(),
+            );
             return execute(slot.leg.canonical()).map_err(LegExecutionError::Execution);
         }
         #[cfg(all(test, sumeragi_core_mutation = "HC150"))]
@@ -448,6 +466,18 @@ impl<'attempt> NativeAmxLegExecution<'attempt> {
                 None => self.bank.pending = None,
             }
             self.bank.staged = Some(CompletedOccurrence { leg, occurrence });
+            // The account IDs are inline. Observe their addresses only after the
+            // move into the original retry slot, before the first execution borrow.
+            #[cfg(test)]
+            {
+                let owner = &self.bank.staged.as_ref().expect("just staged").leg;
+                super::retry_probe::decoded(
+                    &original.payload,
+                    owner.canonical(),
+                    owner.allocation_bytes().unwrap(),
+                    budget,
+                );
+            }
         }
         let slot = self
             .bank
@@ -459,6 +489,11 @@ impl<'attempt> NativeAmxLegExecution<'attempt> {
         }
         // Current authorization, balances, proof verification, Candidate and fees
         // run on every retry. Only completed canonical materialization is reused.
+        #[cfg(test)]
+        super::retry_probe::dispatch(
+            (slot.occurrence.frame, slot.occurrence.frame_len),
+            slot.leg.canonical(),
+        );
         let result = execute(slot.leg.canonical()).map_err(LegExecutionError::Execution)?;
         self.bank.promote().map_err(widen)?;
         Ok(result)

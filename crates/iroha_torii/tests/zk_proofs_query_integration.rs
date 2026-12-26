@@ -30,13 +30,15 @@ fn checked_proof_query_authority_fixture() -> iroha_crypto::KeyPair {
         .expect("generate checked ZK proof query authority fixture keypair")
 }
 #[test]
-fn proof_query_authority_fixture_uses_checked_ed25519_key_generation() {
+fn proof_query_authority_fixture_uses_checked_default_key_generation() {
+    // The authority signs only a query on a testing State, which no rule restricts to
+    // Ed25519, so it keeps the default algorithm.
     let key_pair = checked_proof_query_authority_fixture();
     let algorithm = key_pair
         .public_key()
         .try_algorithm()
         .expect("fixture proof query public key has a valid algorithm");
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+    assert_eq!(algorithm, iroha_crypto::Algorithm::default());
 }
 #[tokio::test]
 #[allow(clippy::too_many_lines)]

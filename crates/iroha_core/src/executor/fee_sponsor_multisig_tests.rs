@@ -8,16 +8,16 @@ use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::prelude::Level;
 use iroha_data_model::{
     IntoKeyValue, Registrable,
-    account::{MultisigMember, MultisigPolicy},
+    account::{AccountController, MultisigMember, MultisigPolicy},
     isi::Log,
     nexus::{FeeSponsorEnrollment, FeeSponsorRule},
     smart_contract::{ContractAlias, multisig_call::build_multisig_contract_call},
 };
 use iroha_executor_data_model::isi::multisig::{
     MultisigAccountState, MultisigApprove, MultisigProposalId, MultisigProposalNonce,
-    MultisigPropose, MultisigSpec,
+    MultisigPropose,
 };
-use std::num::{NonZeroU16, NonZeroU64};
+use std::num::NonZeroU64;
 
 struct Fixture {
     beneficiary: AccountId,
@@ -101,11 +101,8 @@ fn company(tx: &mut StateTransaction<'_, '_>, f: &Fixture, seed: u8) -> AccountI
         1,
         vec![
             MultisigMember::new(
-                f.beneficiary
-                    .controller()
-                    .single_signatory()
-                    .unwrap()
-                    .clone(),
+                iroha_test_samples::sample_account_key(&f.beneficiary)
+                    .expect("the beneficiary is a generated sample account"),
                 1,
             )
             .unwrap(),
@@ -113,12 +110,7 @@ fn company(tx: &mut StateTransaction<'_, '_>, f: &Fixture, seed: u8) -> AccountI
         ],
     )
     .unwrap();
-    let target = AccountId::new_multisig(policy);
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(f.beneficiary.clone(), 1), (other_account.clone(), 1)]),
-        NonZeroU16::new(1).unwrap(),
-        NonZeroU64::new(1_000).unwrap(),
-    );
+    let target = AccountId::new_multisig(policy.clone());
     tx.world.accounts.insert(
         other_account.clone(),
         Account::new(other_account.clone())
@@ -126,7 +118,12 @@ fn company(tx: &mut StateTransaction<'_, '_>, f: &Fixture, seed: u8) -> AccountI
             .into_key_value()
             .1,
     );
-    let native = MultisigAccountState::new(target.clone(), None, spec);
+    let native = MultisigAccountState::new(target.clone(), None, NonZeroU64::new(1_000).unwrap());
+    // The policy's only stored copy is the controller record (`specs/account_id_commitment.md`
+    // section 7.3).
+    tx.world
+        .record_account_controller(&target, &AccountController::multisig(policy))
+        .unwrap();
     tx.world.accounts.insert(
         target.clone(),
         Account::new(target.clone())
@@ -596,4 +593,33 @@ fn enrolled_multisig_standalone_settlement_requires_exact_successful_tx_and_bloc
             Err(Attempt::Rejected(_))
         ));
     });
+}
+
+// B15: native sponsored multisig validation classifies the parse under one observer that covers
+// it, so a local refusal inside a nested tolerant envelope defers instead of making the proposal
+// "not a multisig instruction".
+#[test]
+fn decode_multisig_defers_a_nested_tolerant_refusal_at_every_ceiling() {
+    use crate::tx::parse_fixtures::{ceilings, proposal, tolerant_instruction, within};
+    let account = iroha_test_samples::ALICE_ID.clone();
+    let proposal = proposal(account, vec![tolerant_instruction()]);
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let selection = &catalog.baseline;
+    let mut deferred = 0_usize;
+    let ceiling = ceilings()
+        .find(
+            |ceiling| match within(*ceiling, || decode_multisig(&proposal, selection)) {
+                Err(Attempt::Deferred(_)) => {
+                    deferred += 1;
+                    false
+                }
+                Ok(Some(MultisigInstructionBox::Propose(_))) => true,
+                other => panic!("a local refusal at allocation ceiling {ceiling} became {other:?}"),
+            },
+        )
+        .expect("the proposal never parsed");
+    assert!(
+        deferred > 0,
+        "the sweep never reached the parse (first complete at {ceiling})"
+    );
 }

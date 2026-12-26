@@ -58,8 +58,8 @@ isi! {
         pub stake_account: AccountId,
         /// Amount of stake bonded during registration.
         pub initial_stake: Quantity,
-        /// Descriptive metadata such as jurisdiction flags and telemetry ids.
-        /// Commission is zero; metadata cannot change reward allocation.
+        /// Signed immutable delegation terms and optional descriptive metadata.
+        /// Omitting the operator commission authorizes self-staking only.
         pub metadata: Metadata,
         /// Signed exact transfer, custody effect, and current-state precondition.
         pub monetary_plan: PublicLaneMonetaryPlanV1,
@@ -119,7 +119,8 @@ isi! {
         pub registration: RegisterPublicLaneValidator,
         /// Expected election boundary, signed by the peer and recomputed at admission.
         pub activation_height: u64,
-        /// BLS-normal proof of possession for the fresh peer identity.
+        /// Consensus proof of possession for the peer identity. A global
+        /// candidate must use the incumbent validator signing suite.
         pub proof_of_possession: Vec<u8>,
         /// Peer signature over the network-bound candidate authorization.
         pub peer_signature: SignatureOf<PublicLaneCandidateAuthorization>,
@@ -149,7 +150,7 @@ impl RegisterPublicLaneValidator {
         }
     }
 }
-/// Domain-separated peer consent to a pending validator's replacement binding.
+/// Domain-separated peer consent to a replacement binding or a readiness renewal.
 #[derive(
     Debug,
     Clone,
@@ -176,12 +177,34 @@ pub struct PublicLanePeerBindingAuthorization {
     pub validator: AccountId,
     /// Replacement consensus peer consenting to the binding.
     pub peer_id: PeerId,
-    /// Pending validator tenure to which this consent is restricted.
+    /// Exact validator tenure to which this consent is restricted.
     pub activation_height: u64,
     /// Existing peer binding replaced by this consent.
     pub previous_peer_id: PeerId,
 }
 impl PublicLanePeerBindingAuthorization {
+    /// Renew the original global validator binding after a missed readiness proof.
+    /// The certified cutoff hash is unavailable when the failed attempt is selected
+    /// and uniquely scopes this consent to its cancellation, even in the same tenure.
+    #[must_use]
+    pub fn renew_readiness(
+        network_id: crate::NetworkId,
+        validator: AccountId,
+        peer_id: PeerId,
+        activation_height: u64,
+        cutoff_hash: iroha_crypto::HashOf<crate::block::BlockHeader>,
+    ) -> Self {
+        Self {
+            domain: format!("iroha.staking.renew_readiness.v1:{cutoff_hash}"),
+            network_id,
+            lane_id: LaneId::SINGLE,
+            validator,
+            previous_peer_id: peer_id.clone(),
+            peer_id,
+            activation_height,
+        }
+    }
+
     /// Construct the canonical replacement peer's consent message.
     #[must_use]
     pub fn new(
@@ -204,7 +227,7 @@ impl PublicLanePeerBindingAuthorization {
     }
 }
 isi! {
-    /// Rebind an existing public-lane validator to a new consensus peer identity.
+    /// Rebind a pending validator, or renew the same global peer's missed readiness consent.
     #[derive (crate :: DeriveJsonSerialize , crate :: DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::staking::RebindPublicLaneValidatorPeer")]
     pub struct RebindPublicLaneValidatorPeer {
@@ -248,7 +271,7 @@ isi! {
         pub staker: AccountId,
         /// Stake amount to lock.
         pub amount: Quantity,
-        /// Optional metadata captured for dashboards/audit trails.
+        /// A nominator must sign the validator’s exact registered commission.
         pub metadata: Metadata,
         /// Signed exact transfer, custody effect, and current-state precondition.
         pub monetary_plan: PublicLaneMonetaryPlanV1,
@@ -602,6 +625,44 @@ mod tests {
         }
     }
     #[test]
+    fn readiness_consent_is_specific_to_one_cancelled_preparation() {
+        let peer = KeyPair::try_from_seed(vec![0x22; 32], Algorithm::BlsNormal).unwrap();
+        let id = PeerId::new(peer.public_key().clone());
+        let owner = sample_account();
+        let network = crate::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"readiness-network")),
+        );
+        let challenge = |hash| {
+            PublicLanePeerBindingAuthorization::renew_readiness(
+                network,
+                owner.clone(),
+                id.clone(),
+                1,
+                iroha_crypto::HashOf::from_untyped_unchecked(hash),
+            )
+        };
+        let payload = challenge(Hash::new(b"first cancellation"));
+        let signature = SignatureOf::try_new(peer.private_key(), &payload).unwrap();
+        signature.verify(peer.public_key(), &payload).unwrap();
+        let later = challenge(Hash::new(b"later cancellation"));
+        assert!(signature.verify(peer.public_key(), &later).is_err());
+        let ordinary = PublicLanePeerBindingAuthorization::new(
+            network,
+            LaneId::SINGLE,
+            owner,
+            id.clone(),
+            1,
+            id,
+        );
+        assert!(signature.verify(peer.public_key(), &ordinary).is_err());
+        let waiting = crate::nexus::PublicLaneValidatorStatus::AwaitingReadiness(7);
+        let wire = norito::encode_canonical(&waiting).unwrap();
+        assert_eq!(
+            norito::decode_canonical::<crate::nexus::PublicLaneValidatorStatus>(&wire).unwrap(),
+            waiting
+        );
+    }
+    #[test]
     fn rebind_public_lane_validator_peer_new_sets_fields() {
         let validator = sample_account();
         let peer_id = sample_peer_id();
@@ -712,176 +773,36 @@ impl crate::seal::Instruction for SchedulePublicLaneUnbond {}
 impl crate::seal::Instruction for FinalizePublicLaneUnbond {}
 impl crate::seal::Instruction for SlashPublicLaneValidator {}
 impl crate::seal::Instruction for ClaimPublicLaneRewards {}
-fn staking_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterPublicLaneCandidate {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = staking_decode_flags();
-        let mut offset = 0usize;
-        let registration = super::decode_aos_canonical_field::<RegisterPublicLaneValidator>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let activation_height = super::decode_aos_canonical_field::<u64>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let proof_of_possession = super::decode_aos_canonical_field::<Vec<u8>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let peer_signature = super::decode_aos_canonical_field::<
-            SignatureOf<PublicLaneCandidateAuthorization>,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                registration,
-                activation_height,
-                proof_of_possession,
-                peer_signature,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterPublicLaneValidator {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = staking_decode_flags();
-        let mut offset = 0usize;
-        let lane_id = super::decode_aos_canonical_field::<LaneId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let validator = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let peer_id = super::decode_aos_canonical_field::<PeerId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let stake_account = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let initial_stake = super::decode_aos_canonical_field::<Quantity>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let metadata = super::decode_aos_canonical_field::<Metadata>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let monetary_plan = super::decode_aos_canonical_field::<PublicLaneMonetaryPlanV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                lane_id,
-                validator,
-                peer_id,
-                stake_account,
-                initial_stake,
-                metadata,
-                monetary_plan,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RebindPublicLaneValidatorPeer {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = staking_decode_flags();
-        let mut offset = 0usize;
-        let lane_id = super::decode_aos_canonical_field::<LaneId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let validator = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let peer_id = super::decode_aos_canonical_field::<PeerId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let peer_signature = super::decode_aos_canonical_field::<
-            SignatureOf<PublicLanePeerBindingAuthorization>,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                lane_id,
-                validator,
-                peer_id,
-                peer_signature,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for ActivatePublicLaneValidator {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = staking_decode_flags();
-        let mut offset = 0usize;
-        let lane_id = super::decode_aos_canonical_field::<LaneId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let validator = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { lane_id, validator }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for ExitPublicLaneValidator {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = staking_decode_flags();
-        let mut offset = 0usize;
-        let lane_id = super::decode_aos_canonical_field::<LaneId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let validator = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let release_at_ms = super::decode_aos_canonical_field::<u64>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                lane_id,
-                validator,
-                release_at_ms,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(RegisterPublicLaneCandidate {
+    registration: RegisterPublicLaneValidator,
+    activation_height: u64,
+    proof_of_possession: Vec<u8>,
+    peer_signature: SignatureOf<PublicLaneCandidateAuthorization>,
+});
+super::impl_aos_decode_from_slice!(RegisterPublicLaneValidator {
+    lane_id: LaneId,
+    validator: AccountId,
+    peer_id: PeerId,
+    stake_account: AccountId,
+    initial_stake: Quantity,
+    metadata: Metadata,
+    monetary_plan: PublicLaneMonetaryPlanV1,
+});
+super::impl_aos_decode_from_slice!(RebindPublicLaneValidatorPeer {
+    lane_id: LaneId,
+    validator: AccountId,
+    peer_id: PeerId,
+    peer_signature: SignatureOf<PublicLanePeerBindingAuthorization>,
+});
+super::impl_aos_decode_from_slice!(ActivatePublicLaneValidator {
+    lane_id: LaneId,
+    validator: AccountId,
+});
+super::impl_aos_decode_from_slice!(ExitPublicLaneValidator {
+    lane_id: LaneId,
+    validator: AccountId,
+    release_at_ms: u64,
+});
 #[cfg(test)]
 mod slice_tests {
     use super::*;

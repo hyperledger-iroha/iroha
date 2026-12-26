@@ -1,14 +1,14 @@
 //! Signing, context binding and artifact custody of the one Parliament bootstrap certificate,
-//! over the change set the node drafts from Taira's last certified selection.
+//! over the change set drafted from the candidate scoped-read selection.
 
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::taira_read_scope::tests::{CANDIDATE_SCOPED, candidate_keyed};
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::runtime::{
     definition::{DefinitionDescriptorV1, DefinitionId, RootSelectionV1},
     lifecycle::{RestrictionKindV1, SelectionTransitionV1},
-    taira_read_scope::SCOPED_SUCCESSOR,
 };
 use tempfile::TempDir;
 
@@ -36,46 +36,20 @@ fn runtime_proposer_requires_a_taira_i105_literal() {
     assert!(parse_runtime_proposer("proposer@taira").is_err());
 }
 
-/// Reconstruct Taira's scoped-read successor (release R's keyed cutover, then the certified
-/// scoped-read permission) from the release definitions, with everything it published.
-fn scoped_taira() -> (
+/// Apply the candidate's scoped-read transition and retain its published definitions.
+fn scoped_candidate() -> (
     RootSelectionV1,
     BTreeMap<DefinitionId, DefinitionDescriptorV1>,
 ) {
-    use iroha_core::runtime::{
-        ironwood::{taira_repaired_chain, taira_time_ironwood_change_set},
-        keyed_state::next_change_set,
-        state_scope_permission,
-    };
+    use iroha_core::runtime::state_scope_permission;
     let network = network(1);
-    let (repaired, mut published) = taira_repaired_chain(network).unwrap();
-    let activated = taira_time_ironwood_change_set(network, 2, [1; 32], &repaired, &published)
+    let (keyed, mut published) = candidate_keyed(network);
+    let scoped = state_scope_permission::activation(&keyed, &published, network, 5, [1; 32])
         .unwrap()
-        .apply(&repaired, &published)
+        .apply(&keyed, &published)
         .unwrap();
-    published.extend(activated.published);
-    let catalog = iroha_core::runtime::release_catalog().unwrap();
-    let adoption = next_change_set(network, &catalog.baseline, &published, 3, [1; 32]).unwrap();
-    let [SelectionTransitionV1::SetKernel(kernel)] = adoption.transitions.as_slice() else {
-        panic!("expected R's kernel")
-    };
-    let mut predecessor = activated.selection;
-    predecessor.kernel = *kernel;
-    for descriptor in adoption.publish {
-        published.insert(descriptor.id().unwrap(), descriptor);
-    }
-    let keyed = next_change_set(network, &predecessor, &published, 4, [1; 32])
-        .unwrap()
-        .apply(&predecessor, &published)
-        .unwrap();
-    published.extend(keyed.published);
-    let scoped =
-        state_scope_permission::activation(&keyed.selection, &published, network, 5, [1; 32])
-            .unwrap()
-            .apply(&keyed.selection, &published)
-            .unwrap();
     published.extend(scoped.published);
-    assert_eq!(scoped.selection.id().unwrap(), SCOPED_SUCCESSOR);
+    assert_eq!(scoped.selection.id().unwrap().to_string(), CANDIDATE_SCOPED);
     (scoped.selection, published)
 }
 
@@ -95,7 +69,7 @@ fn fixture() -> Fixture {
     let roster_bytes = norito::json::to_vec(&roster).expect("roster JSON");
     let roster_path = directory.path().join("roster.json");
     write_new(&roster_path, &roster_bytes).expect("roster file");
-    let (selection, published) = scoped_taira();
+    let (selection, published) = scoped_candidate();
     let change_set = iroha_core::runtime::release_catalog()
         .unwrap()
         .activation(
@@ -106,7 +80,7 @@ fn fixture() -> Fixture {
             100,
             [0x27; 32],
         )
-        .expect("the family's activation over Taira's selection");
+        .expect("the family's activation over the candidate selection");
     let change_set_bytes = norito::json::to_vec(&change_set).expect("change set JSON");
     let change_set_path = directory.path().join("change-set.json");
     write_new(&change_set_path, &change_set_bytes).expect("change set file");
@@ -159,10 +133,10 @@ fn shares(
 }
 
 #[test]
-fn the_draft_over_taira_activates_the_family_and_closes_timed_ovn_admission() {
+fn the_candidate_draft_activates_the_family_and_closes_timed_ovn_admission() {
     let fixture = fixture();
     let draft = prepare(&fixture.context, &fixture.roster, fixture.now_ms).expect("draft");
-    assert_eq!(draft.change_set.predecessor, SCOPED_SUCCESSOR);
+    assert_eq!(draft.change_set.predecessor.to_string(), CANDIDATE_SCOPED);
     let closed = draft
         .change_set
         .transitions

@@ -112,8 +112,11 @@ fn single_vote_verification_matches_raw_keys_for_members_and_outsiders() {
             (&original, &malformed, false),
         ] {
             let digest = ConsensusDigest::from_preimage(message).unwrap();
-            let raw =
-                consensus::verify_public_key(key.as_bytes().try_into().unwrap(), &digest, &vote.0);
+            let raw = consensus::verify_public_key(
+                key.as_bytes().try_into().unwrap(),
+                &digest,
+                vote.bls().unwrap(),
+            );
             assert_eq!(raw, expected);
             assert_eq!(crypto.verify(&key, message, vote), raw);
         }

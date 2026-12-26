@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     io::Read,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _},
+    net::{IpAddr, SocketAddr, ToSocketAddrs as _},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, SyncSender, TrySendError},
@@ -160,7 +160,10 @@ impl ResolverPool {
                         found: addresses.len(),
                         maximum: MAX_RESOLVED_ADDRESSES,
                     })
-                } else if addresses.iter().any(|address| !is_public_ip(*address)) {
+                } else if addresses
+                    .iter()
+                    .any(|address| !iroha_crypto::is_public_ip(*address))
+                {
                     Err(GatewayComplianceError::NonPublicAddress)
                 } else {
                     Ok(addresses)
@@ -468,7 +471,7 @@ fn validate_fetch_request(
     if request
         .pinned_addresses
         .iter()
-        .any(|address| !is_public_ip(*address))
+        .any(|address| !iroha_crypto::is_public_ip(*address))
     {
         return Err(GatewayComplianceError::NonPublicAddress);
     }
@@ -525,51 +528,6 @@ fn validate_dns_hostname(hostname: &str) -> Result<(), GatewayComplianceError> {
         }
     }
     Ok(())
-}
-fn is_public_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => is_public_ipv4(address),
-        IpAddr::V6(address) => is_public_ipv6(address),
-    }
-}
-fn is_public_ipv4(address: Ipv4Addr) -> bool {
-    let [a, b, c, _] = address.octets();
-    !(address.is_private()
-        || address.is_loopback()
-        || address.is_link_local()
-        || address.is_multicast()
-        || address.is_broadcast()
-        || address.is_documentation()
-        || address.is_unspecified()
-        || a == 0
-        || a >= 240
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 198 && (18..=19).contains(&b)))
-}
-fn is_public_ipv6(address: Ipv6Addr) -> bool {
-    let segments = address.segments();
-    let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    let documentation_v2 = segments[0] == 0x3fff && (segments[1] & 0xf000) == 0;
-    let orchid = segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0010;
-    let orchid_v2 = segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0020;
-    let benchmark = segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0;
-    let transition = (segments[0] == 0x2001 && segments[1] == 0)
-        || segments[0] == 0x2002
-        || address.to_ipv4_mapped().is_some();
-    !((segments[0] & 0xe000) != 0x2000
-        || address.is_unspecified()
-        || address.is_loopback()
-        || address.is_multicast()
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-        || documentation
-        || documentation_v2
-        || orchid
-        || orchid_v2
-        || benchmark
-        || transition)
 }
 fn remaining_time(
     started: Instant,

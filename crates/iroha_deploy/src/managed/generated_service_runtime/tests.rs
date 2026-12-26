@@ -25,9 +25,6 @@ use std::{collections::BTreeMap, io, net::TcpListener, time::Duration};
 fn fixture(name: &str) -> (tempfile::TempDir, PreparedLocalnet, Vec<TcpListener>) {
     let (temporary, prepared, ports) = fixture_with_ports(name);
     let peers = ports.clone_api_listeners().unwrap();
-    for listener in &peers {
-        listener.set_nonblocking(true).unwrap();
-    }
     (temporary, prepared, peers)
 }
 fn fixture_with_ports(
@@ -69,8 +66,22 @@ fn select(prepared: &PreparedLocalnet) -> GeneratedServicePolicies {
 }
 fn no_http(peers: &[TcpListener]) {
     for peer in peers {
+        // Probe each exact handle, including fresh Windows clones that did not
+        // run the wallet HTTP server. Silence must return WouldBlock immediately.
+        peer.set_nonblocking(true).unwrap();
         assert_eq!(peer.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
+}
+
+#[test]
+fn no_http_checks_fresh_blocking_api_listeners() {
+    let ports = crate::managed::LocalnetPorts::reserve().unwrap();
+    let peers = ports.clone_api_listeners().unwrap();
+    assert_eq!(peers.len(), 4);
+    for peer in &peers {
+        peer.set_nonblocking(false).unwrap();
+    }
+    no_http(&peers);
 }
 #[cfg(unix)]
 thread_local! {
@@ -756,13 +767,12 @@ fn catalog_first_launch_retains_exact_siblings_roles_topology_and_originals_with
                     role.credential_filename()
                 );
                 assert_eq!(
-                    &binding.public_key,
                     inventory
                         .authority(role)
                         .unwrap()
                         .account
-                        .try_signatory()
-                        .unwrap()
+                        .bind_signer_key(&binding.public_key),
+                    Ok(&binding.public_key)
                 );
                 assert_ne!(binding.policy_digest, [0; 32]);
             }
@@ -773,7 +783,10 @@ fn catalog_first_launch_retains_exact_siblings_roles_topology_and_originals_with
                 .unwrap()
                 .account;
             assert_eq!(&reserve.authority, account);
-            assert_eq!(&reserve.public_key, account.try_signatory().unwrap());
+            assert_eq!(
+                account.bind_signer_key(&reserve.public_key),
+                Ok(&reserve.public_key)
+            );
             assert_eq!(
                 reserve
                     .software_credential
@@ -1060,8 +1073,8 @@ fn token_projection_uses_exact_policies_credentials_and_fee_intent_without_claim
             gateway.fee_payment,
             fixture.selection.policies.network.runtime_fee_payment
         );
-        assert!(policies.gateway.operators.contains(&gateway.operator));
-        assert!(policies.gateway.observers.contains(&gateway.observer));
+        assert!(policies.gateway.operators.contains_key(&gateway.operator));
+        assert!(policies.gateway.observers.contains_key(&gateway.observer));
         assert_eq!(
             gateway.reputation_recorder,
             fixture
@@ -1214,7 +1227,10 @@ fn ingest_projection_retains_original_signer_policy_paths_and_all_four_execution
                     .parse()
                     .unwrap();
             let key = iroha_crypto::KeyPair::from_private_key(private.0).unwrap();
-            assert_eq!(Some(key.public_key()), signer.try_signatory());
+            assert_eq!(
+                signer.bind_signer_key(key.public_key()),
+                Ok(key.public_key())
+            );
             assert_eq!(
                 ingest.native_completion_credential.as_ref(),
                 Some(&credential)
@@ -1288,7 +1304,23 @@ fn ingest_projection_retains_original_signer_policy_paths_and_all_four_execution
             assert_eq!(journal.inventory.handle, sorafs_node::provider_attestation_native::NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1);
             assert_eq!(journal.inventory.policy_digest, expected.digest().unwrap());
             assert_eq!(journal.approval_signer.handle, sorafs_node::provider_attestation_native::NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1);
-            assert_eq!(journal.approval_signer.policy_digest, sorafs_node::provider_attestation_journal::musubi_provider_attestation_controller_policy_digest_v1(signer).unwrap());
+            assert_eq!(journal.approval_signer.policy_digest, sorafs_node::provider_attestation_native::native_provider_attestation_approval_policy_digest_v1(signer).unwrap());
+            // The pin names this approver alone (`specs/account_id_commitment.md` section 6.2): it
+            // is neither the provider owner's pin nor the pin of a 1-of-1 multisig account over the
+            // same key, so it is computed from the completion signer's account, not from its key.
+            let same_key_multisig = iroha_data_model::account::AccountId::new_multisig(
+                iroha_data_model::account::MultisigPolicy::new(
+                    1,
+                    vec![
+                        iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                            .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+            for other in [provider_owner, &same_key_multisig] {
+                assert_ne!(journal.approval_signer.policy_digest, sorafs_node::provider_attestation_native::native_provider_attestation_approval_policy_digest_v1(other).unwrap());
+            }
             assert_eq!(
                 (
                     journal.clock.revision,

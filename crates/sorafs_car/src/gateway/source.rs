@@ -329,6 +329,7 @@ impl GatewayFetchContext {
             self.providers(),
             fetcher.as_closure(),
             FetchOptions {
+                coalesce_car_ranges: true,
                 max_payload_bytes: limits.max_payload_bytes,
                 max_metadata_entries: crate::CAR_PLAN_MAX_CHUNKS,
                 ..FetchOptions::default()

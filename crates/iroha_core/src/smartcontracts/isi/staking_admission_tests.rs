@@ -4,9 +4,16 @@
 // Staking admission needs an original NPoS schedule; permissioned genesis
 // deliberately forbids this policy and cannot establish the required authority.
 fn original_npos_staking_state(policy: SumeragiNposParameters) -> State {
+    original_npos_staking_state_with_validators(policy, None)
+}
+
+fn original_npos_staking_state_with_validators(
+    policy: SumeragiNposParameters,
+    validator_keys: Option<Vec<KeyPair>>,
+) -> State {
     use crate::sumeragi::{
         startup,
-        test_chain::{CertifiedTestChain, TestChainConfig},
+        test_chain::{CertifiedTestChain, TestChainConfig, crypto_fixture_policy},
     };
     use iroha_data_model::parameter::system::{SumeragiConsensusMode, SumeragiParameter};
     let (world, mut nexus) = staking_fixture_world_and_nexus();
@@ -56,7 +63,20 @@ fn original_npos_staking_state(policy: SumeragiNposParameters) -> State {
     config.nexus = Some(nexus);
     let account = AccountId::new(config.genesis_key.public_key().clone());
     let mode = config.consensus_mode;
-    let prepared = CertifiedTestChain::prepare(config).expect("original signed staking genesis");
+    let mut signing_policy = crypto_fixture_policy();
+    if let Some(keys) = validator_keys {
+        // Admit both algorithms for ordinary signatures so only the signed
+        // incumbent roster can determine which one a global validator needs.
+        config.validator_keys = Some(keys);
+        let mut algorithms = signing_policy.allowed_algorithms().to_vec();
+        algorithms.push(Algorithm::MlDsa);
+        algorithms.sort_unstable();
+        signing_policy =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(algorithms)
+                .expect("explicit two-suite transaction policy");
+    }
+    let prepared = CertifiedTestChain::prepare_with_crypto_policy(config, signing_policy)
+        .expect("original signed staking genesis");
     assert_eq!(
         prepared.genesis.consensus_metadata().mode,
         SumeragiConsensusMode::Npos,
@@ -212,10 +232,150 @@ fn signed_candidate(
     RegisterPublicLaneCandidate {
         registration,
         activation_height,
-        proof_of_possession: iroha_crypto::bls_normal_pop_prove(peer_key.private_key())
+        proof_of_possession: iroha_crypto::consensus_pop_prove(peer_key.private_key())
             .expect("candidate PoP"),
         peer_signature: iroha_crypto::SignatureOf::try_new(peer_key.private_key(), &authorization)
             .expect("candidate consent"),
+    }
+}
+
+#[test]
+fn voting_upgrade_admits_bonded_candidates_without_changing_current_voters() {
+    use iroha_data_model::{isi::SetParameter, sumeragi::epoch::ValidatorVotingUpgradeV1};
+    let keys = (1..=4)
+        .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal).unwrap())
+        .collect();
+    let state =
+        original_npos_staking_state_with_validators(staking_fixture_npos_policy(6), Some(keys));
+    let mut block = state.block(original_staking_header(&state));
+    let mut stx = block.transaction_for_callback_testing();
+    let (validator, _, escrow, asset) = prepare_accounts(&mut stx);
+    let voters = stx.commit_topology.get().clone();
+    let order = ValidatorVotingUpgradeV1 {
+        network_id: *stx.network_id(),
+        selection_epoch: 4,
+        source: Algorithm::BlsNormal,
+        target: Algorithm::MlDsa,
+    };
+    let instruction = SetParameter::new(Parameter::Custom(order.into_custom_parameter().unwrap()));
+    let target = checked_keypair_with_algorithm(Algorithm::MlDsa);
+    let candidate = signed_candidate(&stx, &validator, &target, 1000, LaneId::SINGLE);
+    assert!(candidate.clone().execute(&validator, &mut stx).is_err());
+    instruction.clone().execute(&validator, &mut stx).unwrap();
+    assert!(
+        instruction.execute(&validator, &mut stx).is_err(),
+        "a live voting order cannot be replaced"
+    );
+    assert_eq!(
+        crate::state::validator_committee::voting_upgrade(&*stx.world).unwrap(),
+        Some(order)
+    );
+    let mut bad = candidate.clone();
+    bad.proof_of_possession[0] ^= 1;
+    assert!(bad.execute(&validator, &mut stx).is_err());
+    candidate.execute(&validator, &mut stx).unwrap();
+    assert_eq!(stx.commit_topology.get(), &voters);
+    assert_eq!(
+        stx.world
+            .assets
+            .get(&AssetId::new(asset, escrow))
+            .unwrap()
+            .as_ref(),
+        &Quantity::from(1000_u64)
+    );
+    drop(stx);
+    let fresh = block.transaction_for_callback_testing();
+    assert_eq!(
+        crate::state::validator_committee::voting_upgrade(&*fresh.world).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn global_candidate_follows_the_authenticated_incumbent_signing_suite() {
+    for (incumbent, foreign) in [
+        (Algorithm::MlDsa, Algorithm::BlsNormal),
+        (Algorithm::BlsNormal, Algorithm::MlDsa),
+    ] {
+        let keys = (1..=4)
+            .map(|seed| KeyPair::try_from_seed(vec![seed; 32], incumbent).unwrap())
+            .collect();
+        let state =
+            original_npos_staking_state_with_validators(staking_fixture_npos_policy(6), Some(keys));
+        let mut block = state.block(original_staking_header(&state));
+        let mut stx = block.transaction_for_callback_testing();
+        let (validator, _, escrow, asset) = prepare_accounts(&mut stx);
+        let escrow_asset = AssetId::new(asset, escrow);
+        let prior_topology = stx.commit_topology.get().clone();
+        let foreign_key = checked_keypair_with_algorithm(foreign);
+        let other = signed_candidate(&stx, &validator, &foreign_key, 1000, LaneId::SINGLE);
+        let error = other
+            .registration
+            .clone()
+            .execute(&validator, &mut stx)
+            .expect_err("admission must reject the foreign suite before peer lookup");
+        assert!(
+            error.to_string().contains("incumbent signing suite"),
+            "admission must reject the foreign suite before peer lookup"
+        );
+        let error = other.execute(&validator, &mut stx).unwrap_err();
+        assert!(error.to_string().contains("incumbent signing suite"));
+
+        let key = checked_keypair_with_algorithm(incumbent);
+        let candidate = signed_candidate(&stx, &validator, &key, 1000, LaneId::SINGLE);
+        let peer = candidate.registration.peer_id.clone();
+        let activation = candidate.activation_height;
+        let mut bad_proof = candidate.clone();
+        bad_proof.proof_of_possession[0] ^= 1;
+        let error = bad_proof.execute(&validator, &mut stx).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid consensus proof of possession")
+        );
+        let mut bad_consent = candidate.clone();
+        bad_consent.registration.initial_stake = Quantity::from(2000_u64);
+        let error = bad_consent.execute(&validator, &mut stx).unwrap_err();
+        assert!(error.to_string().contains("candidate peer signature"));
+        assert!(stx.world.assets.get(&escrow_asset).is_none());
+        assert!(
+            !stx.world
+                .peers
+                .iter()
+                .any(|id| id == &peer || id.public_key() == foreign_key.public_key())
+        );
+        let record_key = (LaneId::SINGLE, validator.clone());
+        assert!(stx.world.public_lane_validators.get(&record_key).is_none());
+
+        crate::executor::Executor::Initial
+            .execute_instruction(&mut stx, &validator, &candidate.into())
+            .expect("a fresh peer may enter the unfrozen global election");
+        let rebind = rebind_for_test(
+            &stx,
+            LaneId::SINGLE,
+            &validator,
+            &PeerId::new(foreign_key.public_key().clone()),
+            &foreign_key,
+        );
+        let error = rebind.execute(&validator, &mut stx).unwrap_err();
+        assert!(error.to_string().contains("incumbent signing suite"));
+        let record = stx.world.public_lane_validators.get(&record_key).unwrap();
+        assert_eq!(record.peer_id, peer);
+        assert_eq!(record.activation_height, activation);
+        assert_eq!(
+            record.status,
+            PublicLaneValidatorStatus::PendingActivation(activation)
+        );
+        assert_eq!(stx.commit_topology.get(), &prior_topology);
+        assert!(!stx.commit_topology.iter().any(|voter| voter == &peer));
+        assert_eq!(
+            peer_consensus_key_gate_for_lane(&stx.world, &peer, activation, LaneId::SINGLE),
+            ConsensusKeyGate::Live
+        );
+        assert_eq!(
+            stx.world.assets.get(&escrow_asset).unwrap().as_ref(),
+            &Quantity::from(1000_u64)
+        );
     }
 }
 
@@ -316,7 +476,7 @@ fn failed_candidate_transaction_rolls_back_peer_key_and_stake() {
     let peer = PeerId::new(peer_key.public_key().clone());
     {
         let mut stx = block.transaction_for_callback_testing();
-        stx.nexus = nexus.clone();
+        *stx.nexus = nexus.clone();
         let lane = LaneId::new(42);
         let candidate = signed_candidate(&stx, &validator, &peer_key, 1_000, lane);
         crate::executor::Executor::Initial
@@ -353,7 +513,7 @@ fn failed_candidate_transaction_rolls_back_peer_key_and_stake() {
         // A rejected multi-instruction transaction drops its entire StateTransaction.
     }
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     assert!(!stx.world.peers.iter().any(|id| id == &peer));
     assert!(
         stx.world
@@ -381,6 +541,82 @@ fn failed_candidate_transaction_rolls_back_peer_key_and_stake() {
             .as_ref(),
         &Quantity::from(10_000_u64)
     );
+}
+
+#[test]
+fn global_activation_checks_the_signed_genesis_suite_after_genesis() {
+    let keys = (1..=4)
+        .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap())
+        .collect();
+    let state =
+        original_npos_staking_state_with_validators(staking_fixture_npos_policy(6), Some(keys));
+    // Start each attempt from the same signed genesis and a live key.
+    // The voting suite and incumbent membership are independent checks.
+    for (candidate, refusal) in [
+        (Some(Algorithm::BlsNormal), Some("incumbent signing suite")),
+        (
+            Some(Algorithm::MlDsa),
+            Some("prepared epoch key transition"),
+        ),
+        (None, None),
+    ] {
+        let mut block = state.block(original_staking_header(&state));
+        let mut stx = block.transaction_for_callback_testing();
+        let (validator, _, _, _) = prepare_accounts(&mut stx);
+        let lane = LaneId::SINGLE;
+        let record = (lane, validator.clone());
+        let original = stx.commit_topology.get().clone();
+        let peer = if let Some(algorithm) = candidate {
+            let key = checked_keypair_with_algorithm(algorithm);
+            let peer = PeerId::new(key.public_key().clone());
+            assert!(!original.contains(&peer));
+            let _ = stx.world.peers.push(peer.clone());
+            peer
+        } else {
+            original.first().expect("genesis voter").clone()
+        };
+        seed_validator_consensus_key(&mut stx, &peer, ConsensusKeyStatus::Active);
+        insert_validator_record_for_key(
+            &mut stx,
+            lane,
+            lane,
+            &validator,
+            PublicLaneValidatorStatus::PendingActivation(2),
+            Quantity::from(1000_u64),
+        );
+        stx.world
+            .public_lane_validators
+            .get_mut(&record)
+            .unwrap()
+            .peer_id = peer;
+        stx.apply();
+        let mut stx = block.transaction_for_callback_testing();
+        let result =
+            ActivatePublicLaneValidator::new(lane, validator.clone()).execute(&validator, &mut stx);
+        let expected = if let Some(reason) = refusal {
+            let err = result.expect_err("unauthorized global activation");
+            assert!(err.to_string().contains(reason), "{err}");
+            // Lifecycle maintenance can advance matured rows in the working
+            // overlay. Reject the transaction before checking its effects.
+            drop(stx);
+            PublicLaneValidatorStatus::PendingActivation(2)
+        } else {
+            result.expect("an incumbent with the matching voting suite may activate");
+            stx.apply();
+            PublicLaneValidatorStatus::Active
+        };
+        let observed = block.transaction_for_callback_testing();
+        assert_eq!(
+            observed
+                .world
+                .public_lane_validators
+                .get(&record)
+                .unwrap()
+                .status,
+            expected
+        );
+        assert_eq!(observed.commit_topology.get(), &original);
+    }
 }
 
 #[test]
@@ -560,6 +796,102 @@ fn pending_rebind_requires_network_bound_replacement_peer_consent() {
 }
 
 #[test]
+fn missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent() {
+    use crate::{
+        state::validator_committee::tests::{fixture_with_native_selection, outcome},
+        sumeragi::{epoch_election::election_seed, test_chain::CertifiedTestChain},
+    };
+    use iroha_crypto::SignatureOf;
+
+    // A global rebind authenticates the current signing suite against the
+    // committed native result and the applied successor schedule.
+    let mut chain = CertifiedTestChain::npos_boundary_fixture();
+    let network = chain.network_id();
+    let selection = chain.committed(9);
+    let seed = election_seed(network, 0, selection.commitment().beacon.as_ref().unwrap()).unwrap();
+    chain.commit(Vec::new());
+    chain.advance_to_npos_pre_boundary_fixture();
+    let stale = chain.committed(19).block_hash();
+    chain.commit(Vec::new());
+    assert_eq!(chain.height(), 20);
+    let cutoff = chain.committed(20).block_hash();
+    let successor = chain.proposal(None, Vec::new());
+    let mut block = chain.state().block(successor.header());
+    let mut stx = block.transaction_for_callback_testing();
+
+    // Stage only the missed-seat record and its verified attempt in the
+    // successor overlay. Both consent challenges use actual history hashes.
+    let mut fixture = fixture_with_native_selection(4, network, selection.block_hash(), seed);
+    let key = KeyPair::try_from_seed(vec![1; 32], Algorithm::BlsNormal).unwrap();
+    let peer = PeerId::new(key.public_key().clone());
+    let index = fixture
+        .transition
+        .preparation
+        .committee
+        .iter()
+        .position(|seat| seat.validator == peer)
+        .unwrap();
+    fixture.transition.readiness.remove(index);
+    fixture.transition.outcome = Some(outcome(&fixture, false));
+    crate::state::validator_committee::verify_progress(&fixture.world.view(), &fixture.transition)
+        .unwrap();
+    stx.world
+        .validator_committee_transitions
+        .insert(2, fixture.transition);
+    let owner = chain.genesis_account().clone();
+    let id = (LaneId::SINGLE, owner.clone());
+    let waiting = PublicLaneValidatorRecord {
+        lane_id: LaneId::SINGLE,
+        validator: owner.clone(),
+        peer_id: peer.clone(),
+        stake_account: owner.clone(),
+        total_stake: 1_000_u64.into(),
+        self_stake: 1_000_u64.into(),
+        metadata: Metadata::default(),
+        status: PublicLaneValidatorStatus::AwaitingReadiness(2),
+        activation_height: 1,
+        election_exit_height: None,
+        deactivation_height: None,
+    };
+    stx.world
+        .public_lane_validators
+        .insert(id.clone(), waiting.clone());
+    assert!(validator_tenure_contains_height(&waiting, 31).unwrap());
+    assert!(!validator_election_eligible_at_height(&waiting, 31));
+    let renew = |cutoff| {
+        let consent = PublicLanePeerBindingAuthorization::renew_readiness(
+            network,
+            owner.clone(),
+            peer.clone(),
+            1,
+            cutoff,
+        );
+        RebindPublicLaneValidatorPeer::new(
+            LaneId::SINGLE,
+            owner.clone(),
+            peer.clone(),
+            SignatureOf::try_new(key.private_key(), &consent).unwrap(),
+        )
+    };
+    let ordinary = rebind_for_test(&stx, LaneId::SINGLE, &owner, &peer, &key);
+    assert!(ordinary.execute(&owner, &mut stx).is_err());
+    assert!(renew(stale).execute(&owner, &mut stx).is_err());
+    assert!(
+        renew(cutoff)
+            .execute(&gen_account_in("nexus").0, &mut stx)
+            .is_err()
+    );
+    assert_eq!(stx.world.public_lane_validators.get(&id), Some(&waiting));
+    renew(cutoff).execute(&owner, &mut stx).unwrap();
+    let active = stx.world.public_lane_validators.get(&id).unwrap();
+    assert!(validator_election_eligible_at_height(active, 31));
+    assert_eq!(active.status, PublicLaneValidatorStatus::Active);
+    assert_eq!(active.peer_id, waiting.peer_id);
+    assert_eq!(active.activation_height, waiting.activation_height);
+    assert!(renew(cutoff).execute(&owner, &mut stx).is_err());
+}
+
+#[test]
 fn global_candidate_without_authenticated_schedule_fails_before_any_write() {
     let state = setup_state();
     let mut block = state.block(block_header_with_height(2));
@@ -571,7 +903,7 @@ fn global_candidate_without_authenticated_schedule_fails_before_any_write() {
         (validator, escrow, definition, nexus)
     };
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus.clone();
+    *stx.nexus = nexus.clone();
     let peer_key = checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let mut candidate = signed_candidate(&stx, &validator, &peer_key, 1000, LaneId::new(42));
     candidate.registration.lane_id = LaneId::SINGLE;
@@ -594,7 +926,7 @@ fn global_candidate_without_authenticated_schedule_fails_before_any_write() {
     // Reject the actual transaction, then inspect the independent next overlay.
     drop(stx);
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     assert!(
         !stx.world
             .peers
@@ -734,7 +1066,7 @@ fn participant_exit_and_unbonds_keep_reserved_custody_until_liability_ends() {
         validator_peer_id(&validator),
         validator.clone(),
         2000_u64.into(),
-        Metadata::default(),
+        delegation_fixture_terms(),
         fixture_registration_plan(&stx, lane_id, &validator, Quantity::from(2000_u64)),
     )
     .execute(&validator, &mut stx)
@@ -751,7 +1083,7 @@ fn participant_exit_and_unbonds_keep_reserved_custody_until_liability_ends() {
         validator: validator.clone(),
         staker: delegator.clone(),
         amount: 100_u64.into(),
-        metadata: Metadata::default(),
+        metadata: delegation_fixture_terms(),
     }
     .execute(&delegator, &mut stx)
     .expect("delegation is admitted before the exit request");
@@ -790,7 +1122,7 @@ fn participant_exit_and_unbonds_keep_reserved_custody_until_liability_ends() {
         .clone();
     stx.apply();
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus.clone();
+    *stx.nexus = nexus.clone();
     let error = BondPublicLaneStake {
         monetary_plan: fixture_bond_plan(
             &stx,
@@ -814,7 +1146,7 @@ fn participant_exit_and_unbonds_keep_reserved_custody_until_liability_ends() {
     // Drop the rejected transaction; all existing withdrawal liabilities survive.
     drop(stx);
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     assert_eq!(
         stx.world.assets.get(&delegator_asset).unwrap().as_ref(),
         &delegator_before
@@ -925,6 +1257,36 @@ fn self_bond_restores_minimum_without_rewriting_candidate_identity() {
             .peer_id,
         original_peer
     );
+}
+
+/// Probe the opening filter against the exact pending seats of the election fixture.
+pub(crate) fn assert_pq_opening_guard(world: &impl WorldReadOnly) {
+    let original = world.public_lane_validators().iter().next().unwrap().1;
+    let mut below = original.clone();
+    below.self_stake = Quantity::from(999_u64);
+    below.total_stake = below.self_stake.clone();
+    assert!(ensure_pq_opening_preserved(world, 7, original, &below).is_err());
+    assert!(ensure_pq_opening_preserved(world, 7, &below, original).is_err());
+    assert!(ensure_pq_opening_preserved(world, 8, original, &below).is_ok());
+
+    let mut bonded = original.clone();
+    bonded.self_stake = Quantity::from(1001_u64);
+    bonded.total_stake = bonded.self_stake.clone();
+    assert!(ensure_pq_opening_preserved(world, 7, original, &bonded).is_ok());
+    let mut exiting = original.clone();
+    exiting.election_exit_height = Some(13);
+    assert!(ensure_pq_opening_preserved(world, 7, original, &exiting).is_ok());
+    let mut candidate = original.clone();
+    candidate.peer_id = checked_peer_id();
+    assert!(ensure_pq_opening_preserved(world, 7, &candidate, original).is_err());
+    let mut other = candidate.clone();
+    other.self_stake = below.self_stake.clone();
+    other.total_stake = other.self_stake.clone();
+    assert!(ensure_pq_opening_preserved(world, 7, &candidate, &other).is_ok());
+    candidate.lane_id = LaneId::new(42);
+    other.lane_id = candidate.lane_id;
+    other.peer_id = original.peer_id.clone();
+    assert!(ensure_pq_opening_preserved(world, 7, &candidate, &other).is_ok());
 }
 
 #[test]

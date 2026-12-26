@@ -78,10 +78,19 @@ pub(super) fn sorafs_storage_dir(root: &Path, index: usize) -> PathBuf {
 }
 
 /// Safety-record directory of a node, relative to its data directory: the default sibling of
-/// the Kura store the layout derives. `start.sh` asserts fresh keys exactly while it is absent.
+/// the Kura store the layout derives.
 pub(super) fn records_dir_in_data_dir() -> PathBuf {
     let kura = derived_state_path(&DataDir::new(PathBuf::new()), &["kura", "store_dir"]);
     actual::Sumeragi::default_records_dir(&kura)
+        .expect("the derived Kura store has a final path component")
+}
+
+/// Key installation log of a node, relative to its data directory: the default sibling of the
+/// Kura store the layout derives. With the records it is the history `start.sh` checks before it
+/// consumes a first-boot token.
+pub(super) fn installation_log_in_data_dir() -> PathBuf {
+    let kura = derived_state_path(&DataDir::new(PathBuf::new()), &["kura", "store_dir"]);
+    actual::Sumeragi::default_installation_log(&kura)
         .expect("the derived Kura store has a final path component")
 }
 
@@ -113,9 +122,10 @@ pub(super) fn storage_workers_per_peer(host_cpus: usize) -> i64 {
 }
 
 impl Layout<'_> {
-    /// Create every validator's node data directory in the staging directory and write its
-    /// validator, `SoraNet` transport and streaming keys as the fixed owner-only files of
-    /// `secrets/`, each one canonical private multihash and a newline.
+    /// Create every validator's node data directory in the staging directory, arm its
+    /// first-boot token in `state/` and write its validator, `SoraNet` transport and streaming
+    /// keys as the fixed owner-only files of `secrets/`, each one canonical private multihash
+    /// and a newline.
     pub(super) fn prepare_nodes(&self, out_dir: &Path) -> Result<()> {
         for (index, peer) in self.peers.iter().enumerate() {
             let data_dir = peer_data_dir(out_dir, index);
@@ -124,6 +134,8 @@ impl Layout<'_> {
                     format!("failed to create peer directory {}", directory.display())
                 })?;
             }
+            // The only authority for the validator's one `--sumeragi-assert-fresh-key` start.
+            crate::first_boot::arm(&data_dir.state_dir())?;
             for (file, private_key) in [
                 (NodeSecretFile::Validator, &peer.private_key),
                 (NodeSecretFile::Transport, &peer.transport_private_key),
@@ -316,7 +328,7 @@ impl Layout<'_> {
             )])),
         );
         let queue_capacity = match opts.perf_profile {
-            Some(LocalnetPerfProfile::Transfer20k) => {
+            Some(profile) if profile.is_transfer() => {
                 i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_CAPACITY)
             }
             Some(_) => PERF_QUEUE_CAPACITY,
@@ -333,7 +345,10 @@ impl Layout<'_> {
                 Value::Integer(QUEUE_TTL_MS),
             ),
         ]);
-        if opts.perf_profile == Some(LocalnetPerfProfile::Transfer20k) {
+        if opts
+            .perf_profile
+            .is_some_and(LocalnetPerfProfile::is_transfer)
+        {
             queue.insert(
                 "max_retained_bytes".to_owned(),
                 Value::Integer(i64::from(
@@ -412,8 +427,11 @@ impl Layout<'_> {
             let horizon = network_defaults::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS;
             let (period, resend_ticks) =
                 request.opts.perf_profile.map_or((horizon, 1), |profile| {
-                    if profile == LocalnetPerfProfile::Transfer20k {
-                        network_defaults::benchmark_paid_transfer_gossip(request.block_cadence_ms)
+                    if profile.is_transfer() {
+                        network_defaults::benchmark_paid_transfer_gossip(
+                            request.block_cadence_ms,
+                            profile.inputs(),
+                        )
                     } else {
                         network_defaults::benchmark_transaction_gossip(
                             request.block_cadence_ms,

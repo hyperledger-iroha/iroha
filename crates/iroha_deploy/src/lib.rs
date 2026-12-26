@@ -37,6 +37,7 @@ pub mod attachment;
 pub mod bootstrap;
 mod custody;
 pub mod definition;
+mod first_boot;
 pub mod genesis;
 pub mod host;
 pub mod localnet;

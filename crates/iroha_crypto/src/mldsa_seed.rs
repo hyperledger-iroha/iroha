@@ -5,7 +5,10 @@
 //! only canonical FIPS 204 byte encodings cross the crate boundary.
 /// ML-DSA key derivation and public-key recovery.
 pub(crate) mod derivation {
-    use crate::{Error, MlDsaParameters, PrivateKey, PublicKey};
+    use crate::{
+        Error, KeyPair, MlDsaParameters, MlDsaSecretKey, PrivateKey, PrivateKeyInner, PublicKey,
+        secrecy::Secret,
+    };
     use hkdf::Hkdf;
     #[cfg(feature = "rand")]
     use rand::rngs::SysRng;
@@ -13,10 +16,8 @@ pub(crate) mod derivation {
     use rand_core::TryCryptoRng;
     use sha2::Sha512;
     #[cfg(test)]
-    use soranet_pq::MlDsaSuite;
-    use soranet_pq::{
-        MlDsaKeyPair, generate_mldsa_keypair_from_fips_seed, mldsa_public_key_from_secret_key,
-    };
+    use soranet_pq::{MlDsaKeyPair, MlDsaSuite};
+    use soranet_pq::{generate_mldsa_keypair_from_fips_seed, mldsa_public_key_from_secret_key};
     use zeroize::Zeroizing;
     const FIPS_SEED_BYTES: usize = 32;
     const HKDF_SALT: &[u8] = b"iroha:ml-dsa:keygen:v1";
@@ -25,23 +26,21 @@ pub(crate) mod derivation {
     pub(crate) fn keypair_from_seed(
         parameters: MlDsaParameters,
         seed: &[u8],
-    ) -> Result<(PublicKey, PrivateKey), Error> {
+    ) -> Result<KeyPair, Error> {
         validate_seed_material_not_all_zero(seed)?;
         let seed_material = derive_seed_material(parameters, seed)?;
         keypair_from_fips_seed(parameters, &seed_material)
     }
     /// Generate a canonical ML-DSA keypair using the operating-system RNG.
     #[cfg(feature = "rand")]
-    pub(crate) fn random_keypair(
-        parameters: MlDsaParameters,
-    ) -> Result<(PublicKey, PrivateKey), Error> {
+    pub(crate) fn random_keypair(parameters: MlDsaParameters) -> Result<KeyPair, Error> {
         random_keypair_from_rng(parameters, &mut SysRng)
     }
     #[cfg(feature = "rand")]
     fn random_keypair_from_rng<R>(
         parameters: MlDsaParameters,
         rng: &mut R,
-    ) -> Result<(PublicKey, PrivateKey), Error>
+    ) -> Result<KeyPair, Error>
     where
         R: TryCryptoRng,
     {
@@ -91,20 +90,20 @@ pub(crate) mod derivation {
     fn keypair_from_fips_seed(
         parameters: MlDsaParameters,
         seed_material: &[u8; FIPS_SEED_BYTES],
-    ) -> Result<(PublicKey, PrivateKey), Error> {
+    ) -> Result<KeyPair, Error> {
+        // The generator validates the expanded secret and compares its
+        // reconstructed public key with the generated one. Keep conversion
+        // local to this call: a caller-supplied MlDsaKeyPair has mutable fields.
         let keypair = generate_mldsa_keypair_from_fips_seed(parameters.backend(), seed_material)
             .map_err(|err| Error::KeyGen(err.to_string()))?;
-        convert_keypair(parameters, &keypair)
-    }
-    fn convert_keypair(
-        parameters: MlDsaParameters,
-        keypair: &MlDsaKeyPair,
-    ) -> Result<(PublicKey, PrivateKey), Error> {
         let public_key = PublicKey::from_bytes(parameters.algorithm(), keypair.public_key())
             .map_err(|err| Error::KeyGen(err.to_string()))?;
-        let private_key = PrivateKey::from_bytes(parameters.algorithm(), keypair.secret_key())
+        let secret = MlDsaSecretKey::copy_validated(parameters, keypair.secret_key())
             .map_err(|err| Error::KeyGen(err.to_string()))?;
-        Ok((public_key, private_key))
+        Ok(KeyPair {
+            public_key,
+            private_key: PrivateKey(Box::new(Secret::new(PrivateKeyInner::MlDsa(secret)))),
+        })
     }
     #[cfg(test)]
     mod tests {
@@ -493,7 +492,8 @@ pub(crate) mod derivation {
         fn seeded_public_key_recovers_from_secret_key() {
             let (public, private) =
                 keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:recover")
-                    .expect("seeded keypair");
+                    .expect("seeded keypair")
+                    .into_parts();
             let secret = private.to_bytes().1;
             let recovered = public_key_from_secret(MlDsaParameters::Dsa65, &secret)
                 .expect("recover public key");
@@ -509,8 +509,8 @@ pub(crate) mod derivation {
             let second = keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:second")
                 .expect("second seeded keypair");
             assert_eq!(first, first_replay);
-            assert_ne!(first.0, second.0);
-            assert_ne!(first.1, second.1);
+            assert_ne!(first.public_key(), second.public_key());
+            assert_ne!(first.private_key(), second.private_key());
         }
         #[test]
         fn seeded_adapter_matches_canonical_fips_backend() {
@@ -520,8 +520,8 @@ pub(crate) mod derivation {
             let expected = generate_mldsa_keypair_from_fips_seed(MlDsaSuite::MlDsa65, &derived)
                 .expect("canonical backend keypair");
             let actual = keypair_from_seed(MlDsaParameters::Dsa65, seed).expect("adapter keypair");
-            assert_eq!(actual.0.to_bytes().1, expected.public_key());
-            let actual_secret = actual.1.to_bytes().1;
+            assert_eq!(actual.public_key().to_bytes().1, expected.public_key());
+            let actual_secret = actual.private_key().to_bytes().1;
             assert_eq!(actual_secret.as_slice(), expected.secret_key());
         }
         #[test]
@@ -546,8 +546,11 @@ pub(crate) mod derivation {
                 keypair_from_seed(MlDsaParameters::Dsa65, &[1]).expect("non-empty seed material");
             let second =
                 keypair_from_seed(MlDsaParameters::Dsa65, &[1]).expect("non-empty seed material");
-            assert_eq!(first.0, second.0);
-            assert_eq!(first.1.to_bytes(), second.1.to_bytes());
+            assert_eq!(first.public_key(), second.public_key());
+            assert_eq!(
+                first.private_key().to_bytes(),
+                second.private_key().to_bytes()
+            );
         }
         #[cfg(feature = "rand")]
         #[test]
@@ -574,7 +577,8 @@ pub(crate) mod derivation {
         fn random_keypair_from_rng_accepts_nonzero_seed_material() {
             let mut rng = FixedTryRng { byte: 0x42 };
             let (public, private) = random_keypair_from_rng(MlDsaParameters::Dsa65, &mut rng)
-                .expect("nonzero ML-DSA random seed material");
+                .expect("nonzero ML-DSA random seed material")
+                .into_parts();
             let secret = private.to_bytes().1;
             let recovered = public_key_from_secret(MlDsaParameters::Dsa65, &secret)
                 .expect("recover public key");
@@ -584,7 +588,8 @@ pub(crate) mod derivation {
         fn public_key_from_secret_rejects_tampered_secret_components() {
             let (_, private) =
                 keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:tamper")
-                    .expect("seeded keypair");
+                    .expect("seeded keypair")
+                    .into_parts();
             let mut secret_bytes = private.to_bytes().1;
             let last = secret_bytes
                 .last_mut()
@@ -607,7 +612,8 @@ pub(crate) mod derivation {
         fn public_key_from_secret_rejects_tampered_public_hash() {
             let (_, private) =
                 keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa-seed:tamper-tr")
-                    .expect("seeded keypair");
+                    .expect("seeded keypair")
+                    .into_parts();
             let mut secret_bytes = private.to_bytes().1;
             let tr_offset = 2 * FIPS_SEED_BYTES;
             secret_bytes[tr_offset] ^= 0x01;

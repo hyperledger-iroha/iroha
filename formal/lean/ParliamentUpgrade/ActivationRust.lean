@@ -25,12 +25,20 @@ theorem notice_refines : noticeElapsed = Upgrade.noticeElapsed := by
   funext r now
   simp only [noticeElapsed, Upgrade.noticeElapsed, saturating_add_refines]
 
+theorem window_refines : supportWindowEnd = Upgrade.windowEnd := rfl
+
+theorem later_refines : hasLater = Upgrade.hasLater := by
+  funext r height
+  simp only [hasLater, Upgrade.hasLater, saturating_add_refines, window_refines]
+
 theorem ready_refines : ready = Upgrade.ready := by
-  funext verify digest committee id height now r
-  simp only [ready, Upgrade.ready, notice_refines, support_refines]
+  funext verify committee id height now r
+  simp only [ready, inWindow, Upgrade.ready, notice_refines, support_refines, window_refines,
+    Bool.and_assoc]
+  rfl
 
 theorem ready_authorized {b : Block} {id r} :
-    ready b.verify b.digest b.committee id b.height b.nowMs r = true ↔ Upgrade.Authorization b id r := by
+    ready b.verify b.committee id b.height b.nowMs r = true ↔ Upgrade.Authorization b id r := by
   rw [ready_refines, Upgrade.ready_iff]
 
 /-- A placeholder identity is irrelevant when an encoder failed: the abstract otherChecks
@@ -43,13 +51,23 @@ def encoded (xs : List (Option Nat × Nat)) : Bool := xs.all fun x => x.1.isSome
 def releaseCheck (x : Observations) : Option Bool :=
   match x.support with
   | .refusal => none
-  | .missing => some true
+  | .missing => none
   | .supported => some (nativePass x.native)
 
+/-- Release support alone cannot bypass the ordinary redemption check.
+The check is observed for this successor and its effective height. The
+ledger predicate itself is an input to the activation translation. -/
+theorem release_requires_redemption {x : Observations}
+    (passed : releaseCheck x = some true) : x.native .redemptionTransition = true := by
+  cases h : x.support <;> simp [releaseCheck, h, nativePass] at passed
+  grind
+
 def checks (x : Observations) : Checks :=
-  ⟨publications x.descriptors, x.resolved,
-    x.predecessorEncodes && encoded x.descriptors && x.capacity && x.transitions && x.migration,
+  ⟨x.predecessorEncodes, publications x.descriptors, x.resolved,
+    encoded x.descriptors && x.capacity && x.transitions && x.migration && x.sccpVerifiers,
     x.stranded.isSome, releaseCheck x⟩
+
+theorem checks_known (x : Observations) : (checks x).predecessorKnown = x.predecessorEncodes := rfl
 
 theorem collect_refines (defs : Definitions) (prev : Option Nat) (xs : List (Option Nat × Nat)) :
     collect defs prev xs =
@@ -155,17 +173,22 @@ theorem runRow_refines (b : Block) (id : Nat) (r : Record) (s : Store) (x : Obse
   classical
   have skip : (!due r b.height) = (r.status != .scheduled || decide (b.height < r.changeSet.effective)) := by
     by_cases hs : r.status = .scheduled <;> by_cases h : r.changeSet.effective ≤ b.height <;> simp [due, bne, Nat.not_lt_of_ge, *] <;> omega
-  simp only [runRow, skip, ready_refines, prepared, Upgrade.settleOne]
+  simp only [runRow, runDue, skip, ready_refines, later_refines, prepared, Upgrade.settleOne]
   split
   · simp [observe, Upgrade.History.writeOutcome]
-  · cases rd : Upgrade.ready b.verify b.digest b.committee id b.height b.nowMs r <;>
-      cases ap : Upgrade.applicable s r (checks x) <;>
-      simp [*, filterRelease, observe, Upgrade.History.writeOutcome]
-    have pubok : Upgrade.checkPublications s.definitions none (publications x.descriptors) = true :=
-      (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
-        (Bool.and_eq_true_iff.mp ap).1).1).1).2
-    cases rel : x.support <;> cases nat : nativePass x.native <;> cases ins : x.installs <;>
-      simp [checks, releaseCheck, rel, nat, insert_refines pubok]
+  · rw [checks_known]
+    split
+    · split
+      · rfl
+      · split <;> rfl
+    · cases rd : Upgrade.ready b.verify b.committee id b.height b.nowMs r <;>
+        cases ap : Upgrade.applicable s r (checks x) <;>
+        simp [*, filterRelease, observe, Upgrade.History.writeOutcome]
+      have pubok : Upgrade.checkPublications s.definitions none (publications x.descriptors) = true :=
+        (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
+          (Bool.and_eq_true_iff.mp ap).1).1).1).2
+      cases rel : x.support <;> cases nat : nativePass x.native <;> cases ins : x.installs <;>
+        simp [checks, releaseCheck, rel, nat, insert_refines pubok]
 
 theorem completed_row {b id r s x row} (ok : runRow b id r s x = some row) :
     Upgrade.settleOne b id r s (checks x) = some (row.outcome, row.store) := by
@@ -176,28 +199,81 @@ theorem completed_row {b id r s x row} (ok : runRow b id r s x = some row) :
     obtain ⟨o, t⟩ := pair
     cases o <;> cases ins : x.installs <;> simp [step, observe, ins] at ok <;> cases ok <;> rfl
 
+private theorem supported_activation_native_pass {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated)
+    (support : x.support = .supported) : nativePass x.native = true := by
+  have settled := completed_row ok
+  rw [activated] at settled
+  simpa [checks, releaseCheck, support] using (Upgrade.activated_iff.mp settled).1.checked
+
+/-- Every activation passed the ballot installation guard, even on first selection
+when the default policy supplies the reservation. -/
+theorem activation_checked_ballot_capacity {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated) :
+    x.native .ballotCapacity = true := by
+  have settled := completed_row ok
+  rw [activated] at settled
+  have checked := (Upgrade.activated_iff.mp settled).1.checked
+  cases hs : x.support <;> cases hp : x.native .ballotCapacity <;>
+    simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
+
+/-- An activated row on a supporting release passed the catalog-dependent SCCP
+accounting check, including the completion paths of outstanding obligations. -/
+theorem supported_activation_checked_sccp {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated)
+    (support : x.support = .supported) : x.native .sccpAccounting = true := by
+  have passed := supported_activation_native_pass ok activated support
+  cases hp : x.native .sccpAccounting <;> simp [nativePass, hp] at *
+
 /-- Supported local activation passed the actual Parliament family's transition check. -/
 theorem supported_activation_checked_parliament {b id r s x row}
     (ok : runRow b id r s x = some row) (activated : row.outcome = .activated)
     (support : x.support = .supported) : x.native .parliament = true := by
-  have settled := completed_row ok
-  rw [activated] at settled
-  have checked := (Upgrade.activated_iff.mp settled).1.checked
-  cases hp : x.native .parliament <;> simp [checks, releaseCheck, support, nativePass, hp] at *
+  have passed := supported_activation_native_pass ok activated support
+  cases hp : x.native .parliament <;> simp [nativePass, hp] at *
 
 def modelWork (w : Work) : Upgrade.Work := ⟨w.id, w.record, fun s => checks (w.observations s)⟩
 
-/-- Every completed iteration sequence has the abstract store for that exact order. -/
-theorem completed_rows {b s ws t} (ok : runRows b s ws = some t) :
-    Upgrade.settleAll b s (ws.map modelWork) = some t := by
-  induction ws generalizing s with
+theorem completed_step {b waiting s w row} (ok : stepRow b waiting s w = some row) :
+    Upgrade.settleStep b waiting s (modelWork w) = some (row.outcome, row.store) := by
+  unfold stepRow at ok
+  change (if waiting && due w.record b.height then
+    some (if Upgrade.hasLater w.record b.height then Outcome.skipped else .lapsed, s)
+    else Upgrade.settleOne b w.id w.record s (checks (w.observations s))) = _
+  rw [← later_refines]
+  split at ok
+  · rename_i blocked
+    rw [if_pos blocked]
+    unfold blockedRow at ok
+    split at ok <;> cases ok <;> simp [*]
+  · rename_i clear
+    rw [if_neg clear]
+    exact completed_row ok
+
+private theorem completed_from {b waiting s ws t} (ok : runRowsFrom b waiting s ws = some t) :
+    Upgrade.settleAllFrom b waiting s (ws.map modelWork) = some t := by
+  induction ws generalizing waiting s with
   | nil => exact ok
   | cons w ws ih =>
-    cases h : runRow b w.id w.record s (w.observations s) with
-    | none => simp [runRows, h] at ok
+    cases h : stepRow b waiting s w with
+    | none => simp [runRowsFrom, h] at ok
     | some row =>
-      have tail := ih (by simpa [runRows, h] using ok)
-      simpa [modelWork, Upgrade.settleAll, completed_row h] using tail
+      have tail := ih (waiting := advance b waiting w row) (s := row.store)
+        (by simpa [runRowsFrom, h] using ok)
+      have next : Upgrade.advance b waiting (modelWork w) row.outcome = advance b waiting w row := by
+        cases hr : row.outcome <;> simp [Upgrade.advance, advance, modelWork, Upgrade.due, due, hr] <;> rfl
+      simpa [Upgrade.settleAllFrom, completed_step h, next] using tail
+
+/-- No processed row has forced the rest of this pass to wait. Empty and
+terminal-only prefixes are clear regardless of service availability. -/
+def Clear (b : Block) (s : Store) : List Work → Prop
+  | [] => True
+  | w :: ws => ∀ row, stepRow b false s w = some row →
+    advance b false w row = false ∧ Clear b row.store ws
+
+/-- Every completed iteration sequence has the abstract store for that exact order. -/
+theorem completed_rows {b s ws t} (ok : runRows b s ws = some t) :
+    Upgrade.settleAll b s (ws.map modelWork) = some t := completed_from ok
 
 /-- If activate_due completes, the ordered abstract fold and the release checks return
 the same selection and the same descriptor at every key. -/

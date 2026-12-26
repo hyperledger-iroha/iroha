@@ -994,6 +994,22 @@ fn lite_server_errors_are_typed_and_fail_over_by_code() {
         "the query started at the second liteserver"
     );
     assert_eq!(error.lite_server_error().map(|error| error.code), Some(651));
+    assert!(error.denies_data(), "no server has the block");
+    let ended_early = |code| LiteClientError::Exhausted {
+        failures: vec![iroha_sccp_rpc::ton::LiteAttemptFailure {
+            server: "first".to_owned(),
+            round: 0,
+            error: LiteClientError::LiteServer {
+                server: "first".to_owned(),
+                error: iroha_sccp_rpc::ton::LiteServerError {
+                    code,
+                    message: String::new(),
+                },
+            },
+        }],
+    };
+    assert!(ended_early(651).denies_data());
+    assert!(!ended_early(652).denies_data() && !ended_early(653).denies_data());
     assert!(error.to_string().contains("651"));
     // liteServer.error answers keep the session open; the one session moved
     // from the first liteserver to the second and back.
@@ -1117,13 +1133,25 @@ fn poll_budgets_bound_liteserver_queries() {
             panic!("unexpected {error:?}");
         };
         assert_eq!(failures.len(), 1);
+        assert!(matches!(
+            failures[0].error,
+            LiteClientError::Adnl {
+                stage: Stage::Query,
+                error: AdnlError::Timeout,
+                ..
+            }
+        ));
+        assert!(!client.is_connected());
         assert!(
             healthy.stats.queries().is_empty(),
             "no attempt past the budget"
         );
     }
-    // Without a deadline the query fails over as usual.
+    // A slow first server must not consume every subsequent poll.
+    assert_eq!(client.servers().preferred(), 1);
+    let first_queries = stalled.stats.queries().len();
     assert!(client.get_time().expect("second liteserver").now > 1_700_000_000);
+    assert_eq!(stalled.stats.queries().len(), first_queries);
 }
 
 #[test]

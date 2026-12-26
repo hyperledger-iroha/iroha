@@ -101,9 +101,15 @@ fn encode_default_norito_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     }
     encoded
 }
+/// The signed transaction V1 wire `canonical` with its one `Log` instruction's wire ID
+/// replaced by the Rust type name.
+///
+/// A signed transaction has four fields: signature, payload, multisig bundle and the
+/// authority witness (`specs/account_id_commitment.md` section 5.2). Only the payload is
+/// rewritten; the other three are carried through byte for byte.
 fn signed_transaction_with_log_type_name_alias(canonical: &[u8]) -> Vec<u8> {
     assert_eq!(canonical.first(), Some(&1), "signed transaction V1 prefix");
-    let mut signed = split_default_norito_fields(&canonical[1..], 3);
+    let mut signed = split_default_norito_fields(&canonical[1..], 4);
     let mut payload = split_default_norito_fields(&signed[1], 9);
 
     assert_eq!(&payload[3][..4], &0_u32.to_le_bytes());
@@ -341,6 +347,12 @@ fn merged_lane_entrypoints_are_an_execution_suffix_of_the_proposal() {
         "successful expansion moves the original proposal graph"
     );
     assert_eq!(executed.payload.external_entrypoints.len(), 3);
+    let tree = executed.network_input_merkle_tree();
+    assert_eq!(executed.header().merkle_root(), tree.root());
+    assert_eq!(
+        executed.network_input_merkle_commitment(),
+        tree.commitment()
+    );
     assert_ne!(
         executed.header().merkle_root(),
         original_header.merkle_root(),
@@ -375,6 +387,26 @@ fn merged_lane_entrypoints_are_an_execution_suffix_of_the_proposal() {
     assert_eq!(merged.as_ptr(), merged_pointer);
     assert_eq!(merged.len(), 1);
     assert!(contexts.is_empty());
+}
+#[test]
+fn replacing_entrypoints_streams_the_same_root_and_count_as_a_proof_tree() {
+    let mut block = plain_block_at(2);
+    let key = checked_random_keypair();
+    let tx = TransactionBuilder::new(
+        test_network_id(),
+        crate::account::AccountId::new(key.public_key().clone()),
+        crate::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .sign(key.private_key());
+    let input = TransactionEntrypoint::External(tx);
+    for count in [0, 1, 7, 8, 9] {
+        block.set_external_entrypoints(vec![input.clone(); count]);
+        let tree = block.network_input_merkle_tree();
+        assert_eq!(block.header().merkle_root(), tree.root());
+        // Even when the header is wrong, the commitment must come from the inputs.
+        block.payload.header.merkle_root = None;
+        assert_eq!(block.network_input_merkle_commitment(), tree.commitment());
+    }
 }
 #[test]
 fn block_payload_ordering_includes_execution_context() {
@@ -1178,6 +1210,7 @@ fn signed_block_decoders_keep_a_nested_instruction_type_name_opaque() {
     )])
     .sign(key_pair.private_key());
     let canonical_transaction = transaction.encode_versioned();
+    let witness = transaction.carried_authority_witness().encode();
     let alternate_transaction = signed_transaction_with_log_type_name_alias(&canonical_transaction);
     let canonical_entrypoint = TransactionEntrypoint::from(transaction.clone()).encode_versioned();
     let alternate_entrypoint = external_entrypoint_wire(&alternate_transaction);
@@ -1228,6 +1261,11 @@ fn signed_block_decoders_keep_a_nested_instruction_type_name_opaque() {
     else {
         panic!("one external entrypoint");
     };
+    assert_eq!(
+        transaction.carried_authority_witness().encode(),
+        witness,
+        "the rewrite carries the witness field through"
+    );
     let crate::transaction::Executable::Instructions(instructions) = transaction.instructions()
     else {
         panic!("an instruction executable");
@@ -1423,23 +1461,34 @@ fn canonical_wire_roundtrips_genesis_block() {
     assert_eq!(decoded, block);
 }
 #[test]
-fn framed_decode_counts_canonical_size_before_materialization() {
+fn framed_decode_requires_exact_canonical_size_and_content() {
     let keypair = checked_random_keypair();
     let block = builder::BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0))
         .build_with_signature(0, keypair.private_key());
     let wire = block.encode_wire().unwrap();
     assert_eq!(decode_framed_signed_block(&wire).unwrap(), block);
     // Give the actual layered decoder a complete, valid payload but a
-    // smaller claimed original frame. Its canonical output would expand
-    // beyond that source: refuse before constructing comparison buffers.
-    let error =
-        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wire[..wire.len() - 1])
-            .unwrap_err();
+    // smaller claimed original frame. Neither an overrun nor a trailing
+    // byte can satisfy the streaming comparison.
+    let error = decode_framed_versioned_signed_block_inner(
+        wire[0],
+        &wire[1..],
+        &wire[..wire.len() - 1],
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("canonical"), "{error}");
+    let mut longer = wire.clone();
+    longer.push(0);
+    assert!(matches!(
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &longer, None),
+        Err(NoritoFrameError::NonCanonicalEncoding)
+    ));
     let mut wrong_identity = wire.clone();
     wrong_identity[0] ^= 1;
     assert!(
-        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wrong_identity,).is_err(),
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wrong_identity, None)
+            .is_err(),
         "equal byte count never substitutes for exact canonical equality"
     );
     // The other source has the same extent, version and a valid checksum of its
@@ -1450,9 +1499,63 @@ fn framed_decode_counts_canonical_size_before_materialization() {
     let checksum = norito_crc64(&different[payload_start..]);
     different[32..40].copy_from_slice(&checksum.to_le_bytes());
     assert!(matches!(
-        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &different),
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &different, None),
         Err(NoritoFrameError::NonCanonicalEncoding)
     ));
+}
+#[test]
+fn framed_decode_preserves_metered_count_and_comparison() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let key = checked_random_keypair();
+    let block = builder::BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0))
+        .build_with_signature(0, key.private_key());
+    let wire = block.encode_wire().unwrap();
+    let measured = |reference: bool, operations| {
+        let mut budget = EncodeWorkBudget::new(usize::MAX, operations);
+        let result = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(
+                EncodeWorkLimits {
+                    max_frame_bytes: 1 << 20,
+                    max_byte_visits: usize::MAX,
+                    max_operations: operations,
+                    max_depth: 256,
+                },
+                || {
+                    let frame = &wire[1..];
+                    let decoded = if reference {
+                        let block =
+                            norito::core::from_bytes_view(frame)?.decode::<SignedBlock>()?;
+                        let length = {
+                            let _flags =
+                                norito::core::DecodeFlagsGuard::enter(default_encode_flags());
+                            norito::core::encoded_payload_len(&block)?
+                        };
+                        assert_eq!(length + norito::core::Header::SIZE, frame.len());
+                        norito::verify_exact_canonical_frame(&block, frame)?;
+                        block
+                    } else {
+                        decode_framed_versioned_signed_block_inner(wire[0], frame, &wire, None)?
+                    };
+                    assert_eq!(decoded, block);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        if operations == usize::MAX {
+            assert!(result.is_ok(), "{result:?}");
+        }
+        (
+            format!("{result:?}"),
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    for operations in [1, 64, usize::MAX] {
+        assert_eq!(measured(false, operations), measured(true, operations));
+    }
 }
 #[test]
 fn set_da_commitments_updates_header_hash() {

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Text;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Norito;
 
 namespace Hyperledger.Iroha.Transactions;
@@ -14,6 +15,12 @@ namespace Hyperledger.Iroha.Transactions;
 /// validated inputs to the wire model and encode through this class, so the builder and the
 /// decoder share one definition of every envelope shape in both the compact and the dense layout
 /// (<c>norito.md</c>, "Dense layout").
+/// </para>
+/// <para>
+/// A signed transaction carries its authority witness as its fourth field, outside the payload
+/// and the transaction hash (<c>specs/account_id_commitment.md</c> section 5.2). The decoder
+/// requires a single-key witness that builds the authority: a multisig authority needs a
+/// signature bundle, which is not modeled.
 /// </para>
 /// <para>
 /// Decoding is strict: each value has exactly one encoding, so a decoded transaction must
@@ -32,8 +39,6 @@ internal static class TransactionWireCodec
 
     private const uint DomainNetworkTag = 0;
     private const uint DomainGenesisTag = 1;
-    private const uint ControllerSingleTag = 0;
-    private const uint ControllerMultisigTag = 1;
     private const uint ExecutableInstructionsTag = 0;
     private const uint ExecutableContractCallTag = 1;
     private const uint ExecutableIvmTag = 2;
@@ -55,17 +60,19 @@ internal static class TransactionWireCodec
         return EncodeSignedTransaction(
             transaction.Payload.Layout,
             transaction.Signature,
-            EncodePayload(transaction.Payload));
+            EncodePayload(transaction.Payload),
+            transaction.AuthorityWitness);
     }
 
     /// <summary>
-    /// The single-signature signed transaction: the signature, the already encoded payload and an
-    /// absent multisig bundle.
+    /// The single-signature signed transaction: the signature, the already encoded payload, an
+    /// absent multisig bundle and the authority witness.
     /// </summary>
     internal static byte[] EncodeSignedTransaction(
         NoritoWireLayout layout,
         ReadOnlySpan<byte> signature,
-        ReadOnlySpan<byte> payload)
+        ReadOnlySpan<byte> payload,
+        WireAuthorityWitness authorityWitness)
     {
         var transactionSignature = new CanonicalNoritoWriter(layout);
         transactionSignature.WriteField(EncodeConstVec(layout, signature));
@@ -74,6 +81,7 @@ internal static class TransactionWireCodec
         writer.WriteField(transactionSignature.ToArray());
         writer.WriteField(payload);
         writer.WriteField(EncodeNone(layout));
+        writer.WriteField(AuthorityWitnessCodec.Encode(layout, authorityWitness));
         return writer.ToArray();
     }
 
@@ -83,7 +91,7 @@ internal static class TransactionWireCodec
         var layout = payload.Layout;
         var writer = new CanonicalNoritoWriter(layout);
         writer.WriteField(EncodeDomain(layout, payload.NetworkId, genesis: payload.IsGenesisDomain));
-        writer.WriteField(EncodeAccountController(layout, payload.Authority));
+        writer.WriteField(AccountIdCodec.Encode(layout, payload.Authority));
         writer.WriteField(EncodeUInt64(layout, payload.CreationTimeMilliseconds));
         writer.WriteField(EncodeExecutable(layout, payload.Executable));
         writer.WriteField(EncodeOptionUInt64(layout, payload.TimeToLiveMilliseconds));
@@ -115,41 +123,6 @@ internal static class TransactionWireCodec
 
         writer.WriteEnumTag(DomainNetworkTag);
         writer.WriteField(networkId);
-        return writer.ToArray();
-    }
-
-    internal static byte[] EncodeAccountController(NoritoWireLayout layout, WireAccountController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        var writer = new CanonicalNoritoWriter(layout);
-        switch (controller)
-        {
-            case WireSingleKeyController single:
-                writer.WriteEnumTag(ControllerSingleTag);
-                writer.WriteField(EncodeConstVec(layout, single.TaggedPublicKey));
-                break;
-            case WireMultisigController multisig:
-                var members = new CanonicalNoritoWriter(layout);
-                members.WriteSequenceLength(checked((ulong)multisig.Members.Count));
-                foreach (var member in multisig.Members)
-                {
-                    var memberWriter = new CanonicalNoritoWriter(layout);
-                    memberWriter.WriteField(EncodeConstVec(layout, member.TaggedPublicKey));
-                    memberWriter.WriteField(EncodeUInt16(layout, member.Weight));
-                    members.WriteField(memberWriter.ToArray());
-                }
-
-                var policy = new CanonicalNoritoWriter(layout);
-                policy.WriteField([multisig.Version]);
-                policy.WriteField(EncodeUInt16(layout, multisig.Threshold));
-                policy.WriteField(members.ToArray());
-                writer.WriteEnumTag(ControllerMultisigTag);
-                writer.WriteField(policy.ToArray());
-                break;
-            default:
-                throw new ArgumentException("Unknown account controller.", nameof(controller));
-        }
-
         return writer.ToArray();
     }
 
@@ -335,7 +308,7 @@ internal static class TransactionWireCodec
                 break;
             case WireSponsorFeePayment sponsor:
                 var programId = new CanonicalNoritoWriter(layout);
-                programId.WriteField(EncodeAccountController(layout, sponsor.Sponsor));
+                programId.WriteField(AccountIdCodec.Encode(layout, sponsor.Sponsor));
                 programId.WriteField(EncodeString(layout, sponsor.ProgramName));
                 body.WriteField(programId.ToArray());
                 body.WriteField(EncodeUInt64(layout, sponsor.ProgramRevision));
@@ -435,6 +408,20 @@ internal static class TransactionWireCodec
     // ---- Decoding ----
 
     /// <summary>
+    /// The authority field of an encoded transaction payload (its second field), for the
+    /// witness binding check of a reader that keeps the payload opaque.
+    /// </summary>
+    internal static ReadOnlySpan<byte> PayloadAuthorityField(
+        ReadOnlySpan<byte> payload,
+        string parameterName,
+        NoritoWireLayout layout)
+    {
+        var reader = new CanonicalNoritoReader(payload, "TransactionPayload", parameterName, layout);
+        _ = reader.ReadField("domain");
+        return reader.ReadField("authority");
+    }
+
+    /// <summary>
     /// Strictly decodes one bare signed transaction in <paramref name="layout"/>. Truncated input,
     /// trailing bytes, another layout's bytes and every non-canonical encoding are refused.
     /// </summary>
@@ -454,6 +441,7 @@ internal static class TransactionWireCodec
         var signatureField = reader.ReadField("signature");
         var payloadField = reader.ReadField("payload");
         var multisigField = reader.ReadField("multisig_signatures");
+        var witnessField = reader.ReadField("authority_witness");
         reader.RequireEnd();
 
         var wrapper = new CanonicalNoritoReader(signatureField, "TransactionSignature", parameterName, layout);
@@ -468,7 +456,30 @@ internal static class TransactionWireCodec
             parameterName,
             layout);
 
-        var decoded = new WireSignedTransaction(signature, ReadPayload(payloadField, layout, parameterName));
+        var payload = ReadPayload(payloadField, layout, parameterName);
+        // Section 5.3: a protocol authority is refused first (W1); a multisig authority needs a
+        // signature bundle (W2b), which is not modeled.
+        if (payload.Authority.AddressClass == AddressClass.Protocol)
+        {
+            throw new ArgumentException("A protocol account cannot be a transaction authority.", parameterName);
+        }
+
+        if (payload.Authority.AddressClass == AddressClass.MultiSig)
+        {
+            throw new ArgumentException(
+                "A multisig transaction authority requires a multisig signature bundle, which the managed decoder does not model.",
+                parameterName);
+        }
+
+        var witness = AuthorityWitnessCodec.Decode(witnessField, "SignedTransaction.authority_witness", parameterName, layout);
+        if (!AuthorityWitnessCodec.Binds(witness, payload.Authority))
+        {
+            throw new ArgumentException(
+                "SignedTransaction.authority_witness does not build the transaction authority.",
+                parameterName);
+        }
+
+        var decoded = new WireSignedTransaction(signature, payload, witness);
         RequireCanonical(EncodeSignedTransaction(decoded), bytes, "Signed transaction", parameterName);
         return decoded;
     }
@@ -550,7 +561,7 @@ internal static class TransactionWireCodec
         return new WireTransactionPayload(
             layout,
             DecodeDomain(domain, parameterName, layout),
-            DecodeAccountController(authority, "TransactionPayload.authority", parameterName, layout),
+            AccountIdCodec.Decode(authority, "TransactionPayload.authority", parameterName, layout),
             DecodeUInt64(creationTime, "TransactionPayload.creation_time_ms", parameterName),
             DecodeExecutable(executable, parameterName, layout),
             timeToLiveMilliseconds,
@@ -581,60 +592,6 @@ internal static class TransactionWireCodec
                 return null;
             default:
                 throw new ArgumentException($"TransactionDomain has unknown discriminant {tag}.", parameterName);
-        }
-    }
-
-    private static WireAccountController DecodeAccountController(
-        ReadOnlySpan<byte> bytes,
-        string context,
-        string parameterName,
-        NoritoWireLayout layout)
-    {
-        var reader = new CanonicalNoritoReader(bytes, context, parameterName, layout);
-        var tag = reader.ReadEnumTag("discriminant");
-        var body = reader.ReadField("controller");
-        reader.RequireEnd();
-        switch (tag)
-        {
-            case ControllerSingleTag:
-                return new WireSingleKeyController(
-                    DecodeConstVec(body, $"{context}.public_key", parameterName, layout));
-            case ControllerMultisigTag:
-                var policy = new CanonicalNoritoReader(body, $"{context}.policy", parameterName, layout);
-                var version = policy.ReadField("version");
-                var threshold = policy.ReadField("threshold");
-                var membersField = policy.ReadField("members");
-                policy.RequireEnd();
-                if (version.Length != 1)
-                {
-                    throw new ArgumentException($"{context}.policy.version must be one byte.", parameterName);
-                }
-
-                var members = new CanonicalNoritoReader(membersField, $"{context}.policy.members", parameterName, layout);
-                var count = members.ReadBoundedSequenceLength("count", minimumElementBytes: 1);
-                var decoded = new List<WireMultisigMember>();
-                for (var index = 0; index < count; index++)
-                {
-                    var member = new CanonicalNoritoReader(
-                        members.ReadField($"[{index}]"),
-                        $"{context}.policy.members[{index}]",
-                        parameterName,
-                        layout);
-                    var publicKey = member.ReadField("public_key");
-                    var weight = member.ReadField("weight");
-                    member.RequireEnd();
-                    decoded.Add(new WireMultisigMember(
-                        DecodeConstVec(publicKey, $"{context}.policy.members[{index}].public_key", parameterName, layout),
-                        DecodeUInt16(weight, $"{context}.policy.members[{index}].weight", parameterName)));
-                }
-
-                members.RequireEnd();
-                return new WireMultisigController(
-                    version[0],
-                    DecodeUInt16(threshold, $"{context}.policy.threshold", parameterName),
-                    decoded.AsReadOnly());
-            default:
-                throw new ArgumentException($"{context} has unknown discriminant {tag}.", parameterName);
         }
     }
 
@@ -810,7 +767,7 @@ internal static class TransactionWireCodec
                 var name = programId.ReadField("name");
                 programId.RequireEnd();
                 return new WireSponsorFeePayment(
-                    DecodeAccountController(sponsor, "FeePaymentIntent.program_id.sponsor", parameterName, layout),
+                    AccountIdCodec.Decode(sponsor, "FeePaymentIntent.program_id.sponsor", parameterName, layout),
                     DecodeString(name, "FeePaymentIntent.program_id.name", parameterName, layout),
                     DecodeUInt64(revision, "FeePaymentIntent.program_revision", parameterName),
                     DecodeFeeChargeLimits(limits, parameterName, layout),
@@ -974,7 +931,7 @@ internal static class TransactionWireCodec
         }
     }
 
-    private static ushort DecodeUInt16(ReadOnlySpan<byte> bytes, string context, string parameterName) =>
+    internal static ushort DecodeUInt16(ReadOnlySpan<byte> bytes, string context, string parameterName) =>
         bytes.Length == sizeof(ushort)
             ? BinaryPrimitives.ReadUInt16LittleEndian(bytes)
             : throw new ArgumentException($"{context} must be {sizeof(ushort)} bytes.", parameterName);

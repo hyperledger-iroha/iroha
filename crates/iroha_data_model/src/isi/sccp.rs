@@ -140,6 +140,87 @@ pub struct RecordSccpMessage {
 }
 impl crate::seal::Instruction for RecordSccpMessage {}
 
+/// Irrevocably contribute the authority's XOR to an open quarantine shortfall.
+///
+/// This creates no outbound message, withdrawal right or claim against the route.
+/// Both the quarantine and the original liability are signed preconditions.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(no_fast_from_json, deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::isi::sccp::FundSccpReconciliationV1")]
+pub struct FundSccpReconciliationV1 {
+    /// External network of the affected route.
+    pub network: SccpNetworkV1,
+    /// Quarantined deployment revision receiving the contribution.
+    pub revision: u32,
+    /// Exact certificate authorizing that revision's permanent quarantine.
+    pub quarantine_certificate_id: [u8; 32],
+    /// Opening timestamp of the sole reconciliation, in ledger milliseconds.
+    pub opened_at_ms: u64,
+    /// Liability in Taira units before funding. Another contribution invalidates this quote.
+    #[norito(json = "crate::json_helpers::u128_string")]
+    pub expected_liability: u128,
+    /// Positive XOR contribution in exact Taira units, with no rounding.
+    pub amount: Numeric,
+}
+impl crate::seal::Instruction for FundSccpReconciliationV1 {}
+impl FundSccpReconciliationV1 {
+    /// Governed instruction identity for voluntary funding.
+    pub const WIRE_ID: &'static str = "iroha.sccp.fund_reconciliation.v1";
+}
+
+/// Authenticate destination committee rotation against the original certified Taira header.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(no_fast_from_json, deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::isi::sccp::ProveSccpRotationV1")]
+pub struct ProveSccpRotationV1 {
+    /// External network providing the finalized event.
+    pub network: SccpNetworkV1,
+    /// Deployment revision that emitted the event.
+    pub revision: u32,
+    /// Bounded light-client proof of the rotation.
+    pub proof: SccpSourceProofBytesV1,
+    /// Exact 221-byte SCCP finality header X.
+    pub header: [u8; 221],
+    /// Certified result-body digest combined with the original header.
+    pub result_body: [u8; 32],
+    /// Original anchor witness for a height in a completed history chunk.
+    #[norito(required)]
+    pub anchor: Option<SccpAnchorWitnessV1>,
+}
+impl crate::seal::Instruction for ProveSccpRotationV1 {}
+impl ProveSccpRotationV1 {
+    /// Governed instruction identity for authenticated rotation.
+    pub const WIRE_ID: &'static str = "iroha.sccp.prove_rotation.v1";
+}
+
 /// Prove an inbound burn, then attempt settlement (§4.12.1).
 #[derive(
     Debug,
@@ -480,6 +561,22 @@ impl_aos_decode_from_slice!(RecordSccpMessage {
     amount: Numeric,
     recipient: Vec<u8>,
 });
+impl_aos_decode_from_slice!(FundSccpReconciliationV1 {
+    network: SccpNetworkV1,
+    revision: u32,
+    quarantine_certificate_id: [u8; 32],
+    opened_at_ms: u64,
+    expected_liability: u128,
+    amount: Numeric,
+});
+impl_aos_decode_from_slice!(ProveSccpRotationV1 {
+    network: SccpNetworkV1,
+    revision: u32,
+    proof: SccpSourceProofBytesV1,
+    header: [u8; 221],
+    result_body: [u8; 32],
+    anchor: Option<SccpAnchorWitnessV1>,
+});
 impl_aos_decode_from_slice!(SubmitSccpInboundMessageV1 {
     network: SccpNetworkV1,
     revision: u32,
@@ -566,6 +663,24 @@ mod tests {
             }),
         };
         check(&evidence);
+        check(&FundSccpReconciliationV1 {
+            network: ETH,
+            revision: 1,
+            quarantine_certificate_id: [2; 32],
+            opened_at_ms: 3,
+            expected_liability: u128::MAX,
+            amount: Numeric::new(100_u64, 9),
+        });
+        for anchor in [None, evidence.anchor] {
+            check(&ProveSccpRotationV1 {
+                network: ETH,
+                revision: 1,
+                proof: proof(),
+                header: evidence.header,
+                result_body: [3; 32],
+                anchor,
+            });
+        }
         check(&SubmitSccpForgeryEvidenceV1 {
             anchor: None,
             ..evidence

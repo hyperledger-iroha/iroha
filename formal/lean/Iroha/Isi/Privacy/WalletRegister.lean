@@ -3,7 +3,10 @@ import Iroha.Isi.Privacy.Bridge
 
 /-! Permanent registration of one exact KAGEMUSHA reserve bucket. An equal retry checks
 both original records and returns before incrementing either reference count. Other
-custody indexes are read through the numeric asset owner's decoded projections. -/
+custody indexes are read through the numeric asset owner's decoded projections.
+The reserve key is a pure function of the complete asset bucket. A payment may
+reuse its unmetered derivation for the same account, definition and scope. The
+owner index and registration are always reread and validated on this World. -/
 namespace Iroha.Isi.Privacy.Wallet.Registry
 open Iroha.Isi.Asset (Numeric.Custody)
 
@@ -146,7 +149,7 @@ theorem installed (h : (exec c a p).run w = .ok ((),out)) (hd : decode c p = som
   simp [existing,bump,putRow]
 
 isi "iroha.kagemusha.wallet.ledger.v1" / "Register" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1", "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::pub(crate) fn register(", "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn require_asset(", "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn insert_immutable(", "crates/iroha_core/src/kagemusha_wallet_v1/custody.rs::pub fn reserve_registration(", "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_kagemusha_reserve_available("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1", "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::pub(crate) fn register(", "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn require_asset(", "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn insert_immutable(", "crates/iroha_core/src/kagemusha_wallet_v1/custody.rs::pub fn reserve_registration(", "crates/iroha_core/src/kagemusha_wallet_v1/custody.rs::pub(crate) fn reserve_registration_for_payment(", "crates/iroha_core/src/kagemusha_wallet_v1/custody.rs::fn projected_key(", "crates/iroha_core/src/kagemusha_wallet_v1/storage.rs::pub(super) fn reserve_key(", "crates/iroha_core/src/fastpq/transfer_digest_plan/accounts.rs::pub(crate) fn reserve_projection(", "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_kagemusha_reserve_source(", "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_kagemusha_reserve_available("]
   model := exec
   characterization := [success]
   effects := [within]

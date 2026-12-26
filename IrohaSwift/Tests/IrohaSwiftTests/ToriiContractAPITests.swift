@@ -16,13 +16,14 @@ final class ToriiContractAPITests: XCTestCase {
     private func detachedSignatureB64() throws -> String {
         try signingKeypair.sign(IrohaHash.hash(contractTransactionPayload)).base64EncodedString()
     }
-    private let merchantAccount = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+    private let merchantAccount = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
     private let contractAlias = "bisp::hbl.sbp"
     private let contractAddress = "irohac1qyqqqqqqqqqqqqz6putm9wv6wkf4r22v02ktg4af7n3n7egd607g2"
     private let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
     private let codeHash = String(repeating: "a", count: 63) + "b"
     private let abiHash = String(repeating: "b", count: 64)
-    private let payloadDigest = "180cfc3bcd8ac21e73becfc0ce45618853171b0a20d4db52fac65c6cdd262ddc"
+    // Torii contract_payload_digest_hex over the amount and the merchant’s committed account ID.
+    private let payloadDigest = "5a0048af362f3da2ae70dd10af8eb9d24740b1513a19801f951b9c438acc3c0e"
     private var contractTransactionPayload: Data {
         try! CanonicalUnsignedTransactionTestSupport.contractPayload(
             request: detachedRequest(),
@@ -815,6 +816,36 @@ final class ToriiContractAPITests: XCTestCase {
             } catch {}
         }
         XCTAssertEqual(calls, 1)
+    }
+
+    func testDetachedContractCallRejectsMisroutedOrContradictoryAcknowledgement() async throws {
+        for (code, misrouted) in [(200, true), (400, true), (200, false)] {
+            var calls = 0
+            StubURLProtocol.handler = { request in
+                calls += 1
+                if calls == 1 {
+                    return try self.response(for: request, json: self.contractCallResponse(submitted: false))
+                }
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "rejected" }
+                let url = misrouted ? URL(string: "https://other.example/v1/contracts/call")! : request.url!
+                return (
+                    HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!,
+                    try JSONSerialization.data(withJSONObject: self.contractCallResponse(submitted: true))
+                )
+            }
+            let client = makeClient()
+            let draft = try await client.prepareDetachedContractCall(detachedRequest())
+            do {
+                _ = try await client.submitDetachedContractCall(
+                    draft, publicKeyHex: signingPublicKeyHex, signatureB64: try detachedSignatureB64()
+                )
+                XCTFail("An inconsistent reply cannot confirm a detached contract call")
+            } catch ToriiClientError.invalidPayload(let message) {
+                XCTAssertTrue(message.contains(misrouted ? "response URL" : "rejection header"))
+            }
+            XCTAssertEqual(calls, 2)
+        }
     }
 
     func testDetachedSubmitRejectsTamperedReceiptAndPipelineBindings() async throws {

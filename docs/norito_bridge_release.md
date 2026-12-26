@@ -65,7 +65,7 @@ that workflow for local release verification.
 - Access to the Hyperledger Iroha release signing keys for tagging Swift artifacts.
 
 Authenticated native builds also require `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY`
-to select `bpng-taira-v7`, `cbsi-release-v1` or `application-release-v1`, together with
+to select `boi-taira-v1`, `cbsi-release-v1` or `application-release-v1`, together with
 `MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` containing the independently
 selected, nonzero lowercase 32-byte public signer key. The same pair is embedded
 in every slice and bound into its build evidence; retired authority identifiers
@@ -117,7 +117,7 @@ are rejected.
    `$NORITO_BRIDGE_OUT_DIR/NoritoBridge.xcframework/NoritoBridge.artifacts.json`; the companion
    `$NORITO_BRIDGE_OUT_DIR/NoritoBridge.artifacts.json` path is a stable relative symlink to that file, so
    one atomic XCFramework exchange publishes the binaries and manifest together. The
-   manifest binds exact native bridge ABI 33, the mandatory privacy build recipe,
+   manifest binds exact native bridge ABI 34, the mandatory privacy build recipe,
    source commit and fingerprint, embedded source commit, header digest,
    required-symbol inventory, and per-slice SHA-256 hashes. Ordinary builds embed
    their own commit. An exact mechanical fallback-pin child embeds its parent commit,
@@ -150,6 +150,12 @@ are rejected.
    exact repository/tool provenance, artifact inventory, manifest link, locks,
    and loader preimage verification remain mandatory. Release commands keep the
    clean-source default.
+   `MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG` turns source mismatches of a local demo build
+   into log entries and leaves no mark in the artifact. Archive creation, archive
+   verification, release packaging, Android publication and the `:client-android`
+   release and publish tasks refuse to run while it is set; the builder, pin owner
+   and artifact checker accept it only with
+   `--allow-dirty-source` or `--local-integration`.
    The Cargo target, artifact, build, and archive-parent directories must already
    exist as owned, writable, non-symbolic canonical directories. The archive output
    itself must be absent, and the external build directory used for retained archive
@@ -210,7 +216,7 @@ are rejected.
 
    Before releasing its authenticated artifact-publication lock, the builder invokes
    the sole archive owner on the generation it just published. The owner retains a
-   unique source snapshot and re-authenticates the exact ABI-33 inventory,
+   unique source snapshot and re-authenticates the exact ABI-34 inventory,
    recomputes source and tool provenance, verifies each Mach-O architecture and the
    required/forbidden export policy with the sealed Xcode toolchain, sorts entries,
    stores them without host-zlib variance, normalizes modes and ZIP timestamps from
@@ -264,7 +270,7 @@ are rejected.
    `--sdk-scratch` directories outside source. It stages the checked-in
    `scripts/fixtures/swift_release_consumers` executables and uses `swift run
    --configuration release` for both. The public SDK consumer adds no direct
-   native-target references or unsafe linker flags. Both execute ABI-33 native
+   native-target references or unsafe linker flags. Both execute ABI-34 native
    cryptography and Connect key agreement; the SDK also checks canonical JSON,
    BLAKE3 and AEAD. Either build or runtime failure stops the Apple release gate.
 
@@ -320,7 +326,7 @@ application can depend on `IrohaSwift` without unsafe linker flags. Qualify both
 the authenticated ZIP consumer and a separate ordinary SDK dependency in
 Release. The SDK consumer must execute native key generation, public-key
 derivation and directional-key agreement, reject an all-zero peer key, and
-admit exact ABI 33. A library-only build does not establish this execution.
+admit exact ABI 34. A library-only build does not establish this execution.
 
 Publish the immutable `NoritoBridge-v<version>.xcframework.zip` with its
 authenticated manifest/checksum inventory and reviewed package source. Retain
@@ -346,7 +352,7 @@ do not establish physical-device qualification.
   retained but may differ because those orchestration tools remain outside the
   hermetic Cargo invocation. Release builds must not use these modes.
 - `.github/workflows/mobile_sdk_artifacts.yml` runs the packaging and artifact
-  checkers on `macos-15`, uploads the generated archives, and publishes release
+  checkers on `macos-14`, uploads the generated archives, and publishes release
   assets for `v*` tags.
 - `ci/check_swift_samples.sh` gates the Swift demos against the freshly
   generated framework.
@@ -370,7 +376,7 @@ ignored `target/norito-bridge-local/` directory. Create owned canonical mode-070
 `cargo`, `build`, `artifacts`, and `projections` directories there, and use the first
 three as the explicit Cargo, build, and output roots. Reuse this fixed Cargo lane.
 The builder still performs all five real Apple builds, source/lock/tool seals,
-consumer links, ABI-33 checks and atomic artifact exchange. It does not clean Cargo.
+consumer links, ABI-34 checks and atomic artifact exchange. It does not clean Cargo.
 Select the current root graph explicitly with `--lockfile-path "$PWD/Cargo.lock"`
 for the builder, pin owner and artifact checker. This local-only route retains
 `--locked --offline` and the source/lock identity checks; it never changes the

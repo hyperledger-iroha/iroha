@@ -1,4 +1,4 @@
-//! Issuer freshness regressions without finalized-source or spend admission.
+//! Current deployment and issuer checks independent of finalized source admission.
 
 use super::*;
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     IntoKeyValue, Registrable,
-    account::{Account, AccountId},
+    account::{Account, AccountController, AccountId},
     asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId},
     block::BlockHeader,
     isi::space_directory::{PublishSpaceDirectoryManifest, RevokeSpaceDirectoryManifest},
@@ -29,6 +29,7 @@ use iroha_data_model::{
 use iroha_executor_data_model::permission::nexus::CanPublishSpaceDirectoryManifestForUaid;
 use iroha_model_base::topology::{DataSpaceId, LaneId};
 use iroha_primitives::numeric::Quantity;
+use ivm::PreparedContract;
 use std::{num::NonZeroU64, sync::Arc};
 
 struct Fixture {
@@ -75,6 +76,9 @@ fn fixture() -> Fixture {
     )
     .build(&issuer_account);
     let mut world = World::with([], [account], [definition]);
+    world.record_account_controllers_for_tests([AccountController::single(
+        issuer.public_key().clone(),
+    )]);
     let mut manifest = SpaceDirectoryManifestRecord::new(AssetPermissionManifest {
         version: ManifestVersion::default(),
         uaid: issuer_uaid,
@@ -152,7 +156,7 @@ fn fixture() -> Fixture {
             asset_definition_id: asset,
             kind: "transfer".into(),
             from: handle.subject.account.clone(),
-            to: "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76".into(),
+            to: iroha_test_samples::BOB_ID.to_string(),
             amount: Some(Quantity::from(5_u64)),
         },
     };
@@ -174,8 +178,8 @@ fn fixture() -> Fixture {
         block_header_hash: HashOf::from_untyped_unchecked(Hash::new(b"source block")),
         quorum_certificate_digest: Hash::new(b"source QC"),
         committee_digest: Hash::new(b"source committee"),
-        pre_state_root: Hash::new(b"source prestate"),
-        post_state_root: Hash::new(b"source poststate"),
+        pre_state_root: Hash::new(b"source prestate").into(),
+        post_state_root: Hash::new(b"source poststate").into(),
         transaction_set_digest: Hash::new(b"source transaction set"),
         da_manifest_digest: Hash::new(b"source DA"),
     };
@@ -261,6 +265,46 @@ fn fixture() -> Fixture {
     }
 }
 
+/// Reuse a complete signing template in the certified source transfer tests.
+pub(in crate::state) fn signed_spend_template() -> (AxtAnchoredSpendV1, KeyPair) {
+    let Fixture { spend, issuer, .. } = fixture();
+    (spend, issuer)
+}
+
+/// Re-sign all the public claim mirrors after changing an ordered spend.
+pub(in crate::state) fn sign_public_spend(
+    mut draft: AxtAnchoredSpendDraftV1,
+    anchor: AxtFinalizedSpendAnchorV1,
+    nonce: AxtSpendNonceV1,
+    issuer: &KeyPair,
+) -> AxtAnchoredSpendV1 {
+    draft.source_receipt.finalized_anchor_digest = anchor.digest_v1();
+    draft.source_occurrence.source_success_receipt_digest = draft.source_receipt.digest_v1();
+    draft.amount.clone_from(&draft.intent.op.amount);
+    let op = &draft.intent.op;
+    let amount = op.amount.as_ref().unwrap();
+    let claim = compute_remote_spend_intent_commitment_v1(
+        AxtHandleReplayKey::from_handle(draft.intent.asset_dsid, &draft.handle),
+        &op.asset_definition_id,
+        &op.kind,
+        &op.from,
+        &op.to,
+        amount,
+    );
+    draft.source_occurrence.remote_spend_claim_commitment = claim;
+    let proof = draft.proof.as_mut().unwrap();
+    let mut envelope = norito::decode_canonical::<AxtProofEnvelope>(&proof.payload).unwrap();
+    envelope.committed_amount = amount.as_numeric().try_mantissa_u128();
+    let binding = envelope.fastpq_binding.as_mut().unwrap();
+    binding.source_tx_commitment = hex::encode(draft.source_occurrence.source_tx_commitment);
+    binding.remote_spend_intent_commitments = vec![claim];
+    proof.payload = norito::to_bytes(&envelope).unwrap();
+    let expiry = draft.handle.expiry_slot;
+    draft
+        .sign_by_issuer_v1(anchor, expiry, nonce, issuer.private_key())
+        .unwrap()
+}
+
 fn header(slot: u64) -> BlockHeader {
     BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, slot * 10, 0)
 }
@@ -271,9 +315,274 @@ fn verify(
 ) -> Result<(), AxtCurrentIssuerErrorV1> {
     transaction.verify_current_axt_spend_issuer_claims_v1(
         &fixture.spend,
-        &fixture.invocation,
+        fixture.invocation.code_hash(),
+        fixture.invocation.profile_id(),
         fixture.spend.draft.handle.axt_binding,
+        &mut AxtSpendProjectionV1::default(),
     )
+}
+
+#[test]
+fn current_issuer_requires_the_live_entrypoint_caller_and_abi() {
+    use crate::{
+        manifest_signing_test_support::ManifestSigningFixture,
+        smartcontracts::code::{
+            fetch_bound_contract_identity, register_code_bytes, register_manifest,
+        },
+    };
+    use iroha_data_model::smart_contract::ContractAddress;
+    use iroha_executor_data_model::permission::smart_contract::{
+        CanManageSmartContractCode, CanUseContractPermission,
+    };
+
+    let fixture = fixture();
+    let mut block = fixture.state.block(header(100));
+    let mut tx = block.transaction();
+    let caller = &fixture.issuer_account;
+    let dsid = fixture.spend.draft.intent.asset_dsid;
+    let address = ContractAddress::derive(tx.network_id(), caller, 42, dsid).unwrap();
+    tx.world
+        .add_account_permission(caller, CanManageSmartContractCode.into());
+    let code_hash = register_code_bytes(
+        caller,
+        dsid,
+        fixture.invocation.artifact().to_vec(),
+        &mut tx,
+    )
+    .expect("register the actual invocation");
+    let signing = ManifestSigningFixture::new();
+    let mut manifest = fixture.invocation.manifest().clone();
+    manifest.code_hash = Some(code_hash);
+    let manifest = manifest
+        .try_signed(
+            signing.context(),
+            signing.max_frame_bytes(),
+            &fixture.issuer,
+        )
+        .expect("sign invocation manifest");
+    let entrypoint = manifest
+        .entrypoints
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.name == "main")
+        .unwrap();
+    let declaration = entrypoint.authorization.clone();
+    register_manifest(caller, dsid, manifest, &mut tx).expect("register signed invocation");
+    tx.world
+        .bind_active_contract_subject_for_testing(address.clone(), code_hash);
+    let identity = fetch_bound_contract_identity(&tx, &address)
+        .unwrap()
+        .unwrap();
+    let authorization = ContractEntrypointAuthorizationSnapshot::new(
+        caller.clone(),
+        "main".into(),
+        declaration,
+        &identity,
+    );
+    let grant = Permission::from(CanUseContractPermission {
+        contract: address.clone(),
+        permission: "issuer_fixture_run".parse().unwrap(),
+    });
+    let check = |tx: &StateTransaction<'_, '_>, authority: &AccountId| {
+        tx.verify_current_axt_spend_authority_v1(
+            &fixture.spend,
+            fixture.spend.draft.handle.axt_binding,
+            authority,
+            &authorization,
+            &mut AxtSpendProjectionV1::default(),
+        )
+    };
+    tx.world.add_account_permission(caller, grant.clone());
+    check(&tx, caller).expect("live caller permission and current issuer");
+    assert!(check(&tx, &iroha_test_samples::BOB_ID).is_err());
+    assert!(tx.world.remove_account_permission(caller, &grant));
+    assert!(check(&tx, caller).is_err());
+    tx.world.add_account_permission(caller, grant);
+    let artifact = ContractArtifactId::for_address(&address, code_hash).unwrap();
+    tx.world
+        .contract_manifests
+        .get_mut(&artifact)
+        .unwrap()
+        .abi_hash = Some(Hash::new(b"unselected ABI"));
+    assert!(check(&tx, caller).is_err());
+}
+
+#[test]
+fn current_issuer_projects_ordered_nonces_sources_and_family_budget_without_writes() {
+    let fixture = fixture();
+    let mut block = fixture.state.block(header(100));
+    let tx = block.transaction();
+    let signed = |sub_nonce, nonce, delta_index| {
+        let mut draft = fixture.spend.draft.clone();
+        let mut handle = draft.handle.draft();
+        handle.sub_nonce = sub_nonce;
+        draft.handle = handle
+            .sign_by_issuer_v1(draft.handle.issuer_context, fixture.issuer.private_key())
+            .unwrap();
+        draft.source_occurrence.delta_index = delta_index;
+        draft.source_occurrence.pair_ordinal = delta_index;
+        sign_public_spend(
+            draft,
+            fixture.spend.authorization.anchor,
+            AxtSpendNonceV1::try_new([nonce; 32]).unwrap(),
+            &fixture.issuer,
+        )
+    };
+    let mut projected = AxtSpendProjectionV1::default();
+    let mut check = |spend: &AxtAnchoredSpendV1| {
+        tx.verify_current_axt_spend_issuer_claims_v1(
+            spend,
+            fixture.invocation.code_hash(),
+            fixture.invocation.profile_id(),
+            fixture.spend.draft.handle.axt_binding,
+            &mut projected,
+        )
+    };
+    assert_eq!(check(&fixture.spend), Ok(()));
+    assert_eq!(
+        check(&signed(3, 0x78, 1)),
+        Err(AxtCurrentIssuerErrorV1::HandleCounter)
+    );
+    assert_eq!(
+        check(&signed(2, 0x77, 1)),
+        Err(AxtCurrentIssuerErrorV1::NonceConsumed)
+    );
+    assert_eq!(
+        check(&signed(2, 0x78, 0)),
+        Err(AxtCurrentIssuerErrorV1::SourceTransferConsumed)
+    );
+    assert_eq!(check(&signed(2, 0x78, 1)), Ok(()));
+    assert_eq!(
+        check(&signed(3, 0x79, 2)),
+        Err(AxtCurrentIssuerErrorV1::Budget(
+            AxtHandleBudgetConsumeError::RemainingExceeded,
+        ))
+    );
+    let dsid = fixture.spend.draft.intent.asset_dsid;
+    assert_eq!(projected.counters[&dsid].next(), 3);
+    assert_eq!(projected.nonces.len(), 2);
+    assert_eq!(projected.transfers.len(), 2);
+    assert_eq!(projected.budgets.len(), 1);
+    assert_eq!(tx.world.axt_handle_counters.get(&dsid).unwrap().next(), 1);
+    assert!(tx.world.axt_spend_nonce_ledger.is_empty());
+    assert!(tx.world.axt_source_transfer_replay_ledger.is_empty());
+    assert!(tx.world.axt_handle_budget_ledger.is_empty());
+}
+
+#[test]
+fn current_issuer_rejects_replayed_source_handle_and_exhausted_family() {
+    use iroha_data_model::nexus::{AxtReplayRecord, AxtSourceTransferReplayRecordV1};
+
+    let fixture = fixture();
+    let mut block = fixture.state.block(header(100));
+    let handle = &fixture.spend.draft.handle;
+    let dsid = fixture.spend.draft.intent.asset_dsid;
+    let family = AxtHandleBudgetKey::from_handle(handle);
+    {
+        let mut tx = block.transaction();
+        let mut previous = fixture.spend.replay_key_v1();
+        previous.nonce = AxtSpendNonceV1::try_new([0x25; 32]).unwrap();
+        tx.world.axt_spend_nonce_ledger.insert(previous, 99);
+        tx.world.axt_source_transfer_replay_ledger.insert(
+            AxtSourceTransferReplayKeyV1::from_spend_v1(&fixture.spend).unwrap(),
+            AxtSourceTransferReplayRecordV1 {
+                issuer_nonce: previous,
+                consumed_slot: 99,
+            },
+        );
+        assert_eq!(
+            verify(&tx, &fixture),
+            Err(AxtCurrentIssuerErrorV1::SourceTransferConsumed)
+        );
+    }
+    {
+        let mut tx = block.transaction();
+        tx.world.axt_replay_ledger.insert(
+            AxtHandleReplayKey::from_handle(dsid, handle),
+            AxtReplayRecord {
+                dataspace: dsid,
+                budget_key: family.clone(),
+                used_slot: 99,
+                retain_until_slot: 101,
+            },
+        );
+        assert_eq!(
+            verify(&tx, &fixture),
+            Err(AxtCurrentIssuerErrorV1::HandleConsumed)
+        );
+    }
+    let mut tx = block.transaction();
+    let mut record = AxtHandleBudgetRecord::empty();
+    for _ in 0..2 {
+        record
+            .try_consume(&family, &Quantity::from(4_u64), 101)
+            .unwrap();
+    }
+    tx.world
+        .axt_handle_budget_ledger
+        .insert(family.clone(), record.clone());
+    assert_eq!(
+        verify(&tx, &fixture),
+        Err(AxtCurrentIssuerErrorV1::Budget(
+            AxtHandleBudgetConsumeError::RemainingExceeded
+        ))
+    );
+    assert_eq!(
+        tx.world.axt_handle_budget_ledger.get(&family),
+        Some(&record)
+    );
+}
+
+#[test]
+fn current_issuer_checks_da_and_expiry_and_refuses_even_signed_private_amounts() {
+    let mut fixture = fixture();
+    let mut block = fixture.state.block(header(100));
+    let tx = block.transaction();
+    let proof = fixture.spend.draft.proof.as_mut().unwrap();
+    let mut envelope = norito::decode_canonical::<AxtProofEnvelope>(&proof.payload).unwrap();
+    proof.expiry_slot = Some(101);
+    assert_eq!(
+        verify(&tx, &fixture),
+        Err(AxtCurrentIssuerErrorV1::Authentication(
+            AxtAnchoredSpendValidationErrorV1::Expiry,
+        ))
+    );
+    let proof = fixture.spend.draft.proof.as_mut().unwrap();
+    proof.expiry_slot = Some(100);
+    let da = envelope.da_commitment.replace([0x77; 32]);
+    proof.payload = norito::to_bytes(&envelope).unwrap();
+    assert_eq!(
+        verify(&tx, &fixture),
+        Err(AxtCurrentIssuerErrorV1::Authentication(
+            AxtAnchoredSpendValidationErrorV1::DaManifest,
+        ))
+    );
+    let mut draft = fixture.spend.draft.clone();
+    envelope.da_commitment = da;
+    envelope.committed_amount = None;
+    envelope.amount_commitment = Some([0x55; 32]);
+    draft.proof.as_mut().unwrap().payload = norito::to_bytes(&envelope).unwrap();
+    draft.intent.op.amount = None;
+    draft.amount = None;
+    draft.amount_commitment = envelope.amount_commitment;
+    fixture.spend = draft
+        .sign_by_issuer_v1(
+            fixture.spend.authorization.anchor,
+            100,
+            fixture.spend.authorization.nonce,
+            fixture.issuer.private_key(),
+        )
+        .expect("the issuer can sign a private claim");
+    assert_eq!(
+        verify(&tx, &fixture),
+        Err(AxtCurrentIssuerErrorV1::InvalidTransfer)
+    );
+    fixture.spend.draft.intent.op.amount = Some(Quantity::zero());
+    assert_eq!(
+        verify(&tx, &fixture),
+        Err(AxtCurrentIssuerErrorV1::InvalidTransfer)
+    );
 }
 
 #[test]
@@ -325,8 +634,10 @@ fn current_issuer_checks_both_signatures_without_reserving_state() {
     assert_eq!(
         transaction.verify_current_axt_spend_issuer_claims_v1(
             &tampered,
-            &fixture.invocation,
+            fixture.invocation.code_hash(),
+            fixture.invocation.profile_id(),
             tampered.draft.handle.axt_binding,
+            &mut AxtSpendProjectionV1::default(),
         ),
         Err(AxtCurrentIssuerErrorV1::Authentication(
             AxtAnchoredSpendValidationErrorV1::SpendSignature
@@ -337,8 +648,10 @@ fn current_issuer_checks_both_signatures_without_reserving_state() {
     assert_eq!(
         transaction.verify_current_axt_spend_issuer_claims_v1(
             &tampered,
-            &fixture.invocation,
+            fixture.invocation.code_hash(),
+            fixture.invocation.profile_id(),
             tampered.draft.handle.axt_binding,
+            &mut AxtSpendProjectionV1::default(),
         ),
         Err(AxtCurrentIssuerErrorV1::Authentication(
             AxtAnchoredSpendValidationErrorV1::HandleSignature
@@ -640,8 +953,10 @@ fn current_issuer_rejects_changed_policy_envelope_code_and_key() {
     assert_eq!(
         transaction.verify_current_axt_spend_issuer_claims_v1(
             &fixture.spend,
-            &fixture.invocation,
+            fixture.invocation.code_hash(),
+            fixture.invocation.profile_id(),
             AxtBinding::new([0x99; 32]),
+            &mut AxtSpendProjectionV1::default(),
         ),
         Err(AxtCurrentIssuerErrorV1::InvocationBinding)
     );
@@ -653,8 +968,10 @@ fn current_issuer_rejects_changed_policy_envelope_code_and_key() {
     assert_eq!(
         transaction.verify_current_axt_spend_issuer_claims_v1(
             &fixture.spend,
-            &other,
+            other.code_hash(),
+            other.profile_id(),
             fixture.spend.draft.handle.axt_binding,
+            &mut AxtSpendProjectionV1::default(),
         ),
         Err(AxtCurrentIssuerErrorV1::Authentication(
             AxtAnchoredSpendValidationErrorV1::HandleSignature
@@ -680,9 +997,22 @@ fn current_issuer_rejects_changed_policy_envelope_code_and_key() {
         .uaid_accounts
         .insert(uaid, changed_account_id.clone());
     let mut bindings = UaidDataspaceBindings::default();
-    bindings.bind_account(dsid, changed_account_id);
+    bindings.bind_account(dsid, changed_account_id.clone());
     transaction.world.uaid_dataspaces.insert(uaid, bindings);
     assert_ne!(fixture.issuer.public_key(), changed_key.public_key());
+    assert_eq!(
+        verify(&transaction, &fixture),
+        Err(AxtCurrentIssuerErrorV1::Issuer(
+            AxtIssuerResolutionError::IssuerControllerUnrevealed
+        ))
+    );
+    assert_eq!(
+        transaction.world.record_account_controller(
+            &changed_account_id,
+            &AccountController::single(changed_key.public_key().clone()),
+        ),
+        Ok(true)
+    );
     assert_eq!(
         verify(&transaction, &fixture),
         Err(AxtCurrentIssuerErrorV1::Authentication(

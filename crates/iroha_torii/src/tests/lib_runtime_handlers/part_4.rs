@@ -317,13 +317,13 @@ async fn backpressured_busy_rejection_cannot_block_proxy_response_dispatch() {
             panic!("valid BLS capacity response must reach exact actor backpressure: {other:?}")
         }
     }
-    let capacity_rejection_completed_inline: () =
-        super::reject_incoming_torii_proxy_request_capacity(
-            &network,
-            &busy_peer,
-            busy_request_id,
-            super::torii_proxy_test_deadline_unix_ms(),
-        );
+    let capacity_rejection_completed_inline: () = super::refuse_incoming_torii_proxy_request(
+        &network,
+        &busy_peer,
+        busy_request_id,
+        super::torii_proxy_test_deadline_unix_ms(),
+        super::IncomingProxyRefusal::Capacity,
+    );
     let () = capacity_rejection_completed_inline;
     let responder_key = checked_torii_test_ed25519_keypair(
         0xc6,
@@ -1581,6 +1581,79 @@ async fn push_device_writes_authenticate_before_media_and_body_decode() {
 }
 #[cfg(all(feature = "app_api", feature = "push"))]
 #[tokio::test]
+async fn push_registration_answers_every_refused_credential_alike() {
+    let (key_pair, account_id) = push_test_identity(6);
+    let (newcomer_keys, newcomer) = push_test_identity(7);
+    let _data_dir = crate::test_utils::TestDataDirGuard::new();
+    let app = mk_app_state_for_tests_with_world_and_push(
+        world_with_account(&account_id),
+        push_test_config(),
+    );
+    // Another key in the account's name, and an account that is not on the ledger.
+    for (account, key) in [(&account_id, &newcomer_keys), (&newcomer, &newcomer_keys)] {
+        let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
+        let request = mk_push_request(account, "t-refused");
+        let (method, uri, headers, body) =
+            signed_push_json(account, key, Method::POST, uri, &request);
+        let response =
+            super::handler_push_register_device(State(app.clone()), method, uri, headers, body)
+                .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let error = extract_error(response).await;
+        assert_eq!(error.code(), "push_auth_invalid");
+        assert_eq!(error.message(), "signed account request is invalid");
+    }
+    let bridge = app.push.as_ref().expect("push bridge configured");
+    assert!(bridge.registered_device("t-refused").is_none());
+    // Positive control: the account's own key is accepted.
+    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
+    let request = mk_push_request(&account_id, "t-accepted");
+    let (method, uri, headers, body) =
+        signed_push_json(&account_id, &key_pair, Method::POST, uri, &request);
+    let response =
+        super::handler_push_register_device(State(app), method, uri, headers, body).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+#[cfg(all(feature = "app_api", feature = "push"))]
+#[tokio::test]
+async fn push_authentication_returns_the_signing_account_or_one_refusal() {
+    let (key_pair, account_id) = push_test_identity(8);
+    let (stranger_keys, _) = push_test_identity(9);
+    let _data_dir = crate::test_utils::TestDataDirGuard::new();
+    let app = mk_app_state_for_tests_with_world_and_push(
+        world_with_account(&account_id),
+        push_test_config(),
+    );
+    let request = mk_push_request(&account_id, "t-direct");
+    let signed = |key: &KeyPair| {
+        let uri = "/v1/notify/devices".parse().expect("uri");
+        signed_push_json(&account_id, key, Method::POST, uri, &request)
+    };
+    let (method, uri, headers, body) = signed(&key_pair);
+    let verified =
+        super::push_authenticate_device_request(&app, &method, &uri, &headers, &body).await;
+    let Ok(verified) = verified else {
+        panic!("the account signed with its own key");
+    };
+    assert_eq!(verified.account, account_id);
+    assert_eq!(&verified.signer, key_pair.public_key());
+
+    let (_, _, foreign, _) = signed(&stranger_keys);
+    for (headers, code) in [
+        (HeaderMap::new(), "push_auth_required"),
+        (foreign, "push_auth_invalid"),
+    ] {
+        let refused =
+            super::push_authenticate_device_request(&app, &method, &uri, &headers, &body).await;
+        let Err(response) = refused else {
+            panic!("expected {code}");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(extract_error(response).await.code(), code);
+    }
+}
+#[cfg(all(feature = "app_api", feature = "push"))]
+#[tokio::test]
 async fn push_registration_rejects_body_account_mismatch_without_mutation() {
     let (signer_keys, signer) = push_test_identity(0x51);
     let (_other_keys, other) = push_test_identity(0x52);
@@ -1612,6 +1685,90 @@ async fn push_registration_rejects_body_account_mismatch_without_mutation() {
             .device_count(),
         0
     );
+}
+#[cfg(all(feature = "app_api", feature = "push"))]
+#[tokio::test]
+async fn push_device_publication_preserves_capacity_and_registration_order() {
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+    let _data_dir = crate::test_utils::TestDataDirGuard::new();
+    let (pair, account) = push_test_identity(17);
+    let mut app = mk_app_state_for_tests_with_world_and_push(
+        world_with_account(&account),
+        push_test_config(),
+    );
+    let hold = |state: Arc<iroha_core::state::State>| {
+        let (held_tx, held_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let holder = std::thread::spawn(move || {
+            state.with_held_header_for_reader_test(|_| {
+                held_tx.send(()).expect("notify original writer acquired");
+                let _ = release_rx.recv();
+            })
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("original header writer");
+        (release_tx, holder)
+    };
+    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("device URI");
+    let request = mk_push_request(&account, "t-publication");
+    let (method, path, headers, bytes) =
+        signed_push_json(&account, &pair, Method::POST, uri.clone(), &request);
+    Arc::get_mut(&mut app)
+        .expect("unique test app")
+        .query_queue_timeout = Duration::ZERO;
+    {
+        let register = || {
+            super::handler_push_register_device(
+                State(app.clone()),
+                method.clone(),
+                path.clone(),
+                headers.clone(),
+                bytes.clone(),
+            )
+        };
+        let (release, writer) = hold(app.state.clone());
+        let refused = register().await;
+        drop(release);
+        writer.join().expect("release writer");
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bridge = app.push.as_ref().expect("push bridge");
+        assert_eq!(bridge.device_count(), 0);
+        // A refused read cannot consume the request or change device state.
+        assert_eq!(register().await.status(), StatusCode::ACCEPTED);
+        assert_eq!(bridge.device_count(), 1);
+        assert_eq!(register().await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(bridge.device_count(), 1);
+    }
+    Arc::get_mut(&mut app)
+        .expect("unique test app")
+        .query_queue_timeout = Duration::from_secs(5);
+    let (method, path, headers, bytes) =
+        signed_push_json(&account, &pair, Method::DELETE, uri, &request);
+    let unregister = || {
+        super::handler_push_unregister_device(
+            State(app.clone()),
+            method.clone(),
+            path.clone(),
+            headers.clone(),
+            bytes.clone(),
+        )
+    };
+    let bridge = app.push.as_ref().expect("push bridge");
+    let (release, writer) = hold(app.state.clone());
+    let mut waiting = Box::pin(unregister());
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    assert_eq!(bridge.device_count(), 1);
+    drop(release);
+    let removed = waiting.await;
+    writer.join().expect("release writer");
+    assert_eq!(removed.status(), StatusCode::ACCEPTED);
+    assert_eq!(bridge.device_count(), 0);
+    assert_eq!(unregister().await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(bridge.device_count(), 0);
 }
 #[cfg(all(feature = "app_api", feature = "push"))]
 #[tokio::test]

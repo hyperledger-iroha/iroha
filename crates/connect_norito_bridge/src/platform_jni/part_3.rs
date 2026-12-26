@@ -65,6 +65,7 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_crypto_NativeSigner
     _class: jni::objects::JClass<'_>,
     network_id: jni::objects::JByteArray<'_>,
     authority: jni::objects::JByteArray<'_>,
+    authority_policy: jni::objects::JByteArray<'_>,
     reporting_account: jni::objects::JByteArray<'_>,
     change: jni::sys::jint,
     creation_time_ms: jni::sys::jlong,
@@ -73,11 +74,14 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_crypto_NativeSigner
     crate::platform_jni::with_java_env(env, |env| {
         java_native_account_read_permission_multisig_payload_hash(
             env,
-            network_id,
-            authority,
-            reporting_account,
-            change,
-            creation_time_ms,
+            JavaAccountReadPermission {
+                network_id,
+                authority,
+                authority_policy,
+                reporting_account,
+                change,
+                creation_time_ms,
+            },
             fee_payment_json,
         )
     })
@@ -88,6 +92,7 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_crypto_NativeSigner
     _class: jni::objects::JClass<'_>,
     network_id: jni::objects::JByteArray<'_>,
     authority: jni::objects::JByteArray<'_>,
+    authority_policy: jni::objects::JByteArray<'_>,
     reporting_account: jni::objects::JByteArray<'_>,
     change: jni::sys::jint,
     creation_time_ms: jni::sys::jlong,
@@ -97,11 +102,14 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_crypto_NativeSigner
     crate::platform_jni::with_java_env(env, |env| {
         java_native_finalize_account_read_permission_multisig(
             env,
-            network_id,
-            authority,
-            reporting_account,
-            change,
-            creation_time_ms,
+            JavaAccountReadPermission {
+                network_id,
+                authority,
+                authority_policy,
+                reporting_account,
+                change,
+                creation_time_ms,
+            },
             fee_payment_json,
             signature,
         )

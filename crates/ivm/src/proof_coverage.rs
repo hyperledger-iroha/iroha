@@ -294,7 +294,7 @@ pub struct OpenSemantic {
     pub subject: &'static str,
     /// Why the semantic is unmapped or unresolved today.
     pub reason: &'static str,
-    /// Source text proving each part of the open condition. Every citation
+    /// Source references for review of the open condition. Every citation
     /// must still be present in its file's non-test source: when one
     /// disappears the record is corrected, and it is deleted only once none
     /// remains.
@@ -307,6 +307,7 @@ const fn evidence(path: &'static str, symbol: &'static str) -> Citation {
 
 const CORE_HOST: &str = "crates/iroha_core/src/smartcontracts/ivm/host.rs";
 const ROOT_EFFECTS: &str = "crates/iroha_core/src/executor_execution_effects.rs";
+const PIPELINE_POLICY: &str = "crates/iroha_core/src/pipeline_validity_policy.rs";
 const INTERPRETER: &str = "crates/ivm/src/ivm.rs";
 
 /// Unmapped or unresolved semantics that keep completion open.
@@ -337,11 +338,17 @@ pub const OPEN_SEMANTICS: &[OpenSemantic] = &[
     OpenSemantic {
         id: "vrf_epoch_seed_authenticated_reads",
         subject: "syscalls:VRF_EPOCH_SEED",
-        reason: "the host projects epoch seeds from a State pulse scan with conflict removal and latest-epoch fallback; the relation needs authenticated point, range and absence reads for that projection and no read transcript exists (a header field is insufficient)",
-        evidence: &[evidence(
-            CORE_HOST,
-            "pub fn set_vrf_epoch_seeds_from_state(",
-        )],
+        reason: "the host reads the exact epoch from finalized pulses; missing, conflicting or invalid evidence returns absence without falling back to another epoch. The relation lacks authenticated point, complete-range and absence reads for the projection and its dependencies",
+        evidence: &[
+            evidence(CORE_HOST, "pub fn set_vrf_epoch_seeds_from_state("),
+            evidence(CORE_HOST, "state.world().global_beacon_pulses().iter()"),
+            evidence(CORE_HOST, "self.epochs.get(&epoch)?.seed(epoch)"),
+            evidence(CORE_HOST, "if verified.next().is_some()"),
+            evidence(
+                CORE_HOST,
+                "ivm::vrf::publish_epoch_seed(vm, self.vrf_epoch_seed(epoch).as_ref())",
+            ),
+        ],
     },
     OpenSemantic {
         id: "per_syscall_trap_matrix",
@@ -368,10 +375,19 @@ pub const OPEN_SEMANTICS: &[OpenSemantic] = &[
         evidence: &[evidence(INTERPRETER, "pub fn set_max_cycles(")],
     },
     OpenSemantic {
-        id: "host_output_limits_node_local",
+        id: "host_output_limits_statement_binding",
         subject: "vm_errors:HostOutputBudgetExceeded",
-        reason: "the ledger host refuses queued instructions and output bytes beyond the root-effect limits and raises HostOutputBudgetExceeded; the limits are node-local `pipeline.overlay_max_instructions` and `pipeline.overlay_max_bytes`, so the trap is not yet a function of committed State and the statement",
+        reason: "Core applies the committed predecessor pipeline policy or protocol defaults to queued instruction and byte limits. The invocation relation must bind those limits and the exact HostOutputBudgetExceeded outcome.",
         evidence: &[
+            evidence(
+                PIPELINE_POLICY,
+                "apply_policy(parameters.pipeline_policy(), &mut effective)",
+            ),
+            evidence(PIPELINE_POLICY, "policy.overlay_max_instructions,"),
+            evidence(
+                PIPELINE_POLICY,
+                "overlay_max_bytes: policy.overlay_max_bytes",
+            ),
             evidence(
                 ROOT_EFFECTS,
                 "max_instructions: self.pipeline.overlay_max_instructions",
@@ -578,14 +594,15 @@ impl CompletionInputs<'static> {
 /// Each condition is evaluated on its own: a registered relation does not
 /// close coverage while a syscall is excluded, a semantic is open or any
 /// opcode, syscall, trap kind, fault code or invocation obligation is not
-/// complete.
+/// complete. Counts must cover the full typed tables. Invocation requirements
+/// may be reordered but each complete record must match its reviewed definition.
 #[must_use]
 pub fn completion_blockers(inputs: &CompletionInputs<'_>) -> Vec<CompletionBlocker> {
     let counts = &inputs.summary;
     let conditions = [
         (
             CompletionBlocker::NoRegisteredRelation,
-            inputs.relation.is_none(),
+            inputs.relation.is_none_or(|name| name.trim().is_empty()),
         ),
         (
             CompletionBlocker::SyscallExclusions,
@@ -593,31 +610,43 @@ pub fn completion_blockers(inputs: &CompletionInputs<'_>) -> Vec<CompletionBlock
         ),
         (
             CompletionBlocker::OpenSemantics,
-            !inputs.open_semantics.is_empty(),
+            !inputs.open_semantics.is_empty() || counts.open_semantics != 0,
         ),
         (
             CompletionBlocker::OpcodesIncomplete,
-            counts.opcodes_complete != counts.opcodes,
+            counts.opcodes != OPCODES.len()
+                || counts.opcodes_uncovered != 0
+                || counts.opcodes_component_only != 0
+                || counts.opcodes_complete != counts.opcodes,
         ),
         (
             CompletionBlocker::SyscallsIncomplete,
-            counts.syscalls_complete != counts.syscalls,
+            counts.syscalls != SYSCALLS.len() || counts.syscalls_complete != counts.syscalls,
         ),
         (
             CompletionBlocker::TrapKindsIncomplete,
-            counts.trap_kinds_complete != counts.trap_kinds,
+            counts.vm_errors != VM_ERRORS.len()
+                || counts.trap_kinds != TRAP_KINDS.len()
+                || counts.trap_kinds_complete != counts.trap_kinds,
         ),
         (
             CompletionBlocker::FaultCodesIncomplete,
-            counts.numeric_faults_complete != counts.numeric_faults
+            counts.numeric_faults != NUMERIC_FAULTS.len()
+                || counts.pointer_abi_faults != POINTER_ABI_FAULTS.len()
+                || counts.numeric_faults_complete != counts.numeric_faults
                 || counts.pointer_abi_faults_complete != counts.pointer_abi_faults,
         ),
         (
             CompletionBlocker::InvocationObligationsIncomplete,
-            inputs
-                .invocation_obligations
-                .iter()
-                .any(|entry| entry.status != CoverageStatus::Complete),
+            inputs.invocation_obligations.len() != INVOCATION_OBLIGATIONS.len()
+                || INVOCATION_OBLIGATIONS.iter().any(|expected| {
+                    !inputs
+                        .invocation_obligations
+                        .contains(&InvocationObligation {
+                            status: CoverageStatus::Complete,
+                            ..*expected
+                        })
+                }),
         ),
     ];
     conditions

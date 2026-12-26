@@ -11,6 +11,7 @@ use iroha_data_model::{
     soracloud::{
         AgentApartmentManifestV1, SECRET_ENVELOPE_VERSION_V1,
         SORA_AGENT_APARTMENT_RECORD_VERSION_V1, SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
+        SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
         SORA_SERVICE_MAILBOX_MESSAGE_VERSION_V1, SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
         SORA_SERVICE_RUNTIME_STATE_VERSION_V1, SecretEnvelopeEncryptionV1, SecretEnvelopeV1,
         SoraAgentPersistentStateV1, SoraContainerRuntimeV1, SoraDeploymentBundleV1,
@@ -63,4 +64,6 @@ include!("tests/part_02.rs");
 include!("tests/part_03.rs");
 include!("tests/part_04.rs");
 include!("tests/part_05.rs");
-include!("tests/part_06.rs");
+include!("tests/inrou_lifecycle.rs");
+include!("tests/runtime_tail.rs");
+include!("authoritative_execution_tests.rs");

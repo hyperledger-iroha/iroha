@@ -19,11 +19,11 @@ the full RFC is authored.
 - **Salt governance:** Daily SaltAnnouncementV1 rotations signed by the Salt
   Council (3-of-5 Dilithium3 multisig plus Ed25519 witness). Emergency rotations
   require an incident ticket reference in `notes`.
-- **Padding policy:** Circuits use 1024-byte frames with Poisson batching
-  (λ = 6.0/s) and target ≤18 % mean cover-traffic overhead.
-- **Telemetry:** Relays emit signed `SoraNetTelemetryV1` Norito records hourly
-  exporting downgrade counters, cover ratio, and salt adoption metrics; alerts
-  trigger when `lagging_clients` > 5 % or `pq_disabled_sessions` > 0.
+- **Padding policy** — The gated strict mux uses 1,024-byte DATAGRAM cells.
+  Best-effort cover leaves application streams variable in size and timing.
+- **Telemetry** — The signed hourly report below is a proposal. See the
+  [relay release rules](soranet/reports/privacy_metrics_dp.md) for implemented
+  health metrics and their privacy limits.
 
 ## Scope
 
@@ -101,8 +101,8 @@ normative sequence.
    - Client retrieves the relay microdescriptor (signed by the directory
      authority) containing relay identity key, supported capability TLVs and
      current salt epoch pointer.
-   - Operators publish a companion `RelayDescriptorManifestV1` JSON document
-     alongside the descriptor. It carries the private Ed25519 identity seed as
+   - Operators provision a private `RelayDescriptorManifestV1` JSON document
+     for the relay. It carries the private Ed25519 identity seed as
      `identity.ed25519_private_key_hex` and the raw ML-DSA-65 private key as
      `identity.mldsa65_private_key_hex`; relays reference it via
      `handshake.descriptor_manifest_path`. The handshake configuration schema
@@ -137,8 +137,8 @@ normative sequence.
      root and fail closed after 65,536 distinct contexts so nonce-reuse tracking
      is bounded.
    - The authenticated 16-byte header is
-     `"SNR1" || sequence:u64be || plaintext_len:u32be`. Sequences are contiguous
-     from zero, plaintext is limited to 1..=64 KiB per record, and receivers fail
+     `"SNR1" || sequence:u64be || plaintext_len:u32be`. On ordinary streams, sequences
+     are contiguous from zero, plaintext is limited to 1..=64 KiB per record, and receivers fail
      closed before releasing plaintext on any framing, order, or tag error.
      Zero-length records are invalid because they make no application progress
      and could otherwise monopolize an async reader with authenticated work.
@@ -151,16 +151,17 @@ normative sequence.
      `0=QUIC-client, 1=QUIC-server`; stream kind uses
      `0=bidirectional, 1=unidirectional`; stream index is the QUIC stream number
      with its two type bits removed. The nonce is
-     `0x00000000 || sequence:u64be`.
+     `0x00000000 || sequence:u64be`. The gated strict DATAGRAM mux reserves
+     the client-initiated bidirectional context with index `u64::MAX`, outside
+     the QUIC stream range. Only that context uses a bounded replay window.
      This inner layer is mandatory: TLS alone must not replace it because TLS
      does not consume the negotiated hybrid secret.
-   - Relay QUIC endpoints reject TLS 0-RTT and first-release clients must not
+   - Relay QUIC endpoints issue no TLS resumption tickets, which would link the
+     connections of one client. They reject TLS 0-RTT, and first-release clients must not
      offer it. Authentication, replay-ledger admission, and hybrid key
      derivation therefore finish before any application stream is processed.
-6. **Circuit confirmation**
-   - Relay issues a circuit confirmation record containing entry ticket ID,
-     salt epoch, and retry token. Client caches this for inclusion in
-     subsequent middle/exit hops.
+There is no further message. The relay's signed response completes the
+handshake, and a relay knows no salt epoch.
 
 Every first-release client prepends an Argon2-backed `PowTicketV1` credential to
 the Noise stream before transmitting `ClientHello`. Relays verify the credential
@@ -186,6 +187,12 @@ BLAKE3("soranet.pow.ticket_binding.v1"
        || u64be(len(transcript_hash))   || transcript_hash)
 ```
 
+For general relay admission, `transcript_hash` is
+`BLAKE3("soranet.pow.admission_transcript.v1" || u64be(len(hello)) || hello)`.
+The hello bytes include the resume field when present and exclude the outer
+length prefix. The [private-read profile](soranet/private_reads.md#circuit-protocol)
+derives a service-specific commitment from this hash.
+
 Relays compare that commitment in constant time before performing proof work,
 then derive the challenge as
 `BLAKE3("soranet.pow.challenge.v1" ∥ descriptor_commit ∥ relay_id ∥
@@ -194,20 +201,63 @@ have the required number of leading zero bits. Tickets must not be excessively
 far in the future and must remain valid for the configured TTL window; relays
 abort with a downgrade alert if the ticket is missing or invalid.
 
-Relay admission layers bounded defenses on top of the mandatory puzzle check:
+### Relay admission and shared addresses
+
+The production QUIC startup and strict constant-rate gates remain closed.
+The relay component enforces these bounds on its dormant transport path.
+
+- **Before TLS.** An unvalidated QUIC address receives Retry. The relay retains
+  at most 64 pending handshake slots, including at most
+  `min(16, congestion.max_circuits_per_client)` per validated client network.
+  A client network is one IPv4 address or one IPv6 /64 network, because an IPv6
+  host usually controls a whole /64. Every per-client limit of the relay counts
+  client networks. Changing the UDP port or using an IPv4-mapped IPv6 address
+  leaves that identity unchanged. Clients behind one NAT or in one /64 share
+  this allowance. At either
+  slot limit the relay refuses new arrivals without spawning a task. A slot stays owned
+  through durable replay checks and circuit registration, and cancellation
+  releases it. QUIC migration remains disabled.
+- **Before application admission.** QUIC advertises one concurrent bidirectional
+  stream, zero unidirectional streams and 131,074 bytes of connection receive
+  credit, enough for two maximum-size length-prefixed frames. This limits
+  outstanding data and does not establish an exact memory bound. The server
+  checks negotiated ALPN and SNI before reading credentials. Frame storage
+  is scrubbed on drop, including short reads and cancellation. Two process-wide
+  blocking workers at most can hold puzzle or token verification, replay
+  persistence for those credentials, ML-KEM and relay signing. Further
+  handshakes wait for a worker in the order of arrival. The pending slots bound
+  that queue, and the 30-second deadline of the whole handshake bounds the wait.
+  The worker retains its permit even when the waiting task is cancelled. Only a registered
+  ordinary circuit receives the larger 4 MiB connection window and concurrent
+  stream allowances of 32 bidirectional and 8 unidirectional streams.
+
+- **What these limits do not stop.** They bound the relay's resources and the
+  share of one network. The quota table holds at most `pow.quotas.max_entries`
+  networks. When it is full, an unknown network is admitted without a quota and
+  counted in `soranet_handshake_untracked_remote_total`; otherwise one IPv6 /48,
+  which has 65,536 /64 networks, could lock everybody else out. An attacker with many networks can still take the
+  pending slots or keep both workers busy with invalid tickets, because the
+  relay must run Argon2 once to refuse a well-formed ticket. New circuits are
+  then slow or refused. Established circuits are unaffected.
 
 - **Static difficulty.** The issuer and verifier use the same configured
   `pow.difficulty` for the lifetime of the process. The first-release schema has
   no adaptive controller; an `adaptive` key is rejected as unknown so stale
   configurations cannot cause issuer/verifier drift. Operators can monitor the
   requirement via the `soranet_handshake_pow_difficulty{mode=…}` Prometheus gauge.
-- **Per-hop quotas.** Handshake bursts per remote IP are capped (`pow.quotas`), with optional
+- **Per-hop quotas.** Each validated attempt with a pending slot is checked
+  before TLS acceptance. TLS failures and timeouts consume the same quota
+  as application handshakes. Handshake bursts per client network are capped (`pow.quotas`), with optional
   hop-specific overrides exposed via `pow.quotas_per_mode` so entry, middle, and exit relays
   can enforce independent ceilings. The relay-static descriptor cannot isolate unauthenticated
   clients, so the schema has no descriptor quota. Exhausting a remote quota increments its
   Prometheus counter, updates the live cooldown gauge, and records a compliance log entry
   including a structured `throttle` payload that captures the enforced scope, cooldown, burst
-  limit, and observation window.
+  limit, and observation window. A burst overrun lasts through the later of
+  the fixed window boundary and the configured cooldown. A slowloris penalty
+  preserves previously used burst capacity. A zero burst disables ordinary
+  burst accounting only. The separate congestion cooldown runs from the last
+  reservation. Rejected retries cannot extend that interval for NAT peers.
 - **Emergency throttles.** Directory consensus can ship an emergency throttle list via
   `pow.emergency`. The relay periodically reloads the file (or inline `descriptor_commit_hex`
   list) and rejects handshakes whose descriptor commitments appear in the set. These events
@@ -216,13 +266,18 @@ Relay admission layers bounded defenses on top of the mandatory puzzle check:
   compliance entries so operators can correlate throttles with governance directives.
   The configuration accepts an optional `file_path` pointing to a Norito JSON document with
   `descriptor_commit_hex` (array) and optional `cooldown_secs`; the relay merges the file with
-  any statically configured entries and refreshes the set every `refresh_secs`.
+  any statically configured entries and refreshes the set every `refresh_secs`. A document
+  without `cooldown_secs` uses the configured cooldown. A document that cannot be read at a
+  refresh, or that has one invalid entry, leaves the last policy in force. At startup, it is
+  an error.
 - **Slowloris detection.** Clients that repeatedly time out or take longer than
   `pow.slowloris.max_handshake_millis` accrue penalty points. Hitting the threshold applies
   the same throttle path so padding/congestion resources are not tied up by intentionally
-  slow peers. The detector retains only active non-zero scores, reclaims them at the
+  slow peers. Time that the relay itself spends on puzzle verification or replay records is
+  not counted against the client. The detector retains only active non-zero scores, reclaims them at the
   observation-window boundary, and uses the mode-effective `pow.quotas.max_entries` ceiling;
-  fast first-time outcomes never allocate detector state.
+  fast first-time outcomes never allocate detector state. Fast invalid
+  credentials cannot clear earlier timeout scores.
 - **Credential replay.** Replay consumption is keyed only by the verified PoW ticket,
   signed puzzle ticket, admission-token, or VPN helper-ticket identity and uses the
   corresponding bounded durable store. The schema has no descriptor replay filter; stale
@@ -277,25 +332,32 @@ Argon2id. Tickets retain the exact same on-wire layout
   verification latency with a 5-minute lookback. Operators can filter by relay
   mode to correlate PQ rollout stages with observed behaviour.
 - **Alerting.** Prometheus rules in `dashboards/alerts/soranet_handshake_rules.yml`
-  raise `SoranetSn16MixedMode` when more than 5 % of recent handshakes negotiate
-  non-hybrid suites and `SoranetSn16DowngradeSpike` when downgrade counters exceed
-  the burst budget. The companion test at
+  raise `SoranetSn16MixedMode` when NK2 and NK3 each make up more than 5 % of
+  recent handshakes, and `SoranetSn16DowngradeSpike` when downgrade counters exceed
+  the burst budget. Both suites are hybrid; NK3 is no downgrade. Average puzzle
+  verification above 350 ms raises a warning and above 750 ms a critical alert.
+  The companion test at
   `dashboards/alerts/tests/soranet_handshake_rules.test.yml` exercises the rule
   logic for CI.
 - **Log schema.** Relay handshake logs now emit on the `soranet.handshake` target
-  with structured fields (`mode`, `remote`, `handshake_bytes`, `downgrade`
+  with structured fields (`mode`, `handshake_bytes`, `downgrade`
   `warnings`, etc.), making it easier to link alerts to raw event volume and to
-  feed proxy policy automation. Downgrade bursts now drive the orchestrator’s
-  proxy remediation hook so local QUIC proxies automatically shift to
-  metadata-only mode and recover once downgrade noise subsides (SNNet-16E).
+  feed proxy policy automation. No log line contains a client address or port,
+  a token or ticket identifier, or a circuit identifier. Only the compliance
+  log can correlate a client: it hashes the client network, without the port,
+  under a private key of the relay.
 - **Proxy remediation feed.** The relay admin service exposes `/policy/proxy-toggle`
   alongside `/privacy/events`. The admin listener is loopback-only and every
-  route except `/healthz` requires the bearer token loaded from
-  `admin_auth_token_path`; remote consumers must use a separately authenticated
-  and encrypted local proxy. The NDJSON feed publishes only downgrade failures;
-  orchestrators poll it and feed `DowngradeRemediator`, which flips local
-  proxies to metadata-only until downgrade volume falls below the configured
-  threshold.
+  route including `/healthz` requires the bearer token loaded from
+  `admin_auth_token_path`. Remote consumers must use a separately authenticated
+  and encrypted local proxy. The proxy feed carries individual downgrade failures
+  with minute-resolution times. Keep it restricted to remediation consumers.
+  An orchestrator whose configuration has a `downgrade_remediation` block
+  switches its local proxy to metadata-only while a relay reports many
+  downgrades. A relay reports a downgrade when a client offers it too little, so
+  any client can cause these reports and the switch. The orchestrator therefore
+  does not react without that block. The separate `/privacy/events` endpoint
+  applies the [relay release rules](soranet/reports/privacy_metrics_dp.md).
 
 Clients must update their puzzle minting loop to iterate over 32-byte solutions until
 the Argon2 digest satisfies the advertised difficulty. The sample harness in
@@ -363,7 +425,8 @@ admission commitment described above, and carry an issuance/expiry window constr
 tokens whose revocation digest appears in either inline configuration or the
 external revocation list loaded from disk.
 
-- **Minting.** The `soranet-admission-token` binary (new in SNNet-16D) replaces the
+- **Minting.** The `soranet_admission_token` binary mints a token for one relay and one
+  admission transcript. It uses ML-DSA-44, the only suite that relays accept:
 
   ```bash
   cargo run -p soranet-relay --features dev-tools --bin soranet_admission_token -- mint \
@@ -377,20 +440,21 @@ external revocation list loaded from disk.
 
   The command emits a Norito JSON object with one base64 bearer encoding, token
   identifier, issuer fingerprint, flags, and RFC3339 timestamps. Set `--output`
-  to persist the JSON bundle or switch `--format` to `base64`/`hex` for a single
-  raw-frame encoding. File output is owner-private and refuses to replace an
+  to persist the JSON bundle or switch `--format` to `base64`/`hex`/`binary` for the
+  raw frame alone. `inspect` and `revoke --token-file` read the `binary` form. File output
+  is owner-private and refuses to replace an
   existing path. The issuer-secret file must be owned by the invoking user,
   have no group/other permissions, and have exactly one link. Use
   `--issuer-secret-file -` for bounded standard-input delivery.
 
-  The general `iroha sorafs handshake token issue` command applies the same
+  The general `iroha app sorafs handshake token issue` command applies the same
   non-argv rule: `--issuer-secret-key` names an owner-private, single-link raw
-  key file whose length must exactly match `--suite`; the public-key file is
-  opened without following links and must match that suite's exact public-key
-  width. `--output` is mandatory, creates a new mode-0600 file without
+  ML-DSA-44 key file of exactly 2,560 bytes; the public-key file is
+  opened without following links and must have exactly 1,312 bytes. `--output` is mandatory, creates a new mode-0600 file without
   clobbering an existing path, and the command reports only token metadata on
-  stdout. `iroha sorafs handshake token id` likewise accepts bearer bytes only
-  from an owner-private bounded binary `--token` file; the retired
+  stdout. `iroha app sorafs handshake token id` likewise accepts bearer bytes only
+  from an owner-private bounded binary `--token` file. `issue` writes base64url
+  unless `--token-encoding binary` is given, and prints the same identifier. The retired
   `--issuer-secret-hex`, `--token-hex`, and `--token-base64` argv forms are not
   accepted. Explicit `--issued-at`/`--expires-at` values must use whole-second
   precision, matching the v1 wire fields; only the implicit current-time
@@ -414,19 +478,25 @@ external revocation list loaded from disk.
   ```
 
   `--dry-run` previews the entry without touching disk and `list-revocations`
-  prints the merged set (`norito::json::from_slice` validates the file during
-  relay startup). Revocation updates hold a stable, owner-private, no-follow
+  prints the merged set. Revocation updates hold a stable, owner-private, no-follow
   sibling lock across the full read-modify-replace transaction, use a
   same-directory atomic replacement, refuse linked or writable-by-others state,
-  and durably sync any newly created parent chain, the file, and its custodied
-  parent directory. Concurrent helpers therefore cannot silently lose an
-  accepted revocation.
+  and durably sync the file and its custodied parent directory. Concurrent helpers
+  therefore cannot silently lose an accepted revocation. The command extends an
+  existing list and never creates one: after a loss, a list with only the new entry
+  would make every earlier revoked token valid again. The new file keeps the group and mode of the old one, so an
+  administrator can revoke tokens while the relay reads the list under its own
+  account.
 
 - **Configuration.** Enable tokens with `pow.token.enabled = true` and supply the
   ML-DSA public key via `pow.token.issuer_public_key_hex`. Inline token IDs live
   in `pow.token.revocation_list_hex`, while `pow.token.revocation_list_path`
-  points to the JSON document maintained by the CLI. Both sources are loaded at
-  startup and deduplicated before `DoSControls` enforce the revocation set.
+  points to the JSON document maintained by the CLI. The file must exist when the
+  relay or the puzzle service starts; without entries it contains `[]`. Both
+  programs read it again every `pow.token.revocation_refresh_secs` (default 30),
+  so a revocation needs no restart. While the file is missing or invalid, the
+  relay refuses every admission token, the puzzle service mints none, and both try
+  again after a second. Clients can still present a puzzle ticket.
   `pow.token.replay_store_path` is the mandatory durable ledger of consumed
   tokens, bounded by `pow.token.replay_store_capacity`; active records are never
   evicted, and unreadable, malformed, or exhausted stores fail closed. A relay
@@ -462,10 +532,26 @@ retain a full audit trail.
 - Telemetry: `soranet_pow_revocation_store_total{reason}` increments when
   consumption fails (for example, exhausted capacity or an unwritable
   snapshot), so dashboards can alert on misconfigured paths and permissions.
+  The standalone relay counts these refusals, and those by a failed token store,
+  revocation list or expired certificate, in `soranet_admission_faults_total`.
+- The store never goes back in time. When its latest time is more than 30 s ahead
+  of the clock, the relay does not start, and a running relay reports the store
+  instead of calling the client's ticket expired. The deployment guide describes
+  the [recovery](../tools/soranet-relay/deploy/README.md#after-a-wrong-clock).
 - Snapshots are compact Norito lists of fingerprints. Do not replace or delete
   an active snapshot: doing so discards single-use history that must survive
   restarts. Snapshot paths follow the same reserved `.lock` suffix rule as token
   replay ledgers.
+- The persistent PoW, token and private-read stores keep the last published
+  snapshot open. Before replacement the writer briefly locks that file and
+  checks both its identity and the sibling ownership lock again. A writer
+  cannot overwrite a successor's snapshot even if its original ownership
+  lock was moved away and restored between checks. An initial publication
+  uses exclusive creation. A synced enrollment marker on the sibling lock
+  prevents silently recreating a missing snapshot. Reopening an intact
+  snapshot with a missing lock restores and syncs the marker before checking
+  the ledger namespace. A damaged marker disables a live writer. Protect both files against deletion,
+  rollback and independent copies of the same relay identity.
 
 ### Relay descriptor manifest
 
@@ -560,8 +646,7 @@ and verify the signature envelope.
 
 Salt rotations are published daily via a Norito payload signed by the Salt Council
 (3-of-5 Dilithium3 qSig) and countersigned by the directory authority with
-Ed25519. Clients and relays consume the announcement before accepting new
-circuits.
+Ed25519. The private-read client and the standalone relay do not use salt announcements yet.
 
 ```norito
 struct SaltAnnouncementV1 {
@@ -586,9 +671,7 @@ struct SaltAnnouncementV1 {
 **Recovery workflow**
 - Clients track the latest `epoch_id`. Missing epochs trigger a recovery RPC to
   the directory service to fetch intervening announcements.
-- Relays cache at least two epochs and reject circuits using stale salts.
-- Emergency rotations set `emergency_rotation=true`; clients must refresh
-  immediately and drop existing circuits when the new salt no longer matches.
+- Emergency rotations set `emergency_rotation=true`.
 
 ### Schema Versioning & Signed Test Vectors
 
@@ -667,32 +750,25 @@ The complete encoded vector is limited to 4,096 bytes.
 |-----------:|----------------------|--------------------------------------------------------------------------------|-------|
 | 0x0101     | `snnet.pqkem`        | `kem_id:u8` `flags:u8`                                                         | `flags & 0x01` marks the KEM as *required* for the advertising side. |
 | 0x0102     | `snnet.pqsig`        | `sig_id:u8` `flags:u8`                                                         | V1 accepts only Dilithium3 (`sig_id = 0x01`), so a successful vector contains exactly one entry. |
-| 0x0103     | `snnet.transcript_commit` | `sha256` digest (32 bytes) of the descriptor-advertised capabilities.       | Binds directory metadata into the session. |
+| 0x0103     | `snnet.transcript_commit` | `sha256` digest (32 bytes) of the descriptor-advertised capabilities.       | Relays with a certificate state it. Clients do not read it: they compare the descriptor commitment in the signed relay body with the certified directory (see client verification below). Clients may omit it; a relay refuses a different value. |
 | 0x0104     | `snnet.suite_list`   | `ordered:u8[]` handshake suite identifiers (first byte MSB marks *required*) | Values: `0x04` = `nk2.hybrid.v1`, `0x05` = `nk3.pq_forward_secure.v1`. The list must be non-empty and contain each identifier at most once; every other identifier, including the retired pre-release `0x02`/`0x03` values, rejects the entire capability. Clients list suites in preference order; relays intersect and select the client's highest-ranked common entry. Negotiation aborts when the TLV is missing or no overlap exists. |
 | 0x0201     | `snnet.role`         | `role_bits:u8` (`0x01` guard, `0x02` middle, `0x04` exit)                      | Relays MUST emit exactly one entry; clients omit. |
 | 0x0202     | `snnet.padding`      | `u16` padded cell size (little-endian)                                         | Used to negotiate circuit padding buckets. |
 | 0x0203     | `snnet.constant_rate` | Exactly four bytes: `version:u8` `flags:u8` `cell_bytes:u16` (little-endian) | Advertises SNNet-17A pacing support; v1 requires `cell_bytes = 1024`, and `flags & 0x01` requires strict constant-rate transport. |
-| 0x7Fxx     | GREASE fillers       | Arbitrary bytes                                                                | Implementations MUST ignore and preserve order. Clients emit ≥2 per handshake. |
+| 0x7Fxx     | GREASE fillers       | Arbitrary bytes                                                                | Implementations MUST ignore and preserve order. Clients emit ≥2 per handshake. The relay repeats them in its reply, whose vector is also limited to 4,096 bytes, and leaves at least 1,024 bytes for them. |
 
 For `snnet.pqkem`, `snnet.pqsig`, and `snnet.constant_rate`, bit `0x01` is the
 only defined first-release flag; parsers reject every reserved flag bit. The
 suite-list first-byte MSB uses its separate required-bit encoding described
 above.
 
-The shipping relay currently rejects QUIC endpoint creation before binding
-pending complete transport qualification with locked quinn-proto 0.11.18.
-The patched dependency fixes known memory and panic paths; the protocol and
-component tests below do not establish end-to-end shipping qualification.
+The shipping relay opens no QUIC endpoint.
+[Transport qualification](soranet/transport_qualification.md) states why and
+which evidence would change that.
 
-The relay parses the strict constant-rate flag for wire compatibility but does not accept
-strict circuits. Configuration with `constant_rate_capability.enabled=true` and `strict=true`
-fails validation, and live handshake preflight independently rejects any negotiated strict result
-before sending the relay response or registering a circuit. Dormant best-effort code schedules
-dummy QUIC DATAGRAM cover only; application payload remains on QUIC streams. This fail-closed rule
-remains required pending scheduling, resource and payload-consumer qualification. Locked Quinn
-0.11.12 / quinn-proto 0.11.18 now charges fixed overhead per DATAGRAM entry. Strict activation
-remains gated on final end-to-end qualification; the dormant authenticated mux and its direct tests
-do not weaken or bypass that gate.
+The relay parses the strict constant-rate flag but does not accept strict circuits. Configuration
+with `constant_rate_capability.enabled=true` and `strict=true` fails validation, and the handshake
+preflight rejects a negotiated strict result before the relay answers or registers a circuit.
 
 #### Handshake suites (SNNet-16)
 
@@ -711,8 +787,9 @@ automatically. Negotiation proceeds as follows:
    and preserve the declared preference order.
 2. Identify the first suite in the client list that also appears in the relay
    list; that suite is selected.
-3. Emit downgrade telemetry if the chosen suite differs from either party’s
-   first entry.
+3. Abort the handshake as a downgrade if the chosen suite is not the first entry
+   of both lists. A client must therefore put the suite first that the certified
+   directory names first for the relay; supporting both suites is not enough.
 4. Abort the handshake when the TLV is missing or no overlap exists; the
    transcript hash still incorporates the advertised suite so mismatch
    manifests as a different key schedule.
@@ -727,7 +804,7 @@ Supported suite identifiers are:
 | ID | Label                 | Description |
 |----|----------------------|-------------|
 | 0x04 | `nk2.hybrid.v1`          | Two-message hybrid handshake that carries classical and ML-KEM material in the first flight. |
-| 0x05 | `nk3.pq_forward_secure.v1` | Forward-secure variant with dual ML-KEM commitments and post-handshake rekey. |
+| 0x05 | `nk3.pq_forward_secure.v1` | Forward-secure variant with dual ML-KEM commitments. The keys of a circuit do not change after the handshake. |
 
 The first-release suite registry contains only `0x04` and `0x05`. Parsers reject
 every other identifier, including the retired pre-release `0x02` and `0x03`
@@ -820,20 +897,20 @@ simulation cases before activation.
 1. **Client advertisement** — Clients send all capability TLVs they can support.
    TLVs with `flags & 0x01 == 1` indicate the client will abort if the relay
    fails to echo the capability.
-2. **Relay filtering** — Relays intersect the request with their local policy.
-   For each class (KEM, signature, padding) they select the strongest mutually
-   supported option. If a requested capability is marked required but is not
-   available, the relay MUST abort and emit a downgrade alarm.
+2. **Relay filtering** — For the KEM and the signature the relay takes the first
+   entry of its own list that the client offers too. Padding and constant-rate
+   parameters must match exactly. If a capability that either side requires is
+   missing, the relay ends the handshake. It counts the reason in its handshake
+   metrics.
 3. **Echo** — Relays respond with a Capability Vector containing the selected
-   capabilities, copying the `flags` bits supplied by the client to prove the
-   value was honored.
-4. **Client verification** — Clients recompute the transcript hash and verify
-   that required TLVs are present, `snnet.transcript_commit` matches the digest
-   from the directory descriptor, and no classical-only downgrade occurred.
+   capabilities. The required flag is set if either side requires the entry.
+4. **Client verification** — Clients verify the relay's signatures over the exact
+   frames, the transcript hash, that required TLVs are present, and that the
+   descriptor commitment in the signed relay body is the one in the certified
+   directory. They do not read `snnet.role` or the `snnet.transcript_commit` TLV.
 
 Relays MUST NOT advertise a capability they cannot sustain for the entire
-lifespan of the circuit. Clients MUST raise telemetry when a downgrade occurs
-(`downgrade_detected`, containing relay identity, type code, and transcript ID).
+lifespan of the circuit.
 
 ### Example vectors
 
@@ -861,8 +938,8 @@ Example relay echo for a PQ-capable guard:
 ```
 
 Every first-release NK2/NK3 relay must echo the selected `snnet.pqkem` entry.
-Missing, unsupported, or mismatched required KEM metadata triggers a downgrade
-alarm and aborts the handshake; there is no classical-only fallback.
+Missing, unsupported, or mismatched required KEM metadata aborts the handshake;
+there is no classical-only fallback.
 
 ## Handshake suites
 
@@ -1010,54 +1087,24 @@ and reason code into a ready-to-validate sample.
 
 SoraNet circuits open application streams by issuing a fixed-length
 `RouteOpenFrame` on a fresh bidirectional QUIC stream before sending any
-payload. The relay inspects the frame to determine the exit adapter and to
-record GAR policy categories.
+payload.
 
 | Offset | Field        | Description |
 |--------|--------------|-------------|
-| `0`    | `tag`        | `0x01` designates a Norito streaming circuit (`norito-stream`); `0x02` designates a Kaigi conferencing circuit (`kaigi-stream`).|
+| `0`    | `tag`        | `0x01` designates a Norito stream; `0x02` designates a Kaigi conferencing stream. |
 | `1`    | `reserved`   | Must be zero. Non-zero values are rejected before route lookup. |
 | `2..34`| `channel_id` | 32-byte blinded channel identifier used for logging and policy. All-zero identifiers are rejected. |
 
-Exit relays translate the frame into the following GAR labels:
+The frame proves nothing about the client, so a route needs a credential after it:
 
-- `stream.norito.read_only` — anonymous/read-only observers
-- `stream.norito.unsupported` — relay lacks a configured Norito route (diagnostic fallback)
-- `stream.kaigi.public` — Kaigi conferences bridged in public mode
-- `stream.kaigi.unsupported` — relay lacks Kaigi routing configured (diagnostic fallback)
+- **Kaigi** (`0x02`): a signed grant, a single-use ticket and a proof of the
+  holder's key for this circuit and stream.
+  [Opening a route](soranet/kaigi_over_soranet.md#opening-a-route) has the
+  protocol. The relay dials only a hub in its own configuration.
+- **Norito** (`0x01`): no credential is defined, so the relay refuses every
+  such stream.
 
-The first-release frame does not carry a viewer credential, so a client cannot
-assert authenticated authority. Relays reject every non-zero reserved byte and
-reject catalog records whose access kind is `Authenticated`. Authenticated
-routing requires a future credential proof bound to the route-open transcript;
-there is no permissive compatibility path.
-
-Route validity uses stream segment numbers, but a standalone relay currently
-has no authoritative segment source. Filesystem publication also lacks a
-race-safe durable unpublish/tombstone lifecycle for replayable exit tokens.
-V1 therefore disables token-bearing filesystem exit routing at both ends:
-Core rejects every route before enqueue or filesystem I/O, relay configuration
-rejects every `spool_dir`, and catalog admission independently rejects every
-record. There is no static/read-only or compatibility exception.
-
-The dormant adapters retain a fail-closed endpoint design for re-enablement.
-Norito and Kaigi may dial only their operator-configured exact canonical
-queryless `wss://` endpoint. Userinfo, queries, fragments, authority escapes,
-non-canonical or ambiguous hosts/ports, zero ports, plaintext WebSockets,
-redirects, and fallback targets are rejected. Catalog `exit_multiaddr` remains
-diagnostic metadata only and can never choose a dial target. A future admitted
-route may attach its exit token only after the TLS WebSocket handshake succeeds
-to that exact validated origin.
-
-Re-enablement requires a replay-protected RouteOpen proof binding the selected
-route, a cryptographic viewer credential, an authoritative current segment,
-and durable revocation. The spool custody contract will additionally require a
-direct effective-UID-owned mode-`0700` directory chain with no named symlink
-component, one direct single-link mode-`0600`
-`channel-<64-lowercase-hex>.norito` token file per channel, and private
-write-sync-atomic-replace-directory-sync publication. Operators upgrading from
-an earlier preview must stop both processes and securely remove old token files
-from configured spool roots; the software intentionally does not delete them.
+The relay has no route catalog and no spool of route tokens.
 
 ### Torii CLI helpers
 
@@ -1106,26 +1153,30 @@ from configured spool roots; the software intentionally does not delete them.
   glance.
 
 
-## Circuit Padding & Traffic Shaping (Draft)
+## Circuit Padding & Traffic Shaping
 
-- **Frame size:** All relay cells padded to 1024-byte multiples. Idle periods emit
-  cover traffic every 150 ms with jitter (±25 ms).
-- **Burst masking:** Clients schedule batches via Poisson process to avoid
-  deterministic spikes; relays throttle bursts using token buckets aligned to
-  advertised QoS tier.
-- **Failure behaviour:** On circuit teardown, relays send three cover frames
-  before FIN to avoid timing leaks. Clients MUST follow with matching cover
-  frames when aborting circuits early.
-- **Bandwidth overhead target:** Maintain a moving-average cover ratio
-  (`cover_bytes / total_bytes`) ≤ 0.18 over 10-minute windows, derived from the
-  `cover_ratio` field in `SoraNetTelemetryV1`. Nightly CI uses
-  `cargo run -p soranet-handshake-harness --features dev-tools -- simulate --telemetry-out` to emit a
-  sample payload and a Prometheus check asserts the ratio stays below the
-  threshold. Production relays alarm when the rolling mean exceeds 0.20 for two
-  consecutive windows.
+Both paths remain behind the relay QUIC gate.
 
+- **Best-effort cover** sends one fixed-size DATAGRAM of zeros at a fixed interval. A circuit that
+  negotiated best-effort constant rate uses the 1,024-byte cell and the tick of the relay's profile.
+  Any other circuit uses `padding.cell_size` and `padding.max_idle_millis`, and skips a cell when the
+  optional budget that all circuits share is empty. The relay warns at startup if
+  `padding.global_rate_limit_bytes_per_sec` cannot cover `congestion.max_active_circuits`.
+  No circuit runs both. Application data stays on
+  variable-length SNR1 streams next to the cover, so its volume and timing remain visible.
+- **Strict V1** has its own activation gate. Each side sends one 1,024-byte DATAGRAM per tick, which
+  carries payload, a repair or cover, and always a receipt for what arrived. A slot that the host or
+  the path misses is skipped and counted, never made up. A circuit whose path cannot carry the rate,
+  or whose peer falls silent, is closed. It never switches to streams.
+  [Strict V1 delivery and repair](soranet/constant_rate_profiles.md#strict-v1-delivery-and-repair)
+  has the details and limits. The fixed size applies to the DATAGRAM payload. The circuit, its
+  endpoints and its lifetime remain observable.
 
 ## Directory Publication Flow (Draft)
+
+Not implemented. The directory that ships is the signed `GuardDirectorySnapshotV2`, which
+`soranet-directory` builds and clients pin by its digest
+(`specs/sorafs/developer/orchestrator.md`).
 
 1. Directory authority aggregates relay descriptors + capability vectors.
 2. Generates consensus bundle `consensus.car` with:
@@ -1140,13 +1191,15 @@ from configured spool roots; the software intentionally does not delete them.
    the governance ledger.
 
 
-## Telemetry & Governance Hooks (Draft)
+## Telemetry & Governance Hooks (Proposal)
+
+Nothing in this section is implemented in the relay or in a client. The relay
+exports the counters under [Dashboards & Alerts](#dashboards--alerts).
 
 ### Downgrade alarm schema
 
-All downgrade events raised during capability negotiation MUST emit a Norito
-record matching the schema below and submit it to the SoraNet telemetry bus
-within 5 seconds of detection.
+Each downgrade during capability negotiation would emit a Norito record matching
+the schema below within 5 seconds of detection.
 
 ```norito
 struct DowngradeAlarmReportV1 {
@@ -1170,10 +1223,11 @@ enum DowngradeReason {
     TranscriptCommitMismatch,
     CapabilityParseError,
 }
+```
 
-### Hourly telemetry report
+### Hourly telemetry report (proposal)
 
-Relays MUST emit `SoraNetTelemetryV1` once per hour with the following fields:
+The proposed `SoraNetTelemetryV1` hourly report has the following fields:
 
 ```norito
 struct SoraNetTelemetryV1 {
@@ -1190,7 +1244,6 @@ struct SoraNetTelemetryV1 {
 Alerts fire when `lagging_clients > 0.05 * total_clients` or
 `pq_disabled_sessions > 0`. Relays have one hour to resolve and attach the
 incident reference (ticket ID) to the telemetry feed.
-```
 
 - `relay_id` and `relay_role` align with directory descriptors so governance can
   corroborate alarms.
@@ -1199,8 +1252,8 @@ incident reference (ticket ID) to the telemetry feed.
 - `signature` covers the serialized payload with domain separation tag
   `"soranet.downgrade_alarm.v1"`.
 
-Relays MUST persist the last 100 alarms locally for 7 days. Governance tooling
-aggregates alarms into the following metrics exported via OpenTelemetry:
+Relays would persist the last 100 alarms locally for 7 days. Governance tooling
+would aggregate alarms into the following metrics:
 
 - `snnet.downgrade.attempts` (counter, labels: `reason`, `relay_role`)
 - `snnet.downgrade.clients_impacted` (gauge)
@@ -1209,7 +1262,7 @@ aggregates alarms into the following metrics exported via OpenTelemetry:
 ### Additional telemetry
 
 - Track salt rotation adoption (`current_epoch`, `lagging_clients`).
-- Emit anonymized traffic stats (cover vs data ratio) for SLO tracking.
+- Emit aggregate traffic stats (cover vs data ratio) for SLO tracking.
 - Governance watchers consume telemetry via signed Norito reports; failure to
   meet thresholds triggers compliance workflows.
 

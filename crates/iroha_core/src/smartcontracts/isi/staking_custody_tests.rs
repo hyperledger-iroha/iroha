@@ -173,9 +173,45 @@ fn staking_reserve_checks_aggregate_batch_debits() {
     );
 }
 
-#[test]
-fn staking_same_account_bond_cannot_reuse_held_custody() {
-    use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+/// One real incumbent holds its own escrow. The signed registration determines
+/// whether other accounts can contribute to that same reserve.
+fn signed_incumbent_custody(
+    metadata: Metadata,
+) -> (
+    crate::sumeragi::test_chain::CertifiedTestChain,
+    KeyPair,
+    AssetId,
+) {
+    signed_incumbent_with_limits(metadata, 0, nonzero!(256_u32))
+}
+
+fn signed_incumbent_with_limits(
+    metadata: Metadata,
+    free_xor: u32,
+    max_shares: std::num::NonZeroU32,
+) -> (
+    crate::sumeragi::test_chain::CertifiedTestChain,
+    KeyPair,
+    AssetId,
+) {
+    let (config, key, asset) =
+        incumbent_custody_config(metadata, free_xor, max_shares, Quantity::one());
+    let chain = crate::sumeragi::test_chain::CertifiedTestChain::start(config)
+        .expect("original signed custody registration");
+    (chain, key, asset)
+}
+
+fn incumbent_custody_config(
+    metadata: Metadata,
+    free_xor: u32,
+    max_shares: std::num::NonZeroU32,
+    base_fee: Quantity,
+) -> (
+    crate::sumeragi::test_chain::TestChainConfig,
+    KeyPair,
+    AssetId,
+) {
+    use crate::sumeragi::test_chain::TestChainConfig;
     use iroha_data_model::{
         nexus::PublicLaneMonetaryPlanV1, parameter::system::SumeragiConsensusMode,
     };
@@ -185,6 +221,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
     let nexus = iroha_config::parameters::actual::Nexus::default();
     let mut staking = committed_staking_fixture_policy();
     staking.stake_escrow_account_id = validator.clone();
+    staking.max_stake_shares_per_validator = max_shares;
     let definition = staking.stake_asset_id.clone();
     let asset = AssetId::new(definition.clone(), validator.clone());
     let world = World::with_assets(
@@ -192,6 +229,9 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
         [
             Account::new(ALICE_ID.clone()).build(&ALICE_ID),
             Account::new(validator.clone()).build(&validator),
+            // A policy change after genesis must name a registered slash sink.
+            Account::new(staking.slash_sink_account_id.clone())
+                .build(&staking.slash_sink_account_id),
         ],
         [AssetDefinition::new(
             definition,
@@ -201,7 +241,10 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             None,
         )
         .build(&ALICE_ID)],
-        [Asset::new(asset.clone(), Quantity::from(10_000_u64))],
+        [Asset::new(
+            asset.clone(),
+            Quantity::from(10_000_u64 + u64::from(free_xor)),
+        )],
         [],
     );
     let mut validators = (0x61..=0x64)
@@ -218,6 +261,15 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
     config.validator_keys = Some(validators);
     config.consensus_mode = SumeragiConsensusMode::Npos;
     config.nexus = Some(nexus.clone());
+    let mut fees = nexus.fees.clone();
+    fees.fee_asset_id = asset.definition().clone();
+    fees.base_fee = base_fee;
+    fees.per_byte_fee = Quantity::zero();
+    fees.per_instruction_fee = Quantity::zero();
+    fees.per_gas_unit_fee = Quantity::zero();
+    config
+        .genesis_parameters
+        .push(Parameter::Custom(fees.into_custom_parameter().unwrap()));
     config.genesis_parameters.push(Parameter::Custom(
         SumeragiNposParameters::default().into_custom_parameter(),
     ));
@@ -228,7 +280,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             peer,
             validator.clone(),
             Quantity::from(10_000_u64),
-            Metadata::default(),
+            metadata,
             PublicLaneMonetaryPlanV1::genesis_registration(
                 asset.clone(),
                 asset.clone(),
@@ -237,7 +289,87 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
         )
         .into(),
     );
-    let chain = CertifiedTestChain::start(config).expect("original signed custody registration");
+    (config, validator_key, asset)
+}
+
+#[test]
+fn staking_queue_holds_only_the_free_xor_above_a_signed_incumbent_bond() {
+    use crate::{queue::Queue, tx::AcceptedTransaction};
+    use iroha_data_model::{
+        isi::Log,
+        level::Level,
+        nexus::FeeRejectionCode,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder},
+    };
+    use iroha_primitives::time::TimeSource;
+
+    let (chain, key, asset) =
+        signed_incumbent_with_limits(Metadata::default(), 1, nonzero!(256_u32));
+    let clock = TimeSource::new_system();
+    let queue = Queue::test(iroha_config::parameters::actual::Queue::default(), &clock);
+    let state = chain.state();
+    let signed = |message: &str| {
+        let tx = TransactionBuilder::new_with_time_source(
+            chain.network_id(),
+            asset.account().clone(),
+            &clock,
+            FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::Nexus,
+                    asset.definition().clone(),
+                    Quantity::one(),
+                )],
+                None,
+            ),
+        )
+        .with_instructions([Log::new(Level::INFO, message.to_owned())])
+        .sign(key.private_key());
+        let parameters = state.transaction_admission_parameters();
+        AcceptedTransaction::accept_with_time_source(
+            tx,
+            &chain.network_id(),
+            parameters.sumeragi().max_clock_drift(),
+            parameters.transaction(),
+            parameters.require_crypto_policy().unwrap(),
+            &clock,
+        )
+        .unwrap()
+    };
+    queue.push(signed("first"), state.view()).unwrap();
+    let refused = queue.push(signed("second"), state.view()).unwrap_err();
+    assert!(matches!(
+        refused.err,
+        crate::queue::Error::NexusFeeAdmissionRejected {
+            code: FeeRejectionCode::AuthorityPayerInsufficient,
+            ref reason,
+        } if reason.contains("live queue reservations")
+    ));
+    assert_eq!(queue.active_len(), 1);
+    // Removing the first local hold frees precisely one fee for the same
+    // refused input. Neither admission nor eviction may mutate the ledger.
+    queue.clear_all();
+    queue.push(*refused.tx, state.view()).unwrap();
+    let view = state.view();
+    assert_eq!(
+        view.world().public_lane_stake_reserves().get(&asset),
+        Some(&Quantity::from(10_000_u64))
+    );
+    assert_eq!(
+        view.world().assets().get(&asset).unwrap().as_ref(),
+        &Quantity::from(10_001_u64)
+    );
+}
+
+#[test]
+fn staking_same_account_bond_cannot_reuse_held_custody() {
+    use iroha_data_model::transaction::{
+        FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder,
+    };
+
+    let (chain, validator_key, asset) = signed_incumbent_custody(Metadata::default());
+    let validator = asset.account().clone();
+    let lane = LaneId::SINGLE;
+    let nexus = iroha_config::parameters::actual::Nexus::default();
     let state = chain.state();
     let (before, share_before) = {
         let view = state.view();
@@ -268,7 +400,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             let share_key = stake_key(lane, &validator, &validator);
             let instruction = {
                 let mut stx = state_block.transaction_for_callback_testing();
-                stx.nexus = nexus.clone();
+                *stx.nexus = nexus.clone();
                 let monetary_plan =
                     fixture_bond_plan(&stx, lane, &validator, &validator, Quantity::one());
                 BondPublicLaneStake {
@@ -283,7 +415,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             {
                 let mut stx = state_block
                     .transaction_for_fastpq_testing(Hash::prehashed([0xC5; Hash::LENGTH]));
-                stx.nexus = nexus.clone();
+                *stx.nexus = nexus.clone();
                 let error = crate::executor::Executor::Initial
                     .execute_instruction(&mut stx, &validator, &instruction.clone().into())
                     .unwrap_err();
@@ -307,7 +439,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             assert!(state_block.drain_transfer_transcripts().is_empty());
             let mut stx =
                 state_block.transaction_for_fastpq_testing(Hash::prehashed([0xC6; Hash::LENGTH]));
-            stx.nexus = nexus;
+            *stx.nexus = nexus;
             assert_eq!(stx.world.public_lane_validators.get(&key), Some(&before));
             assert_eq!(
                 stx.world.public_lane_stake_shares.get(&share_key),
@@ -327,12 +459,45 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             );
             assert_eq!(stx.pending_transfer_transcript_count_for_testing(), 0);
 
+            // A signature covering one XOR does not make held principal available
+            // for the fee. The same signature is admissible with one free XOR.
+            let signed = TransactionBuilder::new(
+                *stx.network_id(),
+                validator.clone(),
+                FeePaymentIntent::authority(
+                    vec![FeeChargeLimit::new(
+                        FeeChargeKind::Nexus,
+                        asset.definition().clone(),
+                        Quantity::one(),
+                    )],
+                    None,
+                ),
+            )
+            .with_instructions([instruction.clone()])
+            .sign(validator_key.private_key());
+            let require_free_fee = |stx: &mut StateTransaction<'_, '_>| {
+                assert!(matches!(
+                    crate::executor::validate_transaction_fee_admission(
+                        stx,
+                        &crate::executor::ExecutionFeeInput::new(&signed),
+                    ),
+                    Err(iroha_data_model::executor::ValidationFail::NotPermitted(reason))
+                        if reason.contains("is insufficient")
+                ));
+            };
+            require_free_fee(&mut stx);
             Mint::asset_quantity(1_u64, asset.clone())
                 .execute(&ALICE_ID, &mut stx)
                 .unwrap();
+            crate::executor::validate_transaction_fee_admission(
+                &mut stx,
+                &crate::executor::ExecutionFeeInput::new(&signed),
+            )
+            .expect("independent fee funding meets the exact signed limit");
             instruction
                 .execute(&validator, &mut stx)
                 .expect("same-account bonding may reserve newly supplied free funds");
+            require_free_fee(&mut stx);
             let after = stx.world.public_lane_validators.get(&key).unwrap();
             assert_eq!(after.total_stake, Quantity::from(10_001_u64));
             assert_eq!(after.self_stake, Quantity::from(10_001_u64));
@@ -401,7 +566,7 @@ fn staking_failed_slash_restores_exact_custody_preimages() {
     stx.apply();
     state_block.drain_transfer_transcripts();
     let mut stx = state_block.transaction_for_fastpq_testing(Hash::new(b"rejected-custody-slash"));
-    stx.nexus = nexus.clone();
+    *stx.nexus = nexus.clone();
     stx.world.assets.remove(asset.clone());
     let instruction = SlashPublicLaneValidator {
         monetary_plan: fixture_slash_plan(&stx, lane, &(validator), 1, Quantity::from(100_u64)),
@@ -421,7 +586,7 @@ fn staking_failed_slash_restores_exact_custody_preimages() {
     drop(stx);
     assert!(state_block.drain_transfer_transcripts().is_empty());
     let mut stx = state_block.transaction_for_fastpq_testing(Hash::new(b"retried-custody-slash"));
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     assert_eq!(stx.world.assets.get(&asset), Some(&funding));
     assert_eq!(
         stx.world.public_lane_stake_custody.get(&key).cloned(),
@@ -497,7 +662,7 @@ fn staking_failed_mature_unbond_restores_exact_custody_preimages() {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx =
             state_block.transaction_for_fastpq_testing(Hash::prehashed([0xC2; Hash::LENGTH]));
-        stx.nexus = nexus.clone();
+        *stx.nexus = nexus.clone();
         let key = (lane, validator.clone());
         let share_key = stake_key(lane, &validator, &validator);
         let share_before = stx
@@ -521,11 +686,28 @@ fn staking_failed_mature_unbond_restores_exact_custody_preimages() {
             .execute(&validator, &mut stx)
             .unwrap_err();
         assert!(matches!(error, Error::Find(FindError::Asset(_))), "{error}");
+        // Check before rollback. A discarded child would hide an early debit.
+        assert_eq!(
+            stx.world.public_lane_stake_custody.get(&key),
+            custody_before.as_ref()
+        );
+        assert_eq!(
+            stx.world.public_lane_stake_reserves.get(&asset),
+            reserve_before.as_ref()
+        );
+        assert_eq!(
+            stx.world.public_lane_stake_shares.get(&share_key),
+            Some(&share_before)
+        );
+        assert_eq!(
+            stx.world.public_lane_stake_shares.touched_entries().len(),
+            0
+        );
         drop(stx);
         assert!(state_block.drain_transfer_transcripts().is_empty());
         let mut stx =
             state_block.transaction_for_fastpq_testing(Hash::new(b"retried-custody-unbond"));
-        stx.nexus = nexus;
+        *stx.nexus = nexus;
         assert_eq!(stx.world.assets.get(&asset), Some(&funding));
         assert_eq!(
             stx.world.public_lane_stake_custody.get(&key).cloned(),
@@ -541,6 +723,12 @@ fn staking_failed_mature_unbond_restores_exact_custody_preimages() {
         );
         instruction.execute(&validator, &mut stx).unwrap();
         let remaining = Quantity::from(1_000_u64 - withdrawal);
+        let mut expected = share_before;
+        assert!(expected.pending_unbonds.remove(&request_id).is_some());
+        assert_eq!(
+            stx.world.public_lane_stake_shares.get(&share_key),
+            (!remaining.is_zero()).then_some(&expected)
+        );
         if remaining.is_zero() {
             assert!(stx.world.public_lane_stake_custody.get(&key).is_none());
             assert!(stx.world.public_lane_stake_reserves.get(&asset).is_none());
@@ -618,7 +806,7 @@ fn staking_unbond_uses_original_custody_after_committed_and_pending_policy_chang
         let mut state_block = state.block(block.as_ref().header());
         let mut stx =
             state_block.transaction_for_fastpq_testing(Hash::prehashed([0xC3; Hash::LENGTH]));
-        stx.nexus = nexus;
+        *stx.nexus = nexus;
         let key = (lane, validator.clone());
         let custody_before = stx.world.public_lane_stake_custody.get(&key).cloned();
         let error = BondPublicLaneStake {
@@ -759,7 +947,7 @@ fn staking_mode_owner_change_rejects_pending_custody_without_blocking_withdrawal
     let block = new_block_with_height_and_time(release_height, release_at_ms);
     let mut state_block = state.block(block.as_ref().header());
     let mut stx = state_block.transaction_for_fastpq_testing(Hash::prehashed([0xC7; Hash::LENGTH]));
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     let key = (lane, validator.clone());
     let share_key = stake_key(lane, &validator, &validator);
     let destination = AssetId::new(asset.definition().clone(), validator.clone());

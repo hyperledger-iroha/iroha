@@ -12,7 +12,7 @@
 # authenticated selection, never aliases or fallback inputs.
 
 readonly PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256=\
-"e3a30e2d64d588a2cd633c81043c572017e2f9d214e65e601a76b6e7dff07848"
+"5fe44d784470a3920f0a1b29700b041d843c416b51512d8dfdd5f8756a0a6b74"
 
 privacy_sdk_resolve_cargo_lockfile() {
   local repository_root="$1"

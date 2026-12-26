@@ -89,6 +89,7 @@ impl<V: StateReadOnly + ?Sized> ChainSource<'_, V> {
                 let count = match hashes {
                     PinnedHashes::Slice(values) => values.len(),
                     PinnedHashes::Captured(values) => values.len(),
+                    PinnedHashes::Snapshot { prefix, .. } => prefix.len() + 1,
                 };
                 (*kura, count)
             }
@@ -195,7 +196,10 @@ impl PortableParent {
                 core_hash: parent.core_hash(),
                 result: parent.result(),
                 root_scope: scope,
-                beacon: parent.certified_result().commitment().beacon,
+                beacon: ParentBeacon::from_checked(
+                    parent.certified_result().commitment(),
+                    parent.core_header(),
+                ),
             },
             schedule,
             authority: PrefixAuthority::Transient(Arc::new(authority)),
@@ -267,6 +271,7 @@ impl QueryCertifiedChain<'_> {
         let proof_source = self
             .proof_source_genesis
             .map(|_| portable_proof_source(&sealed));
+        schedule_custody::check_prefix(&parent.schedule)?;
         Ok(Some(query_reader::QueryPrefix {
             tip: parent.tip,
             wire: None,

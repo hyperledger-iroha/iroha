@@ -12,7 +12,7 @@
 //!   [`NodeSecretsV1`] opens only for a real start, after the complete configuration has passed the
 //!   offline checks: `--check-config` and `--check-storage` never open them.
 //!
-//! Every file is read through [`load_bounded_runtime_credential_v1`]: an absolute path with no
+//! Every file is read through `load_bounded_runtime_credential_v1`: an absolute path with no
 //! untrusted links, foreign ownership or shared write access in its ancestors. Retained native
 //! handles admit one single-link regular file, readable only by its current owner, with
 //! the exact (or bounded) size of its record. The bytes are zeroized after parsing. The path is
@@ -31,7 +31,7 @@
 //!   provider binding (handle, revision, policy digest) is read from the credential header and must
 //!   equal the configured `sumeragi.global_beacon_partial_signer_provider_*` binding when one is set.
 //!
-//! The file-backed Soracloud signer ([`FileRuntimeSignerV1`]) and its key-record parser are shared
+//! The file-backed Soracloud signer (`FileRuntimeSignerV1`) and its key-record parser are shared
 //! with the `iroha3d_taira` launcher, which supplies its own compiled policy and
 //! inherited-descriptor loader.
 //!
@@ -470,7 +470,7 @@ pub fn create_local_identities(
 /// Check the custody of every [`CONFIG_KEY_FILES_V1`] file that exists under
 /// `<data_dir>/secrets/`, before the configuration parser reads the ones the configuration names.
 ///
-/// Each file passes the same checks as the runtime secrets ([`load_bounded_runtime_credential_v1`]
+/// Each file passes the same checks as the runtime secrets (`load_bounded_runtime_credential_v1`
 /// with at most [`AUTHORITY_KEY_FILE_MAX_BYTES_V1`] bytes); its bytes are zeroized unread.
 ///
 /// # Errors
@@ -596,7 +596,7 @@ fn verify_onboarding_authority_key(
         file: FILE,
         detail: "the key is not the signatory of torii.account_onboarding.authority",
     };
-    if onboarding.authority.try_signatory() != Some(&public_key)
+    if onboarding.authority.bind_signer_key(&public_key).is_err()
         || onboarding.signer.public_key() != &public_key
     {
         return Err(mismatch());

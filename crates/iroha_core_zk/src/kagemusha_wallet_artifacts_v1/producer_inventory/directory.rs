@@ -440,8 +440,14 @@ mod tests {
         source.store_original(identity, bytes).unwrap();
         let mut reader = source.open(identity.sha256).unwrap();
         let root = temp.path().join("originals");
-        std::fs::rename(&root, temp.path().join("retained-old")).unwrap();
-        std::fs::create_dir(&root).unwrap();
+        let retained = temp.path().join("retained-old");
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&root, retained).unwrap();
+            std::fs::create_dir(&root).unwrap();
+        }
+        #[cfg(windows)]
+        crate::windows_custody_test::invalidate_retained_directory(&root, &retained);
         let failure = reader.read(&mut [0; 8]).unwrap_err();
         assert!(failure.get_ref().unwrap().is::<OriginalCustodyFailure>());
     }

@@ -177,6 +177,49 @@ def test_current_image_opcodes_reject_unreviewed_operand_forms(instruction):
 
 
 @pytest.mark.parametrize("instruction", [
+    "adc x20, x11, x10", "adcs x11, x11, x4", "adc x0, x29, x30",
+    "ldumax x8, x8, [x9]", "ldseta x8, x8, [x21]",
+    "ldumax x29, x0, [x1]", "ldseta x29, x8, [x29]",
+    "rev32.16b v29, v26", "zip2.2d v18, v6, v17",
+    "pmull.1q v2, v2, v0", "pmull2.1q v1, v5, v1",
+    "sha256h.4s q0, q1, v16", "sha256h2.4s q29, q2, v16",
+    "sha256su0.4s v4, v5", "sha256su1.4s v4, v6, v7",
+])
+def test_worker_stack_continues_across_exact_register_forms(instruction):
+    result = function(["sub sp, sp, #16", "mov x29, sp", instruction,
+                       "sub sp, sp, #32", "mov sp, x29", "add sp, sp, #16", "ret"])
+    assert not result["frame_errors"] and not result["gaps"]
+    assert result["visited_instructions"] == 7
+    assert result["maximum_sp_decrement_bytes"] == 48
+
+
+@pytest.mark.parametrize("instruction", [
+    "adc x29, x1, x2", "adcs x29, x3, x4",
+    "ldumax x0, x29, [x1]", "ldseta x29, x29, [x29]",
+])
+def test_worker_stack_invalidates_the_actual_integer_destination(instruction):
+    result = function(["mov x29, sp", instruction, "mov sp, x29", "ret"])
+    error, = result["frame_errors"]
+    assert error["kind"] == "unsupported_stack_effect" and error["address"] == "0x1008"
+    assert MODULE.call_region({0x1000: result}, 0x1000)["complete_stack_bound_bytes"] is None
+
+
+@pytest.mark.parametrize("instruction", [
+    "adc sp, x1, x2", "adc x0, w1, x2", "adcs x31, x1, x2", "adcs.x x0, x1, x2",
+    "ldumax x8, x8, [sp], #16", "ldseta x0, x1, [x29, #-16]!",
+    "ldseta x0, sp, [x1]", "ldumax x0, x1, [x31]", "ldumax.b x0, x1, [x8]",
+    "pmull.1q v32, v1, v2", "pmull2.1q x29, v1, v2", "pmull v1, v2, v3",
+    "zip2.2d v0, v1", "rev32.16b v0, v1, v2", "rev32.8b v0, v1",
+    "sha256h.4s v0, v1, v2", "sha256h2.4s q0, q1, q2",
+    "sha256su0.4s sp, v0", "sha256su1.4s v4, v6, v7, #4",
+])
+def test_worker_stack_keeps_unrecognized_forms_opaque(instruction):
+    result = function([instruction, "ret"])
+    assert result["frame_errors"][0]["kind"] == "unsupported_stack_effect"
+    assert MODULE.call_region({0x1000: result}, 0x1000)["complete_stack_bound_bytes"] is None
+
+
+@pytest.mark.parametrize("instruction", [
     "bcax.16b v17, v30, v20, v21", "bcax.16b v29, v0, v31, v29",
     "bit.16b v0, v5, v21", "bit.8b v29, v30, v31",
     "umov.h w2, v0[0]", "umov.h wzr, v31[7]",
@@ -313,6 +356,41 @@ def test_direct_call_weight_tail_reuse_and_leaf_red_zone_not_repeated():
     result = MODULE.call_region(functions, 0x1000)
     assert result["complete_stack_bound_bytes"] == 224
     assert result["complete_ordinary_call_graph"]
+
+
+def test_outlined_return_is_checked_per_incoming_frame_without_trusting_a_name():
+    functions = image([
+        (0x1000, "first", ["sub sp, sp, #48", "b 0x2000 <unrelated>"]),
+        (0x1100, "second", ["sub sp, sp, #64", "b 0x2000"]),
+        (0x1200, "third", ["sub sp, sp, #48", "bl 0x2000", "add sp, sp, #48", "ret"]),
+        (0x2000, "shared", ["add sp, sp, #0x30", "ret", "udf #0"]),
+    ])
+    assert functions[0x1000]["shared_returns"] == [
+        {"address": "0x1004", "target": "0x2000", "caller_depth_bytes": 48}
+    ]
+    assert MODULE.call_region(functions, 0x1000)["complete_stack_bound_bytes"] == 48 + 128
+    for root in (0x1100, 0x1200, 0x2000):
+        region = MODULE.call_region(functions, root)
+        assert region["complete_stack_bound_bytes"] is None
+        assert region["frontier_kind_counts"]["invalid_sp_state"] == 1
+
+
+@pytest.mark.parametrize("body", [
+    ["add sp, sp, #16"], ["add sp, sp, #16", "ret x8"],
+    ["add sp, sp, #16", "bl 0x1000", "ret"], ["add sp, sp, #16", "brk #0"],
+    ["add sp, sp, #32", "ret"], ["add sp, sp, #16, lsl #12", "ret"],
+])
+def test_outlined_return_rejects_a_different_sequence(body):
+    functions = image([(0x1000, "root", ["sub sp, sp, #16", "b 0x2000"]),
+                       (0x2000, "_OUTLINED_FUNCTION_2", body)])
+    assert functions[0x1000]["calls"][0]["target"] == "0x2000"
+    assert MODULE.call_region(functions, 0x1000)["complete_stack_bound_bytes"] is None
+
+
+def test_outlined_return_must_stay_inside_one_instruction_interval():
+    functions = image([(0x1000, "root", ["sub sp, sp, #16", "b 0x2000"]),
+                       (0x2000, "adjust", ["add sp, sp, #16"]), (0x2004, "other", ["ret"])])
+    assert MODULE.call_region(functions, 0x1000)["complete_stack_bound_bytes"] is None
 
 
 def test_zero_stack_tail_cycle_is_finite_positive_recursive_call_is_not():

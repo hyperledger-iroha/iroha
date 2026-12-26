@@ -522,8 +522,10 @@ pub fn reopen_pinned_engineering_wallet_sources(
         DirectoryOriginalsV1::open_existing(originals, PROVING_KEY_MAX_BYTES_V1).unwrap();
     assert!(output.is_absolute());
     let output_parent = output.parent().unwrap().canonicalize().unwrap();
+    // Compare the same native spelling on both sides (including verbatim drive prefixes).
+    let originals_root = sealed.root().unwrap().canonicalize().unwrap();
     assert!(
-        !output_parent.starts_with(sealed.root().unwrap()),
+        !output_parent.starts_with(originals_root),
         "fresh admission evidence must not mutate the selected original directory"
     );
     let PinnedEngineeringInputs {

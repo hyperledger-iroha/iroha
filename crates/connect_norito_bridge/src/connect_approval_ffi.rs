@@ -150,7 +150,7 @@ struct ParsedConnectApprovalInputs {
     app_public_key: proto::AppPublicKey,
     wallet_ciphertext: proto::WalletCiphertext,
     account_id: String,
-    account_signatory: PublicKey,
+    account_public_key: PublicKey,
     permissions: Option<proto::PermissionsV1>,
     proof: Option<proto::SignInProofV1>,
     relay_auth: [u8; 32],
@@ -169,6 +169,8 @@ unsafe fn parse_connect_approval_inputs(
     wallet_ct_len: c_ulong,
     account_id_ptr: *const c_char,
     account_id_len: c_ulong,
+    account_public_key_ptr: *const c_uchar,
+    account_public_key_len: c_ulong,
     permissions_ptr: *const c_uchar,
     permissions_len: c_ulong,
     proof_ptr: *const c_uchar,
@@ -182,6 +184,7 @@ unsafe fn parse_connect_approval_inputs(
         || nonce_ptr.is_null()
         || wallet_ct_ptr.is_null()
         || account_id_ptr.is_null()
+        || account_public_key_ptr.is_null()
         || relay_token_ptr.is_null()
         || (permissions_len > 0 && permissions_ptr.is_null())
         || (proof_len > 0 && proof_ptr.is_null())
@@ -194,6 +197,7 @@ unsafe fn parse_connect_approval_inputs(
         || nonce_len != 16
         || wallet_ct_len != 1088
         || account_id_len == 0
+        || account_public_key_len == 0
         || relay_token_len == 0
     {
         return Err(ERR_CONNECT_APPROVAL);
@@ -219,11 +223,16 @@ unsafe fn parse_connect_approval_inputs(
     if parsed_account.to_string() != account_id {
         return Err(ERR_CONNECT_APPROVAL);
     }
-    let account = parsed_account;
-    let account_signatory = account
-        .try_signatory()
-        .cloned()
-        .ok_or(ERR_CONNECT_APPROVAL)?;
+    // The account's key is one exact canonical Norito `PublicKey` frame. It is
+    // bound to the single-key account before any preimage is built or any
+    // signature is read (`specs/account_id_commitment.md` section 6.4).
+    let account_public_key = norito::decode_canonical::<PublicKey>(unsafe {
+        std::slice::from_raw_parts(account_public_key_ptr, account_public_key_len as usize)
+    })
+    .map_err(|_| ERR_CONNECT_APPROVAL)?;
+    parsed_account
+        .bind_signer_key(&account_public_key)
+        .map_err(|_| ERR_CONNECT_APPROVAL)?;
     let permissions = unsafe { parse_permissions_bytes(permissions_ptr, permissions_len) }
         .map_err(|_| ERR_CONNECT_APPROVAL)?;
     let proof =
@@ -241,7 +250,7 @@ unsafe fn parse_connect_approval_inputs(
         app_public_key,
         wallet_ciphertext,
         account_id: account_id.to_owned(),
-        account_signatory,
+        account_public_key,
         permissions,
         proof,
         relay_auth: connect_sdk::relay_auth_hash(&sid, relay_token),
@@ -262,6 +271,8 @@ pub unsafe extern "C" fn connect_norito_connect_approval_preimage(
     wallet_ct_len: c_ulong,
     account_id_ptr: *const c_char,
     account_id_len: c_ulong,
+    account_public_key_ptr: *const c_uchar,
+    account_public_key_len: c_ulong,
     permissions_ptr: *const c_uchar,
     permissions_len: c_ulong,
     proof_ptr: *const c_uchar,
@@ -290,6 +301,8 @@ pub unsafe extern "C" fn connect_norito_connect_approval_preimage(
             wallet_ct_len,
             account_id_ptr,
             account_id_len,
+            account_public_key_ptr,
+            account_public_key_len,
             permissions_ptr,
             permissions_len,
             proof_ptr,
@@ -308,6 +321,7 @@ pub unsafe extern "C" fn connect_norito_connect_approval_preimage(
             &inputs.app_public_key,
             &inputs.wallet_ciphertext,
             &inputs.account_id,
+            &inputs.account_public_key,
             inputs.permissions.as_ref(),
             inputs.proof.as_ref(),
             &inputs.relay_auth,
@@ -337,6 +351,8 @@ pub unsafe extern "C" fn connect_norito_connect_verify_approval(
     wallet_ct_len: c_ulong,
     account_id_ptr: *const c_char,
     account_id_len: c_ulong,
+    account_public_key_ptr: *const c_uchar,
+    account_public_key_len: c_ulong,
     permissions_ptr: *const c_uchar,
     permissions_len: c_ulong,
     proof_ptr: *const c_uchar,
@@ -365,6 +381,8 @@ pub unsafe extern "C" fn connect_norito_connect_verify_approval(
             wallet_ct_len,
             account_id_ptr,
             account_id_len,
+            account_public_key_ptr,
+            account_public_key_len,
             permissions_ptr,
             permissions_len,
             proof_ptr,
@@ -392,7 +410,7 @@ pub unsafe extern "C" fn connect_norito_connect_verify_approval(
                 None => return ERR_CONNECT_APPROVAL,
             };
         match connect_sdk::verify_wallet_approval_signature(
-            &inputs.account_signatory,
+            &inputs.account_public_key,
             &proto::Constraints {
                 network_id: inputs.network_id,
             },

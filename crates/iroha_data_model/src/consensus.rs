@@ -9,6 +9,9 @@ use iroha_schema::{Ident, IntoSchema};
 use norito::codec::{Decode, Encode};
 use norito::json::JsonKeyCodec;
 use std::str::FromStr;
+mod evidence_admissions;
+pub(crate) use evidence_admissions::EvidenceAdmissionsDestination;
+pub use evidence_admissions::{NposEvidenceAdmissions, NposEvidenceAdmissionsCustodyError};
 mod parent_service;
 pub use parent_service::{
     NposParentServiceCommitQc, ParentServiceCustodyError, PreparedParentServiceCommitQc,
@@ -56,7 +59,7 @@ pub struct NposConsensusEffects {
     #[norito(required)]
     pub parent_service_commit_qc: Option<NposParentServiceCommitQc>,
     /// Original native evidence admitted in canonical evidence-key order.
-    pub evidence_admissions: Vec<crate::block::consensus::Evidence>,
+    pub evidence_admissions: NposEvidenceAdmissions,
     /// Penalty and marker actions applied by this block.
     pub penalty_actions: NposPenaltyActions,
 }

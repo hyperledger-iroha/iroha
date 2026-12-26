@@ -45,21 +45,62 @@ theorem certifiedHeight {h : Height} (service : Live h) : ∃ x, Installed h x :
   boundedFinality service.rules h.rotation service.execution service.observations
     service.entry service.load
 
+/-- Distance from the committed frontier allowed for fresh lane work. -/
+def freshLead (freshness width : Nat) : Nat :=
+  min 64 (max 1 (freshness / width))
+
+/-- One frame can always advance. A fresh selection cannot outrun the recovered window. -/
+theorem freshLeadBounds (freshness width : Nat) :
+    1 ≤ freshLead freshness width ∧ freshLead freshness width ≤ 64 := by
+  unfold freshLead
+  omega
+
+/-- When one rotation fits, the conditional frontier service bound for a new
+frame fits its anchor lifetime. This does not assume an unconditional merge. -/
+theorem freshLeadService {freshness width distance : Nat}
+    (positive : 0 < width) (fits : width ≤ freshness)
+    (allowed : distance ≤ freshLead freshness width) :
+    distance * width ≤ freshness := by
+  have one : 1 ≤ freshness / width := (Nat.le_div_iff_mul_le positive).mpr (by simpa using fits)
+  unfold freshLead at allowed
+  exact (Nat.le_div_iff_mul_le positive).mp (by omega)
+
+/-- The Global request samples ordinary direct demand and verified ballots once.
+A positive ballot partition keeps one more direct opportunity. The two hints
+share the same slots, so only their maximum reduces the optional prefix. -/
+def directReservation (ballots ordinary : Nat) : Nat :=
+  max (if ballots = 0 then 0 else ballots + 1) ordinary
+
+/-- The remaining target for optional positive frames after the first. -/
+def freshCapacity (capacity demand : Nat) : Nat := capacity - demand
+
+/-- Reserving ordinary work can never take slots back from the ballot partition. -/
+theorem keepsBallotPartition (capacity ballots ordinary : Nat) :
+    freshCapacity capacity (directReservation ballots ordinary) ≤
+      freshCapacity capacity (directReservation ballots 0) := by
+  unfold freshCapacity directReservation
+  omega
+
 /-- Length of the next contiguous prefix chosen by the per-lane inner loop of
-`merge::propose`. The list ends at the readable certified tip or the first
-absent frame. Each cost is the number of fresh inputs, zero for a stale frame.
-A local storage error defers the whole build and supplies no completed choice. -/
-def packed : Nat → Nat → List Nat → Nat
+`merge::propose`. The list ends at the readable certified tip, the first
+absent frame or the build view's remaining frame allowance, whichever comes
+first. Each cost is the frame's input slots (its fresh inputs or its executed
+bytes in slots, whichever is larger), zero for a stale frame and for one that fits no
+global block. A local storage error defers the whole build and supplies no completed
+choice. The first positive cost has the whole capacity, even after stale
+frames. Only subsequent positive costs must fit the smaller target. -/
+def packed (capacity demand : Nat) : Nat → Nat → List Nat → Nat
   | 0, _, _ | _, _, [] => 0
-  | limit + 1, room, cost :: rest =>
-      if cost ≤ room then 1 + packed limit (room - cost) rest else 0
+  | limit + 1, used, cost :: rest =>
+      if used + cost ≤ capacity ∧ (used = 0 ∨ cost = 0 ∨ used + cost ≤ freshCapacity capacity demand)
+      then 1 + packed capacity demand limit (used + cost) rest else 0
 
 /-- First slot in the Rust active-list rotation (the list ordering and identity
 of its pinned incarnations must stay fixed throughout the window). -/
 def First (base lanes slot offset : Nat) : Prop := (base + offset) % lanes = slot
 
-/-- Even with an arbitrary starting height, each slot gets the whole capacity
-once in every consecutive group of `lanes` global heights. -/
+/-- Each slot gets first access to the whole capacity once in every consecutive
+group of `lanes` global heights, regardless of the starting height. -/
 theorem firstWithinRotation (base offset : Nat) {lanes slot : Nat} (index : slot < lanes) :
     ∃ k < lanes, First base lanes slot (offset + k) := by
   let start := base + offset
@@ -75,14 +116,14 @@ theorem firstWithinRotation (base offset : Nat) {lanes slot : Nat} (index : slot
   split <;> split <;> omega
 
 /-- Provenance of the target lane's reference in a global value. A rotated
-build starts this lane with the remaining capacity. Other valid proposals may
-reference any admissible prefix, including the empty one. -/
+build supplies the already charged slots and its request's total direct reservation.
+Other valid proposals may reference any admissible prefix, including the empty one. -/
 inductive Selection where
-  | rotated (usedBefore : Nat) (costs : List Nat)
+  | rotated (usedBefore demand : Nat) (costs : List Nat)
   | other (count : Nat)
 
 def Selection.count (limit capacity : Nat) (first : Bool) : Selection → Nat
-  | .rotated used costs => packed limit (if first then capacity else capacity - used) costs
+  | .rotated used demand costs => packed capacity demand limit (if first then 0 else used) costs
   | .other n => n
 
 /-- Observations of one target incarnation in consecutive global heights.
@@ -100,6 +141,7 @@ structure Window where
   core : Nat → Height
   frontier : Nat → Nat
   selection : Nat → Value → Selection
+  /-- The parent policy's positive per-lane cap. The view also limits the cost list. -/
   maxMerge : Nat → Nat
   capacity : Nat → Nat
 
@@ -116,17 +158,17 @@ structure Served (w : Window) (target steps : Nat) : Prop where
   applied : ∀ k < steps, ∀ {p t v x}, (w.core k).online p →
     (w.core k).trace t (.committed p v x) → w.frontier (k+1) = w.frontier k + w.count k x
   fairOrigin : ∀ k < steps, First w.base w.lanes w.slot.val k → w.frontier k < target →
-    ∀ {x}, Installed (w.core k) x → ∃ used costs, w.selection k x = .rotated used costs
+    ∀ {x}, Installed (w.core k) x → ∃ used demand costs, w.selection k x = .rotated used demand costs
   positiveLimit : ∀ k < steps, 0 < w.maxMerge k
 
-/-- The next original certified frame is readable and fits the whole input
+/-- The next original certified frame is readable and fits the whole input-slot
 budget at each needed first-slot build. The list may stop immediately after
 that frame. Other slots, absent tips, and failed original reads give no such
 guarantee. This availability obligation includes physical store publication
 and sync at the originating proposer. -/
 def ReadableThrough (w : Window) (target steps : Nat) : Prop :=
   ∀ k < steps, First w.base w.lanes w.slot.val k → w.frontier k < target →
-    ∀ {x used costs}, Installed (w.core k) x → w.selection k x = .rotated used costs →
+    ∀ {x used demand costs}, Installed (w.core k) x → w.selection k x = .rotated used demand costs →
       ∃ cost rest, costs = cost :: rest ∧ cost ≤ w.capacity k
 
 private theorem advance {w : Window} {target steps} (service : Served w target steps)
@@ -159,7 +201,7 @@ theorem firstTurnAdvances {w : Window} {target steps k} (service : Served w targ
     (first : First w.base w.lanes w.slot.val k) (pending : w.frontier k < target) :
     w.frontier k < w.frontier (k+1) := by
   obtain ⟨x, done, update⟩ := advance service hk
-  obtain ⟨used, costs, origin⟩ := service.fairOrigin k hk first pending done
+  obtain ⟨used, demand, costs, origin⟩ := service.fairOrigin k hk first pending done
   obtain ⟨cost, rest, head, fits⟩ := reads k hk first pending done origin
   have limit := service.positiveLimit k hk
   have nonempty : 0 < w.count k x := by
@@ -219,14 +261,30 @@ theorem certifiedLaneMerged {w : Window} (target : Nat)
   obtain ⟨x, installed⟩ := certifiedHeight native
   exact ⟨x, installed, frontierBy target global (handoff x installed)⟩
 
-/-- A full budget on a first turn does not let an oversized fresh head be skipped. -/
-theorem oversizedHead (limit room cost : Nat) (rest : List Nat) (large : room < cost) :
-    packed (limit+1) room (cost :: rest) = 0 := by simp [packed, Nat.not_le_of_gt large]
+/-- A cost above the hard budget would stop the prefix. The Rust projection
+maps a frame that fits no global block to zero before this check. -/
+theorem oversizedHead (capacity demand limit cost : Nat) (rest : List Nat) (large : capacity < cost) :
+    packed capacity demand (limit+1) 0 (cost :: rest) = 0 := by
+  simp [packed, Nat.not_le_of_gt large]
 
 /-- A stale frame has no input cost, so a rotated builder can advance through it
 even with zero room. The frontier theorem alone says nothing about its inputs. -/
-theorem staleHead (limit room : Nat) (rest : List Nat) :
-    0 < packed (limit+1) room (0 :: rest) := by simp [packed] <;> omega
+theorem staleHead (capacity demand limit used : Nat) (rest : List Nat) (fits : used ≤ capacity) :
+    0 < packed capacity demand (limit+1) used (0 :: rest) := by simp [packed, fits] <;> omega
+
+/-- A fitting first frame and its stale successor both advance, even if the
+first alone costs more than the fresh target. The stale frame costs no slots. -/
+theorem firstThenStale {capacity cost : Nat} (demand limit : Nat) (rest : List Nat)
+    (fits : cost ≤ capacity) :
+    packed capacity demand (limit+2) 0 (cost :: 0 :: rest) =
+      2 + packed capacity demand limit cost rest := by
+  simp [packed, fits] <;> omega
+
+/-- A reservation can stop a positive successor, even one that fits the full budget. -/
+theorem reservationStopsSuccessor {capacity demand used cost : Nat} (limit : Nat) (rest : List Nat)
+    (prior : 0 < used) (positive : 0 < cost) (beyond : freshCapacity capacity demand < used + cost) :
+    packed capacity demand (limit+1) used (cost :: rest) = 0 := by
+  simp [packed, Nat.ne_of_gt prior, Nat.ne_of_gt positive, Nat.not_le_of_gt beyond]
 
 /-- A discretionary proposal may legally make no progress even on the target
 lane's first turn. Repeating this choice witnesses the need for fair origin. -/

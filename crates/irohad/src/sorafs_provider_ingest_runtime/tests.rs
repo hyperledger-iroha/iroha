@@ -18,6 +18,7 @@ use sorafs_node::provider_ingest_runtime::{
     ProviderIngestSourceQualificationV1,
 };
 mod quarantine_restart;
+mod remote_publication;
 mod staged_publisher_authority;
 #[test]
 fn completed_musubi_capture_composer_has_one_concrete_inert_shape() {
@@ -175,7 +176,7 @@ impl ProviderIngestFinalizedCompletionAuthorityV1 for TestOwnerAuthorityV1 {
     }
 }
 enum TestMusubiSignerMutationV1 {
-    Owner(AccountId),
+    Owner(Box<AccountId>),
     AdapterRevision(u64),
 }
 struct TestMusubiAttestationSignerV1 {
@@ -185,7 +186,6 @@ struct TestMusubiAttestationSignerV1 {
     policy: ProviderIngestCompletionSignerPolicyV1,
     adapter_revision: AtomicU64,
     adapter_policy_digest: [u8; 32],
-    controller_policy_digest: [u8; 32],
     owner_authority: TestOwnerAuthorityV1,
     mutation: Mutex<Option<TestMusubiSignerMutationV1>>,
     qualification_calls: AtomicU64,
@@ -197,10 +197,6 @@ impl TestMusubiAttestationSignerV1 {
         let authority = AccountId::new(key.public_key().clone());
         Self {
             handle: "provider://sorafs/musubi/provider-attestation/primary".to_owned(),
-            controller_policy_digest: musubi_provider_attestation_controller_policy_digest_v1(
-                &authority,
-            )
-            .expect("test controller digest"),
             key,
             authority,
             policy: test_signer_policy(1),
@@ -219,9 +215,11 @@ impl TestMusubiAttestationSignerV1 {
     ) -> MusubiProviderAttestationApprovalFutureV1<'a> {
         Box::pin(async move {
             self.approval_calls.fetch_add(1, Ordering::SeqCst);
-            let attestation = MusubiProviderBundleVerificationAttestationV1 {
-                payload: payload.clone(),
-                approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+            // The test signer is one single key (`authority` is `AccountId::new(key)`), so the
+            // attestation carries no multisig policy (`specs/account_id_commitment.md` 6.2).
+            let attestation = MusubiProviderBundleVerificationAttestationV1::new(
+                payload.clone(),
+                vec![MusubiProviderBundleVerificationApprovalV1 {
                     public_key: self.key.public_key().clone(),
                     signature: SignatureOf::try_from_hash(
                         self.key.private_key(),
@@ -229,7 +227,8 @@ impl TestMusubiAttestationSignerV1 {
                     )
                     .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?,
                 }],
-            };
+                None,
+            );
             match self
                 .mutation
                 .lock()
@@ -237,7 +236,7 @@ impl TestMusubiAttestationSignerV1 {
                 .take()
             {
                 Some(TestMusubiSignerMutationV1::Owner(owner)) => {
-                    self.owner_authority.replace(owner);
+                    self.owner_authority.replace(*owner);
                 }
                 Some(TestMusubiSignerMutationV1::AdapterRevision(revision)) => {
                     self.adapter_revision.store(revision, Ordering::SeqCst);
@@ -267,7 +266,6 @@ impl MusubiProviderAttestationSignerV1 for TestMusubiAttestationSignerV1 {
             self.adapter_policy_digest,
             self.policy,
             self.authority.clone(),
-            self.controller_policy_digest,
         ))
     }
     fn signer_policy(&self) -> ProviderIngestCompletionSignerPolicyV1 {
@@ -550,13 +548,13 @@ fn test_musubi_inventory_item(
     payload.binding.archive_id = archive_id;
     payload.binding.replication_order = replication_order;
     payload.validate().expect("valid Musubi inventory payload");
-    let attestation = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+    let attestation = {
+        let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
             public_key: owner_key.public_key().clone(),
             signature: SignatureOf::try_from_hash(owner_key.private_key(), payload.signing_hash())
                 .expect("sign Musubi inventory payload"),
-        }],
-        payload,
+        }];
+        MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None)
     };
     MusubiProviderAttestationInventoryItemV1::new(attestation).expect("valid Musubi inventory item")
 }
@@ -818,6 +816,89 @@ fn test_completion_payload(
         .payload()
         .clone()
 }
+#[test]
+fn completion_witness_fits_the_reserve_for_a_large_key_and_a_full_controller_frame() {
+    use iroha_data_model::account::{AccountController, MultisigMember, MultisigPolicy};
+
+    let cap = provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1;
+    let key = KeyPair::from_seed(vec![0x87; 32], Algorithm::MlDsa87);
+    let single = AccountController::single(key.public_key().clone());
+    // 40 bytes of header, 6 of controller framing, 15 of policy framing,
+    // 25 Ed25519 members at 79 bytes each and 76 secp256k1 members at 81.
+    let members = [(Algorithm::Ed25519, 25_u8), (Algorithm::Secp256k1, 76)]
+        .into_iter()
+        .flat_map(|(algorithm, count)| {
+            (1..=count).map(move |seed| {
+                let pair = KeyPair::from_seed(vec![seed; 32], algorithm);
+                MultisigMember::new(pair.public_key().clone(), 1).expect("member")
+            })
+        })
+        .collect();
+    let full = AccountController::multisig(MultisigPolicy::new(1, members).expect("full policy"));
+    assert_eq!(
+        u64::try_from(norito::canonical_frame_len(&full).expect("controller frame")).unwrap(),
+        cap
+    );
+    for controller in [single, full] {
+        let account = controller.account_id().expect("account commitment");
+        let witness = AuthorityWitness::try_from_controller(&controller).expect("witness");
+        let frame = norito::canonical_frame_len(&controller).expect("controller frame");
+        assert!(witness.try_encoded_len().expect("bare witness") < frame);
+        assert_eq!(validate_completion_witness(&account, &witness), Ok(()));
+        let other = AccountId::new(
+            KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        assert_eq!(
+            validate_completion_witness(&other, &witness),
+            Err(ProviderIngestCompletionPayloadErrorV1::Rejected)
+        );
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
+fn completion_witness_counts_the_bare_bytes_at_the_limit_and_one_over() {
+    use iroha_crypto::{PublicKey, Sm2PrivateKey};
+
+    let cap = usize::try_from(
+        provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1,
+    )
+    .expect("8 KiB");
+    for bytes in [cap, cap + 1] {
+        // The single witness adds 19 bytes to this key. Its SM2 envelope
+        // adds two bytes of identifier length and a 65-byte point.
+        let distid = "x".repeat(bytes - 19 - 67);
+        let private = Sm2PrivateKey::from_seed(&distid, b"completion").expect("SM2 private key");
+        let encoded = iroha_crypto::sm::encode_sm2_public_key_payload(
+            &distid,
+            &private.public_key().to_sec1_bytes(false),
+        )
+        .expect("SM2 public key payload");
+        let public = PublicKey::from_bytes(Algorithm::Sm2, &encoded).expect("SM2 public key");
+        let witness = AuthorityWitness::try_from_key(&public).expect("SM2 witness");
+        assert_eq!(norito::codec::encode_adaptive(&witness).len(), bytes);
+        let expected = if bytes == cap {
+            Ok(())
+        } else {
+            Err(ProviderIngestCompletionPayloadErrorV1::Rejected)
+        };
+        assert_eq!(
+            validate_completion_witness(&AccountId::new(public), &witness),
+            expected
+        );
+    }
+    assert_eq!(
+        completion_encode_error(norito::Error::AllocationFailed { bytes: 1 }),
+        ProviderIngestCompletionPayloadErrorV1::Unavailable
+    );
+    assert_eq!(
+        completion_encode_error(norito::Error::NonCanonicalEncoding),
+        ProviderIngestCompletionPayloadErrorV1::Rejected
+    );
+}
+
 #[test]
 fn canonical_completion_payload_fixture_fits_production_floor() {
     assert_eq!(
@@ -1292,9 +1373,10 @@ async fn governed_musubi_signer_rejects_owner_rotation_after_external_approval()
     let (signer, owner_authority, payload) = test_musubi_signer_fixture();
     let replacement_key = KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Ed25519)
         .expect("derive replacement owner");
-    *signer.mutation.lock().expect("Musubi signer mutation lock") = Some(
-        TestMusubiSignerMutationV1::Owner(AccountId::new(replacement_key.public_key().clone())),
-    );
+    *signer.mutation.lock().expect("Musubi signer mutation lock") =
+        Some(TestMusubiSignerMutationV1::Owner(Box::new(AccountId::new(
+            replacement_key.public_key().clone(),
+        ))));
     let governed = test_governed_musubi_signer(
         Arc::clone(&signer),
         test_musubi_signer_binding(),
@@ -2378,13 +2460,43 @@ fn newly_admitted_manifest_verification_enters_logical_quarantine() {
     );
 }
 #[test]
+fn a_store_without_room_is_not_a_failed_attempt() {
+    for error in [
+        StorageError::DiskSpaceExhausted {
+            required: 2,
+            available: 1,
+        },
+        StorageError::CapacityExceeded {
+            required: 2,
+            available: 1,
+        },
+        StorageError::PinLimitReached { limit: 1 },
+        StorageError::PdpTreeMemoryExceeded {
+            required: 2,
+            available: 1,
+        },
+        StorageError::Io(io::ErrorKind::StorageFull.into()),
+        StorageError::ChunkStore(ChunkStoreError::Io(io::ErrorKind::QuotaExceeded.into())),
+    ] {
+        let class = classify_storage_backend_error(&error);
+        assert_eq!(class, ProviderIngestLocalStorageErrorV1::Full, "{error}");
+        assert_eq!(
+            finish_newly_admitted_manifest_verification("exact-manifest", Err(class)),
+            Err(class)
+        );
+    }
+}
+#[test]
 fn deadline_bounded_reader_authenticates_terminal_eof_once() {
     let payload = b"authenticated provider payload".to_vec();
     let expected_len = u64::try_from(payload.len()).expect("payload length fits u64");
     let (inner, terminal_probe_count, terminal_probe_width) =
         TestTerminalReaderV1::new(payload.clone(), TestTerminalBehaviorV1::Eof);
-    let mut reader =
-        DeadlineBoundedReaderV1::new(Box::new(inner), Duration::from_secs(1), expected_len);
+    let mut reader = DeadlineBoundedReaderV1::new(
+        Box::new(inner),
+        Instant::now() + Duration::from_secs(1),
+        expected_len,
+    );
     let mut observed = Vec::new();
     reader
         .read_to_end(&mut observed)
@@ -2406,8 +2518,11 @@ fn deadline_bounded_reader_rejects_premature_eof() {
     let expected_len = u64::try_from(payload.len() + 1).expect("payload length fits u64");
     let (inner, terminal_probe_count, _) =
         TestTerminalReaderV1::new(payload.clone(), TestTerminalBehaviorV1::Eof);
-    let mut reader =
-        DeadlineBoundedReaderV1::new(Box::new(inner), Duration::from_secs(1), expected_len);
+    let mut reader = DeadlineBoundedReaderV1::new(
+        Box::new(inner),
+        Instant::now() + Duration::from_secs(1),
+        expected_len,
+    );
     let mut observed = Vec::new();
     let error = reader
         .read_to_end(&mut observed)
@@ -2443,8 +2558,11 @@ fn deadline_bounded_reader_propagates_terminal_verification_failures() {
             payload.clone(),
             TestTerminalBehaviorV1::Error { kind, message },
         );
-        let mut reader =
-            DeadlineBoundedReaderV1::new(Box::new(inner), Duration::from_secs(1), expected_len);
+        let mut reader = DeadlineBoundedReaderV1::new(
+            Box::new(inner),
+            Instant::now() + Duration::from_secs(1),
+            expected_len,
+        );
         let mut observed = vec![0_u8; payload.len()];
         reader
             .read_exact(&mut observed)
@@ -2474,8 +2592,11 @@ fn deadline_bounded_reader_rejects_extra_bytes_at_terminal_probe() {
     let expected_len = u64::try_from(payload.len()).expect("payload length fits u64");
     let (inner, terminal_probe_count, terminal_probe_width) =
         TestTerminalReaderV1::new(payload.clone(), TestTerminalBehaviorV1::ExtraByte(0xA5));
-    let mut reader =
-        DeadlineBoundedReaderV1::new(Box::new(inner), Duration::from_secs(1), expected_len);
+    let mut reader = DeadlineBoundedReaderV1::new(
+        Box::new(inner),
+        Instant::now() + Duration::from_secs(1),
+        expected_len,
+    );
     let mut observed = vec![0_u8; payload.len()];
     reader
         .read_exact(&mut observed)
@@ -2546,6 +2667,25 @@ fn deadline_bounded_reader_checks_deadline_after_terminal_probe() {
     );
 }
 #[test]
+fn a_full_pin_scheduler_does_not_use_up_the_retry_budget() {
+    for (error, expected) in [
+        (
+            SchedulerAdmissionError::PinSaturated { limit: 32 },
+            ProviderIngestLocalStorageErrorV1::SourceInterrupted,
+        ),
+        // This one does not end by waiting.
+        (
+            SchedulerAdmissionError::StateUnavailable { component: "pin" },
+            ProviderIngestLocalStorageErrorV1::Retryable,
+        ),
+    ] {
+        assert_eq!(
+            classify_storage_error(&NodeStorageError::Scheduler(error)),
+            expected
+        );
+    }
+}
+#[test]
 fn archive_binding_storage_failures_are_permanent() {
     for error in [
         StorageError::ManifestChunkPlanDigestMismatch,
@@ -2584,6 +2724,19 @@ fn archive_binding_storage_failures_are_permanent() {
             ProviderIngestLocalStorageErrorV1::Permanent
         );
     }
+}
+#[test]
+fn a_tick_is_fresh_for_the_readiness_window_only() {
+    let interval_ms = 1_000;
+    let window = Duration::from_millis(interval_ms) * READINESS_STALE_TICK_MULTIPLIER_V1;
+    let ago = |age: Duration| Instant::now().checked_sub(age);
+    assert!(!tick_is_fresh(None, interval_ms));
+    assert!(tick_is_fresh(ago(Duration::ZERO), interval_ms));
+    assert!(tick_is_fresh(ago(window / 2), interval_ms));
+    assert!(!tick_is_fresh(
+        Some(ago(window + Duration::from_secs(1)).expect("the machine has run longer")),
+        interval_ms
+    ));
 }
 #[test]
 fn admitted_musubi_verification_classifies_storage_failures() {
@@ -2770,13 +2923,30 @@ fn provider_attestation_journal_policy_maps_exactly_and_revalidates_actual_confi
     );
 }
 #[test]
-fn only_temporary_finalized_ledger_loss_is_a_retryable_tick_error() {
-    assert!(provider_ingest_tick_error_is_transient(
-        &ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable
-    ));
-    assert!(!provider_ingest_tick_error_is_transient(
-        &ProviderIngestRuntimeErrorV1::InvalidFinalizedPage
-    ));
+fn a_transfer_gets_time_in_proportion_to_its_length() {
+    let timeout = Duration::from_secs(300);
+    assert_eq!(transfer_budget(timeout, 1), timeout);
+    assert_eq!(
+        transfer_budget(timeout, 100 << 30),
+        Duration::from_secs(300 + 100 * 1024)
+    );
+    assert!(transfer_budget(Duration::MAX, u64::MAX) == Duration::MAX);
+}
+#[test]
+fn a_tick_reports_failed_and_deferred_rows() {
+    let counters = ProviderIngestDaemonCountersV1::default();
+    record_tick_outcome(
+        &counters,
+        ProviderIngestTickOutcomeV1 {
+            rows_scanned: 5,
+            rows_failed: 2,
+            rows_deferred: 1,
+            ..ProviderIngestTickOutcomeV1::default()
+        },
+    );
+    assert_eq!(counters.rows_scanned.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.rows_failed.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.rows_deferred.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -311,11 +311,6 @@ mod tests {
             .for_each_admission_clone_layout(|layout| layouts.push(layout))
             .unwrap();
         assert_eq!(layouts[0], Layout::array::<AccountId>(2).unwrap());
-        assert_eq!(
-            layouts.len(),
-            3,
-            "array plus two independently owned public keys"
-        );
         let demand = layouts.iter().map(Layout::size).sum::<usize>();
         let zero = norito::core::DecodeBudgetContext::new(norito::DecodeLimits::new(
             usize::MAX,

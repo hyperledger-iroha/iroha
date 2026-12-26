@@ -9,14 +9,14 @@
 mod bridge_files_windows;
 use crate::soranet::{GuardCacheKey, GuardCacheKeyError};
 #[cfg(feature = "local-quic-proxy")]
-use crate::{
-    OutboundNetworkPolicy, is_public_ip, resolve_and_validate_host, validate_public_dns_name,
-};
+use crate::{OutboundNetworkPolicy, resolve_and_validate_host, validate_public_dns_name};
 #[cfg(all(feature = "local-quic-proxy", windows))]
 use bridge_files_windows::{
     OpenBridgeFile, canonical_bridge_root, open_bridge_file, verify_bridge_file_unchanged,
 };
 use hex::ToHex;
+#[cfg(feature = "local-quic-proxy")]
+use iroha_crypto::is_public_ip;
 #[cfg(feature = "local-quic-proxy")]
 use iroha_telemetry::metrics::global_or_default;
 use norito::{NoritoDeserialize, NoritoSerialize, core::DecodeFromSlice};
@@ -47,10 +47,10 @@ use std::{
 };
 use thiserror::Error;
 #[cfg(all(feature = "local-quic-proxy", unix))]
-use tokio::fs;
+use tokio::{fs, io::AsyncReadExt};
 #[cfg(feature = "local-quic-proxy")]
 use tokio::{
-    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::{Mutex, Semaphore, watch},
     task::JoinHandle,
@@ -150,11 +150,12 @@ const CACHE_TAG_FIELD_SEPARATOR: u8 = 0x1f;
 /// Configuration for the local QUIC proxy.
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq, Default)]
 pub enum ProxyMode {
-    /// Proxy terminates QUIC locally and bridges traffic to SoraNet paths.
+    /// Proxy terminates QUIC locally, serves the configured public spools and
+    /// connects public TCP targets directly. It does not use SoraNet circuits.
     #[norito(rename = "bridge")]
     #[default]
     Bridge,
-    /// Proxy only advertises manifest metadata; clients establish SoraNet circuits.
+    /// Proxy only advertises manifest metadata and refuses application streams.
     #[norito(rename = "metadata-only")]
     MetadataOnly,
 }
@@ -662,7 +663,6 @@ impl ProxyCarBridge {
 struct ProxyKaigiBridge {
     spool_dir: PathBuf,
     extension: Option<String>,
-    room_policy: ProxyKaigiRoomPolicy,
 }
 #[cfg(feature = "local-quic-proxy")]
 impl ProxyKaigiBridge {
@@ -676,14 +676,15 @@ impl ProxyKaigiBridge {
             .as_deref()
             .map(sanitize_extension)
             .transpose()?;
-        let room_policy = match cfg.room_policy.as_deref() {
-            Some(label) => ProxyKaigiRoomPolicy::from_str(label)?,
-            None => ProxyKaigiRoomPolicy::Public,
-        };
+        // The per-start proxy capability authenticates a local client only.
+        // TODO: Require a current, call-bound viewer grant before opening
+        // any authenticated payload. No route label can confer membership.
+        if cfg.room_policy.as_deref() != Some("public") {
+            return Err("Kaigi file delivery requires explicit public room policy".into());
+        }
         Ok(Self {
             spool_dir: canonical_bridge_root(Path::new(spool_dir))?,
             extension,
-            room_policy,
         })
     }
     fn resolve_target(&self, target: &str) -> Result<PathBuf, String> {
@@ -696,9 +697,6 @@ impl ProxyKaigiBridge {
             resolved.set_extension(ext);
         }
         Ok(resolved)
-    }
-    fn room_policy(&self) -> ProxyKaigiRoomPolicy {
-        self.room_policy
     }
 }
 #[cfg(feature = "local-quic-proxy")]
@@ -811,31 +809,6 @@ fn sanitize_relative_target(target: &str) -> Result<PathBuf, String> {
     }
     Ok(sanitized)
 }
-#[cfg(feature = "local-quic-proxy")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProxyKaigiRoomPolicy {
-    Public,
-    Authenticated,
-}
-#[cfg(feature = "local-quic-proxy")]
-impl ProxyKaigiRoomPolicy {
-    fn from_str(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "" => Ok(Self::Public),
-            "public" => Ok(Self::Public),
-            "authenticated" => Ok(Self::Authenticated),
-            other => Err(format!(
-                "kaigi room policy must be `public` or `authenticated` (got `{other}`)"
-            )),
-        }
-    }
-    fn as_label(&self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Authenticated => "authenticated",
-        }
-    }
-}
 impl LocalQuicProxyConfig {
     fn parsed_bind_addr(&self) -> Result<SocketAddr, ProxyError> {
         let bind_addr = SocketAddr::from_str(self.bind_addr.trim()).map_err(|err| {
@@ -926,6 +899,27 @@ pub enum ProxyError {
         /// Source RNG failure message.
         message: String,
     },
+}
+impl ProxyError {
+    /// Fixed metric label. The rendered error can contain addresses or paths.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::BindAddressInvalid(..) => "bind_address_invalid",
+            Self::BindAddressNotLoopback(_) => "bind_address_not_loopback",
+            Self::GuardCacheKey(_) => "guard_cache_key",
+            Self::Unavailable => "unavailable",
+            #[cfg(feature = "local-quic-proxy")]
+            Self::Certificate(_) => "certificate",
+            Self::PrivateKey(_) => "private_key",
+            Self::QuinnConfig(_) => "quic_config",
+            Self::QuinnEndpoint(_) => "quic_endpoint",
+            Self::Handshake(_) => "handshake",
+            Self::Stream(_) => "stream",
+            Self::BridgeConfig { .. } => "bridge_config",
+            Self::StreamLimit { .. } => "stream_limit",
+            Self::RandomBytes { .. } => "random_bytes",
+        }
+    }
 }
 /// Runtime handle for a spawned local QUIC proxy.
 #[derive(Clone)]
@@ -1064,16 +1058,16 @@ fn build_manifest_template(
         privacy: Some(ProxyTelemetryPrivacy::new_default()),
     };
     let mut route_hints = Vec::new();
-    if let Some(kaigi_bridge) = config.kaigi_bridge.as_ref() {
-        let policy_label = kaigi_bridge
-            .room_policy
-            .as_deref()
-            .unwrap_or("public")
-            .to_string();
+    if config
+        .kaigi_bridge
+        .as_ref()
+        .and_then(|bridge| bridge.room_policy.as_deref())
+        == Some("public")
+    {
         route_hints.push(ProxyRouteHint {
             policy_id: Some("kaigi-room-policy".into()),
             exit_country: None,
-            categories: vec!["kaigi".into(), format!("kaigi.room_policy.{policy_label}")],
+            categories: vec!["kaigi".into(), "kaigi.room_policy.public".into()],
         });
     }
     let manifest = BrowserExtensionManifest {
@@ -1723,19 +1717,27 @@ async fn run_accept_loop(
                             .await
                             {
                                 warn!(target: "soranet.proxy", ?err, label = label, "proxy handshake failed");
-                                record_transport_event(&label, "handshake_error", &err.to_string());
+                                record_transport_event(&label, "handshake_error", err.reason());
                             }
                         }
                         Err(err) => {
                             warn!(target: "soranet.proxy", ?err, label = label, "incoming connection failed");
-                            record_transport_event(&label, "connection_error", &err.to_string());
+                            record_transport_event(
+                                &label,
+                                "connection_error",
+                                connection_error_reason(&err),
+                            );
                         }
                     }
                 });
             }
             Err(err) => {
                 warn!(target: "soranet.proxy", ?err, label = telemetry_label, "incoming connection failed");
-                record_transport_event(&telemetry_label, "connection_error", &err.to_string());
+                record_transport_event(
+                    &telemetry_label,
+                    "connection_error",
+                    connection_error_reason(&err),
+                );
             }
         }
     }
@@ -1871,7 +1873,7 @@ async fn handle_connection(
         .await
         .map_err(ProxyError::Handshake)?;
     if let Err(err) = send_stream.finish() {
-        record_transport_event(telemetry_label, "handshake_close_error", &err.to_string());
+        record_transport_event(telemetry_label, "handshake_close_error", "stream_closed");
         return Err(ProxyError::Handshake(err.to_string()));
     }
     if matches!(session.mode, ProxyMode::MetadataOnly) {
@@ -1890,7 +1892,7 @@ async fn handle_connection(
                         handle_application_stream(stream_send, stream_recv, session.clone()).await
                     {
                         warn!(target: "soranet.proxy", ?err, label = label, "application stream failed");
-                        record_transport_event(&label, "stream_error", &err.to_string());
+                        record_transport_event(&label, "stream_error", err.reason());
                     }
                 });
             }
@@ -1898,7 +1900,11 @@ async fn handle_connection(
             Err(ConnectionError::ApplicationClosed { .. }) => break,
             Err(err) => {
                 warn!(target: "soranet.proxy", ?err, label = telemetry_label, "stream accept loop terminated");
-                record_transport_event(telemetry_label, "stream_accept_error", &err.to_string());
+                record_transport_event(
+                    telemetry_label,
+                    "stream_accept_error",
+                    connection_error_reason(&err),
+                );
                 break;
             }
         }
@@ -2055,7 +2061,22 @@ fn valid_control_field(value: &str) -> bool {
     value.len() <= PROXY_MAX_CONTROL_FIELD_BYTES && !value.chars().any(char::is_control)
 }
 #[cfg(feature = "local-quic-proxy")]
-fn record_transport_event(label: &str, event: &str, reason: &str) {
+fn connection_error_reason(error: &ConnectionError) -> &'static str {
+    match error {
+        ConnectionError::VersionMismatch => "version_mismatch",
+        ConnectionError::TransportError(_) => "transport",
+        ConnectionError::ConnectionClosed(_) => "peer_transport",
+        ConnectionError::ApplicationClosed(_) => "peer_closed",
+        ConnectionError::Reset => "reset",
+        ConnectionError::TimedOut => "timed_out",
+        ConnectionError::LocallyClosed => "locally_closed",
+        ConnectionError::CidsExhausted => "cids_exhausted",
+    }
+}
+// Metric labels come only from this crate. Error text can name peers or paths
+// and would create an unbounded series.
+#[cfg(feature = "local-quic-proxy")]
+fn record_transport_event(label: &str, event: &'static str, reason: &'static str) {
     let metrics = global_or_default();
     metrics.inc_sorafs_orchestrator_transport_event(label, PROXY_PROTOCOL_LABEL, event, reason);
 }
@@ -2080,6 +2101,23 @@ async fn handle_tcp_stream(
     open_frame: ProxyStreamOpenV1,
 ) -> Result<(), ProxyError> {
     let telemetry_label = session.telemetry_label.as_str();
+    // This connection leaves the workstation directly. Never accept a routing
+    // constraint that nothing here enforces.
+    if open_frame.route_policy_id.is_some() || open_frame.exit_country.is_some() {
+        record_transport_event(telemetry_label, "stream_reject", "tcp_route_constraint");
+        return send_failure_ack(
+            send_stream,
+            recv_stream,
+            ProxyStreamAckV1 {
+                version: PROXY_STREAM_VERSION,
+                code: STREAM_ACK_BAD_REQUEST,
+                accepted: false,
+                message: Some("route policy and exit country are not supported".into()),
+                cache_tag_hex: None,
+            },
+        )
+        .await;
+    }
     let Some(authority) = open_frame
         .authority
         .as_deref()
@@ -2268,7 +2306,7 @@ fn parse_public_tcp_authority(authority: &str) -> Result<(String, u16), String> 
         }
         Host::Ipv6(ip) => {
             let ip = IpAddr::V6(ip);
-            if !is_public_ip(ip) {
+            if !is_public_ip(ip.to_canonical()) {
                 return Err("authority IP is not publicly routable".into());
             }
             ip.to_string()
@@ -2718,13 +2756,12 @@ async fn handle_kaigi_stream(
             .await;
         }
     };
-    let room_policy = bridge.room_policy().as_label().to_string();
     let cache_tag = session.cache_tag_for(ProxyStreamService::Kaigi, &open_frame);
     let ack = ProxyStreamAckV1 {
         version: PROXY_STREAM_VERSION,
         code: STREAM_ACK_OK,
         accepted: true,
-        message: Some(format!("room-policy={room_policy}")),
+        message: Some("room-policy=public".into()),
         cache_tag_hex: cache_tag,
     };
     write_frame(&mut send_stream, &ack)
@@ -3893,6 +3930,22 @@ mod tests {
         endpoint.wait_idle().await;
         proxy.shutdown().await;
     }
+    #[test]
+    fn kaigi_bridge_requires_explicit_public_policy_before_opening_a_spool() {
+        let spool = TempDir::new().unwrap();
+        let mut config = ProxyKaigiBridgeConfig {
+            spool_dir: spool.path().to_string_lossy().into_owned(),
+            extension: Some("norito".into()),
+            room_policy: None,
+        };
+        for label in [None, Some("authenticated"), Some(""), Some("unknown")] {
+            config.room_policy = label.map(str::to_owned);
+            assert!(ProxyKaigiBridge::from_config(&config).is_err());
+        }
+        config.room_policy = Some("public".into());
+        assert!(ProxyKaigiBridge::from_config(&config).is_ok());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn kaigi_bridge_streams_spool_payload_with_policy() {
         let spool_dir = TempDir::new().expect("tempdir");
@@ -3912,7 +3965,7 @@ mod tests {
         config.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
             spool_dir: spool_dir.path().to_string_lossy().into_owned(),
             extension: Some("norito".into()),
-            room_policy: Some("authenticated".into()),
+            room_policy: Some("public".into()),
         });
         let Some(proxy) = spawn_proxy_or_skip(config) else {
             return;
@@ -3934,10 +3987,7 @@ mod tests {
             open_proxy_stream(&connection, &open_frame).await;
         assert!(stream_ack.accepted);
         assert_eq!(stream_ack.code, STREAM_ACK_OK);
-        assert_eq!(
-            stream_ack.message.as_deref(),
-            Some("room-policy=authenticated")
-        );
+        assert_eq!(stream_ack.message.as_deref(), Some("room-policy=public"));
         let cache_tag = stream_ack
             .cache_tag_hex
             .as_ref()
@@ -3986,6 +4036,67 @@ mod tests {
         connection.close(VarInt::from_u32(0), b"done");
         endpoint.wait_idle().await;
         proxy.shutdown().await;
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tcp_stream_refuses_route_constraints_it_cannot_enforce() {
+        let mut config = LocalQuicProxyConfig::default();
+        config.bind_addr = "127.0.0.1:0".into();
+        config.proxy_mode = ProxyMode::Bridge;
+        config.emit_browser_manifest = false;
+        let Some(proxy) = spawn_proxy_or_skip(config) else {
+            return;
+        };
+        let (endpoint, connection) = connect_proxy_client(proxy.local_addr()).await;
+        assert!(perform_proxy_handshake(&connection, &proxy).await.accepted);
+        for (policy, country) in [
+            (Some("private"), None),
+            (None, Some("JP")),
+            (Some(""), None),
+        ] {
+            let open_frame = ProxyStreamOpenV1 {
+                version: PROXY_STREAM_VERSION,
+                service: "tcp".into(),
+                authority: Some("127.0.0.1:8080".into()),
+                target: None,
+                route_policy_id: policy.map(str::to_owned),
+                exit_country: country.map(str::to_owned),
+                client_id: None,
+            };
+            let (_send, _recv, ack) = open_proxy_stream(&connection, &open_frame).await;
+            assert!(!ack.accepted);
+            assert_eq!(ack.code, STREAM_ACK_BAD_REQUEST);
+            assert_eq!(
+                ack.message.as_deref(),
+                Some("route policy and exit country are not supported")
+            );
+        }
+        connection.close(VarInt::from_u32(0), b"done");
+        endpoint.wait_idle().await;
+        proxy.shutdown().await;
+    }
+    #[test]
+    fn metric_reasons_never_repeat_error_text() {
+        let secret = "/home/alice/spool 192.0.2.7:9443";
+        for error in [
+            ProxyError::BindAddressInvalid(secret.into(), secret.into()),
+            ProxyError::PrivateKey(secret.into()),
+            ProxyError::QuinnConfig(secret.into()),
+            ProxyError::QuinnEndpoint(secret.into()),
+            ProxyError::Handshake(secret.into()),
+            ProxyError::Stream(secret.into()),
+            ProxyError::BridgeConfig {
+                service: "car",
+                reason: secret.into(),
+            },
+        ] {
+            assert!(error.to_string().contains(secret));
+            let reason = error.reason();
+            assert!(reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        }
+        assert_eq!(
+            connection_error_reason(&ConnectionError::TimedOut),
+            "timed_out"
+        );
     }
     async fn connect_proxy_client(proxy_addr: SocketAddr) -> (Endpoint, quinn::Connection) {
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap()).expect("endpoint");

@@ -1,11 +1,48 @@
 package org.hyperledger.iroha.sdk.norito
 
+import java.nio.ByteBuffer
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class NoritoLengthTest {
+    @Test
+    fun `array and buffer varints consume the same canonical prefix`() {
+        for (value in listOf(0L, 127L, 128L, Long.MAX_VALUE, Long.MIN_VALUE, -1L)) {
+            val out = java.io.ByteArrayOutputStream()
+            Varint.writeUnsigned(out, value)
+            val bytes = byteArrayOf(42) + out.toByteArray() + byteArrayOf(43)
+            val buffer = ByteBuffer.wrap(bytes)
+            buffer.position(1)
+            val expected = Varint.DecodeResult(value, 1 + Varint.unsignedLength(value))
+            assertEquals(expected, Varint.decode(bytes, 1))
+            assertEquals(expected, Varint.decode(buffer))
+            assertEquals(43, buffer.get().toInt())
+        }
+        for (last in listOf(0, 2, 127, 128, 255)) {
+            val bytes = ByteArray(9) { 0x80.toByte() } + byteArrayOf(last.toByte(), 42)
+            val buffer = ByteBuffer.wrap(bytes)
+            assertFailsWith<IllegalArgumentException> { Varint.decode(bytes, 0) }
+            assertFailsWith<IllegalArgumentException> { Varint.decode(buffer) }
+            assertEquals(10, buffer.position())
+        }
+    }
+
+    @Test
+    fun `signature byte and bundle counts must fit their framed payloads before allocation`() {
+        val signatures = NoritoAdapters.byteVecAdapter()
+        val bundle = NoritoAdapters.sequence(signatures)
+        for (layout in listOf(WireLayout.COMPACT, WireLayout.FIXED, WireLayout.DENSE)) {
+            val bytes = byteArrayOf(1, 2, 3)
+            val encoded = NoritoCodec.encodeBare(listOf(bytes), bundle, layout)
+            assertContentEquals(bytes, NoritoCodec.decodeBare(encoded, bundle, layout).single())
+            val count = NoritoEncoder(layout).apply { writeCount(Int.MAX_VALUE.toLong()) }.toByteArray()
+            assertFailsWith<IllegalArgumentException> { NoritoCodec.decodeBare(count, signatures, layout) }
+            assertFailsWith<IllegalArgumentException> { NoritoCodec.decodeBare(count, bundle, layout) }
+        }
+    }
+
     @Test
     fun `fixed lengths must fit the JVM buffer range`() {
         assertEquals(0L, fixedLength(0L).decoder().readLength(false))

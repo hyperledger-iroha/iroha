@@ -3,7 +3,11 @@ import ParliamentUpgrade.ActivationRust
 
 /-! Generated from G3's actual schedule admission, staged native transition validation
 and row/event writes. An identity on successful encoding projects to the ID of its
-canonical bytes. The private failure projection carries the original local refusal. -/
+canonical bytes. The private failure projection preserves a captured resource refusal first,
+then a missing parser for a recognized public-key algorithm. Other failures reject. -/
+-- Rust: crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(
+-- Rust: crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(
+-- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(super) fn upgrade_policy(
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::fn id(
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::fn codec<T>(
@@ -12,6 +16,10 @@ canonical bytes. The private failure projection carries the original local refus
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::fn admit(
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn enact(
 -- Rust: crates/iroha_core/src/execution_attempt.rs::pub(crate) fn canonical_decode_attempt_error<E>(
+-- Rust: crates/iroha_core/src/execution_attempt.rs::pub(crate) fn canonical_decode_deferral(
+-- Rust: crates/iroha_core/src/execution_attempt.rs::fn classify_canonical_decode_deferral(
+-- Rust: crates/iroha_core/src/execution_attempt.rs::pub fn crypto_public_key_decode_deferred(
+-- Rust: crates/iroha_crypto/src/implementation.rs::pub fn from_public_key_decode_error(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::fn check_transition_support_after_keyed(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::impl<S> DefinitionLookup for Staged<'_, '_, S>
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle/checked.rs::pub fn apply_checked_v1(
@@ -34,6 +42,8 @@ abbrev Row := Nat × Record
 structure Host where
   records : List Row
   current : Store
+  /-- Committed policy read at enactment, including the original lookup refusal. -/
+  policyWindow : Attempt Nat
   /-- Checked canonical change ID, or its original semantic/local error. -/
   identify : ChangeSet → Attempt Unit
   pointerMax : Nat
@@ -88,6 +98,13 @@ def replay (h : Host) (prev : Store) : List Row → Attempt Store
 
 /-- `Staged` overlays the prior successful rows, then `Added` overlays the proposed row.
 A verified final step is used only as an admission witness. Its selection stays uninstalled. -/
+def readWindow (h : Host) (cs : ChangeSet) : Attempt Nat :=
+  if cs.spartan then .ok 1 else h.policyWindow
+
+/-- The value is installed only on a successful checked read. -/
+def projectedWindow (h : Host) (cs : ChangeSet) : Nat :=
+  (readWindow h cs).toOption.getD 0
+
 def check (h : Host) (cs : ChangeSet) : Attempt Unit := do
   h.identify cs
   let rows := timeline h cs
@@ -98,7 +115,8 @@ def check (h : Host) (cs : ChangeSet) : Attempt Unit := do
   let meets ← replay h h.current rows
   let next ← step h meets cs
   guardOk (h.ironwoodEnabled meets && !h.ironwoodValid next.selection next.definitions)
-  return ()
+  let width ← readWindow h cs
+  guardOk (!validWindow cs.effective width)
 
 def envelope (c : Context) (cs : ChangeSet) : Bool :=
   !(cs.network != c.network || cs.root != .universal) &&
@@ -122,7 +140,7 @@ def schedule (h : Host) (scope : Attempt Bool) (c : Context) (cs : ChangeSet)
   guardOk (!envelope c cs)
   check h cs
   guardOk ((findRow h cs.id).isSome)
-  return ⟨cs.id, ⟨cs, .scheduled, proposed, c.atPass.height, c.atPass.time, notice, []⟩,
+  return ⟨cs.id, ⟨cs, .scheduled, proposed, c.atPass.height, c.atPass.time, notice, projectedWindow h cs, []⟩,
     (cs.id, cs, c.atPass.height), (cs.id, cs.effective)⟩
 
 end ParliamentUpgrade.ScheduleAdmission

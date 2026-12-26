@@ -11,7 +11,8 @@ use futures_util::StreamExt;
 use iroha::{
     client::{
         Client, PreparedTransactionPayload, canonical_network_request_signature_message,
-        canonical_request_account_header_value, canonical_request_signature_header_value,
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value,
     },
     config::{Config, LoadPath},
     crypto::Signature,
@@ -147,6 +148,10 @@ async fn main() -> Result<()> {
         .header(
             "x-iroha-signature",
             canonical_request_signature_header_value(&signature)?,
+        )
+        .header(
+            "x-iroha-public-key",
+            canonical_request_public_key_header_value(config.key_pair.public_key())?,
         )
         .header("x-iroha-timestamp-ms", now.to_string())
         .header("x-iroha-nonce", nonce)

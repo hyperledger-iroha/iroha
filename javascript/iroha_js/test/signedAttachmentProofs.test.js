@@ -176,7 +176,7 @@ test("actual shared stale statement vector refuses against its changed nonce int
   const signed = validateNoritoFrame(Buffer.from(rejected.signed_transaction_hex, "hex")).payload;
   let changedNonce;
   const descriptor = withNoritoCompactLengths(() => {
-    const outer = decodeStructFields(signed, "signed", ["signature", "payload", "multisig"]);
+    const outer = decodeStructFields(signed, "signed", ["signature", "payload", "multisig", "authorityWitness"]);
     const f = decodeStructFields(outer.payload, "payload", ["domain", "authority", "time", "executable", "ttl", "nonce", "fee", "metadata", "attachments"]);
     changedNonce = f.nonce;
     const option = new BufferReader(f.attachments, "attachment option");

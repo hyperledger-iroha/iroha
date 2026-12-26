@@ -161,7 +161,7 @@ fn penalty_action_owner_preserves_sole_wire_schema_json_and_original_shared_grap
                 parent_service_commit_qc: Some(
                     crate::consensus::NposParentServiceCommitQc::from_untrusted(vec![1, 2, 3]),
                 ),
-                evidence_admissions: vec![],
+                evidence_admissions: crate::consensus::NposEvidenceAdmissions::default(),
                 penalty_actions: shared,
             };
             let wire = SoleEffectsWire {
@@ -190,7 +190,9 @@ fn penalty_action_owner_preserves_sole_wire_schema_json_and_original_shared_grap
                 parent_service_commit_qc: wire
                     .parent_service_commit_qc
                     .map(crate::consensus::NposParentServiceCommitQc::from_untrusted),
-                evidence_admissions: wire.evidence_admissions,
+                evidence_admissions: crate::consensus::NposEvidenceAdmissions::from_untrusted(
+                    wire.evidence_admissions,
+                ),
                 penalty_actions: NposPenaltyActions::from_untrusted(wire.penalty_actions),
             }));
             assert_eq!(ordinary.encode_wire().unwrap(), framed);
@@ -244,7 +246,7 @@ fn penalty_action_original_partial_refusal_retains_exact_prefix_pool_and_retry()
         .unwrap();
     let error = pending.prepare(&input).unwrap_err();
     let Error::Buffer(ChargedBufferError::Admission(first)) = error else {
-        panic!("actual original account backing must refuse: {error:?}")
+        panic!("the amount's original backing must refuse: {error:?}")
     };
     assert!(
         matches!(&first,AllocationRefusal::Capacity{requested_bytes,reserved_bytes,limit_bytes,..} if *requested_bytes>0&&*reserved_bytes==pool.limit_bytes()&&*limit_bytes==pool.limit_bytes())
@@ -254,7 +256,8 @@ fn penalty_action_original_partial_refusal_retains_exact_prefix_pool_and_retry()
         &original.as_slice()[..1]
     );
     assert!(pending.current.peer.is_some());
-    assert!(pending.current.account.complete.is_none());
+    // The validator account precedes the amount and is decoded.
+    assert_eq!(pending.current.account.as_ref(), Some(&slash.validator));
     assert!(pending.current.quantity.is_none());
     let values = pending.values.as_ref().unwrap().as_slice().as_ptr();
     let custody = pending.custody.as_ref().unwrap().as_slice().as_ptr();
@@ -270,7 +273,7 @@ fn penalty_action_original_partial_refusal_retains_exact_prefix_pool_and_retry()
         .as_ptr();
     let repeat = pending.prepare(&input).unwrap_err();
     let Error::Buffer(ChargedBufferError::Admission(repeat)) = repeat else {
-        panic!("same original account backing must refuse: {repeat:?}")
+        panic!("the same original backing must refuse: {repeat:?}")
     };
     assert_eq!(
         repeat, first,

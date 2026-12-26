@@ -8,7 +8,6 @@
 //! (deterministic, distinct per route and `NetworkId`, revision-free) and the bounds of the
 //! opaque proof, advance and evidence wrappers.
 
-use hex_literal::hex;
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
@@ -33,9 +32,9 @@ use iroha_data_model::{
         },
         deployment::{SccpCommitteePinV1, SccpDeploymentV1, SccpEvmDeploymentV1},
         escrow::{
-            SCCP_ROUTE_ESCROW_DOMAIN_V1, SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1,
-            SCCP_XOR_ASSET_ID_TEXT, sccp_route_escrow_account_id_v1,
-            sccp_taira_xor_asset_definition_id, sccp_xor_route_escrow_account_id_v1,
+            SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1, SCCP_XOR_ASSET_ID_TEXT,
+            sccp_network_escrow_account_id_v1, sccp_route_asset_id_text,
+            sccp_route_escrow_account_id_v1, sccp_taira_xor_asset_definition_id,
         },
         events::{
             SccpBlockCommittedV1, SccpBounceReasonV1, SccpCommitteeGenerationCreatedV1,
@@ -78,8 +77,9 @@ use iroha_data_model::{
         reconciliation::{SccpForgedMintPayloadV1, SccpForgedMintProofV1},
         registry::{
             SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
-            SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1, SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
-            SccpRouteActivationV1, SccpRouteRevisionV1, SccpRouteV1, route_id_for,
+            SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1, SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
+            SCCP_ROUTE_ID_TAIRA_TON_XOR_V1, SCCP_SOURCE_CHAINS_V1, SccpRouteActivationV1,
+            SccpRouteRevisionV1, SccpRouteV1, route_id_for,
         },
     },
 };
@@ -97,7 +97,8 @@ const BSC: SccpNetworkV1 = SccpNetworkV1::BscMainnet;
 const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
-const EXTERNAL: [SccpNetworkV1; 4] = [ETH, BSC, TON, TON_TEST];
+const TON_KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
+const EXTERNAL: [SccpNetworkV1; 5] = [ETH, BSC, TON, TON_TEST, TON_KUSD];
 const ACTIVATIONS: [SccpRouteActivationV1; 5] = [
     SccpRouteActivationV1::Staged,
     SccpRouteActivationV1::Bidirectional,
@@ -930,7 +931,10 @@ fn constants_match_the_spec() {
     assert_eq!(SCCP_SOURCE_PROOF_MAX_BYTES_V1, 8 * 1024 * 1024);
     assert_eq!(SCCP_LC_ADVANCE_MAX_BYTES_V1, 1024 * 1024);
     assert_eq!(SCCP_LC_EVIDENCE_MAX_BYTES_V1, 1024 * 1024);
-    assert_eq!(SCCP_ROUTE_ESCROW_DOMAIN_V1, b"iroha:sccp:v1:route-escrow");
+    assert_eq!(
+        iroha_data_model::account::protocol_domains::SCCP_ROUTE_ESCROW.as_bytes(),
+        b"iroha:sccp:v1:route-escrow"
+    );
     assert_eq!(SCCP_XOR_ASSET_ID_TEXT, "xor");
     assert_eq!(
         SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1,
@@ -1380,7 +1384,7 @@ fn registry_roundtrips() {
     }
     for network in EXTERNAL {
         let escrow =
-            sccp_xor_route_escrow_account_id_v1(&network_id(1), network).expect("external network");
+            sccp_network_escrow_account_id_v1(&network_id(1), network).expect("external network");
         let mut route = SccpRouteV1::empty(network, escrow).expect("external network");
         roundtrip(&route);
         route.stranded = u128::MAX;
@@ -1404,7 +1408,7 @@ fn light_client_state_roundtrips() {
     for reason in freeze_reasons() {
         roundtrip(&reason);
     }
-    for network in EXTERNAL {
+    for network in SCCP_SOURCE_CHAINS_V1 {
         roundtrip(&light_client(network, None));
         for reason in freeze_reasons() {
             roundtrip(&light_client(network, Some(reason)));
@@ -2053,6 +2057,7 @@ fn escrow_ids_are_deterministic_and_distinct_per_route_and_network_id() {
         SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1,
     ];
     let mut seen = BTreeMap::new();
     for seed in [0x11_u8, 0x12, 0xff] {
@@ -2064,8 +2069,11 @@ fn escrow_ids_are_deterministic_and_distinct_per_route_and_network_id() {
                 sccp_route_escrow_account_id_v1(&id, route, SCCP_XOR_ASSET_ID_TEXT),
                 "deterministic"
             );
-            let signatory = escrow.try_signatory().expect("single-key escrow");
-            assert_eq!(signatory.algorithm(), Algorithm::Ed25519);
+            assert_eq!(
+                escrow.class(),
+                iroha_data_model::account::AccountClass::Protocol,
+                "a protocol escrow has no signing key"
+            );
             assert!(
                 seen.insert(escrow, (seed, route)).is_none(),
                 "escrow of {route} under NetworkId {seed:#x} collides"
@@ -2089,14 +2097,18 @@ fn escrow_ids_are_deterministic_and_distinct_per_route_and_network_id() {
 #[test]
 fn escrow_is_per_network_helper_and_revision_free() {
     let id = network_id(0x11);
-    assert_eq!(sccp_xor_route_escrow_account_id_v1(&id, TAIRA), None);
+    assert_eq!(sccp_network_escrow_account_id_v1(&id, TAIRA), None);
     let mut escrows = BTreeSet::new();
     for network in EXTERNAL {
         let route_id = route_id_for(network).expect("external route");
-        let escrow = sccp_xor_route_escrow_account_id_v1(&id, network).expect("external route");
+        let escrow = sccp_network_escrow_account_id_v1(&id, network).expect("external route");
         assert_eq!(
             escrow,
-            sccp_route_escrow_account_id_v1(&id, route_id, SCCP_XOR_ASSET_ID_TEXT)
+            sccp_route_escrow_account_id_v1(
+                &id,
+                route_id,
+                sccp_route_asset_id_text(network).expect("external route")
+            )
         );
         assert!(escrows.insert(escrow.clone()), "distinct per network");
 
@@ -2105,7 +2117,7 @@ fn escrow_is_per_network_helper_and_revision_free() {
         for (number, activation) in (1_u32..).zip(ACTIVATIONS) {
             route.revisions.insert(number, revision(number, activation));
             assert_eq!(
-                sccp_xor_route_escrow_account_id_v1(&id, route.network),
+                sccp_network_escrow_account_id_v1(&id, route.network),
                 Some(route.escrow.clone())
             );
         }
@@ -2113,36 +2125,42 @@ fn escrow_is_per_network_helper_and_revision_free() {
         assert_eq!(route.latest_revision(), 5);
     }
     assert_ne!(
-        sccp_xor_route_escrow_account_id_v1(&network_id(0x12), ETH),
-        sccp_xor_route_escrow_account_id_v1(&id, ETH),
+        sccp_network_escrow_account_id_v1(&network_id(0x12), ETH),
+        sccp_network_escrow_account_id_v1(&id, ETH),
         "distinct per NetworkId"
     );
 }
 
 #[test]
 fn escrow_derivation_is_pinned() {
-    // Golden vector: any change to the domain tag, the field framing or the hash-to-point
-    // sampling moves every escrow and is a consensus break.
+    // Golden vector: any change to the domain, the field framing or the
+    // commitment moves every escrow and is a consensus break. The ID is the
+    // protocol commitment of `specs/account_id_commitment.md` section 3.
     let escrow = sccp_route_escrow_account_id_v1(
         &network_id(0x11),
         SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
         SCCP_XOR_ASSET_ID_TEXT,
     );
-    let (algorithm, payload) = escrow
-        .try_signatory()
-        .expect("single-key escrow")
-        .to_bytes();
-    assert_eq!(algorithm, Algorithm::Ed25519);
     assert_eq!(
-        payload,
-        hex!("214d81aefee4a014c32164cc1b9e7b25fa838c9f5fb12b714afb6f21e789d0c3").as_slice()
+        escrow,
+        iroha_data_model::account::AccountId::protocol(
+            iroha_data_model::account::protocol_domains::SCCP_ROUTE_ESCROW,
+            &[
+                network_id(0x11).as_bytes(),
+                SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1.as_bytes(),
+                SCCP_XOR_ASSET_ID_TEXT.as_bytes(),
+            ],
+        )
+    );
+    assert_eq!(
+        hex::encode(escrow.id_bytes().as_bytes()),
+        "1400ac6b1b67e8f9f1181e984d72a551dbf79b2869cda62eee0d1dae3d7d6e6ff6f92a55625c34cbe8af051fe98b557d19fd"
     );
 }
 
 #[test]
 fn escrow_is_not_a_seeded_signing_key() {
-    // The escrow point is rejection-sampled from a domain-separated transcript, not derived from
-    // a seed; it therefore differs from the key of any seeded account built from the same bytes.
+    // A protocol commitment has a distinct class from every single-key account.
     let id = network_id(0x11);
     let escrow = sccp_route_escrow_account_id_v1(&id, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1, "xor");
     for seed in [0x01_u8, 0x11, 0xff] {

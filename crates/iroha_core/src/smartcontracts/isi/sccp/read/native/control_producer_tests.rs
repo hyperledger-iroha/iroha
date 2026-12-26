@@ -7,41 +7,23 @@
 
 use super::*;
 use crate::{
-    smartcontracts::isi::sccp::{
-        escrow,
-        generation_record::RetainedSccpGeneration,
-        test_support::{ONE_XOR, outbound_record},
-    },
-    state::World,
-    sumeragi::{
-        certified_chain::CertifiedChain,
-        test_chain::{CertifiedTestChain, TestChainConfig},
-    },
+    smartcontracts::isi::sccp::test_support::{ONE_XOR, outbound_record},
+    sumeragi::{certified_chain::CertifiedChain, test_chain::CertifiedTestChain},
 };
 use iroha_allocation::{AllocationRefusal, release::ReleaseRegistration};
 use iroha_crypto::{Algorithm, KeyPair};
-use iroha_data_model::block::consensus::SumeragiRootScope;
 use iroha_data_model::{
-    IntoKeyValue, Registrable,
-    account::{Account, AccountId},
-    asset::{AssetBalancePolicy, AssetDefinition, AssetId},
+    account::AccountId,
     bridge::SccpNetworkV1,
     governance::types::{GovernanceCertificateId, GovernanceCertificateV1},
-    isi::{InstructionBox, Mint, Register},
-    parameter::{
-        Parameter,
-        system::{SumeragiConsensusMode, SumeragiNposParameters},
-    },
+    isi::InstructionBox,
     sccp::{
-        deployment::{SccpCommitteePinV1, SccpDeploymentV1, SccpEvmDeploymentV1},
         escrow::sccp_taira_xor_asset_definition_id,
-        generation::{SccpCommitteeGenerationV1, SccpGenerationCauseV1},
         governance::{
             SccpGovernanceActionV1, SccpGovernanceProposalV1, SccpGovernanceSubjectV1,
             SccpSetDestinationPausedActionV1,
         },
-        params::SccpParametersV1,
-        registry::{SccpRouteActivationV1, SccpRouteRevisionV1, SccpRouteV1},
+        registry::SccpRouteActivationV1,
     },
     transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder},
 };
@@ -62,137 +44,13 @@ const BSC: SccpNetworkV1 = SccpNetworkV1::BscMainnet;
 fn control_chain(branch: bool) -> (Box<CertifiedTestChain>, GovernanceCertificateV1) {
     let key = KeyPair::from_seed(vec![0xce; 32], Algorithm::Ed25519);
     let sender = AccountId::new(key.public_key().clone());
-    let xor = sccp_taira_xor_asset_definition_id();
-    let mut world = World::with([], [Account::new(sender.clone()).build(&sender)], []);
-    let params = SccpParametersV1::taira_default();
-    world.sccp_parameters = mv::cell::Cell::new(Some(params));
-    world.sccp_reset_nonce = mv::cell::Cell::new(Some([1; 32]));
-    let mut config = TestChainConfig::new(world, 1_000);
-    config.genesis_key = key.clone();
-    // The H60 component fixture below publishes control/cause DATA before
-    // genesis. Asset registration and supply belong to the original signed G1,
-    // which establishes their canonical AXT incarnation at execution.
-    config.genesis_instructions.extend([
-        Register::asset_definition(AssetDefinition::new(
-            xor.clone(),
-            "XOR",
-            iroha_primitives::numeric::NumericSpec::fractional(9),
-            AssetBalancePolicy::Global,
-            None,
-        ))
-        .into(),
-        Mint::asset_quantity(
-            escrow::xor_quantity(1_000 * ONE_XOR).unwrap(),
-            AssetId::of(xor, sender.clone()),
-        )
-        .into(),
-    ]);
-    config.consensus_mode = SumeragiConsensusMode::Npos;
-    config.genesis_parameters.push(Parameter::Custom(
-        SumeragiNposParameters::default().into_custom_parameter(),
-    ));
-    config.genesis_block_cadence_ms = 1_000.try_into().unwrap();
-    let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
-    fees.fee_asset_id = sccp_taira_xor_asset_definition_id().clone();
-    config
-        .genesis_parameters
-        .push(Parameter::Custom(fees.into_custom_parameter().unwrap()));
-    let mut staking = crate::sumeragi::test_chain::staking_fixture_policy(
-        sccp_taira_xor_asset_definition_id().clone(),
-    );
-    staking.unbonding_delay_ms =
-        crate::smartcontracts::isi::sccp::test_support::SCCP_UNBONDING_DELAY_MS;
-    staking.max_slash_bps = 10_000;
-    crate::smartcontracts::isi::sccp::forgery::tests::replace_original_staking_parameter(
-        &mut config,
-        &staking,
-    );
-    let mut prepared = CertifiedTestChain::prepare(config).expect("original signed Global genesis");
-    let original = crate::sumeragi::epoch::authenticated_genesis(prepared.genesis.block()).unwrap();
-    let (epoch, scope) = original.into_parts();
-    assert_eq!(scope, SumeragiRootScope::Global);
+    let (mut prepared, network_id) =
+        exposure_fixture::prepare_routes(&key, 1_000 * ONE_XOR, &[ETH, BSC]);
     let time = prepared.genesis.block().header().creation_time_ms;
-    let keys = epoch
-        .committee
-        .iter()
-        .map(|member| {
-            member
-                .validator
-                .public_key()
-                .try_to_bytes()
-                .unwrap()
-                .1
-                .try_into()
-                .unwrap()
-        })
-        .collect::<Vec<[u8; 48]>>();
-    let root =
-        iroha_data_model::sumeragi_finality::certified_result::committee_root(&keys).unwrap();
-    let generation = SccpCommitteeGenerationV1 {
-        generation: 1,
-        committee_root: root,
-        members: vec![None; keys.len()],
-        keys,
-        cause: SccpGenerationCauseV1::Genesis,
-        start_height: 1,
-        start_timestamp_ms: time,
-        start_lc: time,
-        validity_ms: params.committee_validity_ms,
-        deadline_ms: time + params.committee_validity_ms,
-        grace_ms: params.forgery_evidence_grace_ms,
-        progress_cap_ms: params.destination_progress_cap_ms,
-        liable_until_lc: time + params.committee_validity_ms + params.forgery_evidence_grace_ms,
-        dest_cleared_lc: None,
-        end: None,
-    };
     let state = Arc::get_mut(&mut prepared.state).expect("pristine fixture is uniquely owned");
     let budget = state.ivm_execution_budget();
-    let retained = RetainedSccpGeneration::admit(&generation, &budget).unwrap();
-    state
-        .world
-        .sccp_committee_generations
-        .try_with_admitted_block(|block| {
-            block
-                .try_insert_admitted(1, retained)
-                .map(|_| ())
-                .map_err(|(_, error)| error)
-        })
-        .unwrap();
-    state.world.sccp_committee_current = mv::cell::CellInitialization::try_reserve(&budget)
-        .unwrap()
-        .initialize(1, None);
-    state.world.sccp_liability_clock = mv::cell::CellInitialization::try_reserve(&budget)
-        .unwrap()
-        .initialize(time, None);
-    for network in [ETH, BSC] {
-        let escrow_id = escrow::escrow_account(&epoch.network_id, network).unwrap();
-        let (id, account) = Account::new(escrow_id.clone())
-            .build(&escrow_id)
-            .into_key_value();
-        state.world.accounts.insert(id, account);
-        let mut route = SccpRouteV1::empty(network, escrow_id).unwrap();
-        let mut revision = SccpRouteRevisionV1::staged(
-            1,
-            SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
-                address: [if network == ETH { 0xc0 } else { 0xc1 }; 20],
-                runtime_code_hash: [0x34; 32],
-            }),
-            SccpCommitteePinV1 {
-                generation: 1,
-                committee_root: root,
-                start_height: 1,
-                until_ms: generation.deadline_ms,
-            },
-            1_000 * ONE_XOR,
-            1,
-        );
-        revision.activation = SccpRouteActivationV1::Bidirectional;
-        revision.ever_activated = true;
-        route.revisions.insert(1, revision);
-        state.world.sccp_routes.insert(network, route);
-    }
     let proposal = SccpGovernanceProposalV1 {
-        network_id: epoch.network_id,
+        network_id,
         base_revisions: vec![(SccpGovernanceSubjectV1::RouteControl(ETH), 0).into()],
         actions: vec![SccpGovernanceActionV1::SetDestinationPaused(
             SccpSetDestinationPausedActionV1 {
@@ -322,6 +180,8 @@ fn paid(
         view.pipeline(),
         &view.zk().gas,
         draft.payload(),
+        &iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+            .expect("signer witness"),
         created_ms,
         crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .expect("original committed fixture time"),
@@ -337,6 +197,8 @@ fn paid(
 
 #[test]
 fn native_control_binds_component_cause_paid_rollback_and_current_fields_to_original_x() {
+    // Keep constructor retirements out of both exact proof balance measurements.
+    let _constructor_retirement = crossbeam_epoch::pin();
     let (chain, cause) = control_chain(false);
     let stop = AtomicBool::new(false);
     let view = chain.state().view();
@@ -659,6 +521,8 @@ fn native_control_capacity_preserves_original_wait_retry_and_unwind_custody() {
 
 #[test]
 fn native_control_selects_its_own_genuine_branch_with_same_instance_and_control_root() {
+    // Pin both fixtures before measuring the original branch's proof refunds.
+    let _constructor_retirement = crossbeam_epoch::pin();
     let (chain, _) = control_chain(false);
     let (other, _) = control_chain(true);
     assert_eq!(chain.genesis().hash(), other.genesis().hash());

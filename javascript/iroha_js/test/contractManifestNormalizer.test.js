@@ -164,6 +164,20 @@ for (const surface of ["provenance", "authority"]) {
   });
 }
 
+test("a manifest signature holds at most the longest supported signature", () => {
+  const manifest = manifestFixture();
+  const sign = (bytes) => {
+    manifest.provenance = { ...fixture.signed_provenance, signature: "5a".repeat(bytes) };
+    return buildRegisterSmartContractCodeInstruction(universalArtifactInput({ manifest }));
+  };
+  const longest = sign(4627).RegisterSmartContractCode.manifest.provenance.signature;
+  assert.equal(longest, "5A".repeat(4627));
+  assert.throws(() => sign(4628), {
+    path: "manifest.provenance.signature",
+    message: "manifest.provenance.signature must contain at most 4627 bytes",
+  });
+});
+
 test("manifest fields reject retired and conflicting spellings before reading them", () => {
   for (const fields of [
     { contractName: "Ledger" },

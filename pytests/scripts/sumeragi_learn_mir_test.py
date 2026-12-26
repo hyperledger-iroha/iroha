@@ -40,7 +40,7 @@ RAISE = "::on_qc::{closure#3}(_1:"
 ON_TIMEOUT = "::on_timeout(_1: &mut Core, _2: TimeoutVote)"
 ON_TC = "::on_tc(_1: &mut Core, _2: TimeoutCert)"
 ON_VERIFIED_TC = "::on_verified_tc(_1: &mut Core, _2: TimeoutCert, _3: bool)"
-ON_STATUS = "::on_status(_1: &mut Core, _2: &PublicKey, _3: Status)"
+ON_STATUS = "::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status)"
 
 
 def test_regenerates(gate, reducer_mir):
@@ -81,7 +81,7 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # on_tc enters on_verified_tc whatever verify_tc_cached returned.
     (ON_TC, "switchInt(move _15) -> [0: bb10, otherwise: bb9];", "switchInt(move _15) -> [0: bb9, otherwise: bb9];"),
     # The TC route becomes the formed route.
-    (ON_VERIFIED_TC, "_17 = PqcVia::Tc;", "_17 = PqcVia::Formed;"),
+    (ON_VERIFIED_TC, "_21 = PqcVia::Tc;", "_21 = PqcVia::Formed;"),
     # A status QC is passed as locally formed.
     (ON_STATUS, "_100 = PqcVia::Wire;", "_100 = PqcVia::Formed;"),
     # The promoted constant compared as the wire route changes.
@@ -115,3 +115,49 @@ def test_unclassified_call_is_unsupported(gate, reducer_mir):
                               "    bb0: {\n        _97 = votes::<impl Core>::on_qc(copy _1, copy _96, copy _95) -> [return: bb1, unwind continue];\n    }\n\n    bb902: {\n")
     with pytest.raises(gate.Unsupported):
         gate.generate(mutated)
+
+
+def one_statement(statement):
+    return ("fn handler(_1: &mut Core, _2: Core) -> () {\n    let mut _3: Core;\n\n"
+            f"    bb0: {{\n        {statement}\n        return;\n    }}\n}}\n")
+
+
+@pytest.fixture
+def layout(gate, monkeypatch):
+    monkeypatch.setattr(gate.common, "layout", lambda mir, typ: {"high_pqc": 56, "high_tc": 57, "proposal": 34})
+
+
+LOCK = "((*_1).56: std::option::Option<message::Qc>)"
+CERT = "((*_1).57: std::option::Option<message::TimeoutCert>)"
+HELD = "((*_1).34: std::option::Option<machine::Held>)"
+CAPTURED = "((*(_1.0: &mut machine::Core)).56: std::option::Option<message::Qc>)"
+
+
+@pytest.mark.parametrize(("statement", "rows"), [
+    (f"{LOCK} = move _2;", ["handler | Core.high_pqc = move _;"]),
+    (f"_3 = &mut {CERT};", ["handler | _ = &mut Core.high_tc;"]),
+    (f"drop({HELD}) -> [return: bb1, unwind: bb2];", ["handler | drop(Core.proposal);"]),
+    # Reads leave the field unchanged through any projection.
+    (f"_3 = &{CAPTURED};", []),
+    (f"_3 = copy ((({LOCK} as Some).0: message::Qc).2: u64);", []),
+    (f"_3 = discriminant({HELD});", []),
+])
+def test_writer_scan_lists_direct_writes_and_skips_reads(gate, layout, statement, rows):
+    assert gate.writers(one_statement(statement)) == rows
+
+
+@pytest.mark.parametrize("statement", [
+    f"(({LOCK} as Some).0: message::Qc) = move _2;",
+    f"((({LOCK} as Some).0: message::Qc).2: u64) = const 7_u64;",
+    f"((({LOCK} as Some).0: message::Qc).3: [u8; 32])[_3] = const 0_u8;",
+    f"_3 = &mut (({LOCK} as Some).0: message::Qc);",
+    f"_3 = &raw mut (({CERT} as Some).0: message::TimeoutCert);",
+    f"drop((({CERT} as Some).0: message::TimeoutCert)) -> [return: bb1, unwind: bb2];",
+    f"{CAPTURED} = move _2;",
+    f"_3 = &mut {CAPTURED};",
+    f"_3 = &raw const {LOCK};",
+    f"discriminant({HELD}) = 0;",
+])
+def test_writer_scan_refuses_nested_and_unknown_projections(gate, layout, statement):
+    with pytest.raises(gate.Unsupported, match="nested projection|unknown use"):
+        gate.writers(one_statement(statement))

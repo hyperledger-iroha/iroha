@@ -43,7 +43,11 @@ selects the candidate, and the workflow never changes `IROHA_CI_IMAGE` itself.
 The final CI image contains Docker client tools only; the mounted host socket owns
 engine execution. Buildx 0.38.2 is rebuilt from its hash-pinned upstream archive
 with Go 1.27.3 and the reviewed module locks in `scripts/ci_image_buildx.go.*`.
-The locks update `golang.org/x/net` to 0.60.0 and `moby/go-archive` to 0.3.0.
+The locks select `golang.org/x/net` 0.64.0, `golang.org/x/crypto` 0.60.0,
+OpenTelemetry 1.47.0 and `moby/go-archive` 0.3.0. The legacy
+`github.com/docker/distribution` dependency is pinned to the upstream
+fix at `db037680f2ac`. Rekor 1.5.4 removes the dependency on the
+deprecated Go OpenPGP package from its test utilities.
 The adjacent test-only patch requires invalid IDNA input to be rejected under the
 updated library. The build runs upstream unit tests and retains the compiled
 module versions and package import graph in the image. Docker CLI and Compose

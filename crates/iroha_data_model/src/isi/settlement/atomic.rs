@@ -8,7 +8,7 @@
 //! TODO: Complete composed codec and consumer tests, then qualify the persistent
 //! matched-control harness through admitted native execution.
 
-use super::{SettlementId, settlement_decode_flags};
+use super::SettlementId;
 use crate::{
     NetworkId,
     asset::{AssetBalanceScope, AssetId},
@@ -533,7 +533,7 @@ impl core::fmt::Display for SettleAtomic {
 impl crate::seal::Instruction for SettleAtomic {}
 impl<'a> DecodeFromSlice<'a> for SettleAtomic {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), ncore::Error> {
-        let flags = settlement_decode_flags();
+        let flags = super::super::instruction_tuple_flags();
         let mut offset = 0;
         macro_rules! field {
             ($ty:ty) => {

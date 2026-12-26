@@ -627,7 +627,7 @@ class _Stop(Exception):
 
 
 def input_ir_declarations() -> list[tuple[str, str | None, str, str]]:
-    """Return (path, owner, name, role) of each function sumeragi_input_ir reads or pins."""
+    """Return (path, owner, declaration, role) of each function sumeragi_input_ir reads or pins."""
     import sumeragi_input_ir as inp
 
     found = []
@@ -657,15 +657,36 @@ def input_ir_declarations() -> list[tuple[str, str | None, str, str]]:
     out = []
     for path, owner, decl, role in found:
         fn = re.search(r"\bfn\s+(\w+)\s*\(", decl)
-        if fn and owner:
+        if fn:
             path = str(Path(path).resolve().relative_to(ROOT)) if Path(path).is_absolute() else path
-            out.append((path, owner, fn[1], role))
+            out.append((path, owner, decl, role))
     if not any(role == "input_ir body" for *_, role in out):
         raise Unsupported("sumeragi_input_ir read no method body")
     return out
 
 
-def _fn_pattern(path: str, owner: str, name: str) -> re.Pattern:
+# Unlike impl methods, free functions have no source coordinates in their MIR
+# headings. Pin both the input reader's source path and the complete emitted
+# signature, including the borrowed event for the private refusal predicate.
+_CUSTODY_PATH = "crates/iroha_core/src/sumeragi/driver/custody.rs"
+_CUSTODY_ARGS = ("_1: &mut BodyLedger, _2: &iroha_sumeragi::Core, "
+                 "_3: &dyn iroha_sumeragi::crypto::Crypto, _4: u64, _5: ")
+_CUSTODY_HEADERS = {
+    "admit": f"fn driver::custody::admit({_CUSTODY_ARGS}iroha_sumeragi::api::Event) "
+             "-> std::option::Option<iroha_sumeragi::api::Event>",
+    "refuses": f"fn refuses({_CUSTODY_ARGS}&iroha_sumeragi::api::Event) -> bool",
+}
+
+
+def _fn_pattern(path: str, owner: str | None, decl: str) -> re.Pattern:
+    name = re.search(r"\bfn\s+(\w+)\s*\(", decl)[1]
+    if owner is None:
+        if path != _CUSTODY_PATH or name not in _CUSTODY_HEADERS:
+            raise Unsupported(f"unreviewed input_ir free function {path}::{name}")
+        first = re.search(r"\(\s*\w+\s*:\s*(&(?:mut )?)(\w+)\s*,", decl)
+        if not first or first.groups() != ("&mut ", "BodyLedger"):
+            raise Unsupported(f"unsupported input_ir free function declaration: {decl}")
+        return re.compile("^" + re.escape(_CUSTODY_HEADERS[name] + " {") + "$")
     return re.compile(r"^fn [\w:]*<impl at " + re.escape(path) + r":\d+:\d+: \d+:\d+>::" + re.escape(name)
                       + r"\(_1: &(?:mut )?(?:[\w:]+::)?" + re.escape(owner) + r"\b[^\n]*\{$")
 
@@ -690,14 +711,14 @@ def core_items(core_mir: Path, reducer_mir: str) -> list[Item]:
                   ("commit_route_ir",), "node") for header, text in lowered.items()]
     wanted = {}
     reducer: dict[str, tuple[str, set[str]]] = {}
-    for path, owner, name, role in input_ir_declarations():
-        pattern = _fn_pattern(path, owner, name)
+    for path, owner, decl, role in input_ir_declarations():
+        pattern = _fn_pattern(path, owner, decl)
         if path.startswith("crates/iroha_core/"):
             wanted.setdefault(pattern, set()).add(role)
         elif path.startswith("crates/iroha_sumeragi/"):
             hits = list(re.compile(pattern.pattern, re.M).finditer(reducer_mir))
             if len(hits) != 1:
-                raise Unsupported(f"expected one reducer item {path}::{owner}::{name}")
+                raise Unsupported(f"expected one reducer item {path}::{decl}")
             end = reducer_mir.find("\n}\n", hits[0].end())
             header = hits[0][0].removesuffix(" {")
             # input_ir pins each interface once per selected method: one item, merged roles.
@@ -934,6 +955,14 @@ class Sources:
         generates, that macro's definition), or None for derive output and free
         functions without a unique definition."""
         header = item.header
+        if item.crate == "iroha_core" and header in _CUSTODY_HEADERS.values():
+            name, = (n for n, h in _CUSTODY_HEADERS.items() if h == header)
+            masked = self.load(_CUSTODY_PATH)[1]
+            hits = list(re.finditer(r"(?m)^(?:pub )?(fn " + name + r")\(", masked))
+            if len(hits) != 1:
+                raise Unsupported(f"expected one free function {_CUSTODY_PATH}::{name}")
+            start = hits[0].start(1)
+            return _CUSTODY_PATH, start, _match(masked, masked.index("{", start)) + 1
         if m := re.match(r"^fn [^(]*::\{closure#\d+\}\(_1: (?:&mut |&)?\{closure@([^:}]+):(\d+):(\d+): (\d+):(\d+)\}", header):
             path = m[1]
             return path, self.offset(path, int(m[2]), int(m[3])), self.offset(path, int(m[4]), int(m[5]))
@@ -1485,7 +1514,7 @@ def _saturating_capacity(item: Item, row: dict) -> str | None:
 
 
 # FRAME_OVERHEAD as the validate-height translator folds it (ProfileSites.minimum_frame_fits).
-FRAME_OVERHEAD = 264224
+FRAME_OVERHEAD = 5970122
 # The u32 steps `ProfileSites.default_sizes_fit` proves: 16 * 1024 * 1024 (+ FRAME_OVERHEAD).
 DEFAULT_SIZE_STEPS = {("Mul", 16, 1024), ("Mul", 16 * 1024, 1024), ("Add", 16 * 1024 * 1024, FRAME_OVERHEAD)}
 
@@ -1526,6 +1555,27 @@ def _constant_sizes(item: Item, row: dict) -> str | None:
     return None
 
 
+def _replay_footprint(item: Item, row: dict) -> str | None:
+    """The checked sum in replay_footprint_fits must use the two vote counts.
+
+    Pin the complete straight-line prefix. A different receiver, callee or
+    operand can keep the same block number and the same two usize types.
+    """
+    blocks = parse(item).blocks
+    prefix = {
+        "bb0": ["_4 = &((*_1).54: machine::votes::Pools);",
+                "_3 = Pools::len(move _4) -> [return: bb1, unwind continue];"],
+        "bb1": ["_6 = &(((*_1).70: machine::prepare_replay::PrepareReplay).0: std::vec::Vec<message::Vote>);",
+                "_5 = std::vec::Vec::<Vote>::len(move _6) -> [return: bb2, unwind continue];"],
+        "bb2": ["_7 = AddWithOverflow(copy _3, copy _5);",
+                'assert(!move (_7.1: bool), "attempt to compute `{} + {}`, which would overflow", '
+                "move _3, move _5) -> [success: bb3, unwind continue];"],
+    }
+    if row["block"] != "bb2" or any(blocks.get(k) != body for k, body in prefix.items()):
+        return "expected live pool length plus replay vector length at entry"
+    return None
+
+
 def _read_only_by(*readers: str):
     def premise(item: Item, row: dict) -> str | None:
         if set(item.readers) != set(readers):
@@ -1536,6 +1586,7 @@ def _read_only_by(*readers: str):
 
 # Verdicts whose argument rests on a MIR shape: --check re-establishes it at every site.
 PREMISES = {"recent-headers-capacity": _saturating_capacity, "default-sizes": _constant_sizes,
+            "replay-footprint": _replay_footprint,
             "author-table": _read_only_by("sign_sites_mir")}
 
 

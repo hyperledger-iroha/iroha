@@ -22,7 +22,11 @@ isi! {
     }
 }
 isi! {
-    /// Add a participant to an active Kaigi.
+    /// Request admission to an active Kaigi.
+    ///
+    /// A host signature for another account with empty artifacts grants one
+    /// invitation in an authenticated room or lifts a public room ban. Only the
+    /// participant's own signed action can put that account on the roster.
     #[norito_schema(name = "iroha_data_model::isi::kaigi::JoinKaigi")]
     #[derive(derive_more::Constructor)]
     pub struct JoinKaigi {
@@ -34,7 +38,7 @@ isi! {
     pub commitment: Option<KaigiParticipantCommitment>,
     /// Nullifier preventing duplicate joins (privacy mode only).
     pub nullifier: Option<KaigiParticipantNullifier>,
-    /// Merkle root the participant used when generating their proof (privacy mode only).
+    /// Subject-specific digest of the vacant participation at the authorized sequence.
     pub roster_root: Option<Hash>,
     /// Proof bytes attesting ownership of the commitment (privacy mode only).
     #[norito (json = "crate::json_helpers::base64_vec")]
@@ -44,8 +48,12 @@ isi! {
 isi! {
     /// Remove a participant from an active Kaigi.
     ///
-    /// Private departure proves the stored commitment opening against the current
-    /// roster, original account and ledger-owned participation sequence.
+    /// A host signature targeting another account with empty artifacts revokes
+    /// its invitation or removes it from the roster. In public rooms removal
+    /// blocks re-entry until the host lifts the ban.
+    ///
+    /// Voluntary private departure proves the stored opening for the original account and
+    /// its ledger-owned participation sequence independently of other members.
     #[norito_schema(name = "iroha_data_model::isi::kaigi::LeaveKaigi")]
     pub struct LeaveKaigi {
         /// Identifier of the call to leave.
@@ -56,7 +64,7 @@ isi! {
     pub commitment: Option<KaigiParticipantCommitment>,
     /// Leave-action nullifier, required for private leave.
     pub nullifier: Option<KaigiParticipantNullifier>,
-    /// Current roster root, required for private leave.
+    /// Subject-specific digest of the live participation and its exact commitment.
     pub roster_root: Option<Hash>,
     /// Canonical authorization proof, required for private leave.
     #[norito (json = "crate::json_helpers::base64_vec")]
@@ -65,14 +73,18 @@ isi! {
 }
 isi! {
     /// Conclude an active Kaigi.
+    ///
+    /// Before expiry the host signs and supplies any required private proof.
+    /// From expiry any registered signer can finalize with no timestamp or
+    /// artifacts. The end time is the deterministic expiry of the call.
     #[norito_schema(name = "iroha_data_model::isi::kaigi::EndKaigi")]
     pub struct EndKaigi {
         /// Identifier of the call to end.
         pub call_id: KaigiId,
         /// Optional timestamp in milliseconds when the call ended.
         ///
-        /// When supplied, it must be no earlier than call creation and no later than the
-        /// current block; omission uses the current block time.
+        /// Before expiry, omit to use the executing block's creation time or
+        /// supply that exact time. At or after expiry, omit this field.
         pub ended_at_ms: Option<u64>,
         /// Commitment describing the host (privacy mode only).
         pub commitment: Option<KaigiParticipantCommitment>,
@@ -86,14 +98,15 @@ isi! {
     }
 }
 isi! {
-    /// Record usage metrics for a Kaigi segment.
+    /// Record a host-reported segment. This does not move funds or certify delivery.
     #[norito_schema(name = "iroha_data_model::isi::kaigi::RecordKaigiUsage")]
     pub struct RecordKaigiUsage {
     /// Identifier of the call to update.
     pub call_id: KaigiId,
     /// Duration in milliseconds for this usage segment.
     pub duration_ms: u64,
-    /// Gas billed for this segment (as computed off-ledger).
+    /// Delta to the cumulative charge, rounded up once over total milliseconds
+    /// at the call's original per-minute rate.
     pub billed_gas: u64,
     /// Commitment to the usage tuple (privacy mode only).
     pub usage_commitment: Option<KaigiAuthorizationScalarV1>,
@@ -112,13 +125,15 @@ isi! {
         pub call_id: KaigiId,
         /// Optional relay manifest describing the desired relay hops.
         ///
-        /// A supplied manifest must expire strictly after the current block time.
+        /// A supplied manifest must expire strictly after the current block time
+        /// and no later than the call deadline or any relay operator's lease.
         pub relay_manifest: Option<KaigiRelayManifest>,
     }
 }
 isi! {
     /// Register or update a Kaigi relay in the governance domain selected by
-    /// its live domain-qualified primary account alias.
+    /// its live domain-qualified primary account alias. Each registration grants
+    /// or renews a one-hour route lease from the executing block's time.
     #[norito_schema(name = "iroha_data_model::isi::kaigi::RegisterKaigiRelay")]
     pub struct RegisterKaigiRelay {
         /// Registration payload describing the relay capabilities.
@@ -126,13 +141,12 @@ isi! {
     }
 }
 isi! {
-    /// Remove a Kaigi relay descriptor and its retained health feedback.
+    /// Remove a Kaigi relay descriptor, its lease and its retained health feedback.
     ///
-    /// Native execution requires authorization by the relay account (or its
-    /// active canonical account-id rekey successor). Removal prevents future
-    /// manifest admission; existing manifests remain self-contained and retain
-    /// their pinned descriptor until the host refreshes or ends the call, or
-    /// until the manifest expires.
+    /// Only the relay account or its active rekey successor can retire it.
+    /// A live route pins the key until the host removes that hop, the host
+    /// ends the call, or the manifest expires. Without operator renewal all
+    /// such routes expire within one hour of the last registration.
     #[norito_schema(name = "iroha_data_model::isi::kaigi::UnregisterKaigiRelay")]
     pub struct UnregisterKaigiRelay {
         /// Relay account whose descriptor should be removed.
@@ -140,7 +154,8 @@ isi! {
     }
 }
 isi! {
-    /// Report the observed health for a relay participating in a Kaigi session.
+    /// Report host-observed health for a relay on a currently usable route.
+    /// An expired route cannot recreate feedback after relay retirement.
     #[norito_schema(name = "iroha_data_model::isi::kaigi::ReportKaigiRelayHealth")]
     pub struct ReportKaigiRelayHealth {
         /// Identifier of the call where the relay was observed.
@@ -168,38 +183,14 @@ impl crate::seal::Instruction for SetKaigiRelayManifest {}
 impl crate::seal::Instruction for RegisterKaigiRelay {}
 impl crate::seal::Instruction for UnregisterKaigiRelay {}
 impl crate::seal::Instruction for ReportKaigiRelayHealth {}
-fn kaigi_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_kaigi_decode_from_slice {
-    ($ty:ty { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = kaigi_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_kaigi_decode_from_slice!(CreateKaigi {
+super::impl_aos_decode_from_slice!(CreateKaigi {
     call: NewKaigi,
     commitment: Option<KaigiParticipantCommitment>,
     nullifier: Option<KaigiParticipantNullifier>,
     roster_root: Option<Hash>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(JoinKaigi {
+super::impl_aos_decode_from_slice!(JoinKaigi {
     call_id: KaigiId,
     participant: AccountId,
     commitment: Option<KaigiParticipantCommitment>,
@@ -207,7 +198,7 @@ impl_kaigi_decode_from_slice!(JoinKaigi {
     roster_root: Option<Hash>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(LeaveKaigi {
+super::impl_aos_decode_from_slice!(LeaveKaigi {
     call_id: KaigiId,
     participant: AccountId,
     commitment: Option<KaigiParticipantCommitment>,
@@ -215,7 +206,7 @@ impl_kaigi_decode_from_slice!(LeaveKaigi {
     roster_root: Option<Hash>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(EndKaigi {
+super::impl_aos_decode_from_slice!(EndKaigi {
     call_id: KaigiId,
     ended_at_ms: Option<u64>,
     commitment: Option<KaigiParticipantCommitment>,
@@ -223,24 +214,24 @@ impl_kaigi_decode_from_slice!(EndKaigi {
     roster_root: Option<Hash>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(RecordKaigiUsage {
+super::impl_aos_decode_from_slice!(RecordKaigiUsage {
     call_id: KaigiId,
     duration_ms: u64,
     billed_gas: u64,
     usage_commitment: Option<KaigiAuthorizationScalarV1>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(SetKaigiRelayManifest {
+super::impl_aos_decode_from_slice!(SetKaigiRelayManifest {
     call_id: KaigiId,
     relay_manifest: Option<KaigiRelayManifest>,
 });
-impl_kaigi_decode_from_slice!(RegisterKaigiRelay {
+super::impl_aos_decode_from_slice!(RegisterKaigiRelay {
     relay: KaigiRelayRegistration,
 });
-impl_kaigi_decode_from_slice!(UnregisterKaigiRelay {
+super::impl_aos_decode_from_slice!(UnregisterKaigiRelay {
     relay_id: AccountId,
 });
-impl_kaigi_decode_from_slice!(ReportKaigiRelayHealth {
+super::impl_aos_decode_from_slice!(ReportKaigiRelayHealth {
     call_id: KaigiId,
     relay_id: AccountId,
     status: KaigiRelayHealthStatus,

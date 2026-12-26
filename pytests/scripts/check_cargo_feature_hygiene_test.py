@@ -32,6 +32,21 @@ def test_repository_feature_hygiene() -> None:
     assert FEATURE_HYGIENE.check_repository(ROOT) == []
 
 
+def test_node_simd_selects_only_the_ballot_accelerator() -> None:
+    """The node can accelerate verification without activating diagnostics or fixed tapes."""
+    core = _guarded_document("iroha_core")
+    assert "iroha_parliament_ballot/accel" in core["features"]["simd"]
+    assert "features" not in core["dependencies"]["iroha_parliament_ballot"]
+    assert _guarded_document("iroha_parliament_ballot")["features"]["accel"] == [
+        "iroha_parliament_ballot_proof/accel"
+    ]
+    assert _guarded_document("iroha_parliament_ballot_proof")["features"]["accel"] == [
+        "iroha_zkp_vole/accel"
+    ]
+    core["features"]["simd"].remove("iroha_parliament_ballot/accel")
+    assert any("simd" in error for error in _guarded_errors("iroha_core", core))
+
+
 def _manifest_path(package: str) -> Path:
     split_packages = {
         "iroha_cli_lib": "iroha_cli", "iroha_cli": "iroha_cli/bins",
@@ -42,6 +57,40 @@ def _manifest_path(package: str) -> Path:
 
 def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
+
+
+def test_payment_workflow_fixtures_do_not_enable_model_certificate_fixtures() -> None:
+    manifest = _guarded_document("iroha_payment")
+    assert manifest["features"]["test-fixtures"] == ["dep:rustix"]
+    assert "test-fixtures" not in manifest["dependencies"]["iroha_data_model"]["features"]
+    assert "test-fixtures" in manifest["dev-dependencies"]["iroha_data_model"]["features"]
+
+
+def test_model_base_scratch_allocation_probe_is_test_only() -> None:
+    manifest = _guarded_document("iroha_model_base")
+    assert "iroha_allocation" not in manifest["dependencies"]
+    assert manifest["dev-dependencies"]["iroha_allocation"]["workspace"] is True
+
+
+def test_claim_services_use_base_codec_without_production_key_generation() -> None:
+    for package in ("iroha_adoption_import", "iroha_claim_issuer"):
+        codec = _guarded_document(package)["dependencies"]["norito"]
+        assert codec["default-features"] is False
+        assert codec["features"] == ["base-codec"]
+    manifest = _guarded_document("iroha_adoption_import")
+    assert "norito" not in manifest["dev-dependencies"]
+    assert "rand" not in manifest["dependencies"]["iroha_crypto"].get("features", [])
+    assert "iroha_crypto" not in manifest["dev-dependencies"]
+
+
+def test_adoption_tools_only_link_core_for_the_native_successor() -> None:
+    manifest = _guarded_document("iroha_adoption_import")
+    assert manifest["features"]["adoption-tools"] == []
+    for package in ("iroha_core", "iroha_core_privacy"):
+        dependency = manifest["dependencies"][package]
+        assert dependency["optional"] is True
+        assert dependency.get("default-features") is False
+        assert f"dep:{package}" in manifest["features"]["native-successor"]
 
 
 def _guarded_errors(package: str, document: dict) -> list[str]:
@@ -451,6 +500,32 @@ def test_rejects_stale_explicit_opt_in_name(monkeypatch) -> None:
     )
 
 
+@pytest.mark.parametrize("owner", ["dep:iroha_zkp_halo2", "sorafs_car/da-ipa"])
+def test_torii_ipa_commitment_requires_both_owners(owner: str) -> None:
+    """Torii's IPA feature must select the shared chunk commitment implementation."""
+    document = _guarded_document("iroha_torii")
+    assert _guarded_errors("iroha_torii", document) == []
+    document["features"]["ipa-commitment"].remove(owner)
+    assert any(
+        "feature `ipa-commitment` must be" in error
+        for error in _guarded_errors("iroha_torii", document)
+    )
+
+
+def test_xtask_only_selects_torii_profiling_on_unix() -> None:
+    """Workspace feature unification must keep the Unix sampler off Windows."""
+    document = FEATURE_HYGIENE._load_toml(ROOT / "xtask" / "Cargo.toml")
+    workspace = FEATURE_HYGIENE._load_toml(ROOT / "Cargo.toml")["workspace"]
+    selections = FEATURE_HYGIENE._non_dev_explicit_opt_in_dependency_selections(
+        document, workspace["dependencies"]
+    )
+    assert [
+        section
+        for section, _, package, feature in selections
+        if package == "iroha_torii" and feature == "profiling"
+    ] == ["target.cfg(unix).dependencies"]
+
+
 @pytest.mark.parametrize("members", [[], ["dep:pprof"], ["dep:bytes"], ["pprof", "dep:bytes"]])
 def test_torii_profiling_retains_both_explicit_dependency_owners(members) -> None:
     """Profiling owns target pprof and host bytes without exporting a pprof alias."""
@@ -592,6 +667,407 @@ def test_rejects_stale_nonshipping_dependency_allowlist_entry(monkeypatch) -> No
         "`irohad -> iroha_core/quic`" in error
         for error in errors
     )
+
+
+def _write_consumer(
+    root: Path,
+    sections: str,
+    *,
+    package_name: str = "consumer",
+    normal_rows: list[str] | None = None,
+) -> None:
+    """Write `crates/consumer` with the given rows and extra manifest sections."""
+
+    rows = _member_rows() if normal_rows is None else normal_rows
+    (root / "crates" / "consumer" / "Cargo.toml").write_text(
+        "\n".join(
+            [
+                "[package]",
+                f'name = "{package_name}"',
+                'version = "0.1.0"',
+                "",
+                "[dependencies]",
+                *rows,
+                "",
+                sections,
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def _rows_without(*dependencies: str) -> list[str]:
+    return [
+        row for row in _member_rows() if row.split(" = ", 1)[0] not in dependencies
+    ]
+
+
+def _forward_errors(errors: list[str]) -> list[str]:
+    return [error for error in errors if " forwards `" in error]
+
+
+@pytest.mark.parametrize(
+    ("dependency", "feature"),
+    [
+        (dependency, feature)
+        for dependency in ("iroha_core", "iroha_data_model")
+        for feature in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES[dependency]
+    ],
+)
+def test_rejects_feature_forward_of_every_listed_explicit_opt_in(
+    tmp_path: Path, dependency: str, feature: str
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(tmp_path, f'[features]\nprobe = ["{dependency}/{feature}"]')
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert _forward_errors(errors) == [
+        f"{tmp_path / 'crates' / 'consumer' / 'Cargo.toml'}: package `consumer` "
+        f"feature `probe` forwards `{dependency}/{feature}`, explicit opt-in "
+        f"feature `{feature}` of dependency `{dependency}`, through a non-dev "
+        "dependency declaration; select it from a dev-dependency edge instead"
+    ]
+
+
+def test_rejects_weak_feature_forward_of_explicit_opt_in(tmp_path: Path) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        '[features]\nprobe = ["iroha_core?/quic"]',
+        normal_rows=[
+            *_rows_without("iroha_core"),
+            "iroha_core = { workspace = true, default-features = false, optional = true }",
+        ],
+    )
+
+    errors = _forward_errors(FEATURE_HYGIENE.check_repository(tmp_path))
+
+    assert len(errors) == 1
+    assert "feature `probe` forwards `iroha_core?/quic`" in errors[0]
+
+
+def test_rejects_feature_forward_through_a_renamed_dependency(tmp_path: Path) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        '[features]\nprobe = ["core/quic"]',
+        normal_rows=[
+            *_rows_without("iroha_core"),
+            'core = { package = "iroha_core", path = "../../deps/iroha_core", '
+            "default-features = false }",
+        ],
+    )
+
+    errors = _forward_errors(FEATURE_HYGIENE.check_repository(tmp_path))
+
+    assert len(errors) == 1
+    assert "dependency `core` (package `iroha_core`)" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "build-dependencies",
+        "build_dependencies",
+        "target.'cfg(unix)'.dependencies",
+        "target.'cfg(unix)'.build-dependencies",
+    ],
+)
+def test_rejects_feature_forward_through_build_and_target_dependencies(
+    tmp_path: Path, table: str
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        "\n".join(
+            [
+                "[features]",
+                'probe = ["iroha_core/quic"]',
+                "",
+                f"[{table}]",
+                "iroha_core = { workspace = true, default-features = false }",
+            ]
+        ),
+        normal_rows=_rows_without("iroha_core"),
+    )
+
+    errors = _forward_errors(FEATURE_HYGIENE.check_repository(tmp_path))
+
+    assert len(errors) == 1
+    assert "feature `probe` forwards `iroha_core/quic`" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "table",
+    ["dev-dependencies", "dev_dependencies", "target.'cfg(unix)'.dev-dependencies"],
+)
+def test_accepts_feature_forward_to_a_dev_only_dependency(
+    tmp_path: Path, table: str
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        "\n".join(
+            [
+                "[features]",
+                'probe = ["iroha_core/quic"]',
+                "",
+                f"[{table}]",
+                "iroha_core = { workspace = true, default-features = false }",
+            ]
+        ),
+        normal_rows=_rows_without("iroha_core"),
+    )
+
+    assert FEATURE_HYGIENE.check_repository(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "dependencies",
+        "build-dependencies",
+        "build_dependencies",
+        "target.'cfg(unix)'.dependencies",
+        "target.'cfg(unix)'.build-dependencies",
+    ],
+)
+def test_rejects_explicit_opt_in_on_every_non_dev_dependency_table(
+    tmp_path: Path, table: str
+) -> None:
+    _write_fixture(tmp_path)
+    selection = (
+        'iroha_core = { workspace = true, default-features = false, features = ["quic"] }'
+    )
+    if table == "dependencies":
+        _write_consumer(
+            tmp_path, "", normal_rows=[*_rows_without("iroha_core"), selection]
+        )
+    else:
+        _write_consumer(
+            tmp_path, f"[{table}]\n{selection}", normal_rows=_rows_without("iroha_core")
+        )
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert errors == [
+        f"{tmp_path / 'crates' / 'consumer' / 'Cargo.toml'}: package `consumer` "
+        f"[{table.replace(chr(39), '')}] dependency `iroha_core` selects explicit "
+        "opt-in feature `quic` from a non-dev dependency declaration"
+    ]
+
+
+@pytest.mark.parametrize(
+    "table",
+    ["dev-dependencies", "dev_dependencies", "target.'cfg(unix)'.dev-dependencies"],
+)
+def test_accepts_explicit_opt_in_on_a_dev_dependency_edge(
+    tmp_path: Path, table: str
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        f"[{table}]\n"
+        'iroha_core = { workspace = true, default-features = false, features = ["quic"] }',
+    )
+
+    assert FEATURE_HYGIENE.check_repository(tmp_path) == []
+
+
+def _forward_list_errors(errors: list[str]) -> list[str]:
+    return [error for error in errors if "forward" in error]
+
+
+def _set_forward_lists(
+    monkeypatch,
+    *,
+    opt_in: tuple[tuple[str, str, str], ...] = (),
+    unclassified: tuple[tuple[str, str, str], ...] = (),
+) -> None:
+    monkeypatch.setattr(FEATURE_HYGIENE, "EXISTING_OPT_IN_TO_OPT_IN_FORWARDS", opt_in)
+    monkeypatch.setattr(
+        FEATURE_HYGIENE, "EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS", unclassified
+    )
+
+
+def test_existing_forward_lists_hold_only_their_own_class() -> None:
+    opt_in = FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
+    unclassified = FEATURE_HYGIENE.EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS
+
+    assert opt_in and unclassified
+    assert not set(opt_in) & set(unclassified)
+    for consumer, feature, _member in opt_in:
+        assert feature in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES[consumer]
+    for consumer, _feature, _member in unclassified:
+        assert consumer not in FEATURE_HYGIENE.EXPECTED_FEATURES
+
+
+def test_accepts_an_existing_opt_in_to_opt_in_forward(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        '[features]\nsm-ffi-openssl = ["iroha_core/quic"]',
+        package_name="iroha_config",
+    )
+    _set_forward_lists(
+        monkeypatch, opt_in=(("iroha_config", "sm-ffi-openssl", "iroha_core/quic"),)
+    )
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert _forward_list_errors(errors) == []
+
+
+def test_rejects_an_opt_in_to_opt_in_row_whose_consumer_feature_is_not_an_opt_in(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        '[features]\nprobe = ["iroha_core/quic"]',
+        package_name="iroha_config",
+    )
+    _set_forward_lists(
+        monkeypatch, opt_in=(("iroha_config", "probe", "iroha_core/quic"),)
+    )
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert _forward_list_errors(errors) == [
+        f"{tmp_path / 'crates' / 'consumer' / 'Cargo.toml'}: package "
+        "`iroha_config` feature `probe` forwards `iroha_core/quic` and is listed "
+        "as an existing opt-in-to-opt-in forward, but `probe` is not an explicit "
+        "opt-in of `iroha_config`"
+    ]
+
+
+def test_accepts_an_existing_unclassified_non_default_forward(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(tmp_path, '[features]\nprobe = ["iroha_core/quic"]')
+    _set_forward_lists(
+        monkeypatch, unclassified=(("consumer", "probe", "iroha_core/quic"),)
+    )
+
+    assert FEATURE_HYGIENE.check_repository(tmp_path) == []
+
+
+def test_rejects_an_unclassified_row_whose_feature_is_default_reachable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        '[features]\ndefault = ["probe"]\nprobe = ["iroha_core/quic"]',
+    )
+    _set_forward_lists(
+        monkeypatch, unclassified=(("consumer", "probe", "iroha_core/quic"),)
+    )
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert errors == [
+        f"{tmp_path / 'crates' / 'consumer' / 'Cargo.toml'}: package `consumer` "
+        "feature `probe` forwards `iroha_core/quic` and is listed as an existing "
+        "unclassified non-default forward, but `probe` is reachable from the "
+        "local `default` of `consumer`"
+    ]
+
+
+def test_rejects_an_unclassified_row_whose_consumer_is_classified(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        '[features]\nsm-ffi-openssl = ["iroha_core/quic"]',
+        package_name="iroha_config",
+    )
+    _set_forward_lists(
+        monkeypatch,
+        unclassified=(("iroha_config", "sm-ffi-openssl", "iroha_core/quic"),),
+    )
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert _forward_list_errors(errors) == [
+        f"{tmp_path / 'crates' / 'consumer' / 'Cargo.toml'}: package "
+        "`iroha_config` feature `sm-ffi-openssl` forwards `iroha_core/quic` and "
+        "is listed as an existing unclassified non-default forward, but this "
+        "script classifies `iroha_config`; move the row to the opt-in-to-opt-in "
+        "list if the feature is an explicit opt-in, otherwise select the opt-in "
+        "from a dev-dependency edge"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("list_name", "label"),
+    [
+        ("opt_in", "existing opt-in-to-opt-in forward"),
+        ("unclassified", "existing unclassified non-default forward"),
+    ],
+)
+def test_reports_a_stale_existing_forward_row(
+    tmp_path: Path, monkeypatch, list_name: str, label: str
+) -> None:
+    _write_fixture(tmp_path)
+    _set_forward_lists(monkeypatch, **{list_name: (("consumer", "stale", "iroha_core/bench"),)})
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert errors == [
+        f"{tmp_path / 'Cargo.toml'}: stale {label} `consumer` feature `stale` -> "
+        "`iroha_core/bench` is no longer a forward of an explicit opt-in through a "
+        "non-dev dependency declaration"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("constant", "label"),
+    [
+        ("EXISTING_OPT_IN_TO_OPT_IN_FORWARDS", "existing opt-in-to-opt-in forward"),
+        (
+            "EXISTING_UNCLASSIFIED_NON_DEFAULT_FORWARDS",
+            "existing unclassified non-default forward",
+        ),
+    ],
+)
+def test_rejects_an_unsorted_existing_forward_list(
+    tmp_path: Path, monkeypatch, constant: str, label: str
+) -> None:
+    _write_fixture(tmp_path)
+    current = getattr(FEATURE_HYGIENE, constant)
+    monkeypatch.setattr(FEATURE_HYGIENE, constant, (*current[1:], current[0]))
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert errors == [
+        f"{tmp_path / 'Cargo.toml'}: {label} list must be sorted and contain no "
+        "duplicates"
+    ]
+
+
+def test_rejects_a_forward_in_both_existing_lists(tmp_path: Path, monkeypatch) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(tmp_path, '[features]\nprobe = ["iroha_core/quic"]')
+    row = ("consumer", "probe", "iroha_core/quic")
+    _set_forward_lists(monkeypatch, opt_in=(row,), unclassified=(row,))
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    assert errors == [
+        f"{tmp_path / 'Cargo.toml'}: forward `consumer` feature `probe` -> "
+        "`iroha_core/quic` is in both existing forward lists",
+        f"{tmp_path / 'crates' / 'consumer' / 'Cargo.toml'}: package `consumer` "
+        "feature `probe` forwards `iroha_core/quic` and is listed as an existing "
+        "opt-in-to-opt-in forward, but `probe` is not an explicit opt-in of "
+        "`consumer`",
+    ]
 
 
 def test_workspace_members_expand_globs_deduplicate_and_respect_excludes(
@@ -765,6 +1241,27 @@ def test_repository_model_dependency_closure_excludes_storage() -> None:
     ) == []
 
 
+def test_round_trace_examples_require_the_opt_in_simulator() -> None:
+    document = _guarded_document("iroha_sumeragi")
+    assert "sim" not in document["features"]["default"]
+    examples = {target["name"]: target for target in document.get("example", [])}
+    for name in ("makoto_round_core_traces", "makoto_round_driver_traces"):
+        assert name in examples
+        assert examples[name]["required-features"] == ["sim"]
+
+
+def test_orchestrator_fetches_have_manifest_and_chunk_types_without_cli_tools() -> None:
+    document = _guarded_document("sorafs_orchestrator")
+    dependencies = document["dependencies"]
+    cli = document["features"]["cli-orchestrator"]
+    for name in ("sorafs_manifest", "sorafs_chunker"):
+        assert not dependencies[name].get("optional", False)
+        assert f"dep:{name}" not in cli
+    for name in ("iroha_version", "sha3"):
+        assert dependencies[name].get("optional") is True
+        assert f"dep:{name}" in cli
+
+
 def test_cli_runtime_features_are_mandatory_normal_dependencies() -> None:
     document = _guarded_document("iroha_cli_lib")
     assert _guarded_errors("iroha_cli_lib", document) == []
@@ -795,6 +1292,79 @@ def test_cli_executable_keeps_only_real_target_and_option_features() -> None:
     assert document["features"]["cli"] == []
     assert document["features"]["dev-tools"] == ["cli"]
     assert set(document["features"]["default"]) == {"cli", "bridge", "offline-visual-codecs"}
+
+
+def test_peer_transport_selects_the_native_cipher_only_for_its_consumer() -> None:
+    """Peer records use the TLS provider without changing standalone crypto defaults."""
+    crypto = _guarded_document("iroha_crypto")
+    peers = _guarded_document("iroha_p2p")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    assert "p2p-accel" in FEATURE_HYGIENE.CONTEXTUAL_SHIPPING_FEATURES["iroha_crypto"]
+    assert crypto["features"]["p2p-accel"] == ["dep:aws-lc-rs"]
+    assert crypto["dependencies"]["aws-lc-rs"]["optional"] is True
+    assert "p2p-accel" in peers["features"]["default"]
+    assert peers["features"]["p2p-accel"] == ["iroha_crypto/p2p-accel"]
+
+
+def test_crypto_dispatch_is_optional_and_macos_only() -> None:
+    """Only parallel crypto needs the macOS synchronous work queue."""
+    crypto = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    assert crypto["features"]["rayon"] == ["dep:rayon", "dep:dispatch", "soranet_pq/rayon"]
+    assert "dispatch" not in crypto["dependencies"]
+    macos = crypto["target"]['cfg(target_os = "macos")']["dependencies"]
+    assert macos["dispatch"]["optional"] is True
+
+    crypto["features"]["rayon"].remove("soranet_pq/rayon")
+    errors = _guarded_errors("iroha_crypto", crypto)
+    assert any("feature `rayon` must be" in error for error in errors), errors
+
+
+def test_mldsa_metal_requires_explicit_apple_silicon_acceleration() -> None:
+    """Keep the daemon's opt-in and all three target-specific dependencies explicit."""
+    crypto = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    daemon = _guarded_document("irohad_lib")
+    assert "iroha_crypto/mldsa-metal" in daemon["features"]["accel-metal"]
+    target = 'cfg(all(target_os = "macos", target_arch = "aarch64"))'
+    for name in ("objc2", "objc2-foundation", "objc2-metal"):
+        assert name not in crypto["dependencies"]
+        assert crypto["target"][target]["dependencies"][name]["optional"] is True
+        changed = copy.deepcopy(crypto)
+        changed["features"]["mldsa-metal"].remove(f"dep:{name}")
+        errors = _guarded_errors("iroha_crypto", changed)
+        assert any("feature `mldsa-metal` must be" in error for error in errors), errors
+
+    crypto["features"]["node-crypto"].append("mldsa-metal")
+    errors = _guarded_errors("iroha_crypto", crypto)
+    assert any("explicit opt-in feature `mldsa-metal` is reachable" in error for error in errors), errors
+
+
+def test_mldsa_metal_is_an_explicit_daemon_opt_in() -> None:
+    """Keep the Apple backend behind the daemon's explicit Metal aggregate."""
+    crypto = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    assert "mldsa-metal" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_crypto"]
+    assert "iroha_crypto/mldsa-metal" in _guarded_document("irohad_lib")["features"]["accel-metal"]
+    apple = crypto["target"]['cfg(all(target_os = "macos", target_arch = "aarch64"))']
+    for name in ("objc2", "objc2-foundation", "objc2-metal"):
+        assert name not in crypto["dependencies"]
+        assert apple["dependencies"][name]["optional"] is True
+
+    for member in ("pqc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"):
+        changed = copy.deepcopy(crypto)
+        changed["features"]["mldsa-metal"].remove(member)
+        assert any(
+            "feature `mldsa-metal` must be" in error
+            for error in _guarded_errors("iroha_crypto", changed)
+        ), member
+
+    changed = copy.deepcopy(crypto)
+    changed["features"]["node-crypto"].append("mldsa-metal")
+    assert any(
+        "explicit opt-in feature `mldsa-metal` is reachable from `default`" in error
+        for error in _guarded_errors("iroha_crypto", changed)
+    )
 
 
 def test_bls_requires_explicit_arrayvec_dependency_forwarding() -> None:
@@ -973,6 +1543,72 @@ def test_unit_mutation_dependency_is_nonshipping_even_through_an_alias(
                 "from a non-dev dependency declaration" in error
                 for error in errors
             ), (section, errors)
+
+
+RELAY_MANIFEST = ROOT / "tools" / "soranet-relay" / "Cargo.toml"
+
+
+@pytest.mark.parametrize("aggregate", ["default", "runtime"])
+def test_relay_loopback_listener_is_excluded_from_defaults(aggregate: str) -> None:
+    """The relay's test listener opens circuits that its daemon does not serve yet."""
+    document = FEATURE_HYGIENE._load_toml(RELAY_MANIFEST)
+    errors = FEATURE_HYGIENE._check_expected_features(document, RELAY_MANIFEST)
+    assert errors == []
+    document["features"][aggregate].append("loopback-testing")
+    errors = FEATURE_HYGIENE._check_expected_features(document, RELAY_MANIFEST)
+    assert any(
+        "explicit opt-in feature `loopback-testing` is reachable from `default`" in error
+        for error in errors
+    ), errors
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "dependencies",
+        "build-dependencies",
+        "target.'cfg(unix)'.dependencies",
+        "dev-dependencies",
+    ],
+)
+def test_relay_loopback_listener_is_selected_only_by_tests(
+    tmp_path: Path, table: str
+) -> None:
+    _write_fixture(tmp_path)
+    selection = (
+        'relay = { package = "soranet-relay", version = "0.0.0", '
+        'features = ["loopback-testing"] }'
+    )
+    if table == "dependencies":
+        _write_consumer(tmp_path, "", normal_rows=[*_member_rows(), selection])
+    else:
+        _write_consumer(tmp_path, f"[{table}]\n{selection}")
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    if table == "dev-dependencies":
+        assert errors == []
+        return
+    assert errors == [
+        f"{tmp_path / 'crates' / 'consumer' / 'Cargo.toml'}: package `consumer` "
+        f"[{table.replace(chr(39), '')}] dependency `relay` (package `soranet-relay`) "
+        "selects explicit opt-in feature `loopback-testing` from a non-dev dependency "
+        "declaration"
+    ]
+
+
+def test_rejects_a_forward_of_the_relay_loopback_listener(tmp_path: Path) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        '[features]\ndefault = ["soranet-relay/loopback-testing"]',
+        normal_rows=[*_member_rows(), 'soranet-relay = { version = "0.0.0" }'],
+    )
+
+    errors = _forward_errors(FEATURE_HYGIENE.check_repository(tmp_path))
+
+    assert len(errors) == 1
+    assert "forwards `soranet-relay/loopback-testing`, explicit opt-in feature" in errors[0]
 
 
 def test_model_governance_feature_cannot_return_as_an_alias_or_gate() -> None:

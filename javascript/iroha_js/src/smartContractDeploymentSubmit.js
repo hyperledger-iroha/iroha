@@ -225,7 +225,9 @@ async function buildSignedManifestRegistrationStep({
 }
 
 function requireAppliedStatus(result, expectedHash, context) {
-  const envelope = requirePlainObject(result, `${context} status`);
+  // A wallet may reuse its response object for the next deployment step.
+  // Validate the same snapshot that the receipt will retain.
+  const envelope = { ...requirePlainObject(result, `${context} status`) };
   const observedHash = requireExactHashHex(envelope.hash, `${context} status hash`);
   if (observedHash !== expectedHash) {
     rejectError(`${context} status hash does not match the submitted transaction`);
@@ -236,13 +238,15 @@ function requireAppliedStatus(result, expectedHash, context) {
   if (envelope.resolved_from !== "state") {
     rejectError(`${context} status must be resolved from persisted state`);
   }
-  const status = requirePlainObject(envelope.status, `${context} status payload`);
+  const status = { ...requirePlainObject(envelope.status, `${context} status payload`) };
   if (status.kind !== "Applied") {
     rejectError(`${context} did not return state-resolved Applied finality`);
   }
   if (!Number.isSafeInteger(status.block_height) || status.block_height < 1) {
     rejectError(`${context} Applied status must include a positive block height`);
   }
+  envelope.status = Object.freeze(status);
+  return Object.freeze(envelope);
 }
 
 function requireCanonicalDecimal(value, maximum, context) {
@@ -398,11 +402,10 @@ async function submitDeploymentStep({
       step,
     }),
   );
-  requireAppliedStatus(status, finalized.hashHex, `deployment step ${step.kind}`);
   return Object.freeze({
     kind: step.kind,
     hashHex: finalized.hashHex,
-    status,
+    status: requireAppliedStatus(status, finalized.hashHex, `deployment step ${step.kind}`),
   });
 }
 

@@ -23,6 +23,30 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 
+def test_compiler_environment_only_repairs_a_missing_darwin_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toolchain = tmp_path / "Rust toolchain's directory"
+    library = toolchain / "lib"
+    library.mkdir(parents=True)
+    compiler = str(toolchain / "bin/rustc")
+    key = "DYLD_FALLBACK_LIBRARY_PATH"
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert MODULE.compiler_environment(compiler) is None
+    (library / "libLLVM.dylib").touch()
+    assert MODULE.compiler_environment("bin/rustc") is None
+    assert MODULE.compiler_environment(str(toolchain / "tools/rustc")) is None
+    child = MODULE.compiler_environment(compiler)
+    assert child == dict(os.environ, DYLD_FALLBACK_LIBRARY_PATH=str(library))
+    assert key not in os.environ
+    monkeypatch.setenv(key, "/existing/path")
+    assert MODULE.compiler_environment(compiler) is None
+    monkeypatch.delenv(key)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert MODULE.compiler_environment(compiler) is None
+
+
 def fake_compiler(path: Path) -> None:
     """Write a compiler that forwards diagnostics, allocates RAM, and emits a file."""
     path.write_text(
@@ -318,6 +342,19 @@ def test_compiler_profile_defaults_and_explicit_codegen_flags(arguments, expecte
     assert MODULE.compiler_profile(arguments) == expected
 
 
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        (["--cfg", "test"], True),
+        (["--cfg=other", "--cfg=test"], True),
+        (["--check-cfg", "cfg(test)", "--cfg", 'feature="test"'], False),
+        (["--cfg=test_fixtures", "--cfg", 'test="true"'], False),
+    ],
+)
+def test_compiler_profile_recognizes_only_the_exact_test_cfg(arguments, expected) -> None:
+    assert MODULE.compiler_profile(arguments)["test"] is expected
+
+
 def test_artifact_hashing_rejects_symlinked_ancestors(tmp_path: Path) -> None:
     directory = tmp_path / "real"
     directory.mkdir()
@@ -337,7 +374,9 @@ def test_cargo_executable_copy_matches_compiler_artifact_bytes(tmp_path: Path) -
     assert result["compiled"][0]["compiler_artifacts"][0]["path"] == "target/libfixture.rlib"
 
 
-@pytest.mark.parametrize("cargo_arguments", [["build"], ["build", "--release"], ["test", "--no-run"], ["check"]])
+@pytest.mark.parametrize("cargo_arguments", [
+    ["build"], ["build", "--release"], ["test", "--no-run"], ["check"], ["check", "--all-targets"],
+])
 def test_real_cargo_artifacts_reconcile_build_scripts_libraries_and_test_targets(tmp_path: Path, cargo_arguments) -> None:
     """Exercise rustc/Cargo's actual JSON contract, including copied executables."""
     cargo = shutil.which("cargo")
@@ -350,10 +389,15 @@ def test_real_cargo_artifacts_reconcile_build_scripts_libraries_and_test_targets
     (source / "Cargo.toml").write_text(
         '[package]\nname="fixture"\nversion="0.1.0"\nedition="2024"\n'
         '[lib]\npath="lib.rs"\n[features]\nselected=[]\n'
+        '[[bench]]\nname="custom"\npath="custom.rs"\nharness=false\n'
         '[profile.dev]\ndebug=0\n[profile.release]\ndebug="line-tables-only"\n',
         encoding="utf-8",
     )
     (source / "lib.rs").write_text('//! Fixture.\npub fn answer() -> u32 { 42 }\n#[test] fn check() { assert_eq!(answer(), 42); }\n', encoding="utf-8")
+    (source / "custom.rs").write_text(
+        '//! Custom benchmark.\n#[cfg(test)] fn main() { assert_eq!(fixture::answer(), 42); }\n',
+        encoding="utf-8",
+    )
     (source / "build.rs").write_text(r'''//! Build fixture.
 use std::{io::Write, process::{Command, Stdio}};
 fn main() {
@@ -397,6 +441,11 @@ fn main() {
         build_script_messages=[message for message in messages if message.get("reason") == "build-script-executed"],
     )
     assert len(evidence["compiled"]) == len(artifacts) >= 2
+    if "--all-targets" in cargo_arguments:
+        bench, = [c for c in evidence["compiled"] if c["unit"]["target"]["kind"] == ["bench"]]
+        assert bench["unit"]["profile"]["test"] is True
+        assert "--test" not in bench["arguments"]
+        assert "test" in MODULE.option_values(bench["arguments"], "--cfg")
     source_probes = [probe for probe in evidence["probes"] if probe["source"] is not None]
     assert len(source_probes) == 1
     assert source_probes[0]["source"]["kind"] == "stdin"

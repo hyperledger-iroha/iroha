@@ -36,6 +36,7 @@ mod tests {
         for replay in [
             TryReadSnapshotError::NativeExecutionReplayRequired,
             TryReadSnapshotError::SuccessorRequired { snapshot_height: 7 },
+            TryReadSnapshotError::ElectionPredecessorRequired { snapshot_height: 7 },
         ] {
             assert!(snapshot_failure_allows_empty_state_fallback(&replay, false));
             assert!(!snapshot_failure_allows_empty_state_fallback(&replay, true));

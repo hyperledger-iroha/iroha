@@ -35,6 +35,10 @@ http = []
 transparent_api = ["iroha_data_model_derive/transparent_api", "iroha_model_base/transparent_api"]
 # Enable fault injection to simulate malicious data tampering during testing.
 fault_injection = []
+# Expose `transaction::signed::identity_probe`, the test probe that counts the identity
+# hashing of watched authorities' signed transactions. Test crates enable it only through
+# dev-dependency edges; without it the identity entry points carry no counter.
+identity-probe = []
 trybuild-tests = ["dep:trybuild"]
 bench = []
 pqc = ["iroha_crypto/pqc", "sorafs_manifest/pqc"]
@@ -47,7 +51,8 @@ iroha_data_model_derive = { path = "../iroha_data_model_derive" }
 iroha_model_base = { workspace = true }
 
 iroha_primitives = { workspace = true, features = ["json"] }
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "json"] }
+# Committee settlement signatures need ML-DSA-65 (`pqc`) in every build.
+iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "json", "pqc"] }
 iroha_macro = { workspace = true }
 iroha_version = { workspace = true }
 iroha_schema = { workspace = true }
@@ -222,6 +227,7 @@ path = "tests/manual_frame_identity.rs"
 [[test]]
 name = "validator_staking_sdk_fixtures"
 path = "tests/validator_staking_sdk_fixtures.rs"
+required-features = ["transparent_api"]
 
 [[test]]
 name = "bilateral_settlement_sdk_fixtures"
@@ -257,6 +263,11 @@ path = "tests/fastpq_quantity_units_allocations.rs"
 name = "amx_prepare_streaming_allocations"
 path = "tests/amx_prepare_streaming_allocations.rs"
 
+# Observe the witness steps before step A and the counting lengths: no heap request.
+[[test]]
+name = "authority_witness_allocations"
+path = "tests/authority_witness_allocations.rs"
+
 [[bench]]
 name = "keyed_state"
 harness = false
@@ -267,4 +278,4 @@ required-features = ["norito/compression"]
 
 [[example]]
 name = "makoto_epoch_boundary"
-required-features = ["test-fixtures"]
+required-features = ["test-fixtures", "transparent_api"]

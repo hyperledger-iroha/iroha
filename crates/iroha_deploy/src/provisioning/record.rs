@@ -119,6 +119,7 @@ impl Binding {
         // Its issuer pays the Nexus component; an added IVM/PipelineGas component is forbidden.
         FaucetRequest {
             issuer: self.faucet.issuer.clone(),
+            issuer_public_key: self.faucet.issuer_public_key.clone(),
             asset_definition: self.faucet.asset_definition_id.clone(),
             amount: self.faucet.amount.clone(),
             fee_payment: FeePaymentIntent::authority(

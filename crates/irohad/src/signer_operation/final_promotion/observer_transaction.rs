@@ -18,7 +18,7 @@ use iroha_core::query::{
         PreparedFinalPromotionCheckV1,
     },
 };
-use iroha_crypto::{Algorithm, Signature};
+use iroha_crypto::{Algorithm, PublicKey, Signature};
 use iroha_data_model::{
     account::AccountId,
     isi::InstructionBox,
@@ -89,6 +89,10 @@ pub struct FinalPromotionObserverTransactionsV1 {
     receipt_binding: SignerCustodyBindingV1,
     account_binding: SignerCustodyBindingV1,
     observer: AccountId,
+    /// The observer's configured Ed25519 key, bound to `observer` once at construction
+    /// (`specs/account_id_commitment.md` section 6.2). Every provider signature is verified
+    /// against it; the observer identity itself carries no key.
+    observer_key: PublicKey,
     approved_fees: FeePaymentIntent,
 }
 impl FinalPromotionObserverTransactionsV1 {
@@ -106,15 +110,30 @@ impl FinalPromotionObserverTransactionsV1 {
 
     /// Pin the two independently configured bindings, distinct observer and exact fee approval.
     ///
+    /// `observer_key` is the observer's configured Ed25519 public key. It is bound to `observer`
+    /// first, with `bind_signer_key`, before anything else is checked and before any key I/O;
+    /// `sign` verifies provider signatures only against it.
+    ///
     /// # Errors
-    /// Rejects malformed bindings, mismatched deployment/network, shared keys, unsupported observer
-    /// identity or invalid fee intent. No key or State I/O occurs during construction.
+    /// Rejects an observer key that does not bind the observer or is not Ed25519, malformed
+    /// bindings, mismatched deployment/network, shared keys, unsupported observer identity or
+    /// invalid fee intent. No key or State I/O occurs during construction.
     pub fn new(
         receipt_binding: SignerCustodyBindingV1,
         account_binding: SignerCustodyBindingV1,
         observer: AccountId,
+        observer_key: PublicKey,
         approved_fees: FeePaymentIntent,
     ) -> Result<Self, Error> {
+        // Section 6.2: a key that does not bind the observer is a binding failure, reported
+        // here, once, so no provider is ever invoked for it. A multisig or protocol observer is
+        // refused by the class check inside `bind_signer_key`.
+        observer
+            .bind_signer_key(&observer_key)
+            .map_err(|_| Error::Binding)?;
+        if observer_key.algorithm() != Algorithm::Ed25519 {
+            return Err(Error::Binding);
+        }
         receipt_binding.validate().map_err(|_| Error::Binding)?;
         account_binding.validate().map_err(|_| Error::Binding)?;
         approved_fees.validate().map_err(|_| Error::Binding)?;
@@ -129,18 +148,22 @@ impl FinalPromotionObserverTransactionsV1 {
         else {
             return Err(Error::Binding);
         };
-        let observer_key = observer.try_signatory().ok_or(Error::Binding)?;
+        // The observer is the single-key Ed25519 account bound above, which neither custody
+        // key binds (`AccountId::new(key) != observer` for both binding keys).
         if receipt_binding.role != SignerRoleV1::FinalPromotionProvenance
             || account_binding.role != SignerRoleV1::FinalPromotionAccountTransaction
             || receipt_binding.algorithm != SignerKeyAlgorithmV1::Ed25519
             || account_binding.algorithm != SignerKeyAlgorithmV1::Ed25519
-            || observer_key.try_algorithm().map_err(|_| Error::Binding)? != Algorithm::Ed25519
             || receipt != account
             || receipt_binding.chain_id != account_binding.chain_id
             || receipt_binding.network_id != account_binding.network_id
             || receipt_binding.public_key == account_binding.public_key
-            || observer_key == &receipt_binding.public_key
-            || observer_key == &account_binding.public_key
+            || observer
+                .bind_signer_key(&receipt_binding.public_key)
+                .is_ok()
+            || observer
+                .bind_signer_key(&account_binding.public_key)
+                .is_ok()
         {
             return Err(Error::Binding);
         }
@@ -148,6 +171,7 @@ impl FinalPromotionObserverTransactionsV1 {
             receipt_binding,
             account_binding,
             observer,
+            observer_key,
             approved_fees,
         })
     }
@@ -195,13 +219,13 @@ impl FinalPromotionObserverTransactionsV1 {
         let builder = TransactionBuilder::from_payload(payload).map_err(|_| Error::Payload)?;
         let message = builder.payload_hash_bytes();
         prepared.ensure_live().map_err(|_| Error::Check)?;
-        let signature = self.sign(builder.payload(), &message, provider)?;
+        let (signature, observer_key) = self.sign(builder.payload(), &message, provider)?;
         prepared.ensure_live().map_err(|_| Error::Check)?;
-        complete_binding_waiting(
-            prepared.bind_signed_transaction(builder.build_with_signature(signature)),
-            wait,
-        )
-        .map_err(|terminal| binding_error(&terminal))
+        let signed = builder
+            .try_build_with_signature(signature, &observer_key)
+            .map_err(|_| Error::Payload)?;
+        complete_binding_waiting(prepared.bind_signed_transaction(signed), wait)
+            .map_err(|terminal| binding_error(&terminal))
     }
 
     /// Sign precisely one original account Check under the same distinct observer and fee policy.
@@ -237,9 +261,12 @@ impl FinalPromotionObserverTransactionsV1 {
         let builder = TransactionBuilder::from_payload(payload).map_err(|_| Error::Payload)?;
         let message = builder.payload_hash_bytes();
         prepared.ensure_live().map_err(|_| Error::Check)?;
-        let signature = self.sign(builder.payload(), &message, provider)?;
+        let (signature, observer_key) = self.sign(builder.payload(), &message, provider)?;
         prepared.ensure_live().map_err(|_| Error::Check)?;
-        complete_binding(prepared.bind_signed_transaction(builder.build_with_signature(signature)))
+        let signed = builder
+            .try_build_with_signature(signature, &observer_key)
+            .map_err(|_| Error::Payload)?;
+        complete_binding(prepared.bind_signed_transaction(signed))
             .map_err(|terminal| binding_error(&terminal))
     }
 
@@ -266,21 +293,23 @@ impl FinalPromotionObserverTransactionsV1 {
             .map_err(|_| Error::Payload)
     }
 
+    /// Obtain the observer's signature over `message` and return it with the
+    /// observer key it verified under; the caller builds the transaction under
+    /// that key. `validate_payload` already pinned the payload authority to the
+    /// observer, whose key this is.
     fn sign(
         &self,
         payload: &TransactionPayload,
         message: &[u8],
         provider: impl FnOnce(&FinalPromotionObserverKeyRequestV1<'_>) -> Result<Signature, Error>,
-    ) -> Result<Signature, Error> {
+    ) -> Result<(Signature, PublicKey), Error> {
         let signature = provider(&FinalPromotionObserverKeyRequestV1 { payload, message })
             .map_err(|_| Error::Provider)?;
+        // The key was bound to the observer in `new`; a wrong-key signature is the provider's.
         signature
-            .verify(
-                self.observer.try_signatory().ok_or(Error::Binding)?,
-                message,
-            )
+            .verify(&self.observer_key, message)
             .map_err(|_| Error::Provider)?;
-        Ok(signature)
+        Ok((signature, self.observer_key.clone()))
     }
 }
 

@@ -727,8 +727,11 @@ mod tests {
         path::PathBuf,
         time::Duration,
     };
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("Kiso fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("Kiso fixture key generation should succeed")
     }
     fn checked_soranet_transport_keypair() -> KeyPair {
         KeyPair::try_from_seed(
@@ -741,8 +744,11 @@ mod tests {
         checked_keypair().public_key().clone()
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     #[test]
     fn pow_updates_reject_unbounded_costs_before_mutating_state() {
@@ -1043,6 +1049,7 @@ mod tests {
                 query_fanout_max_working_set_bytes:
                     iroha_config::parameters::defaults::torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES,
                 finality_max_working_set_bytes: iroha_config::parameters::defaults::torii::FINALITY_MAX_WORKING_SET_BYTES,
+                endpoint_execution_max_bytes: iroha_config::parameters::defaults::torii::ENDPOINT_EXECUTION_MAX_BYTES,
                 sccp_history_cache_max_bytes: iroha_config::parameters::defaults::torii::SCCP_HISTORY_CACHE_MAX_BYTES,
                 app_api_routed_read_body_read_timeout: Duration::from_millis(
                     iroha_config::parameters::defaults::torii::APP_API_ROUTED_READ_BODY_READ_TIMEOUT_MS,
@@ -1064,6 +1071,8 @@ mod tests {
                     iroha_config::parameters::defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT,
                 soracloud_public_max_response_bytes:
                     iroha_config::parameters::defaults::torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES,
+                soracloud_hosted_http:
+                    iroha_config::parameters::actual::SoracloudHostedHttp::default(),
                 soracloud_mutation_rate_per_account_origin_per_sec:
                     iroha_config::parameters::defaults::torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC
                         .and_then(std::num::NonZeroU32::new),
@@ -1450,8 +1459,7 @@ mod tests {
                     iroha_config::parameters::defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
                 gas: iroha_config::parameters::actual::Gas {
                     tech_account_id:
-                        iroha_config::parameters::defaults::pipeline::GAS_TECH_ACCOUNT_ID
-                            .to_string(),
+                        iroha_config::parameters::defaults::pipeline::gas_tech_account(),
                     accepted_assets: Vec::new(),
                     units_per_gas: Vec::new(),
                 },
@@ -1813,9 +1821,6 @@ mod tests {
                     iroha_config::parameters::actual::ParliamentTimedOvn::default(),
                 parliament_tle_key_lifecycle:
                     iroha_config::parameters::actual::ParliamentTleKeyLifecycle::default(),
-                parliament_tle_partial_release_signer_provider_handle: None,
-                parliament_tle_partial_release_signer_provider_revision: None,
-                parliament_tle_partial_release_signer_provider_policy_digest: None,
                 rules_committee_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
                 agenda_council_size:

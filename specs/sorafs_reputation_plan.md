@@ -559,8 +559,9 @@ publication authority.
   - Implemented locally: every route requires an exact `GET`, an empty body,
     and exactly one authentication mode: the complete
     `X-Iroha-Account`/`X-Iroha-Signature`/`X-Iroha-Timestamp-Ms`/
-    `X-Iroha-Nonce` quartet, or one exact standard-base64
-    `X-Iroha-Witness`. A witness may be accompanied only by its exactly
+    `X-Iroha-Nonce`/`X-Iroha-Public-Key` set (the public key is required and
+    must be the key authenticating the account; Torii never derives it from
+    the account), or one exact standard-base64 `X-Iroha-Witness`. A witness may be accompanied only by its exactly
     matching account. Partial, duplicate, aliased, or mixed modes fail closed,
     and the proof binds the method, path, canonical query, and empty body.
   - Implemented locally: finite reputation responses include deterministic
@@ -569,7 +570,7 @@ publication authority.
     `If-None-Match` with `304 Not Modified`. SSE and WebSocket responses use
     `Cache-Control: private, no-store`. Every response varies on
     `X-Iroha-Account`, `X-Iroha-Signature`, `X-Iroha-Timestamp-Ms`,
-    `X-Iroha-Nonce`, and `X-Iroha-Witness`.
+    `X-Iroha-Nonce`, `X-Iroha-Witness`, and `X-Iroha-Public-Key`.
   - Implemented locally: `GET /v1/sorafs/reputation/events/stream` provides
     live server-sent events for reputation snapshot publications.
     `Last-Event-ID` is rejected; clients resume with the finalized sequence in

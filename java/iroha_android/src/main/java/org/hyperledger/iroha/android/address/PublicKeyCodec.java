@@ -158,6 +158,10 @@ public final class PublicKeyCodec {
         return "gost512b";
       case 0x0F:
         return "sm2";
+      case 0x10:
+        return "ml-dsa-87";
+      case 0x11:
+        return "aigis-sig2-sm3";
       default:
         return null;
     }
@@ -185,6 +189,10 @@ public final class PublicKeyCodec {
     return true;
   }
 
+  // Curve ids are Rust's CurveId (crates/iroha_data_model/src/account/curve.rs), compact tags
+  // are Rust's Algorithm discriminants (crates/iroha_crypto/src/algorithm.rs) and multihash codes
+  // are Rust's digest_function_public table (crates/iroha_crypto/src/multihash.rs), as in the
+  // Kotlin owner (kotlin/core-jvm/.../sdk/address/PublicKeyCodec.kt).
   private static int compactAlgorithmTagForCurveId(final int curveId) {
     switch (curveId) {
       case 0x01:
@@ -209,6 +217,10 @@ public final class PublicKeyCodec {
         return 9;
       case 0x0F:
         return 10;
+      case 0x10:
+        return 11;
+      case 0x11:
+        return 12;
       default:
         throw new IllegalArgumentException("Unsupported curve id: " + curveId);
     }
@@ -238,6 +250,10 @@ public final class PublicKeyCodec {
         return 0x0E;
       case 10:
         return 0x0F;
+      case 11:
+        return 0x10;
+      case 12:
+        return 0x11;
       default:
         return -1;
     }
@@ -277,6 +293,12 @@ public final class PublicKeyCodec {
     if (code == 0x1306L) {
       return 0x0F;
     }
+    if (code == 0x1212L) {
+      return 0x10;
+    }
+    if (code == 0x300011L) {
+      return 0x11;
+    }
     return -1;
   }
 
@@ -304,6 +326,10 @@ public final class PublicKeyCodec {
         return 0x1204L;
       case 0x0F:
         return 0x1306L;
+      case 0x10:
+        return 0x1212L;
+      case 0x11:
+        return 0x300011L;
       default:
         throw new IllegalArgumentException("Unsupported curve id: " + curveId);
     }

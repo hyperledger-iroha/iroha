@@ -36,7 +36,7 @@ required native checks before using its credential-bound signing key.
 ## Epoch synchronization
 
 - Data model owns canonical `SumeragiCommitCertificateV1` transport, bounded to
-  262,144 bytes, and native boundary verification. `height()` and `epoch_id()`
+  1,048,576 bytes, and native boundary verification. `height()` and `epoch_id()`
   expose DATA selectors, never authority.
 - Native wallet custody owns `SumeragiCommitCheckpointV1` records in a
   manifest-selected authenticated epoch index. The bounded record contains the
@@ -46,8 +46,9 @@ required native checks before using its credential-bound signing key.
 - Torii serves the payer-authorized receipt's exact requested boundary original
   at `/loads/{request}/epochs/{boundary}`. It does not receive a trusted client
   roster or follow an unverified successor. The terminal `/finality` response
-  contains one receipt certificate and counted event proof, bounded to 262,144
-  bytes; the native capsule bound is 524,288 bytes. Payment remains 10,034 bytes.
+  contains one receipt certificate and counted event proof, bounded to 1,064,960
+  bytes (the 1 MiB certificate limit plus 16 KiB of path and framing); the native
+  capsule bound is 1,327,104 bytes. Payment remains 10,034 bytes.
 - Native bridge and SDK owners expose selected epoch progress and one original
   boundary ingestion. Sync repeats until the authenticated interval covers the
   receipt height. Native preparation restores the receipt's archived epoch and

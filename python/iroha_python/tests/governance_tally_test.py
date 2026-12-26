@@ -95,6 +95,7 @@ def auth() -> ToriiCanonicalRequestAuth:
         signer=lambda _message: bytes([0x44]) * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="python-governance-tally-test",
+        public_key=bytes(32),
     )
 
 

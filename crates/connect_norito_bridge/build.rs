@@ -30,8 +30,8 @@ fn parse_wallet_runtime_trust(
 ) -> Result<Option<(&'static str, [u8; 32])>, &'static str> {
     let (authority, value) = match (authority, value) {
         (None, None) => return Ok(None),
-        (Some("bpng-taira-v7"), Some(value)) => ("BpngTairaV7", value),
         (Some("boi-taira-v1"), Some(value)) => ("BoiTairaV1", value),
+        (Some("boi-taira-v2"), Some(value)) => ("BoiTairaV2", value),
         (Some("cbsi-release-v1"), Some(value)) => ("CbsiReleaseV1", value),
         (Some("application-release-v1"), Some(value)) => ("ApplicationReleaseV1", value),
         _ => return Err("expected an exact application authority and public key pair"),
@@ -95,8 +95,8 @@ mod tests {
             format!("{}\n", "1".repeat(64)),
         ] {
             for authority in [
-                "bpng-taira-v7",
                 "boi-taira-v1",
+                "boi-taira-v2",
                 "cbsi-release-v1",
                 "application-release-v1",
             ] {
@@ -110,8 +110,8 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         for (authority, variant) in [
-            ("bpng-taira-v7", "BpngTairaV7"),
             ("boi-taira-v1", "BoiTairaV1"),
+            ("boi-taira-v2", "BoiTairaV2"),
             ("cbsi-release-v1", "CbsiReleaseV1"),
             ("application-release-v1", "ApplicationReleaseV1"),
         ] {
@@ -126,8 +126,8 @@ mod tests {
         let key = "1".repeat(64);
         assert!(parse_wallet_runtime_trust(None, Some(&key)).is_err());
         for authority in [
-            "bpng-taira-v7",
             "boi-taira-v1",
+            "boi-taira-v2",
             "cbsi-release-v1",
             "application-release-v1",
         ] {
@@ -137,8 +137,12 @@ mod tests {
             "",
             "bpng",
             "bpng-taira-v6",
+            "bpng-taira-v7",
             "boi",
             "BOI-TAIRA-V1",
+            "BOI-TAIRA-V2",
+            "boi-taira-v2\n",
+            " boi-taira-v2",
             "boi-taira-v1\n",
             "cbsi",
             "BPNG-TAIRA-V7",

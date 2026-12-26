@@ -1,4 +1,5 @@
-//! Genuine signed-genesis SNS source, rollback, no-effect and deterministic replay controls.
+//! Genuine signed-genesis SNS source, rollback, no-effect, quota refusal and deterministic
+//! replay controls.
 
 use super::*;
 use crate::state::State;
@@ -31,6 +32,17 @@ struct Fixture {
 }
 
 fn fixture(balance: Quantity, free: bool, self_collector: bool) -> Fixture {
+    fixture_with_source_policy(balance, free, self_collector, None)
+}
+
+/// The [`fixture`] world, with `source_policy` (when given) installed by signed genesis:
+/// FASTPQ source capacity is immutable after genesis.
+fn fixture_with_source_policy(
+    balance: Quantity,
+    free: bool,
+    self_collector: bool,
+    source_policy: Option<iroha_data_model::parameter::FastpqSourcePolicyV1>,
+) -> Fixture {
     let account = |seed| {
         AccountId::new(
             KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
@@ -110,6 +122,13 @@ fn fixture(balance: Quantity, free: bool, self_collector: bool) -> Fixture {
         AliasAutoRenewStateV1::new(target.clone(), owner.clone(), 1, Some(config)).encode(),
     );
     let mut config = TestChainConfig::new(world, 0);
+    config
+        .genesis_parameters
+        .extend(source_policy.map(|policy| {
+            iroha_data_model::parameter::Parameter::Block(
+                iroha_data_model::parameter::BlockParameter::FastpqSource(policy),
+            )
+        }));
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
     nexus.fees.fee_asset_id = asset.clone();
     config.nexus = Some(nexus);
@@ -267,6 +286,98 @@ fn failed_sns_payment_retains_retry_metadata_without_native_sources_or_partial_e
     assert_eq!(retry.revision, 2);
     assert_eq!(retry.failure_count, 1);
     assert_eq!(retry.next_retry_at_ms, Some(EXPIRY - WINDOW + 100));
+    block
+        .finalize_sns_owned_sources_for_testing(&source)
+        .unwrap();
+    assert!(
+        block
+            .fastpq_source_inventory()
+            .unwrap()
+            .unwrap()
+            .entries()
+            .is_empty()
+    );
+}
+
+/// A due renewal whose actual input transcript exceeds the committed per-entry native
+/// allowance is refused before payment: no debit, no native source or inventory entry, and
+/// the retry metadata of a failed attempt.
+#[test]
+fn renewal_over_the_committed_native_allowance_debits_nothing_and_schedules_retry() {
+    let now = EXPIRY - WINDOW;
+    // Measure one actual native renewal under the default finite policy. The measurement
+    // contributes its byte count, never execution authority.
+    let sizing = fixture(Quantity::from(2_u32), false, false);
+    let measured = source(&sizing.state, now);
+    let (block, recording, outputs, _) =
+        crate::state::run_empty_network_owner_fixture(&sizing.state, &measured);
+    assert!(outputs.is_empty());
+    let usage = block.native_maintenance_usage_for_testing();
+    assert_eq!(
+        (usage.executed_entries, usage.transcripts, usage.deltas),
+        (1, 1, 1)
+    );
+    drop(block);
+    drop(recording);
+    let (mut policy, execution_output) = {
+        let view = sizing.state.view();
+        let parameters = view.world().parameters().block();
+        (parameters.fastpq_source(), parameters.execution_output())
+    };
+    let limit = usage.input_transcript_bytes.checked_sub(1).unwrap();
+    policy.intrinsic.max_input_transcript_bytes = limit;
+    policy.mandatory.per_obligation.max_input_transcript_bytes = limit;
+    policy.validate(execution_output).unwrap();
+    drop(sizing);
+
+    let fixture = fixture_with_source_policy(Quantity::from(2_u32), false, false, Some(policy));
+    assert_eq!(
+        fixture
+            .state
+            .view()
+            .world()
+            .parameters()
+            .block()
+            .fastpq_source(),
+        policy
+    );
+    let source = source(&fixture.state, now);
+    let (mut block, _recording, outputs, _) =
+        crate::state::run_empty_network_owner_fixture(&fixture.state, &source);
+    assert!(outputs.is_empty());
+    assert_eq!(
+        block.native_maintenance_usage_for_testing(),
+        crate::fastpq::source_reservation::SourceUsage::ZERO
+    );
+    assert!(
+        block
+            .captured_fastpq_transcript_sources()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        balance(&block.world, &fixture, &fixture.owner),
+        Quantity::from(2_u32)
+    );
+    assert_eq!(
+        balance(&block.world, &fixture, &fixture.collector),
+        Quantity::zero()
+    );
+    assert_eq!(
+        record_by_selector(&block.world, &fixture.selector)
+            .unwrap()
+            .unwrap()
+            .expires_at_ms,
+        EXPIRY
+    );
+    let retry = alias_auto_renew_state(&block.world, &fixture.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.owner, fixture.owner);
+    assert_eq!(retry.revision, 2);
+    assert_eq!(retry.failure_count, 1);
+    assert_eq!(retry.next_retry_at_ms, Some(now + 100));
+    assert_eq!(retry.suspended_reason, None);
     block
         .finalize_sns_owned_sources_for_testing(&source)
         .unwrap();

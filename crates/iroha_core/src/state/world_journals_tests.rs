@@ -34,6 +34,9 @@ macro_rules! commit_untouched_fixture_field {
     ($world:ident, runtime_generic_values) => {
         commit_untouched_fixture_field!(@admitted $world, runtime_generic_values)
     };
+    ($world:ident, consensus_evidence) => {
+        commit_untouched_fixture_field!(@admitted $world, consensus_evidence)
+    };
     ($world:ident, sccp_light_client_sets) => {
         $world
             .sccp_light_client_sets
@@ -55,7 +58,7 @@ macro_rules! commit_untouched_fixture_field {
     (@admitted $world:ident, $field:ident) => {
         $world.$field
             .try_with_admitted_block(|_| Ok::<_, std::convert::Infallible>(()))
-            .expect("original reconciliation fixture publication")
+            .expect("original prepaid table fixture publication")
     };
     ($world:ident, sccp_forgery_offences) => {
         $world

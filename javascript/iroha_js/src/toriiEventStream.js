@@ -11,6 +11,144 @@ import { ToriiError } from "./toriiErrors.js";
 import { parseStrictLosslessJson } from "./strictLosslessJson.js";
 import { hasUnquotedLongInteger, toPlainJson } from "./query/page.js";
 
+function parseSseEventFrame(rawFrame) {
+  let event = null;
+  let id = null;
+  let retry = null;
+  const dataLines = [];
+  for (const line of rawFrame.split("\n")) {
+    if (line === "" || line.startsWith(":")) continue;
+    const separator = line.indexOf(":");
+    const field = separator === -1 ? line : line.slice(0, separator);
+    let value = separator === -1 ? "" : line.slice(separator + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "event") {
+      event = value || null;
+    } else if (field === "data") {
+      dataLines.push(value);
+    } else if (field === "id" && !value.includes("\0")) {
+      id = value || null;
+    } else if (field === "retry" && /^\d+$/u.test(value)) {
+      const parsed = Number(value);
+      if (Number.isSafeInteger(parsed)) retry = parsed;
+    }
+  }
+  if (dataLines.length === 0) return null;
+  const raw = dataLines.join("\n");
+  let data = raw;
+  if (raw.trim() !== "") {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = raw;
+    }
+  }
+  return { event, data, id, retry, raw };
+}
+
+/**
+ * Decode a single SSE connection. Both CR and LF end lines, but a CRLF pair
+ * counts only once even across reads. Only a blank line dispatches an event.
+ * Calling the decoder without bytes flushes UTF-8 validation at EOF.
+ */
+function createSseDecoder({ fatal = false } = {}) {
+  const decoder = new TextDecoder("utf-8", { fatal });
+  let buffer = "";
+  let afterCr = false;
+  return (bytes) => {
+    let chunk = decoder.decode(bytes, { stream: bytes !== undefined });
+    if (!chunk) return [];
+    if (afterCr && chunk.startsWith("\n")) chunk = chunk.slice(1);
+    afterCr = chunk.endsWith("\r");
+    let start = Math.max(0, buffer.length - 1);
+    buffer += chunk.replace(/\r\n?/gu, "\n");
+    const events = [];
+    let end;
+    while ((end = buffer.indexOf("\n\n", start)) !== -1) {
+      const event = parseSseEventFrame(buffer.slice(0, end));
+      if (event !== null) events.push(event);
+      buffer = buffer.slice(end + 2);
+      start = 0;
+    }
+    return events;
+  };
+}
+
+/**
+ * Keep one abort listener for the connection and only the current pending
+ * read. Racing every chunk against the same unresolved promise would retain
+ * one callback per read until the stream closed.
+ */
+export async function* readSseEvents(body, {
+  signal, subscribeAbort, throwIfAborted, fatal = false, onOpen,
+}) {
+  const decoder = createSseDecoder({ fatal });
+  const reader = typeof body.getReader === "function" ? body.getReader() : null;
+  const iterator = reader ? null : body[Symbol.asyncIterator]?.();
+  let finished = false;
+  let rejectPending;
+  let unsubscribe;
+  const cancel = (reason) => {
+    if (finished) return;
+    finished = true;
+    rejectPending?.(reason);
+    try {
+      const cleanup = reader ? reader.cancel?.(reason) : iterator?.return?.();
+      Promise.resolve(cleanup).catch(() => {});
+    } catch {
+      // Cleanup must not prevent cancellation or replace the stream error.
+    }
+  };
+  try {
+    if (reader ? typeof reader.read !== "function" : typeof iterator?.next !== "function") {
+      throw new TypeError("SSE response body is not readable");
+    }
+    if (signal) unsubscribe = subscribeAbort(signal, cancel);
+    while (true) {
+      throwIfAborted(signal);
+      const pending = Promise.resolve(reader ? reader.read() : iterator.next());
+      if (onOpen) {
+        // Reject a read that is already closed or failed. A live subscription
+        // may not send its first event until after the transaction is posted.
+        const first = await Promise.race([pending, undefined]);
+        throwIfAborted(signal);
+        if (first?.done) {
+          finished = true;
+          throw new Error("SSE response body closed before opening");
+        }
+        onOpen();
+        onOpen = undefined;
+      }
+      const result = signal
+        ? await new Promise((resolve, reject) => {
+            rejectPending = reject;
+            pending.then(resolve, reject);
+            throwIfAborted(signal);
+          })
+        : await pending;
+      rejectPending = undefined;
+      throwIfAborted(signal);
+      if (result.done) {
+        finished = true;
+        decoder();
+        return;
+      }
+      for (const event of decoder(result.value)) {
+        throwIfAborted(signal);
+        yield event;
+      }
+    }
+  } finally {
+    unsubscribe?.();
+    cancel();
+    try {
+      reader?.releaseLock?.();
+    } catch {
+      // A cancelled reader may still have an outstanding read.
+    }
+  }
+}
+
 function exactIntegers(raw, data, context) {
   if (typeof raw !== "string" || !hasUnquotedLongInteger(raw)) return data;
   try {

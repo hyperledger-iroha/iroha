@@ -1,7 +1,7 @@
 //! Unit tests for the SCCP v1 consensus parameters: every rule of the `specs/sccp.md` §4.1 table.
 
 use super::*;
-use crate::sccp::registry::SCCP_ROUTE_NETWORKS_V1;
+use crate::sccp::registry::SCCP_SOURCE_CHAINS_V1;
 use norito::codec::DecodeAll as _;
 
 const MINUTE_MS: u64 = 60_000;
@@ -42,7 +42,7 @@ fn constants_match_the_spec_constant_summary() {
     assert_eq!(SCCP_MAX_FORGERY_EVIDENCE_GRACE_MS_V1, 30 * DAY_MS);
     assert_eq!(SCCP_MAX_DESTINATION_PROGRESS_CAP_MS_V1, 30 * DAY_MS);
     assert_eq!(SCCP_MIN_OUTBOUND_TTL_MS_V1, DAY_MS);
-    assert_eq!(SCCP_MAX_OUTBOUND_TTL_MS_V1, 90 * DAY_MS);
+    assert_eq!(SCCP_MAX_OUTBOUND_TTL_MS_V1, 29 * DAY_MS - HOUR_MS);
     assert_eq!(SCCP_MAX_MIN_OUTBOUND_AMOUNT_V1, 10_u128.pow(15));
     assert_eq!(SCCP_MAX_INBOUND_SELF_CLAIM_FEE_V1, 10_u128.pow(10));
     assert_eq!(SCCP_MIN_EXEMPT_TRANSACTIONS_PER_BLOCK_V1, 8);
@@ -55,9 +55,9 @@ fn constants_match_the_spec_constant_summary() {
 }
 
 #[test]
-fn fixed_exempt_quotas_are_one_keepalive_one_evidence_and_one_advance_per_network() {
-    let networks = u32::try_from(SCCP_ROUTE_NETWORKS_V1.len()).expect("network count");
-    assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 1 + 1 + networks);
+fn fixed_exempt_quotas_are_one_keepalive_one_evidence_and_one_advance_per_source_chain() {
+    let chains = u32::try_from(SCCP_SOURCE_CHAINS_V1.len()).expect("chain count");
+    assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 1 + 1 + chains);
     assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 6);
     // Every admitted cap leaves at least one self-claim slot beside the fixed quotas.
     const {
@@ -266,11 +266,49 @@ fn outbound_ttl_bounds() {
         with(|p| p.outbound_ttl_ms = 0).validate(),
         Err(SccpParametersError::OutboundTtlOutOfRange)
     );
-    // No other field bounds the TTL: the 90 d ceiling stands alone.
-    assert_eq!(with(|p| p.outbound_ttl_ms = 90 * DAY_MS).validate(), Ok(()));
+    // An outbound TTL has to fit even at the end of a full heartbeat, with time for upkeep.
+    let mut params = with(|p| p.outbound_ttl_ms = 12 * DAY_MS);
+    assert_eq!(params.validate_against(&context(None)), Ok(()));
+    for change in [
+        with(|p| p.outbound_ttl_ms = 12 * DAY_MS + 1),
+        with(|p| p.outbound_ttl_ms = 90 * DAY_MS),
+        SccpParametersV1 {
+            committee_heartbeat_ms: DAY_MS + 1,
+            ..params
+        },
+        SccpParametersV1 {
+            committee_validity_ms: 14 * DAY_MS - 1,
+            ..params
+        },
+    ] {
+        let error = Err(SccpParametersError::OutboundTtlOutOfRange);
+        assert_eq!(change.validate(), error);
+        assert_eq!(change.validate_against(&context(None)), error);
+    }
+    params.committee_validity_ms = SCCP_MAX_VALIDITY_MS_V1;
+    params.committee_heartbeat_ms = SCCP_MIN_HEARTBEAT_MS_V1;
+    params.outbound_ttl_ms = SCCP_MAX_OUTBOUND_TTL_MS_V1;
+    assert_eq!(params.validate(), Ok(()));
+    params.outbound_ttl_ms += 1;
     assert_eq!(
-        with(|p| p.outbound_ttl_ms = 90 * DAY_MS + 1).validate(),
+        params.validate(),
         Err(SccpParametersError::OutboundTtlOutOfRange)
+    );
+}
+
+#[test]
+fn default_send_horizon_reserves_the_wallet_margin_without_wrapping() {
+    let parameters = SccpParametersV1::taira_default();
+    let required = 7 * DAY_MS + 3 * MINUTE_MS;
+    assert_eq!(parameters.default_send_until_ms(required - 1), None);
+    assert_eq!(parameters.default_send_until_ms(required), Some(0));
+    assert_eq!(
+        parameters.default_send_until_ms(u64::MAX),
+        Some(u64::MAX - required)
+    );
+    assert_eq!(
+        with(|p| p.outbound_ttl_ms = u64::MAX).default_send_until_ms(u64::MAX),
+        None
     );
 }
 

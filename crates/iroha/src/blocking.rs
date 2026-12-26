@@ -37,64 +37,19 @@ use iroha_model_base::metadata::Metadata;
 use iroha_torii_shared::{
     FeeQuoteResponse, validation_fee_api::ValidationFeeProposalDraftRequestV1,
 };
-use thiserror::Error;
 
 use crate::{
     client::{
         AccountClient as AsyncAccountClient, Client as AsyncClient, ContractCallDraftIntent,
         FeeQuoteRequest, OperatorClient as AsyncOperatorClient, PreparedTransactionPayload,
-        SorafsPinRegisterArgs, TransactionFinalityFailure, TransactionWaitOptions,
-        TransactionWaitOutcome, validate_validation_fee_draft_response,
+        ProtectedNamespacesDraftV1, SorafsPinRegisterArgs, TransactionFinalityFailure,
+        TransactionWaitOptions, TransactionWaitOutcome, validate_validation_fee_draft_response,
     },
     config::Config,
     http::HttpTransport,
 };
 
-/// Tokio runtime kind in which a blocking SDK call was rejected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AsyncRuntimeFlavor {
-    /// A Tokio current-thread runtime.
-    CurrentThread,
-    /// A Tokio multi-thread runtime.
-    MultiThread,
-    /// A future Tokio runtime kind unknown to this SDK release.
-    Unknown,
-}
-
-impl std::fmt::Display for AsyncRuntimeFlavor {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::CurrentThread => "current-thread",
-            Self::MultiThread => "multi-thread",
-            Self::Unknown => "unknown",
-        })
-    }
-}
-
-/// Structured failure returned when a blocking SDK call cannot run safely.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-pub enum BlockingCallError {
-    /// The caller is already executing inside a Tokio runtime.
-    #[error("blocking Iroha SDK call rejected inside a Tokio {flavor} runtime")]
-    AsyncRuntime {
-        /// Runtime kind observed by the SDK.
-        flavor: AsyncRuntimeFlavor,
-    },
-    /// The facade runtime has already shut down.
-    #[error("blocking Iroha SDK runtime is unavailable")]
-    RuntimeUnavailable,
-}
-
-impl BlockingCallError {
-    /// Return the runtime kind for an async-context rejection.
-    #[must_use]
-    pub const fn async_runtime_flavor(self) -> Option<AsyncRuntimeFlavor> {
-        match self {
-            Self::AsyncRuntime { flavor } => Some(flavor),
-            Self::RuntimeUnavailable => None,
-        }
-    }
-}
+pub use iroha_payment::blocking::{AsyncRuntimeFlavor, BlockingCallError};
 
 pub(crate) fn reject_inside_async_runtime() -> std::result::Result<(), BlockingCallError> {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -744,6 +699,22 @@ impl OperatorClient {
         self.runtime
             .block_on(self.inner.get_proof_retention_status())?
     }
+
+    /// Draft the transaction that replaces the protected contract namespaces.
+    ///
+    /// This never changes chain state; see [`AsyncOperatorClient::draft_protected_namespaces`].
+    ///
+    /// # Errors
+    /// Returns signing, transport, response-validation, or
+    /// [`BlockingCallError`] failures.
+    pub fn draft_protected_namespaces(
+        &self,
+        namespaces: &[String],
+        authority: Option<&AccountId>,
+    ) -> Result<ProtectedNamespacesDraftV1> {
+        self.runtime
+            .block_on(self.inner.draft_protected_namespaces(namespaces, authority))?
+    }
 }
 
 #[cfg(test)]
@@ -1158,6 +1129,33 @@ mod tests {
         assert_eq!(quote.intent, payload.fee_payment_intent().clone());
         assert_eq!(async_sends.load(Ordering::Relaxed), 1);
         assert_eq!(client.runtime.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn nexus_app_direct_submitter_checks_wait_before_torii_dispatch() {
+        use crate::nexus_app::{NexusFinalizeOptions, NexusToriiSubmitter};
+
+        let (client, sends, _) = accepting_client();
+        let account = client.account_client();
+        let transaction = account
+            .prepare_transaction(crate::client::AccountTransactionDraft::new(
+                Vec::<iroha_data_model::isi::InstructionBox>::new(),
+                FeePaymentIntent::authority(Vec::new(), None),
+                Metadata::default(),
+            ))
+            .and_then(|payload| account.sign_transaction(payload))
+            .expect("build transaction");
+        let options = NexusFinalizeOptions {
+            wait: Some(TransactionWaitOptions {
+                poll_interval: std::time::Duration::ZERO,
+                ..TransactionWaitOptions::default()
+            }),
+        };
+        let error = client
+            .submit_and_wait(&transaction, options)
+            .expect_err("invalid wait");
+        assert_eq!(error.code(), "status_wait_failed");
+        assert_eq!(sends.load(Ordering::Relaxed), 0);
     }
 
     #[test]

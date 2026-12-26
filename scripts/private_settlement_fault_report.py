@@ -300,7 +300,7 @@ def parse_run(value: Any, source: str) -> tuple[int, int, int, str, str, str]:
             "run",
             "validators_per_dataspace",
             "quorum",
-            "mandatory_signed_rs16_da",
+            "mandatory_signed_rs16_da_rbc",
             "authenticated_private_settlement_route_control",
             "committee_validator_restarts",
             "maximum_simultaneously_unavailable_per_committee",
@@ -341,8 +341,8 @@ def parse_run(value: Any, source: str) -> tuple[int, int, int, str, str, str]:
             f"{source}: committee must be exact four-validator 3-of-4"
         )
     _require_true(
-        record["mandatory_signed_rs16_da"],
-        f"{source}.mandatory_signed_rs16_da",
+        record["mandatory_signed_rs16_da_rbc"],
+        f"{source}.mandatory_signed_rs16_da_rbc",
     )
     _require_true(
         record["authenticated_private_settlement_route_control"],

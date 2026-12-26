@@ -148,117 +148,27 @@ impl crate::seal::Instruction for SetAssetTransferAvailability {}
 impl crate::seal::Instruction for SetAssetHoldingLimit {}
 impl crate::seal::Instruction for SetAssetTransferBlacklist {}
 impl crate::seal::Instruction for SetAssetTransferControl {}
-impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetTransferAvailability {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let account_id = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let asset_definition_id = super::decode_aos_canonical_field::<AssetDefinitionId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let expected_revision = super::decode_aos_canonical_field::<u64>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let incoming = super::decode_aos_canonical_field::<AssetTransferAvailability>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let outgoing = super::decode_aos_canonical_field::<AssetTransferAvailability>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let reason = super::decode_aos_canonical_field::<Option<String>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                account_id,
-                asset_definition_id,
-                expected_revision,
-                incoming,
-                outgoing,
-                reason,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetHoldingLimit {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let account_id = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let asset_definition_id = super::decode_aos_canonical_field::<AssetDefinitionId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let holding_limit = super::decode_aos_canonical_field::<
-            Option<iroha_primitives::numeric::Quantity>,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                account_id,
-                asset_definition_id,
-                holding_limit,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetTransferBlacklist {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let account_id = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let asset_definition_id = super::decode_aos_canonical_field::<AssetDefinitionId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let blacklisted = super::decode_aos_canonical_field::<bool>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                account_id,
-                asset_definition_id,
-                blacklisted,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(SetAssetTransferAvailability {
+    account_id: AccountId,
+    asset_definition_id: AssetDefinitionId,
+    expected_revision: u64,
+    incoming: AssetTransferAvailability,
+    outgoing: AssetTransferAvailability,
+    reason: Option<String>,
+});
+super::impl_aos_decode_from_slice!(SetAssetHoldingLimit {
+    account_id: AccountId,
+    asset_definition_id: AssetDefinitionId,
+    holding_limit: Option<iroha_primitives::numeric::Quantity>,
+});
+super::impl_aos_decode_from_slice!(SetAssetTransferBlacklist {
+    account_id: AccountId,
+    asset_definition_id: AssetDefinitionId,
+    blacklisted: bool,
+});
 impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetTransferControl {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let account_id = super::decode_aos_canonical_field::<AccountId>(
             super::read_aos_field(bytes, &mut offset, flags)?,

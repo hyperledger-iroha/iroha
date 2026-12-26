@@ -66,4 +66,5 @@ export {
   openSorafsOrderbookEventsWebSocket,
   statusLivenessElapsedMs,
   verifyIdentifierResolutionReceipt,
+  verifyRamLfeExecutionReceipt,
 } from "./index.js";

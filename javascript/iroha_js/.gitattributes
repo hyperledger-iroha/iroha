@@ -1,2 +1,5 @@
 # Vendored npm dependencies preserve exact registry bytes, including upstream whitespace.
 node_modules/** -whitespace
+
+# The packed browser tests verify these report bytes against fixture hashes.
+test/fixtures/game-finalized-segmented-v1/*/report.json text eol=lf

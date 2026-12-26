@@ -1112,6 +1112,68 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
+    fn windows_directory_reader_allows_publication_but_leaf_writer_blocks_reload() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let root = temporary_directory("shared_ancestor");
+        fs::create_dir(&root).expect("create shared ancestor");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&root)
+            .expect("hold directory reader without delete sharing");
+        let file_path = root.join("nested").join("state.json");
+        let mut overlay = DurableStateOverlay::with_persist_path(file_path.clone())
+            .expect("retain shared ancestor");
+        overlay
+            .set(&path("seed"), b"one".to_vec())
+            .expect("publish");
+        overlay
+            .set(&path("seed"), b"two".to_vec())
+            .expect("replace");
+
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .expect("hold writer to the published leaf");
+        let target = RetainedOverlayTarget::from_path(&file_path).expect("retain final parent");
+        let error = state_overlay_fs::read_bounded(&target, STATE_OVERLAY_MAX_FILE_BYTES_V1)
+            .expect_err("a concurrent leaf writer must prevent a stable read");
+        assert_eq!(error.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+        drop(writer);
+
+        let reloaded = DurableStateOverlay::with_persist_path(file_path).expect("reload");
+        assert_eq!(reloaded.get_ref(&path("seed")), Some(b"two".as_slice()));
+        drop((reloaded, target, overlay, reader));
+        fs::remove_dir_all(root).expect("remove temporary directory");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_rooted_rename_replaces_one_utf16_unit_leaf() {
+        let directory = temporary_directory("native_rename");
+        fs::create_dir(&directory).expect("create overlay root");
+        let leaf = directory.join("金");
+        let mut overlay =
+            DurableStateOverlay::with_persist_path(leaf.clone()).expect("retain root");
+        for value in [b"first".as_slice(), b"next".as_slice()] {
+            overlay.set(&path("seed"), value.to_vec()).expect("publish");
+            let reopened = DurableStateOverlay::with_persist_path(leaf.clone()).expect("reopen");
+            assert_eq!(reopened.get_ref(&path("seed")), Some(value));
+            let entries = fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(entries, [leaf.clone()]);
+        }
+        drop(overlay);
+        fs::remove_dir_all(directory).expect("remove overlay root");
+    }
+    #[cfg(windows)]
+    #[test]
     fn windows_handle_snapshot_distinguishes_equal_files() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let directory = std::env::temp_dir().join(format!(

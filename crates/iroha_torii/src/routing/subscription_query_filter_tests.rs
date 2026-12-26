@@ -1,3 +1,4 @@
+use iroha_executor_data_model::permission::nft::{CanModifyNftMetadata, CanRegisterNft};
 use iroha_torii_shared::list_query::ListQuery;
 // Subscription route and query-filter adapter regressions.
 fn sample_subscription_state(
@@ -83,7 +84,13 @@ fn state_with_plans_and_subscriptions(
         .into_iter()
         .map(|(nft_id, state, invoice)| {
             let mut metadata = Metadata::default();
+            let revision = SubscriptionRevision {
+                number: u64::from(state.status == SubscriptionStatus::Paused),
+                paused: state.status == SubscriptionStatus::Paused,
+            };
+            metadata.insert(revision.key(), IrohaJson::new(true));
             metadata.insert((*SUBSCRIPTION_KEY).clone(), IrohaJson::new(state));
+
             if let Some(invoice) = invoice {
                 metadata.insert((*SUBSCRIPTION_INVOICE_KEY).clone(), IrohaJson::new(invoice));
             }
@@ -106,7 +113,29 @@ fn state_with_asset_definitions_and_nfts(
         Account::new(provider_account.account().clone()).build(provider),
         Account::new(subscriber_account.account().clone()).build(subscriber),
     ];
+    // The subscriber owns these NFTs in the provider's domain. Give it the
+    // exact metadata grants for those rows, without domain registration rights.
+    let metadata_grants = nfts
+        .iter()
+        .map(|nft| {
+            Permission::from(CanModifyNftMetadata {
+                nft: nft.id.clone(),
+            })
+        })
+        .collect::<std::collections::BTreeSet<_>>();
     let mut world = World::with_assets([domain], accounts, asset_definitions, [], nfts);
+    if !metadata_grants.is_empty() {
+        world
+            .account_permissions_mut_for_testing()
+            .insert(subscriber.clone(), metadata_grants);
+    }
+    // Plan and usage drafts carry no key. Quote each against the controller
+    // recorded by the corresponding fixture account's earlier transactions.
+    world.record_account_controllers_for_tests([provider, subscriber].map(|id| {
+        iroha_data_model::account::AccountController::single(
+            iroha_test_samples::sample_account_key(id).expect("subscription fixture account key"),
+        )
+    }));
     crate::test_utils::bind_fixture_root(
         &mut world,
         iroha_data_model::block::consensus::SumeragiRootScope::Global,
@@ -117,6 +146,26 @@ fn state_with_asset_definitions_and_nfts(
         LiveQueryStore::start_test(),
     ))
 }
+#[tokio::test]
+async fn subscription_draft_witnesses_require_recorded_controllers() {
+    let state = state_with_plans_and_subscriptions(&ALICE_ID, &BOB_ID, Vec::new(), Vec::new());
+    for authority in [&*ALICE_ID, &*BOB_ID] {
+        let witness = app_api_authority_witness(&state, authority, None, "/v1/subscriptions")
+            .expect("recorded subscription authority");
+        assert_eq!(
+            witness,
+            iroha_test_samples::sample_account_witness(authority)
+        );
+    }
+    let unrecorded = &*iroha_test_samples::CARPENTER_ID;
+    assert!(matches!(
+        app_api_authority_witness(&state, unrecorded, None, "/v1/subscriptions"),
+        Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+        ))) if message.contains("no controller record")
+    ));
+}
+
 #[tokio::test]
 async fn handle_v1_subscription_plans_filters_provider() {
     let provider = ALICE_ID.clone();
@@ -581,6 +630,14 @@ async fn handle_post_v1_subscription_plan_returns_unsigned_transaction_draft() {
     assert!(json.get("private_key").is_none());
     assert!(json.get("tx_hash_hex").is_none());
 }
+fn change_subscription_grants(state: &CoreState, change: impl iroha_core::smartcontracts::Execute) {
+    let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 0, 0));
+    let mut tx = block.transaction();
+    change.execute(&ALICE_ID, &mut tx).unwrap();
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+}
+
 #[tokio::test]
 async fn handle_post_v1_subscription_create_returns_exact_unsigned_draft() {
     let provider = ALICE_ID.clone();
@@ -604,6 +661,24 @@ async fn handle_post_v1_subscription_create_returns_exact_unsigned_draft() {
         first_charge_ms: Some(1_000),
         grant_usage_to_provider: None,
     };
+    change_subscription_grants(
+        &state,
+        Grant::account_permission(
+            CanRegisterNft {
+                domain: subscription_id.domain().clone(),
+            },
+            subscriber.clone(),
+        ),
+    );
+    change_subscription_grants(
+        &state,
+        Grant::account_permission(
+            CanModifyNftMetadata {
+                nft: subscription_id.clone(),
+            },
+            subscriber.clone(),
+        ),
+    );
     let resp = handle_post_v1_subscription_create(state, NoritoJson(req))
         .await
         .expect("handler ok")
@@ -633,6 +708,129 @@ async fn handle_post_v1_subscription_create_returns_exact_unsigned_draft() {
     assert!(json.get("ok").is_none());
     assert!(json.get("tx_hash_hex").is_none());
 }
+#[tokio::test]
+async fn subscription_creation_checks_both_permissions_in_the_selected_domain() {
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400f9");
+    let state = state_with_plans_and_subscriptions(
+        &ALICE_ID,
+        &BOB_ID,
+        vec![(plan_id.clone(), sample_plan(ALICE_ID.clone()))],
+        Vec::new(),
+    );
+    let id: NftId = "selected$wonderland.universal".parse().unwrap();
+    let request = SubscriptionCreateRequest {
+        authority: BOB_ID.clone(),
+        subscription_id: id.clone(),
+        plan_id,
+        billing_trigger_id: None,
+        usage_trigger_id: None,
+        first_charge_ms: Some(1_000),
+        grant_usage_to_provider: None,
+    };
+    let create = |req| handle_post_v1_subscription_create(state.clone(), NoritoJson(req));
+    assert!(matches!(
+        create(request.clone()).await,
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason)))
+            if reason == "subscription creation requires CanRegisterNft for the NFT domain"
+    ));
+    assert!(
+        create(SubscriptionCreateRequest {
+            authority: ALICE_ID.clone(),
+            ..request.clone()
+        })
+        .await
+        .is_ok()
+    );
+    assert!(matches!(
+        create(SubscriptionCreateRequest {
+            subscription_id: "selected$unknown.universal".parse().unwrap(),
+            ..request.clone()
+        }).await,
+        Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            QueryExecutionFail::Conversion(reason)
+        ))) if reason == "subscription NFT domain not found"
+    ));
+
+    // The role permits registration and changes to a different NFT only.
+    let role = Role::new("subscription_creator".parse().unwrap(), BOB_ID.clone())
+        .add_permission(CanRegisterNft {
+            domain: id.domain().clone(),
+        })
+        .add_permission(CanModifyNftMetadata {
+            nft: "other$wonderland.universal".parse().unwrap(),
+        });
+    change_subscription_grants(&state, Register::role(role));
+    assert!(matches!(
+        create(request.clone()).await,
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason)))
+            if reason == "subscription updates require CanModifyNftMetadata for this NFT"
+    ));
+    change_subscription_grants(
+        &state,
+        Grant::account_permission(CanModifyNftMetadata { nft: id.clone() }, BOB_ID.clone()),
+    );
+    assert!(create(request).await.is_ok());
+    assert!(state.world_view().nfts().get(&id).is_none());
+}
+
+#[tokio::test]
+async fn subscription_owner_actions_recheck_direct_and_role_metadata_grants() {
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400fa");
+    let id: NftId = "existing$wonderland.universal".parse().unwrap();
+    let row = sample_subscription_state(
+        plan_id.clone(),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Active,
+        "existing_subscription_bill".parse().unwrap(),
+    );
+    let state = state_with_plans_and_subscriptions(
+        &ALICE_ID,
+        &BOB_ID,
+        vec![(plan_id, sample_plan(ALICE_ID.clone()))],
+        vec![(id.clone(), row, None)],
+    );
+    let pause = |authority| {
+        handle_post_v1_subscription_pause(
+            state.clone(),
+            id.clone(),
+            NoritoJson(SubscriptionActionRequest {
+                authority,
+                charge_at_ms: None,
+                cancel_mode: None,
+            }),
+        )
+    };
+    // Alice owns the domain. Only Bob owns this subscription.
+    assert!(matches!(
+        pause(ALICE_ID.clone()).await,
+        Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            QueryExecutionFail::Conversion(reason)
+        ))) if reason == "subscription owner must match authority"
+    ));
+    assert!(pause(BOB_ID.clone()).await.is_ok());
+    let metadata = CanModifyNftMetadata { nft: id.clone() };
+    change_subscription_grants(
+        &state,
+        Revoke::account_permission(metadata.clone(), BOB_ID.clone()),
+    );
+    assert!(matches!(
+        pause(BOB_ID.clone()).await,
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason)))
+            if reason == "subscription updates require CanModifyNftMetadata for this NFT"
+    ));
+    let role_id: RoleId = "subscription_editor".parse().unwrap();
+    let role = Role::new(role_id.clone(), BOB_ID.clone()).add_permission(metadata);
+    change_subscription_grants(&state, Register::role(role));
+    assert!(pause(BOB_ID.clone()).await.is_ok());
+    change_subscription_grants(&state, Revoke::account_role(role_id, BOB_ID.clone()));
+    assert!(matches!(
+        pause(BOB_ID.clone()).await,
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason)))
+            if reason == "subscription updates require CanModifyNftMetadata for this NFT"
+    ));
+}
+
 #[tokio::test]
 async fn handle_post_v1_subscription_actions_return_exact_unsigned_drafts() {
     let provider = ALICE_ID.clone();
@@ -673,7 +871,7 @@ async fn handle_post_v1_subscription_actions_return_exact_unsigned_drafts() {
         vec![
             (active_id.clone(), active_state, None),
             (paused_id.clone(), paused_state, None),
-            (keep_id.clone(), keep_state, None),
+            (keep_id.clone(), keep_state.clone(), None),
         ],
     );
     let pause_req = SubscriptionActionRequest {
@@ -727,6 +925,7 @@ async fn handle_post_v1_subscription_actions_return_exact_unsigned_drafts() {
         cancel["details"]["resulting_subscription"]["status"]["status"].as_str(),
         Some("canceled")
     );
+    register_interface_billing(&state, &keep_id, &keep_state);
     let keep_req = SubscriptionActionRequest {
         authority: subscriber.clone(),
         charge_at_ms: None,
@@ -807,8 +1006,9 @@ async fn handle_post_v1_subscription_cancel_period_end_marks_cancellation_window
         &(provider),
         &(subscriber),
         vec![(plan_id, plan)],
-        vec![(subscription_id.clone(), subscription_state, None)],
+        vec![(subscription_id.clone(), subscription_state.clone(), None)],
     );
+    register_interface_billing(&state, &subscription_id, &subscription_state);
     let req = SubscriptionActionRequest {
         authority: subscriber.clone(),
         charge_at_ms: None,
@@ -978,4 +1178,341 @@ async fn subscription_action_routes_reject_irrelevant_or_defaulted_options() {
         cancel.is_err(),
         "cancel must not default an omitted cancellation mode"
     );
+}
+
+fn register_interface_billing(state: &CoreState, id: &NftId, row: &SubscriptionState) {
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::block::BlockHeader;
+
+    let trigger = build_billing_trigger(
+        row.billing_trigger_id.clone(),
+        row.subscriber.clone(),
+        id.clone(),
+        Some(row.next_charge_ms),
+    );
+    let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 0, 0));
+    let mut tx = block.transaction();
+    Register::trigger(trigger)
+        .execute(&row.subscriber, &mut tx)
+        .unwrap();
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+}
+
+#[test]
+fn subscription_revision_requires_one_matching_canonical_key() {
+    let mut row = sample_subscription_state(
+        test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400fa"),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Active,
+        "bill_revision".parse().unwrap(),
+    );
+    let mut metadata = Metadata::default();
+    assert!(subscription_revision(&row, &metadata).is_err());
+    let live = SubscriptionRevision::INITIAL;
+    let pause = live.next(true).unwrap();
+    metadata.insert(live.key(), IrohaJson::new(false));
+    assert!(subscription_revision(&row, &metadata).is_err());
+    metadata.insert(live.key(), IrohaJson::new(true));
+    assert_eq!(subscription_revision(&row, &metadata).unwrap(), live);
+    metadata.insert(pause.key(), IrohaJson::new(true));
+    assert!(subscription_revision(&row, &metadata).is_err());
+    metadata.remove(&live.key());
+    assert!(subscription_revision(&row, &metadata).is_err());
+    row.status = SubscriptionStatus::Paused;
+    assert_eq!(subscription_revision(&row, &metadata).unwrap(), pause);
+    metadata.insert(
+        "subscription_pause_01".parse().unwrap(),
+        IrohaJson::new(true),
+    );
+    assert!(subscription_revision(&row, &metadata).is_err());
+}
+
+#[test]
+fn subscription_revision_exhaustion_still_allows_immediate_cancellation() {
+    let id: NftId = "sub-last$wonderland.universal".parse().unwrap();
+    let row = sample_subscription_state(
+        test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400fa"),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Active,
+        "bill_last".parse().unwrap(),
+    );
+    let last = SubscriptionRevision {
+        number: u64::MAX,
+        paused: false,
+    };
+    let draft = |immediate| {
+        let mut content = Metadata::default();
+        content.insert(last.key(), IrohaJson::new(true));
+        content.insert((*SUBSCRIPTION_KEY).clone(), IrohaJson::new(row.clone()));
+        let mut updated = row.clone();
+        updated.status = SubscriptionStatus::Paused;
+        if immediate {
+            updated.status = SubscriptionStatus::Canceled;
+        }
+        subscription_action_draft_response(
+            BOB_ID.clone(),
+            if immediate { "cancel" } else { "pause" },
+            id.clone(),
+            (updated, last, content),
+            (false, false),
+            (None, immediate.then_some(SubscriptionCancelMode::Immediate)),
+            Vec::new(),
+        )
+    };
+    assert!(draft(false).is_err());
+    let terminal = draft(true).unwrap().0;
+    assert_eq!(terminal.tx_instructions.len(), 3);
+    let remove = &terminal.tx_instructions[1];
+    assert_eq!(
+        iroha_data_model::isi::decode_instruction_from_pair(
+            &remove.wire_id,
+            &hex::decode(&remove.payload_hex).unwrap()
+        )
+        .unwrap(),
+        InstructionBox::from(iroha_data_model::isi::RemoveKeyValue::nft(id, last.key())),
+    );
+}
+
+#[test]
+fn subscription_trigger_programs_match_sdk() {
+    use iroha_torii_shared::subscriptions::{SUBSCRIPTION_BILLING_PROGRAM, usage};
+    assert_eq!(
+        ivm_syscall_program(ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL).as_ref(),
+        SUBSCRIPTION_BILLING_PROGRAM
+    );
+    let id = "usage$wonderland.universal".parse().unwrap();
+    let trigger = build_usage_trigger("meter".parse().unwrap(), BOB_ID.clone(), &id).unwrap();
+    let Executable::Ivm(program) = trigger.action().executable() else {
+        panic!("expected subscription usage program");
+    };
+    assert_eq!(usage::inspect(program.as_ref()), Some(id));
+    assert!(
+        usage::inspect(
+            ivm_syscall_program(ivm::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE).as_ref()
+        )
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn subscription_resume_requires_recorded_subscriber_and_plan_provider() {
+    let id: NftId = "sub-identity$wonderland.universal".parse().unwrap();
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554405fa");
+    for (subscriber, provider, message) in [
+        (
+            ALICE_ID.clone(),
+            ALICE_ID.clone(),
+            "subscription owner must be the recorded subscriber",
+        ),
+        (
+            BOB_ID.clone(),
+            BOB_ID.clone(),
+            "subscription provider must match the plan",
+        ),
+    ] {
+        let row = sample_subscription_state(
+            plan_id.clone(),
+            provider,
+            subscriber,
+            SubscriptionStatus::Paused,
+            "bill_identity".parse().unwrap(),
+        );
+        let state = state_with_plans_and_subscriptions(
+            &ALICE_ID,
+            &BOB_ID,
+            vec![(plan_id.clone(), sample_plan(ALICE_ID.clone()))],
+            vec![(id.clone(), row, None)],
+        );
+        let result = handle_post_v1_subscription_resume(
+            state,
+            id.clone(),
+            NoritoJson(SubscriptionActionRequest {
+                authority: BOB_ID.clone(),
+                charge_at_ms: Some(5_000),
+                cancel_mode: None,
+            }),
+        )
+        .await;
+        assert!(matches!(result,
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(reason),
+            ))) if reason == message
+        ));
+    }
+}
+
+#[tokio::test]
+async fn subscription_rescheduling_requires_current_plan_ownership() {
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554405fa");
+    let id: NftId = "sub-plan-owner$wonderland.universal".parse().unwrap();
+    for (plan_provider, reason) in [
+        (
+            BOB_ID.clone(),
+            "subscription plan owner does not match provider",
+        ),
+        (
+            ALICE_ID.clone(),
+            "subscription provider must match the plan",
+        ),
+    ] {
+        let row = sample_subscription_state(
+            plan_id.clone(),
+            BOB_ID.clone(),
+            BOB_ID.clone(),
+            SubscriptionStatus::Active,
+            "bill_provider".parse().unwrap(),
+        );
+        let state = state_with_plans_and_subscriptions(
+            &ALICE_ID,
+            &BOB_ID,
+            vec![(plan_id.clone(), sample_plan(plan_provider))],
+            vec![(id.clone(), row, None)],
+        );
+        let result = handle_post_v1_subscription_charge_now(
+            state,
+            id.clone(),
+            NoritoJson(SubscriptionActionRequest {
+                authority: BOB_ID.clone(),
+                charge_at_ms: Some(5_000),
+                cancel_mode: None,
+            }),
+        )
+        .await;
+        assert!(matches!(result,
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+            ))) if reason == message
+        ));
+    }
+}
+
+#[tokio::test]
+async fn subscription_trigger_ids_must_be_distinct_and_unoccupied() {
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::block::BlockHeader;
+    use iroha_data_model::subscription::SubscriptionUsagePricing;
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554405fa");
+    let id: NftId = "sub-collision$wonderland.universal".parse().unwrap();
+    let mut plan = sample_plan(ALICE_ID.clone());
+    plan.pricing = SubscriptionPricing::Usage(SubscriptionUsagePricing {
+        unit_price: Quantity::from(1_u32),
+        unit_key: "calls".parse().unwrap(),
+        asset_definition: test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400f1"),
+    });
+    let taken: TriggerId = "taken_by_usage".parse().unwrap();
+    let paused = sample_subscription_state(
+        plan_id.clone(),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Paused,
+        taken.clone(),
+    );
+    let state = state_with_plans_and_subscriptions(
+        &ALICE_ID,
+        &BOB_ID,
+        vec![(plan_id.clone(), plan)],
+        vec![(id.clone(), paused, None)],
+    );
+    {
+        let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 0, 0));
+        let mut tx = block.transaction();
+        Register::trigger(build_usage_trigger(taken.clone(), BOB_ID.clone(), &id).unwrap())
+            .execute(&BOB_ID, &mut tx)
+            .unwrap();
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+    }
+    let other: TriggerId = "another_billing".parse().unwrap();
+    for (bill, usage, expected) in [
+        (
+            other.clone(),
+            other.clone(),
+            "billing and usage require distinct trigger IDs",
+        ),
+        (
+            taken.clone(),
+            other.clone(),
+            "subscription trigger ID already registered",
+        ),
+        (other, taken, "subscription trigger ID already registered"),
+    ] {
+        let req = SubscriptionCreateRequest {
+            authority: BOB_ID.clone(),
+            subscription_id: "sub-new$wonderland.universal".parse().unwrap(),
+            plan_id: plan_id.clone(),
+            billing_trigger_id: Some(bill),
+            usage_trigger_id: Some(usage),
+            first_charge_ms: Some(5_000),
+            grant_usage_to_provider: None,
+        };
+        assert!(matches!(
+            handle_post_v1_subscription_create(state.clone(), NoritoJson(req)).await,
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                QueryExecutionFail::Conversion(reason)
+            ))) if reason == expected
+        ));
+    }
+    let request = SubscriptionActionRequest {
+        authority: BOB_ID.clone(),
+        charge_at_ms: Some(5_000),
+        cancel_mode: None,
+    };
+    assert!(
+        handle_post_v1_subscription_resume(state, id, NoritoJson(request))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn subscription_period_end_requires_the_live_schedule_but_immediate_cancel_can_exit() {
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::block::BlockHeader;
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554405fa");
+    let id: NftId = "sub-schedule$wonderland.universal".parse().unwrap();
+    let row = sample_subscription_state(
+        plan_id.clone(),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Active,
+        "bill_schedule".parse().unwrap(),
+    );
+    for disabled in [false, true] {
+        let state = state_with_plans_and_subscriptions(
+            &ALICE_ID,
+            &BOB_ID,
+            vec![(plan_id.clone(), sample_plan(ALICE_ID.clone()))],
+            vec![(id.clone(), row.clone(), None)],
+        );
+        let mut registered = row.clone();
+        if !disabled {
+            registered.next_charge_ms += 1;
+        }
+        register_interface_billing(&state, &id, &registered);
+        if disabled {
+            let mut block = state.block(BlockHeader::new(
+                NonZeroU64::new(2).unwrap(),
+                None,
+                None,
+                1,
+                0,
+            ));
+            let mut tx = block.transaction();
+            SetKeyValue::trigger(
+                row.billing_trigger_id.clone(),
+                "__enabled".parse().unwrap(),
+                IrohaJson::new(false),
+            )
+            .execute(&BOB_ID, &mut tx)
+            .unwrap();
+            tx.apply();
+            block.commit_world_overlay_for_testing().unwrap();
+        }
+        let world = state.world_view();
+        assert!(subscription_billing_trigger_exists(&world, &id, &row, &BOB_ID, false).is_err());
+        assert!(subscription_billing_trigger_exists(&world, &id, &row, &BOB_ID, true).unwrap());
+    }
 }

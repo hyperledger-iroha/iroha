@@ -101,11 +101,12 @@ fn busy_view_releases_the_outer_guard_before_retry_and_consumes_once() {
 fn contended_admission_view_throughput() {
     use std::{hint::black_box, sync::Barrier, time::Instant};
 
-    const READERS: usize = 4;
-    const VIEWS: usize = 256;
+    // `u16` counts convert to `usize` and `f64` exactly, so the per-view divisor is exact.
+    const READERS: u16 = 4;
+    const VIEWS: u16 = 256;
     let state = state();
     let measure = |defer: bool| {
-        let ready = Barrier::new(READERS + 1);
+        let ready = Barrier::new(usize::from(READERS) + 1);
         std::thread::scope(|scope| {
             let readers = (0..READERS)
                 .map(|_| {
@@ -129,7 +130,7 @@ fn contended_admission_view_throughput() {
             for reader in readers {
                 reader.join().unwrap();
             }
-            start.elapsed().as_secs_f64() * 1e6 / (READERS * VIEWS) as f64
+            start.elapsed().as_secs_f64() * 1e6 / (f64::from(READERS) * f64::from(VIEWS))
         })
     };
     let mut samples = [Vec::new(), Vec::new()];

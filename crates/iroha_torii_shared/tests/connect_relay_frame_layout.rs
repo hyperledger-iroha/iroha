@@ -92,6 +92,7 @@ fn shared_approve_and_close_frames_roundtrip_with_typed_fields() {
     let FrameKind::Control(ConnectControlV1::Approve {
         wallet_ct,
         account_id,
+        account_public_key,
         permissions,
         proof,
         sig_wallet,
@@ -101,6 +102,11 @@ fn shared_approve_and_close_frames_roundtrip_with_typed_fields() {
     };
     assert_eq!(wallet_ct, array(approve, "wallet_ct_hex"));
     assert_eq!(account_id, approve["account_id"].as_str().expect("account"));
+    assert_eq!(
+        iroha_data_model::account::AccountId::new(account_public_key).to_string(),
+        account_id,
+        "the frame's account key binds its account id"
+    );
     assert_eq!((permissions, proof), (None, None));
     let signature = hex_field(approve, "signature_hex");
     assert_eq!(

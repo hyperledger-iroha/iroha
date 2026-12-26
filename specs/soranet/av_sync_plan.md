@@ -5,6 +5,10 @@ summary: Specification for NSC-28b covering telemetry, validation, and enforceme
 
 # Streaming A/V Sync Enforcement
 
+> The gate under [Validation](#validation) is implemented in the node
+> (`crates/iroha_core/src/streaming.rs`). The fields, metrics and log event named under
+> "Telemetry" and "Observability", such as `pts_delta_ms` and `av_sync_event`, are not.
+
 ## Goals & Scope
 - Track per-hop audio/video timing in SoraNet streaming, enforce ±10 ms tolerance, and surface anomalies via telemetry (NSC-28b).
 - Ensure validators/gateways reject out-of-sync segments without enabling griefing attacks.

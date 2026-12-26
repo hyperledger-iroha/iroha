@@ -59,12 +59,17 @@ const REPLAY_VALUE = 50000000000
 /// `ton-mainnet`: the profile of the fixture scenarios and of the default
 /// test deployment.
 fun mainnetProfile(): SccpTonProfile {
-    return { globalId: SCCP_TON_MAINNET_GLOBAL_ID };
+    return { tag: SCCP_TAG_TON_MAINNET };
 }
 
 /// `ton-testnet`.
 fun testnetProfile(): SccpTonProfile {
-    return { globalId: SCCP_TON_TESTNET_GLOBAL_ID };
+    return { tag: SCCP_TAG_TON_TESTNET };
+}
+
+/// `ton-testnet-kusd`: Taira KUSD on the chain of `ton-testnet`.
+fun kusdProfile(): SccpTonProfile {
+    return { tag: SCCP_TAG_TON_TESTNET_KUSD };
 }
 
 /// Sets `GLOBALID` of the emulated chain (config parameter 19). The emulator
@@ -591,7 +596,22 @@ fun inboundPayloadFor(
     recipientHash: int,
     senderLen: int,
 ): cell {
-    val testnet = profile.globalId == SCCP_TON_TESTNET_GLOBAL_ID;
+    if (profile.tag == SCCP_TAG_TON_TESTNET_KUSD) {
+        return inboundPayloadOfAsset(
+            SCCP_ASSET_ID_KUSD,
+            SCCP_ASSET_ID_KUSD_LEN,
+            SCCP_DOMAIN_TON_TESTNET_KUSD,
+            SCCP_ROUTE_ID_TON_TESTNET_KUSD,
+            SCCP_ROUTE_ID_TON_TESTNET_KUSD_LEN,
+            nonce,
+            revision,
+            deadlineMs,
+            amount,
+            recipientHash,
+            senderLen,
+        );
+    }
+    val testnet = profile.tag == SCCP_TAG_TON_TESTNET;
     return inboundPayloadOfRoute(
         testnet ? SCCP_DOMAIN_TON_TESTNET : SCCP_DOMAIN_TON_MAINNET,
         testnet ? SCCP_ROUTE_ID_TON_TESTNET : SCCP_ROUTE_ID_TON_MAINNET,
@@ -605,10 +625,39 @@ fun inboundPayloadFor(
     );
 }
 
-/// A Taira→TON payload (§3.2) with the destination domain `destDomain` and
-/// the `routeIdLen`-byte route id `routeId` as given, which need not belong
-/// to one profile.
+/// A Taira→TON XOR payload (§3.2) with the destination domain `destDomain`
+/// and the `routeIdLen`-byte route id `routeId` as given, which need not
+/// belong to one profile.
 fun inboundPayloadOfRoute(
+    destDomain: int,
+    routeId: int,
+    routeIdLen: int,
+    nonce: int,
+    revision: int,
+    deadlineMs: int,
+    amount: int,
+    recipientHash: int,
+    senderLen: int,
+): cell {
+    return inboundPayloadOfAsset(
+        SCCP_ASSET_ID_XOR,
+        SCCP_ASSET_ID_XOR_LEN,
+        destDomain,
+        routeId,
+        routeIdLen,
+        nonce,
+        revision,
+        deadlineMs,
+        amount,
+        recipientHash,
+        senderLen,
+    );
+}
+
+/// [inboundPayloadOfRoute] with the `assetIdLen`-byte asset id `assetId`.
+fun inboundPayloadOfAsset(
+    assetId: int,
+    assetIdLen: int,
     destDomain: int,
     routeId: int,
     routeIdLen: int,
@@ -629,8 +678,8 @@ fun inboundPayloadOfRoute(
     w.writeUint(deadlineMs, 8);
     w.writeUint(SCCP_DOMAIN_TAIRA, 4);
     w.writeUint(SCCP_CODEC_CANONICAL_TEXT, 1);
-    w.writeUint(SCCP_ASSET_ID_XOR_LEN, 2);
-    w.writeUint(SCCP_ASSET_ID_XOR, SCCP_ASSET_ID_XOR_LEN);
+    w.writeUint(assetIdLen, 2);
+    w.writeUint(assetId, assetIdLen);
     w.writeUint(amount, 16);
     w.writeUint(SCCP_CODEC_TAIRA_ACCOUNT, 1);
     w.writeUint(senderLen, 2);
@@ -729,7 +778,7 @@ fun canonicalStorage(
     keys: array<slice>,
 ): MinterStorage {
     return canonicalStorageOn(
-        SCCP_TON_MAINNET_GLOBAL_ID,
+        SCCP_TAG_TON_MAINNET,
         networkId,
         instance,
         revision,
@@ -739,9 +788,9 @@ fun canonicalStorage(
     );
 }
 
-/// [canonicalStorage] bound to the TON network with `GLOBALID = globalId`.
+/// [canonicalStorage] bound to the TON profile with the tag `profileTag`.
 fun canonicalStorageOn(
-    globalId: int,
+    profileTag: int,
     networkId: int,
     instance: int,
     revision: int,
@@ -750,7 +799,7 @@ fun canonicalStorageOn(
     keys: array<slice>,
 ): MinterStorage {
     val config: MinterConfig = {
-        globalId,
+        profileTag,
         tairaNetworkId: networkId,
         consensusInstance: instance,
         routeRevision: revision,
@@ -882,8 +931,8 @@ fun setupEnvFunded(n: int, maxSupply: int, value: coins): Env {
 
 /// A deployed and initialized pinned minter of route revision `revision`
 /// bound to `profile`. The emulator starts as TON mainnet, and a
-/// `ton-mainnet` deployment leaves its configuration untouched; for
-/// `ton-testnet` the chain's `GLOBALID` is set first. A test that deploys a
+/// `ton-mainnet` deployment leaves its configuration untouched; for a
+/// testnet profile the chain's `GLOBALID` is set first. A test that deploys a
 /// `ton-mainnet` minter after a `ton-testnet` one restores the id itself
 /// (`setChainGlobalId`).
 fun setupEnvOn(
@@ -894,14 +943,14 @@ fun setupEnvOn(
     value: coins,
 ): Env {
     testing.setNow(T0);
-    if (profile.globalId != SCCP_TON_MAINNET_GLOBAL_ID) {
-        setChainGlobalId(profile.globalId);
+    if (!profile.isMainnet()) {
+        setChainGlobalId(profile.globalId());
     }
     val deployer = testing.treasury("deployer");
     val committee = testCommittee(n, 0);
     val minter = deployPinned(
         canonicalStorageOn(
-            profile.globalId,
+            profile.tag,
             VEC_NETWORK_ID,
             VEC_CONSENSUS_INSTANCE,
             revision,
@@ -936,6 +985,17 @@ fun setupTestnetEnvWith(n: int, maxSupply: int): Env {
 
 fun setupTestnetEnv(): Env {
     return setupTestnetEnvWith(4, TEST_MAX_SUPPLY);
+}
+
+/// [setupEnv] for a `ton-testnet-kusd` minter on a chain with `GLOBALID = −3`.
+fun setupKusdEnv(): Env {
+    return setupEnvOn(
+        kusdProfile(),
+        TEST_REVISION,
+        4,
+        TEST_MAX_SUPPLY,
+        sccpMinterFloor() + grams("10"),
+    );
 }
 
 fun setupEnv(): Env {
@@ -1818,6 +1878,27 @@ fun finalizeOk(env: Env, nonce: int, amount: int, recipient: address): SendResul
 const OUTCOME_ACTION_FAILED = -2
 /// `outcomeOf` of a step whose compute phase was skipped.
 const OUTCOME_COMPUTE_SKIPPED = -3
+
+/// Exit code of the compute phase of `tx`, or -3 when the phase was skipped.
+fun computeExitOf(tx: TlbTransaction): int {
+    val description = tx.description.load();
+    if (description is TlbTransOrd) {
+        val compute = description.computePh;
+        if (compute is TlbTrComputeVm) {
+            return compute.data.load().exitCode;
+        }
+    }
+    return -3;
+}
+
+/// Checks that `to` refused a message of `res` that cannot bounce with
+/// `exitCode`. Such a step ends with the code but commits the state it found
+/// and the return of the message's value (§5.3.5), so it does not abort.
+fun expectRefusedWithoutBounce<Msg = unknown>(res: SendResultList, to: address, exitCode: int) {
+    val tx = res.findTransaction<Msg>({ to });
+    expect(tx != null).toBeTrue();
+    expect(computeExitOf(tx!)).toEqual(exitCode);
+}
 
 /// The outcome of the first transaction of a trace, which is the minter's
 /// step for a message sent to the minter: 0 when it succeeded, otherwise the

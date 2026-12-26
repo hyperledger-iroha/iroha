@@ -28,9 +28,9 @@ theorem delta_equations {m c l s t q d} (h : delta m c l s t q = .ok d) :
     unfold BalanceEquations
     grind
 
-theorem delta_holding_limit {m c l s t q d} (h : delta m c l s t q = .ok d) :
+theorem delta_reserved_credit {m c l s t q d} (h : delta m c l s t q = .ok d) :
     ∃ r, activeRecord m l t = .ok r ∧
-      (r.bind Controls.Record.holding).all (d.afterDestination ≤ ·) = true := by
+      Maintenance.creditFits m t d.afterDestination (r.bind Controls.Record.holding) = true := by
   cases hz : q != 0 <;>
     simp only [delta, hz, Bool.false_eq_true, if_true, if_false, holding, bind_result,
       check_result, lookup_result, Pure.pure, Except.pure, Except.ok.injEq] at h
@@ -38,6 +38,18 @@ theorem delta_holding_limit {m c l s t q d} (h : delta m c l s t q = .ok d) :
     repeat' obtain ⟨y,hy,h⟩ := h
     subst_vars
     assumption
+
+theorem delta_holding_limit {m c l s t q d} (h : delta m c l s t q = .ok d) :
+    ∃ r, activeRecord m l t = .ok r ∧
+      (r.bind Controls.Record.holding).all (d.afterDestination ≤ ·) = true := by
+  obtain ⟨r,hr,hfit⟩ := delta_reserved_credit h
+  refine ⟨r,hr,?_⟩
+  cases limit : r.bind Controls.Record.holding with
+  | none => rfl
+  | some cap =>
+    simp only [Maintenance.creditFits, limit, Bool.and_eq_true, Option.all_some,
+      decide_eq_true_eq] at hfit ⊢
+    exact Nat.le_trans (Nat.le_add_right ..) hfit.1
 
 theorem delta_availability {m c l s t q d} (nonzero : q ≠ 0) (h : delta m c l s t q = .ok d) :
     ∃ fromPolicy toPolicy, activeRecord m l s = .ok fromPolicy ∧

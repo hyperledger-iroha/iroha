@@ -1,15 +1,9 @@
 //! Iroha-specific syscall number definitions.
 //!
-//! The VM uses the `SCALL` instruction to invoke host-provided ledger operations. Section 7 of the
-//! IVM specification assigns concrete numeric codes to those operations. The constants below mirror
-//! that table so that VM users can refer to the syscalls symbolically. Actual behaviour and gas
-//! charges are implemented by the host. These calls are collectively known as **Iroha Special
-//! Instructions** (ISI).
-//!
-//! The table below includes helper syscalls used for cryptographic proof
-//! generation and verification, Merkle path queries and hardware feature
-//! discovery. Additional concurrency primitives may be added in future core
-//! releases without changing the fixed ABI v1 surface in this release.
+//! The low 24 bits of `SCALL` identify a host operation. These include ledger
+//! operations, memory and state access, proof verification and Merkle queries.
+//! [`syscalls_for_policy`] selects the numbers admitted by a host profile.
+//! The host implements the operations and reports their deterministic charges.
 mod semantic_surface;
 use semantic_surface::semantic_abi_surface_v1;
 
@@ -234,7 +228,8 @@ pub const SYSCALL_POINTER_TO_NORITO: u32 = 0x5D;
 /// original pointer-ABI TLV. Expects the payload to begin with the canonical TLV header
 /// `(type_id, version, len, payload…)`. Numeric frames must be canonical and
 /// within their nominal V1 domains. Expected numeric types require a matching
-/// envelope and reject null input.
+/// envelope and reject null input. The expected type must be zero (wildcard) or
+/// a registered u16 type id even for null. Unknown and out-of-range ids trap.
 ///
 /// Args: r10 = &NoritoBytes, r11 = expected pointer type id (u16)
 /// Ret:  r10 = `&PointerType::<T>`
@@ -319,7 +314,6 @@ pub const SYSCALL_VRF_VERIFY_BATCH: u32 = 0x67;
 /// Return: `r10 = &Blob(seed[32])`, or zero when that exact epoch is absent.
 /// `r11` is unchanged. There is no latest-epoch fallback or guest status channel.
 pub const SYSCALL_VRF_EPOCH_SEED: u32 = 0x7E;
-/// Hardware and proof generation helpers.
 /// Return a deterministic, self-reported Norito-encoded execution summary.
 pub const SYSCALL_EXECUTION_SUMMARY: u32 = 0xF4;
 /// Increase heap size by the number of bytes in `x10`.
@@ -530,7 +524,9 @@ pub const SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT: u32 = 0x01_0201;
 pub const SYSCALL_SET_ASSET_HOLDING_LIMIT: u32 = 0x01_0202;
 /// Propose native alias-based account recovery with a replacement controller.
 ///
-/// Args: `r10 = &Blob(alias literal)`, `r11 = &AccountId(replacement controller)`,
+/// Args: `r10 = &Blob(alias literal)`,
+/// `r11 = &NoritoBytes(AccountController)` (the replacement controller in canonical Norito
+/// bytes; the host decodes it with the bounded decoder and the recovery handler validates it),
 /// `r12 = request_generation` (the exact nonzero next request generation).
 pub const SYSCALL_ACCOUNT_RECOVERY_PROPOSE: u32 = 0x01_0210;
 /// Approve the pending native recovery request for an alias.
@@ -1539,41 +1535,54 @@ pub fn render_syscalls_min_list() -> String {
     }
     out
 }
-/// Structured doc row for a syscall.
+/// Syscall descriptor and gas metadata generated from `spec/syscalls.toml`.
+/// The ABI hash binds `args` and `ret` verbatim. Use [`render_syscall_markdown_row`]
+/// to document the pointer types accepted by Core.
 pub struct SyscallDoc {
     pub number: u32,
     pub args: &'static str,
     pub ret: &'static str,
     pub gas: &'static str,
 }
-// Use the generated syscall docs table if present (preferred). This file is
-// produced by the `gen_syscalls_doc` helper. It must define
-// `pub static DOCS: &[SyscallDoc]`.
+// The descriptor and documentation renderer share this generated table.
 #[path = "syscalls_doc_gen.rs"]
 mod syscalls_doc_gen;
-// Use the generated gas asset table if present (preferred). This file is
-// produced by the `gen_syscalls_doc` helper. It must define `GasAsset` and
-// `pub static GAS_ASSETS: &[GasAsset]`.
+// `gen_syscalls_doc` also generates the gas asset table.
 #[path = "gas_spec.rs"]
 pub mod gas_spec;
-/// Render a markdown table with columns: Number, Name, Args, Return, Gas.
+
+/// Render one caller-facing Markdown row from a syscall descriptor.
+///
+/// Supply the caller arguments from `args` in the syscall specification.
+/// `descriptor_args` is reserved for constructing the immutable hash input.
+#[must_use]
+pub fn render_syscall_markdown_row(number: u32, args: &str, ret: &str, gas: &str) -> String {
+    let name = syscall_name(number).unwrap_or("");
+    // Keep union and concatenation operators inside their cells and prevent
+    // generic arguments such as `<Name>` from being parsed as HTML tags.
+    let cell = |value: &str| {
+        value
+            .replace('|', "&#124;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let args = cell(args);
+    let ret = cell(ret);
+    format!("| 0x{number:02X} | {name} | {args} | {ret} | {gas} |\n")
+}
+
+/// Render the caller-facing syscall table from the compiled ABI V1 registry.
 pub fn render_syscalls_markdown_table() -> String {
-    let mut nums: Vec<u32> = abi_syscall_list().to_vec();
-    nums.sort_unstable();
-    let docs = syscalls_doc_gen::DOCS;
     let mut out = String::new();
     out.push_str("| Number | Name | Args | Return | Gas |\n");
     out.push_str("|---|---|---|---|---|\n");
-    for n in nums {
-        let name = syscall_name(n).unwrap_or("");
-        let (mut args, mut ret, mut gas) = ("-", "-", "-");
-        if let Some(d) = docs.iter().find(|d| d.number == n) {
-            args = d.args;
-            ret = d.ret;
-            gas = d.gas;
-        }
-        out.push_str(&format!(
-            "| 0x{n:02X} | {name} | {args} | {ret} | {gas} |\n"
+    for doc in syscalls_doc_gen::DOCS {
+        let args = syscalls_doc_gen::CALLER_ARGS
+            .iter()
+            .find_map(|&(number, args)| (number == doc.number).then_some(args))
+            .unwrap_or(doc.args);
+        out.push_str(&render_syscall_markdown_row(
+            doc.number, args, doc.ret, doc.gas,
         ));
     }
     out
@@ -2180,18 +2189,6 @@ fn collect_abi_syscall_surface(
     Ok(surface)
 }
 fn encode_abi_surface(surface: &AbiSurface) -> Result<Vec<u8>, AbiSurfaceError> {
-    encode_abi_surface_with(surface, IsaRecord::Present)
-}
-/// Whether a descriptor binds the instruction-set record. The baseline descriptor predates it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IsaRecord {
-    Present,
-    Absent,
-}
-fn encode_abi_surface_with(
-    surface: &AbiSurface,
-    isa_record: IsaRecord,
-) -> Result<Vec<u8>, AbiSurfaceError> {
     if surface.syscalls.is_empty() {
         return Err(AbiSurfaceError::EmptySyscallSurface);
     }
@@ -2234,18 +2231,16 @@ fn encode_abi_surface_with(
     )?;
     descriptor.u8("policy_tag", surface.policy_tag)?;
     descriptor.text("program_header_layout", surface.program_header_layout)?;
-    if isa_record == IsaRecord::Present {
-        descriptor.record("isa", |isa| {
-            isa.text("word_layout", surface.isa.word_layout)?;
-            isa.u8("register_count", surface.isa.register_count)?;
-            isa.sequence("opcodes", &surface.isa.opcodes, |record, opcode| {
-                record.u8("opcode", opcode.opcode)?;
-                record.text("layout", opcode.layout)
-            })?;
-            isa.text("tag_rule", surface.isa.tag_rule)?;
-            isa.text("fault_semantics", surface.isa.fault_semantics)
+    descriptor.record("isa", |isa| {
+        isa.text("word_layout", surface.isa.word_layout)?;
+        isa.u8("register_count", surface.isa.register_count)?;
+        isa.sequence("opcodes", &surface.isa.opcodes, |record, opcode| {
+            record.u8("opcode", opcode.opcode)?;
+            record.text("layout", opcode.layout)
         })?;
-    }
+        isa.text("tag_rule", surface.isa.tag_rule)?;
+        isa.text("fault_semantics", surface.isa.fault_semantics)
+    })?;
     descriptor.record("generic_program", |generic| {
         generic.u8(
             "semantics_version",
@@ -3268,17 +3263,12 @@ fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8],
         Err(error) => Err(*error),
     }
 }
-/// ABI descriptor hash of a named host policy: the hash of the profile
-/// [`crate::IvmProfileId::of_policy`] binds it to.
-///
-/// [`crate::SyscallPolicy::AbiV1`] is the frozen baseline profile (`7531b45d…`,
-/// [`compute_baseline_abi_hash`]); the runtime-lifecycle policy is a C10 surface
-/// ([`compute_c10_abi_hash`]).
+/// ABI descriptor hash of the selected host policy.
 #[must_use]
 pub fn compute_abi_hash(policy: crate::SyscallPolicy) -> [u8; 32] {
     crate::IvmProfileId::of_policy(policy).abi_hash()
 }
-/// Compute the ABI hash of one named policy's surface on the C10 engine.
+/// Compute the ABI hash of one named host policy.
 ///
 /// The domain-separated, versioned, length-prefixed descriptor binds the ABI-v1 policy tag;
 /// indexed-literal opcodes, table kinds, and payload layouts; every sorted syscall signature and
@@ -3296,77 +3286,16 @@ pub fn compute_abi_hash(policy: crate::SyscallPolicy) -> [u8; 32] {
 /// returns a diagnostic sentinel with an invalid Iroha-hash marker; release tests require that path
 /// to be unreachable, and a valid Iroha hash can never equal such a sentinel.
 #[must_use]
-pub fn compute_c10_abi_hash(policy: crate::SyscallPolicy) -> [u8; 32] {
+pub(crate) fn hash_abi_descriptor(policy: crate::SyscallPolicy) -> [u8; 32] {
     match abi_surface_descriptor(policy) {
         Ok(descriptor) => *iroha_crypto::Hash::new(descriptor).as_ref(),
         Err(error) => invalid_abi_surface_hash(error),
     }
 }
-/// Program-header layout bound by the baseline descriptor (anchor `77600a4840`).
-const BASELINE_PROGRAM_HEADER_LAYOUT_V1: &str = "49-bytes:magic[4]=IVM\\0;version_major:u8=1;version_minor:u8=1;mode:u8;vector_length:u8;max_cycles:u64le;abi_version:u8;abi_hash[32]=Iroha-Hash-v1(canonical-ABI-descriptor-for-abi_version;Blake2b-256-with-final-byte-LSB-set-to-1);abi-hash-validated-before-prefix-or-instruction-decode";
-/// Descriptor format version of the baseline descriptor.
-const BASELINE_ABI_SURFACE_DESCRIPTOR_FORMAT_VERSION: u16 = 10;
-/// Fault layout bound by the baseline descriptor: the original `IvmFaultKindV1` tags.
-const BASELINE_FAULT_LAYOUT_V1: &str = "IvmFaultV1={kind:IvmFaultKindV1,site:IvmFaultSiteV1};IvmFaultSiteV1={code_hash:Hash,selector:IvmInvocationSelectorV1,position:IvmFaultPositionV1};selector=Generic0|Entrypoint1(u32-CNTR-ordinal);position=Initialization0|Execute1{pc_offset:u64-executable-relative}|ReturnValidation2;kind=OutOfGas0|MemoryLimitExceeded1|MemoryAccessViolation2|MisalignedAccess3|MemoryOutOfBounds4|DecodeError5|InvalidOpcode6|UnknownSyscall7|UnsupportedSyscall8|GasCostOverflow9|Numeric10(NumericFaultV1)|PointerAbi11(PointerAbiFaultV1)|AssertionFailed12|ExceededMaxCycles13|InvalidMetadata14|InvalidVectorLength15|MissingHalt16|VectorExtensionDisabled17|ZkExtensionDisabled18|NullifierAlreadyUsed19|PermissionDenied20|PrivacyViolation21|RegisterOutOfBounds22|NoritoInvalid23|AbiTypeNotAllowed24|HostOutputItemsExceeded25|HostOutputBytesExceeded26|AmxBudgetExceeded27|ReentrantCall28|CallDepthExceeded29;numeric-and-pointer-tags=canonical-numeric-surface;JSON-enums=kind+value;structs=closed-required-fields";
-/// Surface of the frozen baseline profile.
-///
-/// The baseline descriptor is the anchor's: the same syscall, pointer, query, durable-state,
-/// entrypoint, numeric and private-input surface as ABI V1 today, with the original header layout,
-/// fault tags, numeric fault list (no `register_integer_overflow`) and descriptor format version,
-/// and without the instruction-set record that C10 added.
-fn collect_baseline_abi_surface() -> Result<AbiSurface, AbiSurfaceError> {
-    let mut surface = collect_abi_surface(crate::SyscallPolicy::AbiV1)?;
-    surface.descriptor_format_version = BASELINE_ABI_SURFACE_DESCRIPTOR_FORMAT_VERSION;
-    surface.program_header_layout = BASELINE_PROGRAM_HEADER_LAYOUT_V1;
-    surface.entrypoint.fault_layout = BASELINE_FAULT_LAYOUT_V1;
-    let register_overflow = crate::numeric::C10_REGISTER_INTEGER_OVERFLOW_TAG;
-    surface
-        .numeric
-        .faults
-        .retain(|fault| fault.tag != register_overflow);
-    Ok(surface)
-}
-/// Canonical ABI descriptor bytes of the frozen baseline profile.
-///
-/// Returns `None` only for a malformed compiled registry, which release tests rule out.
-#[must_use]
-pub fn baseline_abi_surface_descriptor() -> Option<&'static [u8]> {
-    use std::sync::OnceLock;
-    static BASELINE: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
-    BASELINE
-        .get_or_init(|| {
-            encode_abi_surface_with(&collect_baseline_abi_surface()?, IsaRecord::Absent)
-        })
-        .as_ref()
-        .ok()
-        .map(Vec::as_slice)
-}
-/// ABI hash of the frozen baseline profile (`7531b45d…`).
-#[must_use]
-pub fn compute_baseline_abi_hash() -> [u8; 32] {
-    use std::sync::OnceLock;
-    static HASH: OnceLock<[u8; 32]> = OnceLock::new();
-    *HASH.get_or_init(|| {
-        let descriptor = encode_abi_surface_with(
-            &match collect_baseline_abi_surface() {
-                Ok(surface) => surface,
-                Err(error) => return invalid_abi_surface_hash(error),
-            },
-            IsaRecord::Absent,
-        );
-        match descriptor {
-            Ok(descriptor) => *iroha_crypto::Hash::new(descriptor).as_ref(),
-            Err(error) => invalid_abi_surface_hash(error),
-        }
-    })
-}
 /// Resolve an exact implemented ABI V1 host identity. Unknown identities never select a fallback.
 #[must_use]
 pub fn policy_for_abi_hash(hash: &[u8; 32]) -> Option<crate::SyscallPolicy> {
-    crate::IvmProfileId::IMPLEMENTED
-        .into_iter()
-        .map(crate::IvmProfileId::policy)
-        .find(|policy| compute_abi_hash(*policy) == *hash)
+    crate::IvmProfileId::of_abi_hash(hash).map(crate::IvmProfileId::policy)
 }
 
 #[cfg(test)]
@@ -3664,9 +3593,43 @@ mod tests {
         assert_eq!(surface.len(), allowed.len());
         assert!(build_abi_surface_descriptor(crate::SyscallPolicy::AbiV1).is_ok());
         assert!(abi_surface_descriptor(crate::SyscallPolicy::AbiV1).is_ok());
-        let hash = compute_c10_abi_hash(crate::SyscallPolicy::AbiV1);
+        let hash = compute_abi_hash(crate::SyscallPolicy::AbiV1);
         assert_ne!(hash, INVALID_ABI_SURFACE_HASH);
         assert_eq!(hash[hash.len() - 1] & 1, 1, "valid Iroha hash marker");
+    }
+    #[test]
+    fn core_query_name_keys_have_typed_docs_and_frozen_descriptor_arguments() {
+        let markdown = render_syscalls_markdown_table();
+        let ordinary = canonical_surface();
+        let lifecycle = collect_abi_surface(crate::SyscallPolicy::AbiV1RuntimeLifecycle)
+            .expect("runtime lifecycle surface");
+        for (number, descriptor_args, caller_args) in [
+            (
+                SYSCALL_QUERY_GET_PARAMETER,
+                "r10=&NoritoBytes(Name)",
+                "r10=&Name",
+            ),
+            (
+                SYSCALL_QUERY_GET_CONTRACT_INSTANCE,
+                "r10=&NoritoBytes(ContractAddress | Name)",
+                "r10=&NoritoBytes(ContractAddress) or &Name(alias)",
+            ),
+        ] {
+            for surface in [&ordinary, &lifecycle] {
+                let syscall = surface
+                    .syscalls
+                    .iter()
+                    .find(|row| row.number == number)
+                    .expect("query descriptor");
+                assert_eq!(syscall.args, descriptor_args);
+            }
+            let prefix = format!("| 0x{number:02X} | {} | ", syscall_name(number).unwrap());
+            let row = markdown
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .expect("documented query");
+            assert_eq!(row.split_once(" | ").unwrap().0, caller_args);
+        }
     }
     #[test]
     fn abi_hash_binds_atomic_invocation_outcomes_and_reentry_rules() {
@@ -3685,49 +3648,6 @@ mod tests {
         assert_surface_mutation_changes_hash(|candidate| {
             candidate.entrypoint.invocation_outcome = "commit-error-returns-and-allow-reentry";
         });
-    }
-    #[test]
-    fn baseline_descriptor_is_the_anchor_surface_without_the_isa_record() {
-        let baseline = collect_baseline_abi_surface().unwrap();
-        let current = canonical_surface();
-        assert_eq!(baseline.descriptor_format_version, 10);
-        assert!(baseline.program_header_layout.starts_with("49-bytes:"));
-        assert!(baseline.program_header_layout.contains("vector_length:u8"));
-        assert!(
-            baseline
-                .entrypoint
-                .fault_layout
-                .contains("InvalidVectorLength15|MissingHalt16")
-        );
-        assert_eq!(
-            baseline.numeric.faults.len() + 1,
-            current.numeric.faults.len()
-        );
-        assert_eq!(baseline.syscalls, current.syscalls);
-        assert_eq!(baseline.pointer_type_ids, current.pointer_type_ids);
-        let descriptor = baseline_abi_surface_descriptor().unwrap();
-        assert_eq!(
-            *iroha_crypto::Hash::new(descriptor).as_ref(),
-            compute_baseline_abi_hash()
-        );
-        assert_ne!(
-            compute_baseline_abi_hash(),
-            compute_c10_abi_hash(crate::SyscallPolicy::AbiV1)
-        );
-        // The baseline descriptor never contains the C10 instruction-set record.
-        let isa_name = b"isa";
-        let mut with_isa = Vec::new();
-        append_abi_field(&mut with_isa, isa_name).unwrap();
-        assert!(
-            !descriptor
-                .windows(with_isa.len())
-                .any(|window| window == with_isa.as_slice())
-        );
-        assert_eq!(
-            compute_baseline_abi_hash(),
-            hex_literal::hex!("7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7"),
-            "the frozen baseline ABI hash of the installed selection"
-        );
     }
     #[test]
     fn abi_hash_binds_isa_layout_registers_tag_rule_and_fault_semantics() {
@@ -3864,7 +3784,7 @@ mod tests {
     fn abi_hash_descriptor_binds_every_semantic_surface_component() {
         let surface = canonical_surface();
         let canonical = descriptor_hash(&surface);
-        assert_eq!(canonical, compute_c10_abi_hash(crate::SyscallPolicy::AbiV1));
+        assert_eq!(canonical, compute_abi_hash(crate::SyscallPolicy::AbiV1));
         assert_surface_mutation_changes_hash(|changed| {
             changed.descriptor_format_version += 1;
         });
@@ -3918,7 +3838,7 @@ mod tests {
     fn abi_hash_uses_the_documented_iroha_hash_v1_commitment() {
         let descriptor = abi_surface_descriptor(crate::SyscallPolicy::AbiV1)
             .expect("the canonical ABI-v1 descriptor must be available");
-        let hash = compute_c10_abi_hash(crate::SyscallPolicy::AbiV1);
+        let hash = compute_abi_hash(crate::SyscallPolicy::AbiV1);
         assert_eq!(hash, *iroha_crypto::Hash::new(descriptor).as_ref());
         assert_ne!(
             hash,

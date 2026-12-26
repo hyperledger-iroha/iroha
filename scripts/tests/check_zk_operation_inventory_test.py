@@ -112,6 +112,39 @@ class TrackedInventory(Base):
         in_scope = {identifier for identifier, row in compiled.items() if C.route_in_scope(INVENTORY["routes"], row["path"])}
         self.assertEqual(in_scope, listed)
 
+    def test_transparent_balance_commitment_is_a_private_test_network_read(self) -> None:
+        identifier = "private_settlement.test_network.transparent_balance_commitment"
+        expected = {
+            "route_id": identifier,
+            "method": "POST",
+            "path": "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
+            "surface": "diagnostic",
+            "authentication": "identity_bound_signature",
+            "admission": "validator_roster_member",
+            "effect": "read",
+            "transport": "http",
+            "feature_gate": "feature(test-network-private-settlement-route-control)",
+            "sdk": "false",
+            "openapi": "false",
+            "mcp": "false",
+            "private_no_store": "true",
+        }
+        self.assertEqual(C.tsv_rows(source(C.ROUTE_TSV))[identifier], expected)
+        if self.catalog is not None:
+            self.assertEqual(C.tsv_rows(self.catalog)[identifier], expected)
+        route, = (row for row in INVENTORY["routes"]["list"] if row["id"] == identifier)
+        self.assertEqual(route["product"], "atomic_settlement")
+        self.assertEqual(route["handler"], {
+            "path": "crates/iroha_torii/src/private_settlement_transparent.rs",
+            "symbol": "async fn handler(",
+        })
+        self.assertEqual(route["operations"], [])
+        self.assertEqual(route["sdk_files"]["rust"], [{
+            "path": "crates/iroha/src/client/private_settlement/test_network_balances.rs",
+            "via": ["route_path"],
+        }])
+        self.assertNotIn(identifier, INVENTORY["admission_routes"]["torii"]["routes"])
+
     def test_every_in_scope_registry_entry_is_an_operation_with_its_wire_id(self) -> None:
         entries = C.registry_entries(REAL, INVENTORY["registry"])
         self.assertGreater(len(entries), 300)
@@ -409,7 +442,11 @@ class Status(Base):
                           "operations[kaigi::RecordKaigiUsage]: test_evidence is `not_default`")
 
         def note_dropped(inventory: dict) -> None:
-            del operation(inventory, "game::SettleGameSessionV1")["test_note"]
+            # Only the ordinary settlement handler lacks a reaching test.
+            item = operation(inventory, "game::SettleGameSessionV1")
+            self.assertEqual(item["test_evidence"], "none")
+            self.assertTrue(all(case.get("covers") for case in item["tests"]))
+            del item["test_note"]
         self.assert_fails(run("check_registry", edited(note_dropped)),
                           "operations[game::SettleGameSessionV1]: test_evidence `none` needs test_note")
 
@@ -675,7 +712,8 @@ class ClosedLists(Base):
         overrides = replaced(path, "        Self::KaigiUsage,\n", "        Self::KaigiUsage,\n        Self::VoteBallot,\n")
         self.assert_fails(run("check_generic", overrides=overrides), "native_circuits: ALL lists")
         path = "crates/iroha_core_privacy/src/execution_proofs/registry.rs"
-        overrides = replaced(path, "enum CompiledAdapterV1 {\n    RaceV1,\n}", "enum CompiledAdapterV1 {\n    RaceV1,\n    ClassedRaceV1,\n}")
+        adapters = "enum CompiledAdapterV1 {\n    RaceV1,\n    StockReplayV1,\n"
+        overrides = replaced(path, adapters + "}", adapters + "    ClassedRaceV1,\n}")
         self.assert_fails(run("check_generic", overrides=overrides), "generic_relations.execution_adapters: CompiledAdapterV1 has variants")
 
     def test_ram_lfe_class_backend_and_opening_drift_fail(self) -> None:
@@ -759,6 +797,33 @@ class Routes(Base):
 
     def row(self, identifier: str, method: str, path: str) -> str:
         return f"{identifier}\t{method}\t{path}\tpublic\ttorii_default\tpublic\tread\thttp\talways\ttrue\ttrue\ttrue\tfalse"
+
+    def test_priced_committee_quorum_uses_the_existing_settlement_sdk_surface(self) -> None:
+        path = "crates/iroha/src/client/private_settlement/priced.rs"
+        client, = (row for row in INVENTORY["sdk"]["surface"] if row["path"] == path)
+        self.assertEqual(client["family"], "rust")
+        self.assertEqual(client["product"], "atomic_settlement")
+        self.assertIn("private_swap_committee_quorum_v1", client["symbols"])
+
+    def test_priced_signing_is_admission_but_neither_query_builds_an_instruction(self) -> None:
+        signing = {"private_swap.availability.share", "private_swap.phase.prepare_vote",
+                   "private_swap.phase.commit_vote"}
+        queries = {"private_swap.bundle", "private_swap.pool"}
+        routes = {row["id"]: row for row in INVENTORY["routes"]["list"]
+                  if row["id"].startswith("private_swap.")}
+        self.assertEqual(set(routes), signing | queries)
+        for identifier, row in routes.items():
+            self.assertTrue(C.route_in_scope(INVENTORY["routes"], row["path"]))
+            self.assertEqual(row["product"], "atomic_settlement")
+            self.assertEqual(row["effect"], "mutation" if identifier in signing else "read")
+            self.assertEqual(row["operations"], [])
+        admission = INVENTORY["admission_routes"]
+        self.assertEqual(set(admission["torii"]["routes"]) & set(routes), signing)
+        for token in ("priced_settlement_leg_proof", "priced_settlement_swap_proof"):
+            sites = {row["path"] for row in admission["entry_point_census"]["occurrences"]
+                     if row["token"] == token and row["route"] == "torii"}
+            self.assertEqual(sites, {"crates/iroha_core/src/private_swap/availability.rs",
+                                     "crates/iroha_core/src/private_swap/committee.rs"})
 
     def test_new_route_in_a_listed_family_fails_from_the_tsv_and_from_the_catalog(self) -> None:
         tsv = source(C.ROUTE_TSV)
@@ -874,12 +939,14 @@ class Sdk(Base):
         text = (
             "namespace X { public class Names {\n"
             "    public static int BuildAxtDescriptor(int a) { return a; }\n"
+            "    public static int BuildPrivateSwapRequest(int a) { return a; }\n"
             "    public static int MaxTxSelection(int a) { return a; }\n"
             "    public static int ResolveIdentifierOneCall(int a) { return a; }\n"
             "} }\n"
         )
         errors = run("check_sdk", self.small, {new: text})
         self.assert_fails(errors, f"sdk.surface: csharp declares `BuildAxtDescriptor` in {new} (axt)")
+        self.assert_fails(errors, f"sdk.surface: csharp declares `BuildPrivateSwapRequest` in {new} (atomic_settlement)")
         self.assert_fails(errors, f"sdk.surface: csharp declares `ResolveIdentifierOneCall` in {new} (ram_lfe)")
         self.assertFalse(any("MaxTxSelection" in error for error in errors), errors)
 
@@ -1691,6 +1758,16 @@ class EntryPoints(Base):
         self.assertTrue(all(row["route"] in classes for row in census["occurrences"]))
         self.assertGreater(len([row for row in census["occurrences"] if row["route"] == "restore"]), 15)
 
+    def test_arena_awards_require_the_history_bound_verifier(self) -> None:
+        census = INVENTORY["admission_routes"]["entry_point_census"]
+        calls = [
+            (row["count"], row["route"])
+            for row in census["occurrences"]
+            if row["path"] == "crates/iroha_core/src/smartcontracts/isi/game_arena.rs"
+            and row["token"] == "game_history_proof"
+        ]
+        self.assertEqual(calls, [(1, "direct_protocol_instructions")])
+
     def test_new_verifier_calls_in_five_route_classes_fail(self) -> None:
         additions = {
             "crates/iroha_core/src/queue.rs": "\nfn admit_early(e: &E, c: C) -> bool { verify_privacy_envelope_v1(e, c).is_ok() }\n",
@@ -1715,6 +1792,40 @@ class EntryPoints(Base):
         errors = run("check_admission_routes",
                      overrides=replaced(restore, "    verifying_key_index::validate_verifying_key_index(&world)?;\n", ""))
         self.assert_fails(errors, f"`validate_verifying_key_index` in {restore} no longer occurs")
+
+    def test_stock_settlement_and_restored_history_are_separate_admission_sites(self) -> None:
+        direct = INVENTORY["admission_routes"]["direct_protocol_instructions"]["operations"]
+        profiles = {row["id"]: row["operations"] for row in INVENTORY["guarantee_selection"]["sites"]
+                    if row["id"] in {"race.stock_replay_profile", "race.source_hash_profile"}}
+        self.assertIn("game::SettleStockSessionV1", profiles["race.stock_replay_profile"])
+        self.assertNotIn("game::SettleGameSessionV1", profiles["race.stock_replay_profile"])
+        self.assertNotIn("game::SettleStockSessionV1", profiles["race.source_hash_profile"])
+        for name, relation, verifier, evidence in (
+            ("SettleGameSessionV1", "race.race_v1", "verify_game_proof_for_history_v1", "none"),
+            ("SettleStockSessionV1", "race.stock_replay_v1", "verify_stock_settlement_v1", "default"),
+        ):
+            with self.subTest(name=name):
+                settlement = operation(INVENTORY, f"game::{name}")
+                self.assertIn(settlement["id"], direct)
+                self.assertEqual(settlement["isi"]["wire_id"], f"iroha.instruction.v1::game::{name}")
+                self.assertEqual(settlement["relations"], [relation])
+                self.assertEqual(settlement["verifier"]["symbol"], f"pub fn {verifier}(")
+                self.assertEqual([item["symbol"] for item in settlement["authority"]],
+                                 ["settle_session", "check_authority"])
+                self.assertIn("game.sessions.proof", settlement["routes"])
+                self.assertEqual(settlement["test_evidence"], evidence)
+                sdk = settlement["sdk"]["rust"]
+                self.assertEqual(any(row["path"] == "crates/iroha_wallet/src/stock.rs" for row in sdk),
+                                 name == "SettleStockSessionV1")
+        rows = INVENTORY["admission_routes"]["entry_point_census"]["occurrences"]
+        for token, path, route in (
+            ("stock_settlement", "crates/iroha_core/src/smartcontracts/isi/game.rs", "direct_protocol_instructions"),
+            ("stock_settlement", "crates/iroha_core_privacy/src/execution_proofs/stock.rs", "definition"),
+            ("validate_restored_game_history", "crates/iroha_core/src/state.rs", "restore"),
+        ):
+            with self.subTest(token=token, path=path):
+                matches = [row for row in rows if row.get("name", row["token"]) == token and row["path"] == path]
+                self.assertEqual([(row["count"], row["route"]) for row in matches], [(1, route)])
 
     def test_the_hosted_parliament_lineage_check_is_a_restore_site(self) -> None:
         restore = "crates/iroha_core/src/state/deserialize_world.rs"
@@ -1930,16 +2041,24 @@ class RouteLinks(Base):
 
     def test_handlers_are_torii_functions(self) -> None:
         for route in INVENTORY["routes"]["list"]:
-            self.assertRegex(route["handler"]["symbol"], r"\bfn \w+\(", route["id"])
+            if route["id"].startswith("private_swap."):
+                self.assertEqual(route["handler"], {
+                    "path": "crates/iroha_torii/src/private_settlement_priced.rs",
+                    "symbol": "async fn handler<R: Operation>(",
+                }, route["id"])
+            else:
+                self.assertRegex(route["handler"]["symbol"], r"\bfn \w+\(", route["id"])
             self.assertTrue(route["handler"]["path"].startswith("crates/iroha_torii/src/"), route["id"])
 
         def edit(inventory: dict) -> None:
             routes = {route["id"]: route for route in inventory["routes"]["list"]}
             routes["private_settlement.leg.upload"]["handler"] = routes["private_settlement.leg.upload"]["catalog_row"]
             routes["zk.roots.read"]["handler"] = {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_gone("}
+            routes["private_swap.availability.share"]["handler"]["symbol"] = "async fn handler<R: Unrelated>("
         errors = run("check_routes", edited(edit))
         self.assert_fails(errors, "routes[private_settlement.leg.upload]: handler must be the Torii handler function")
         self.assert_fails(errors, "routes[zk.roots.read]: handler `async fn handler_gone(` has no body")
+        self.assert_fails(errors, "routes[private_swap.availability.share]: handler `async fn handler<R: Unrelated>(` has no body")
 
     def test_a_route_that_builds_an_instruction_is_linked_to_it(self) -> None:
         self.assertIn("application.soracloud_state_mutate_post", operation(INVENTORY, "soracloud::MutateSoracloudState")["routes"])
@@ -2160,7 +2279,7 @@ class Maintenance(Base):
     def test_main_exit_codes(self) -> None:
         code, out, err, written = self.call_main(["--no-compile"], [])
         self.assertEqual((code, written), (0, []))
-        self.assertIn("95 operations (83 registered instructions)", out)
+        self.assertIn("103 operations (91 registered instructions)", out)
         code, out, err, _ = self.call_main(["--no-compile"], ["operations[x]: wrong", "routes[y]: wrong"])
         self.assertEqual(code, 1)
         self.assertIn("operations[x]: wrong", err)

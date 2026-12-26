@@ -407,6 +407,11 @@ where
         );
         prepared.origin.clone_from(&origin);
         let result = (|| -> Result<(), DriverError> {
+            // Body admission (§7.4) starts from what the store already holds.
+            let body_custody = driver
+                .bodies
+                .custody()
+                .map_err(DriverError::BodyInventory)?;
             let (persist_tx, persist_rx) = mpsc::channel::<(u64, Write)>();
             {
                 let (records, bodies, crypto) = (
@@ -549,6 +554,7 @@ where
                                 return;
                             };
                             let kernel = Kernel::start(KernelStart {
+                                body_custody,
                                 local: start.local,
                                 init: start.init,
                                 allocation_budget: start.allocation_budget,

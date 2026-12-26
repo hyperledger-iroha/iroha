@@ -3,7 +3,7 @@
 //! World execution. Direct verification against a wallet's selected epoch is covered by the
 //! shared outcome tests; here originals are verified by an independent genesis reader.
 use super::super::super::ledger_outcome::tests::{
-    bytes, certify, genesis, original, rejected, signed_action, verified,
+    bytes, certify, forged_witness_wire, genesis, original, rejected, signed_action, verified,
 };
 use super::*;
 use crate::kagemusha_wallet_state_v1::tests::{Wallet, bootstrap, field, fixture, wallet};
@@ -477,6 +477,135 @@ fn rejected_attempt_is_retained_alone_and_another_attempt_confirms_the_family() 
 }
 
 #[test]
+fn pending_successor_recovers_only_certified_activation_outcomes() {
+    use crate::kagemusha_wallet_state_v1::tests::frozen;
+
+    for confirmed in [false, true] {
+        let mut w = wallet();
+        let plan = activated_plan(&mut w);
+        let attempts = genuine(&plan, &[false, true]);
+        let (refused, winning) = (&attempts[0], &attempts[1]);
+        let plan = register_data(&mut w, &plan, &refused.wire);
+        let plan = register_data(&mut w, &plan, &winning.wire);
+        let mut attempt = w
+            .retained_activation_attempt(&plan, &refused.wire)
+            .unwrap()
+            .unwrap();
+        let rejection = w
+            .write_ledger_original(&refused.outcome, &refused.bytes)
+            .unwrap();
+        attempt.rejection = Some(rejection);
+        let (root, manifest) = w.sync_manifest().unwrap();
+        w.publish_activation_rejection(root, manifest, &plan, &attempt)
+            .unwrap();
+        let older = w.custody.checkpoint.clone().unwrap();
+        let expected = if confirmed {
+            let plan = w.activation_plan(&plan.asset).unwrap();
+            let confirmation = confirmation_data(&mut w, &plan, winning);
+            let (root, manifest) = w.sync_manifest().unwrap();
+            w.publish_activation_confirmation(root, manifest, &plan, &confirmation)
+                .unwrap();
+            LedgerAttemptOutcomeV1::Confirmed(confirmation.outcome.commit())
+        } else {
+            LedgerAttemptOutcomeV1::Rejected(rejection.commit())
+        };
+
+        // Synthetic enrollment and execution results. Retain the exact signed account
+        // wire and original verified by the fixture's independent genesis reader.
+        let network = refused.signed.network_id().unwrap();
+        let key = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
+        let signer = AccountId::new(key.public_key().clone());
+        let account = kagemusha_wallet_account_digest_v1(&signer).unwrap();
+        // A third signed envelope is never retained or included in the block.
+        let mut builder =
+            TransactionBuilder::new(*network, signer, FeePaymentIntent::authority(vec![], None));
+        builder.set_creation_time(Duration::from_millis(3));
+        let unknown = builder
+            .with_instructions([KagemushaWalletLedgerV1::new(
+                w.scheme_id,
+                KagemushaWalletLedgerActionV1::Activate(
+                    w.retained_activation(&plan).unwrap().unwrap(),
+                ),
+            )])
+            .sign(key.private_key())
+            .encode_wire_v1()
+            .unwrap();
+        let read = |wallet: &mut Wallet, wire: &[u8]| {
+            wallet.read_activation_outcome(wire, |wallet, selected, bytes| {
+                selected.require(&wallet.scheme_id, &wallet.wallet_id, &plan.asset)?;
+                let original = wallet.retained_activation(selected)?.unwrap();
+                signed_activate(bytes, network, &wallet.scheme_id, &account, &original)
+            })
+        };
+        if !confirmed {
+            assert!(matches!(
+                read(&mut w, &winning.wire),
+                Ok(LedgerAttemptOutcomeV1::Awaiting { .. })
+            ));
+        }
+        let payment: KagemushaWalletPaymentV1 = fixture("KagemushaWalletPaymentV1");
+        let pending = frozen(Some(&bootstrap()), payment.send.statement.effect)
+            .capsule
+            .head_marker_state();
+        w.custody.select_pending_payout_head(pending, false);
+        w.custody.refuse_payment_export = true;
+        let mut w = reopen(w);
+        let checkpoint = w.custody.checkpoint.clone();
+        let records = w.archive.records.lock().unwrap().clone();
+        let publications = w.custody.publication_calls;
+        let signatures = w.custody.signatures;
+        let status = w.status().unwrap();
+        // The mutating path still cannot synchronize this head.
+        assert!(matches!(w.sync_manifest(), Err(Error::Pending)));
+        for _ in 0..2 {
+            assert_eq!(read(&mut w, &refused.wire).unwrap(), expected);
+        }
+        if confirmed {
+            // The family is confirmed even for the rejected attempt. Both exact
+            // signed attempts must be retained, and both return the winning cut.
+            assert_eq!(read(&mut w, &winning.wire).unwrap(), expected);
+            w.custody.replace_second_payout_checkpoint(older);
+            assert!(matches!(
+                read(&mut w, &winning.wire),
+                Err(Error::WitnessLost("Activate pending source changed"))
+            ));
+        } else {
+            assert!(matches!(read(&mut w, &winning.wire), Err(Error::Pending)));
+        }
+        assert!(matches!(
+            read(&mut w, &unknown),
+            Err(Error::Invalid("activation attempt not retained"))
+        ));
+        let mut altered = refused.wire.clone();
+        altered.push(0);
+        assert!(read(&mut w, &altered).is_err());
+        let served = if confirmed {
+            &winning.bytes
+        } else {
+            &refused.bytes
+        };
+        let address =
+            crate::kagemusha_wallet_advance_v1::kagemusha_wallet_archive_object_digest_v1(served);
+        w.archive.hide_object(address);
+        assert!(matches!(
+            read(&mut w, &refused.wire),
+            Err(Error::WitnessLost(_))
+        ));
+        w.archive.reveal_object(address);
+        assert_eq!(w.status().unwrap(), status);
+        w.custody.select_pending_payout_head(pending, true);
+        assert!(matches!(
+            read(&mut w, &refused.wire),
+            Err(Error::WitnessLost("Activate pending source changed"))
+        ));
+        assert_eq!(w.custody.checkpoint, checkpoint);
+        assert_eq!(*w.archive.records.lock().unwrap(), records);
+        assert_eq!(w.custody.publication_calls, publications);
+        assert_eq!(w.custody.signatures, signatures);
+    }
+}
+
+#[test]
 fn retained_outcomes_answer_offered_originals_without_a_new_write() {
     let mut wallet = wallet();
     let plan = activated_plan(&mut wallet);
@@ -736,4 +865,27 @@ impl Wallet {
         let (_, manifest) = self.sync_manifest().unwrap();
         self.require_ledger_activation(&manifest).unwrap();
     }
+}
+
+/// An Activate signed by another key and carrying that key as its witness names the account it
+/// does not bind: no original is read from it, before any algorithm, key or signature check.
+#[test]
+fn signed_activate_reads_no_original_from_a_witness_that_does_not_bind_the_account() {
+    let ledger = NativeFinalityFixture::start("activation-forged-witness");
+    let key = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
+    let attacker = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    let owner =
+        kagemusha_wallet_account_digest_v1(&AccountId::new(key.public_key().clone())).unwrap();
+    let original = vec![7; 96];
+    let forged = forged_witness_wire(
+        &ledger,
+        &key,
+        &attacker,
+        [1; 32],
+        KagemushaWalletLedgerActionV1::Activate(original.clone()),
+    );
+    assert!(matches!(
+        signed_activate(&forged, &ledger.network_id(), &[1; 32], &owner, &original),
+        Err(Error::Invalid("activation single account key"))
+    ));
 }

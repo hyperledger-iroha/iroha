@@ -13,8 +13,79 @@
 
 use super::*;
 use crate::queue::RoutingDecision;
+use crate::state::output_publication::{ExternalEventSeal, FinalizedPublicationSurface};
 use crate::sumeragi::block_store::{AppendedWireIdentity, can_reuse_publication_wire};
-use iroha_data_model::block::SharedSignedBlock;
+use iroha_data_model::block::{OutputProposal, SharedSignedBlock};
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEASURED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Independent checked traversal over exactly the retained output slice.
+pub(super) fn retained_row_bytes(rows: &[ExecutionOutputV1]) -> Result<u64, String> {
+    rows.iter().try_fold(0_u64, |total, row| {
+        #[cfg(test)]
+        MEASURED_ROWS.set(MEASURED_ROWS.get() + 1);
+        let bytes = norito::canonical_frame_len(row).map_err(|error| error.to_string())?;
+        total
+            .checked_add(u64::try_from(bytes).map_err(|_| "row length exceeds u64")?)
+            .ok_or_else(|| "retained row bytes overflow".to_owned())
+    })
+}
+
+/// Overlap only the immutable recount with the owner's final inventory work.
+/// The caller still selects the inventory error first. A worker refusal, a
+/// checked sum overflow, or a nested codec replays the ordered traversal here.
+pub(super) fn recount_during_inventory<T, E>(
+    rows: &[ExecutionOutputV1],
+    pool: Option<&rayon::ThreadPool>,
+    finish: impl FnOnce() -> Result<T, E>,
+) -> Result<(T, Result<u64, String>), E> {
+    use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+    use rayon::prelude::*;
+
+    let eligible = || {
+        norito::core::unmetered_encode_root() && norito::core::effective_decode_flags().is_none()
+    };
+    if rows.len() >= 256
+        && eligible()
+        && let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1)
+        // Rejects and callbacks can embed instruction writers that consult a
+        // replaceable registry. Only closed network successes may run early.
+        && rows.iter().all(|output| matches!(output, ExecutionOutputV1::Network(row)
+            if matches!(&*row.result, Ok(steps) if steps.is_empty())
+                && row.result.batch_transfer_outcomes().is_empty()
+                && row.result.contract_events().is_empty()
+                && row.completions.is_empty()))
+    {
+        let chain = chain_discriminant();
+        let mut total = None;
+        let inventory = pool.in_place_scope(|scope| {
+            scope.spawn(|_| {
+                total = rows
+                    .par_chunks(64)
+                    .map(|chunk| {
+                        if !eligible() {
+                            return None;
+                        }
+                        let _guard = ChainDiscriminantGuard::enter(chain);
+                        retained_row_bytes(chunk).ok()
+                    })
+                    .try_reduce(|| 0_u64, u64::checked_add);
+            });
+            finish()
+        })?;
+        if let Some(bytes) = total
+            && eligible()
+            && chain_discriminant() == chain
+        {
+            return Ok((inventory, Ok(bytes)));
+        }
+        return Ok((inventory, retained_row_bytes(rows)));
+    }
+    Ok((finish()?, retained_row_bytes(rows)))
+}
 
 /// Block validation supplies the actual fragment count before attachment.
 /// Rows, sources, receipts, transcripts and applying policy remain State-owned.
@@ -138,6 +209,15 @@ impl<'block> MeasuredOutputAttachment<'block> {
         })
     }
 
+    fn from_valid(valid: &'block crate::block::ValidBlock) -> Option<Self> {
+        let (block, (wire_bytes, wire_hash)) = valid.measured_execution_wire()?;
+        Some(Self {
+            block,
+            wire_bytes,
+            wire_hash,
+        })
+    }
+
     fn after_append(
         block: &'block SharedSignedBlock,
         appended: Option<AppendedWireIdentity<'_>>,
@@ -200,6 +280,16 @@ impl<'block> VerifiedExecutionOutput<'block> {
 }
 
 impl StateBlock<'_> {
+    /// Reuse the original attachment only after rejoining this State's seal.
+    pub(crate) fn verified_valid_execution_output<'block>(
+        &self,
+        valid: &'block crate::block::ValidBlock,
+    ) -> Result<VerifiedExecutionOutput<'block>, String> {
+        MeasuredOutputAttachment::from_valid(valid)
+            .and_then(|attachment| self.verified_attachment(attachment))
+            .unwrap_or_else(|| self.verified_execution_output(valid.as_ref()))
+    }
+
     /// Rejoin the original header and attachment after checking the complete output seal.
     pub(crate) fn verified_execution_output<'block>(
         &self,
@@ -232,7 +322,13 @@ impl StateBlock<'_> {
         if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
             return None;
         }
-        let attachment = MeasuredOutputAttachment::measure(block).ok()?;
+        self.verified_attachment(MeasuredOutputAttachment::measure(block).ok()?)
+    }
+
+    fn verified_attachment<'block>(
+        &self,
+        attachment: MeasuredOutputAttachment<'block>,
+    ) -> Option<Result<VerifiedExecutionOutput<'block>, String>> {
         let sealed = self.bound_seal(&attachment)?;
         Some(
             self.verify_measured_output_seal(sealed, &attachment)
@@ -273,10 +369,30 @@ impl StateBlock<'_> {
         &mut self,
         witness: &iroha_data_model::block::consensus::ExecWitness,
     ) -> Result<(), String> {
+        self.bind_publication_witness(PublicationWitness::Borrowed(witness), None)
+    }
+
+    /// The recorder has already hashed this immutable witness during retention.
+    pub(in crate::state) fn bind_captured_execution_output_witness(
+        &mut self,
+        witness: &crate::state::CapturedExecWitness,
+        prepared_events: Option<ExternalEventSeal>,
+    ) -> Result<(), String> {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return self.bind_execution_output_witness(witness.wire());
+        }
+        self.bind_publication_witness(PublicationWitness::Captured(witness), prepared_events)
+    }
+
+    fn bind_publication_witness(
+        &mut self,
+        witness: PublicationWitness<'_>,
+        prepared_events: Option<ExternalEventSeal>,
+    ) -> Result<(), String> {
         if self.execution_output_plan.is_none() {
             return Ok(());
         }
-        let surface = crate::state::output_publication::FinalizedPublicationSurface::capture(self)?;
+        let surface = FinalizedPublicationSurface::capture_against(self, None, prepared_events)?;
         let Some(plan) = self
             .fields
             .as_mut()
@@ -289,7 +405,7 @@ impl StateBlock<'_> {
         let ExecutionOutputPlanState::Sealed(sealed) = plan else {
             return Err("witness capture requires completed execution outputs".into());
         };
-        let hash = HashOf::new(witness);
+        let hash = witness.hash();
         match sealed.witness_hash {
             Some(previous) if previous != hash => {
                 Err("captured execution witness changed after sealing".into())
@@ -307,21 +423,27 @@ impl StateBlock<'_> {
         }
     }
 
-    /// Check a borrowed witness against the exact original sealed execution.
-    /// Return the certificate-free identity actually measured during the check.
-    /// This grants no finality and performs no durable write or ownership transfer.
-    pub(crate) fn verify_sumeragi_execution_witness(
+    /// Compare the original captured witness using the same attachment that was
+    /// checked at execution. The State seal and publication surface are still live checks.
+    pub(crate) fn verify_valid_execution_witness(
         &self,
-        block: &SignedBlock,
-        witness: &iroha_data_model::block::consensus::ExecWitness,
+        valid: &crate::block::ValidBlock,
+        witness: &crate::state::CapturedExecWitness,
     ) -> Result<(u64, Hash), String> {
-        self.verify_publication_witness(block, PublicationWitness::Borrowed(witness), || {
-            MeasuredOutputAttachment::measure(block)
-        })
+        let Some(measured) = MeasuredOutputAttachment::from_valid(valid) else {
+            return self.verify_captured_execution_witness(valid.as_ref(), witness);
+        };
+        self.verify_publication_witness(
+            valid.as_ref(),
+            PublicationWitness::Captured(witness),
+            || Ok(measured),
+        )
     }
 
-    /// [`Self::verify_sumeragi_execution_witness`] for the retained original owner,
-    /// comparing the hash it computed once from its own immutable original.
+    /// Check the retained original witness owner against the exact original sealed
+    /// execution, comparing the hash it computed once from its own immutable original.
+    /// Return the certificate-free identity actually measured during the check.
+    /// This grants no finality and performs no durable write or ownership transfer.
     pub(crate) fn verify_captured_execution_witness(
         &self,
         block: &SignedBlock,
@@ -458,9 +580,12 @@ impl StateBlock<'_> {
             )
             .then_some(wire_bytes)
         });
-        self.verify_publication_witness_with(block.as_ref(), witness, appended_wire_bytes, || {
-            MeasuredOutputAttachment::after_append(block.shared(), appended)
-        })?;
+        let executed = self.verify_publication_witness_with(
+            block.as_ref(),
+            witness,
+            appended_wire_bytes,
+            || MeasuredOutputAttachment::after_append(block.shared(), appended),
+        )?;
         self.validate_native_execution_authorization(&native_execution, block, certificate)?;
         let height = usize::try_from(block.as_ref().header().height().get())
             .ok()
@@ -474,6 +599,11 @@ impl StateBlock<'_> {
             .ok_or("the committed block has not been durably stored")?;
         if durable.hash() != block.as_ref().hash()
             || durable.commit_certificate() != Some(certificate)
+            // The signed header and certificate alone do not cover a substituted output
+            // attachment. Recheck the canonical wire if Kura restored a different graph.
+            || (!cfg!(all(test, sumeragi_core_mutation = "HC870"))
+                && !SharedSignedBlock::ptr_eq(&durable, block.shared())
+                && durable.executed_block_wire_identity().map_err(|error| error.to_string())? != executed)
         {
             return Err(
                 "the durable block or its certificate differs from the committed one".into(),
@@ -650,22 +780,59 @@ impl StateBlock<'_> {
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
     ) -> Result<(), ExecutionOutputSealError<E>> {
-        self.execute_and_seal_ordinary_outputs_with_amx(block, genesis, finalize, None)
+        self.execute_and_seal_ordinary_outputs_with_amx(
+            OutputProposal::new(block),
+            genesis,
+            finalize,
+            None,
+        )
+        .map(drop)
     }
 
     pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>(
         &mut self,
-        block: &mut SignedBlock,
+        proposal: OutputProposal<'_>,
         genesis: Option<&crate::block::AuthenticatedGenesisOutputSource>,
         finalize: impl FnOnce(
             &mut Self,
             &SignedBlock,
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
-        amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
-    ) -> Result<(), ExecutionOutputSealError<E>> {
-        self.reserve_ordinary_execution_outputs(block)?;
-        let execution = self.execute_ordinary_output_plan_with_amx(block, genesis, amx_legs);
+        mut amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
+    ) -> Result<Option<(u64, Hash)>, ExecutionOutputSealError<E>> {
+        // The worker borrows this exact backing alongside execution. The
+        // bank lends its current source again at the attachment boundary.
+        let wire = amx_legs
+            .as_ref()
+            .and_then(|bank| bank.proposal_wire_owner());
+        let mut proposal = proposal;
+        self.reserve_proposal_outputs(ProposalRef::Exclusive(&proposal))?;
+        let pool = self.state_ref.pipeline_parallelism().pool();
+        // The exact proposal owner retains the result. The worker can only
+        // complete an immutable traversal. Join even on an early refusal and
+        // keep error selection and all mutable work on the calling thread.
+        let execution = proposal.prepare_ordered_digest_during(
+            wire.as_ref().map(|pin| pin.as_slice()),
+            |original, job| {
+                let mut execute = || {
+                    self.execute_ordinary_output_plan_with_amx(
+                        ProposalRef::Exclusive(original),
+                        genesis,
+                        amx_legs.as_deref_mut(),
+                    )
+                };
+                if let Some(job) = job
+                    && let Some(pool) = pool.as_deref().filter(|p| p.current_num_threads() > 1)
+                {
+                    pool.in_place_scope(|scope| {
+                        scope.spawn(move |_| job());
+                        execute()
+                    })
+                } else {
+                    execute()
+                }
+            },
+        );
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
         execution?;
@@ -688,15 +855,22 @@ impl StateBlock<'_> {
                 return Err(ExecutionOutputSealError::RejectedGenesis(rejection));
             }
         }
-        let attachment = self.attach_execution_outputs(block, finalize)?;
+        // The unmerged native execution owner still holds the original funded wire.
+        // Output attachment checks it against the entire live proposal before borrowing.
+        let proposal_wire = amx_legs.and_then(|bank| bank.proposal_wire());
+        let attachment = self.attach_execution_outputs(proposal, finalize, proposal_wire)?;
         // The seal was just minted from this very attachment, under the same immutable
         // borrow, after `set_execution_outputs` accepted it (`bound_seal`).
-        let sealed = match self.bound_seal(&attachment) {
+        let bound = self.bound_seal(&attachment);
+        let sealed = match bound {
             Some(sealed) => sealed,
             None => self.validated_output_seal(attachment.block)?,
         };
         self.verify_measured_output_seal(sealed, &attachment)?;
-        Ok(())
+        Ok(
+            (bound.is_some() && attachment.block.commit_certificate().is_none())
+                .then_some((attachment.wire_bytes, attachment.wire_hash)),
+        )
     }
 
     /// Exercise the attachment in isolation before a fixture runs its own checks.
@@ -710,7 +884,8 @@ impl StateBlock<'_> {
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
     ) -> Result<(), ExecutionOutputSealError<E>> {
-        self.attach_execution_outputs(block, finalize).map(drop)
+        self.attach_execution_outputs(OutputProposal::new(block), finalize, None)
+            .map(drop)
     }
 
     /// Consume completed execution and bind its final metadata to the borrowed block.
@@ -718,12 +893,13 @@ impl StateBlock<'_> {
     /// precede transcript sealing and the checked model attachment.
     fn attach_execution_outputs<'block, E>(
         &mut self,
-        block: &'block mut SignedBlock,
+        proposal: OutputProposal<'block>,
         finalize: impl FnOnce(
             &mut Self,
             &SignedBlock,
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
+        proposal_wire: Option<&[u8]>,
     ) -> Result<MeasuredOutputAttachment<'block>, ExecutionOutputSealError<E>> {
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
@@ -745,10 +921,12 @@ impl StateBlock<'_> {
             finished: false,
         };
         let state = &mut *owner.state;
-        let result = (|block: &'block mut SignedBlock| {
+        let result = (|proposal: OutputProposal<'block>| {
             // Reauthenticate auxiliary proposal bodies before any finalizer work;
             // equal headers and Network roots alone do not bind those bytes.
-            let input_root = checked_proposal_input_root(block)?();
+            let source = ProposalRef::Exclusive(&proposal).validate()?;
+            let block = source.block();
+            let input_root = source.input_root();
             if retained.proposal != block.hash()
                 || block.header() != state._curr_block
                 || retained.input_root != input_root
@@ -805,34 +983,38 @@ impl StateBlock<'_> {
                         crate::state::MergeLedgerCommitError::MembershipAdmission(original) => {
                             ExecutionOutputSealError::Membership(original)
                         }
+                        crate::state::MergeLedgerCommitError::ExecutionDeferred(original) => {
+                            ExecutionOutputSealError::Deferred(original)
+                        }
                         other => ExecutionOutputSealError::Owner(other.to_string()),
                     })?;
             }
-            let tx_set = iroha_data_model::nexus::axt_ordered_transaction_set_digest_v1(
-                (0..block.network_entrypoint_count()).map(|index| {
-                    block
-                        .network_entrypoint_at(index)
-                        .expect("immutable Network count and source positions agree")
-                }),
-            )
-            .map_err(|error| error.to_string())?;
+            let tx_set = proposal
+                .ordered_transaction_digest()
+                .map_err(|error| error.to_string())?;
             state.set_fastpq_tx_set_hash(tx_set.into());
             let pending = state.submit_transfer_transcript_digest_batch();
-            state.finalize_owned_fastpq_source_inventory_with_pending(&sources, pending)?;
-            // The inventory has verified or filled every singleton on this same
-            // exclusive owner. Hand those exact transcripts to the witness.
-            crate::exec_witness::synchronize_fastpq_transcripts(&state.fastpq_transcripts);
-            let transcripts = std::mem::take(&mut state.fastpq_transcripts);
-            let envelopes = state.drain_axt_envelopes();
-            let policy = state.axt_policy_snapshot();
-            let transitions = state.axt_authorization_transitioned().clone();
-            let limits = state.frozen_output_capacity()?.policy.limits();
-            let measured = retained.rows.iter().try_fold(0_u64, |total, row| {
-                let bytes = norito::canonical_frame_len(row).map_err(|error| error.to_string())?;
-                total
-                    .checked_add(u64::try_from(bytes).map_err(|_| "row length exceeds u64")?)
-                    .ok_or_else(|| "retained row bytes overflow".to_owned())
-            })?;
+            let pool = state.state_ref.pipeline_parallelism().pool();
+            let ((transcripts, envelopes, policy, transitions, limits), measured) =
+                recount_during_inventory(&retained.rows, pool.as_deref(), || {
+                    state.finalize_owned_fastpq_source_inventory_with_pending(&sources, pending)?;
+                    // The inventory has verified or filled every singleton on this same
+                    // exclusive owner. Hand those exact transcripts to the witness.
+                    crate::exec_witness::synchronize_fastpq_transcripts(&state.fastpq_transcripts);
+                    let transcripts = std::mem::take(&mut state.fastpq_transcripts);
+                    let envelopes = state.drain_axt_envelopes();
+                    let policy = state.axt_policy_snapshot();
+                    let transitions = state.axt_authorization_transitioned().clone();
+                    let limits = state.frozen_output_capacity()?.policy.limits();
+                    Ok::<_, ExecutionOutputSealError<E>>((
+                        transcripts,
+                        envelopes,
+                        policy,
+                        transitions,
+                        limits,
+                    ))
+                })?;
+            let measured = measured?;
             if measured != retained.row_bytes {
                 return Err("retained rows differ from their consumed output budget".into());
             }
@@ -879,8 +1061,8 @@ impl StateBlock<'_> {
                     rows = leading;
                 }
             }
-            let installed = block
-                .set_execution_outputs_measured(
+            let (block, installed) = proposal
+                .install(
                     rows,
                     fragments,
                     transcripts,
@@ -888,6 +1070,12 @@ impl StateBlock<'_> {
                     policy,
                     transitions,
                     &limits,
+                    proposal_wire,
+                    |job| {
+                        if let Some(pool) = state.state_ref.pipeline_parallelism().pool() {
+                            pool.install(job);
+                        }
+                    },
                 )
                 .map_err(|error| error.to_string())?;
             if let Some(ledgers) = retained.lifecycle_custody {
@@ -920,7 +1108,7 @@ impl StateBlock<'_> {
                 wire_bytes: attachment.wire_bytes,
             };
             Ok((sealed, attachment))
-        })(block);
+        })(proposal);
         match result {
             Ok((sealed, attachment)) => {
                 state
@@ -941,13 +1129,6 @@ impl StateBlock<'_> {
                 Err(error)
             }
         }
-    }
-
-    /// Check the exact attached wire while publication is still gated. Later
-    /// signatures or result changes require the eventual final publication owner;
-    /// they cannot reuse this earlier attachment's binding.
-    pub(crate) fn verify_execution_output_seal(&self, block: &SignedBlock) -> Result<(), String> {
-        self.verified_execution_output(block).map(|_| ())
     }
 
     fn validated_output_seal(

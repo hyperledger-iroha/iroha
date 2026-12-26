@@ -243,10 +243,7 @@ elif [[ "$FAST_ZERO_DEBUG" == true || "$FAST_NO_INCREMENTAL" == true ]]; then
   exit 2
 fi
 
-if [[ -n "${TARGET_DIR}" ]]; then
-  export CARGO_TARGET_DIR="$(resolve_dir "${TARGET_DIR}")"
-fi
-target_root="$(resolve_dir "${CARGO_TARGET_DIR:-target}")"
+target_root="$(resolve_dir "${TARGET_DIR:-${CARGO_TARGET_DIR:-target}}")"
 export CARGO_TARGET_DIR="${target_root}"
 DEPLOY_ARGS+=(--target-dir "${target_root}")
 CLI_BIN="${target_root}/${PROFILE}/$(bin_name "iroha")"
@@ -264,7 +261,7 @@ if [[ "$PROFILE" == "release" ]]; then
   PROFILE_ARGS+=(--release)
 fi
 
-run_mode() {
+run_mode() (
   local label="$1"
   local perf_profile="$2"
   local out_dir="$3"
@@ -273,7 +270,7 @@ run_mode() {
   local seed="$6"
 
   local started=0
-  trap 'if [[ "$started" -eq 1 && -f "${out_dir}/stop.sh" ]]; then (cd "$out_dir" && ./stop.sh) || true; fi' RETURN
+  trap 'if [[ "$started" -eq 1 && -f "${out_dir}/stop.sh" ]]; then (cd "$out_dir" && ./stop.sh) || true; fi' EXIT
 
   echo ""
   echo "=== ${label} 10k TPS localnet ==="
@@ -300,6 +297,20 @@ run_mode() {
 
   started=1
 
+  # The launcher may have moved the requested range around an occupied port.
+  base_api_port="$("$PYTHON_BIN" - "$out_dir/client.toml" <<'PYPORT'
+from pathlib import Path
+import sys
+import tomllib
+from urllib.parse import urlsplit
+
+url = tomllib.loads(Path(sys.argv[1]).read_text())["torii_url"]
+port = urlsplit(url).port
+if not port:
+    raise SystemExit("generated Torii URL lacks its API port")
+print(port)
+PYPORT
+)"
   TX_LOAD_ARGS=(
     --iroha-bin "$CLI_BIN"
     --client-config "$out_dir/client.toml"
@@ -321,7 +332,7 @@ run_mode() {
   fi
 
   "$PYTHON_BIN" "${SCRIPT_DIR}/tx_load.py" "${TX_LOAD_ARGS[@]}"
-}
+)
 
 if [[ "$MODE" == "permissioned" || "$MODE" == "both" ]]; then
   run_mode "Permissioned" "10k-permissioned" "${OUT_BASE}-permissioned" \

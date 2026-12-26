@@ -7,12 +7,17 @@ the available evidence leaves the claim open. The runtime retirement experiment 
 **Admission checked** records an executor decision before native dispatch. **Helper evidence** records
 an observation at the named Rust API. **Source review** records a code observation. Baseline handlers are frozen: an entry marked
 **Fixed** names the release addition that fixes it, and a root is exposed until its governance
-activates that addition. The [validation report](../../../artifacts/isi-findings-20261201/REPORT.md) lists all 90 findings and the results of the 19-test Cargo run in the shared checkout at `46bf38daa8`.
+activates that addition.
+
+The historical review at `46bf38daa8` covered 90 findings and a 19-test Cargo run.
+Its report (`../../../artifacts/isi-findings-20261201/REPORT.md`) and run logs are outside
+the tracked checkout. The family notes below preserve the dated observations.
+The [executor tests](../../../crates/iroha_core/tests/isi_findings.rs) show the current checks.
 
 ## [account](account.md)
 
 - Controller replacement moves a permanent reserve out of its custody protection
-- Controller replacement strands accounts named by committed policy or configuration
+- Controller replacement strands accounts named by committed policy or configuration — **Partly corrected** (fee and staking policy accounts)
 - Controller replacement leaves escrow parties with the predecessor
 - Controller replacement leaves RWA ownership with the predecessor
 
@@ -40,6 +45,7 @@ activates that addition. The [validation report](../../../artifacts/isi-findings
 - A relay of an expired route can retire or rotate its key, and the state no longer restores — **Reproduced** (handler and restore decoder).
 - A host can end a call before its latest health report, and the state no longer restores — **Reproduced** (handler and restore decoder).
 - Health of a retired relay can be reported, which orphans its feedback — **Reproduced** (handler and restore decoder).
+- A receipt can register an account ID again that a rekey gave up, which locks the present account out of its calls — **Source review**, **Fixed** by `iroha.kaigi.sessions.v1`.
 - A certified AMX Commit can be refused by the destination's transfer policy
 - Cancelled game transfers exhaust a world's identity retention
 - A plain export to a root with reserved transfers strands the unit

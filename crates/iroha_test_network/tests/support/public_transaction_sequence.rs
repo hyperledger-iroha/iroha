@@ -6,7 +6,7 @@ use futures::future::try_join_all;
 use iroha::client::{AccountTransactionDraft, Client, FeeQuoteRequest};
 use iroha_data_model::{
     Level,
-    isi::{InstructionBox, Log},
+    isi::{InstructionBox, Log, SetKeyValue},
     transaction::FeePaymentIntent,
 };
 use iroha_model_base::metadata::Metadata;
@@ -30,12 +30,59 @@ pub(super) async fn submit_and_observe(
     preceding_applied_height: u64,
 ) -> Result<u64> {
     ensure!(
-        observers.len() == 4,
-        "public transaction observation requires four validators"
-    );
-    ensure!(
         (1..=3).contains(&sequence),
         "public transaction sequence must be one through three"
+    );
+    submit_instruction_and_observe(
+        client,
+        observers,
+        Log::new(
+            Level::INFO,
+            format!("strict Taira public transaction {sequence}"),
+        )
+        .into(),
+        preceding_applied_height,
+    )
+    .await
+}
+
+/// Exercise ordinary publication on the entire signed prefix before the
+/// first pulse. Reuse one metadata entry, keeping account growth bounded.
+pub(super) async fn advance_to_pulse_parent(observers: &[Client], installed: u64) -> Result<()> {
+    use super::epoch_retention::{CADENCE_MS, PULSE_PARENT};
+    ensure!(
+        installed == 5 && installed < PULSE_PARENT,
+        "unexpected installed height"
+    );
+    let client = observers
+        .first()
+        .ok_or_else(|| eyre!("missing fixture writer"))?;
+    let authority = client.to_builder().account;
+    let key = "beacon_prefix_height".parse::<iroha_model_base::name::Name>()?;
+    for height in installed + 1..=PULSE_PARENT {
+        let update = SetKeyValue::account(authority.clone(), key.clone(), norito::json!(height));
+        let applied =
+            submit_instruction_and_observe(client, observers, update.into(), height - 1).await?;
+        ensure!(
+            applied == height,
+            "paid epoch prefix skipped the expected height {height}"
+        );
+    }
+    // The pending observation must extend past the earliest legal proposal
+    // time. An unelapsed cadence cannot stand in for a missing provider.
+    sleep(Duration::from_millis(CADENCE_MS)).await;
+    Ok(())
+}
+
+async fn submit_instruction_and_observe(
+    client: &Client,
+    observers: &[Client],
+    instruction: InstructionBox,
+    preceding_applied_height: u64,
+) -> Result<u64> {
+    ensure!(
+        observers.len() == 4,
+        "public transaction observation requires four validators"
     );
     ensure!(
         preceding_applied_height >= 1,
@@ -47,10 +94,7 @@ pub(super) async fn submit_and_observe(
     let client = builder.build()?;
     let account = client.account_client()?;
     let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
-        vec![InstructionBox::from(Log::new(
-            Level::INFO,
-            format!("strict Taira public transaction {sequence}"),
-        ))],
+        vec![instruction],
         FeePaymentIntent::authority(Vec::new(), None),
         Metadata::default(),
     ))?;
@@ -134,8 +178,8 @@ pub(super) async fn submit_and_observe(
 }
 
 /// Inspect the exact snapshot directory containing `current` and `generations`.
-/// The native daemon authenticates the signed snapshot during restart; this
-/// check requires the complete artifact set before asking it to stop.
+/// Check publication and the fixture's commitment profile. The daemon selects
+/// authenticated generations below the durable tip during restart.
 pub(super) fn snapshot_height(root: &Path) -> Result<Option<u64>> {
     let pointer = match fs::read_to_string(root.join("current")) {
         Ok(pointer) => pointer,
@@ -162,6 +206,21 @@ pub(super) fn snapshot_height(root: &Path) -> Result<Option<u64>> {
         );
     }
     let snapshot: Value = json::from_slice(&fs::read(generation.join("snapshot.data"))?)?;
+    let profile = snapshot
+        .get("world")
+        .and_then(|world| world.get("runtime_selection"))
+        .and_then(|selection| selection.get("blocks"))
+        .and_then(|blocks| blocks.get("commitment_profile"))
+        .ok_or_else(|| eyre!("snapshot has no block commitment profile"))?;
+    let profile: iroha_data_model::runtime::definition::DefinitionId =
+        json::from_value(profile.clone())?;
+    ensure!(
+        profile
+            == iroha_core::runtime::release_catalog()?
+                .baseline
+                .commitment_profile,
+        "real-custody fixture requires the baseline World commitment profile"
+    );
     let hashes = snapshot
         .get("block_hashes")
         .and_then(Value::as_array)
@@ -169,28 +228,139 @@ pub(super) fn snapshot_height(root: &Path) -> Result<Option<u64>> {
     Ok(Some(u64::try_from(hashes.len())?))
 }
 
-/// Require the native JSON event to identify the exact created or loaded height.
-pub(super) fn snapshot_log_contains_height(
-    logs: &[PathBuf],
-    message: &str,
-    height: u64,
-) -> Result<bool> {
+/// Require the native JSON event to identify the exact published height.
+pub(super) fn published_snapshot(logs: &[PathBuf], height: u64) -> Result<bool> {
+    const MESSAGE: &str = "Successfully created a snapshot of state";
     for path in logs {
         for line in BufReader::new(fs::File::open(path)?).lines() {
             let line = line?;
-            if !line.contains(message) {
+            if !line.contains(MESSAGE) {
                 continue;
             }
             let Ok(record) = json::from_str::<Value>(&line) else {
                 continue;
             };
-            if record.get("fields").is_some_and(|fields| {
-                fields.get("message").and_then(Value::as_str) == Some(message)
-                    && fields.get("at_height").and_then(Value::as_u64) == Some(height)
-            }) {
+            if record.get("target").and_then(Value::as_str) == Some("iroha_core::snapshot")
+                && record.get("fields").is_some_and(|fields| {
+                    fields.get("message").and_then(Value::as_str) == Some(MESSAGE)
+                        && fields.get("at_height").and_then(Value::as_u64) == Some(height)
+                })
+            {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// A signed World-only generation lacks complete State authority even after
+/// its successor is durable. Missing, corrupt or tip-only bundles also cause
+/// replay, so require the daemon's specific refusal.
+pub(super) fn declined_world_only_snapshot(logs: &[PathBuf]) -> Result<bool> {
+    const STARTUP: &str = "irohad::startup_preparation";
+    let mut refused = false;
+    for path in logs {
+        for line in BufReader::new(fs::File::open(path)?).lines() {
+            let line = line?;
+            if !line.contains(STARTUP) {
+                continue;
+            }
+            let Ok(record) = json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if record.get("target").and_then(Value::as_str) != Some(STARTUP) {
+                continue;
+            }
+            let Some(fields) = record.get("fields") else {
+                continue;
+            };
+            match fields.get("message").and_then(Value::as_str) {
+                Some(
+                    "Successfully loaded the state from a snapshot"
+                    | "Didn't find a state snapshot; creating an empty state",
+                ) => return Ok(false),
+                Some(
+                    "Failed to load state snapshot; checking whether Kura can rebuild from an empty state",
+                ) => {
+                    if fields.get("error").and_then(Value::as_str)
+                        != Some("NativeExecutionReplayRequired")
+                    {
+                        return Ok(false);
+                    }
+                    refused = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(refused)
+}
+
+#[test]
+fn world_only_restart_requires_exact_daemon_decision_and_publication() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let logs = [root.path().join("stdout")];
+    let refused = r#"{"fields":{"message":"Failed to load state snapshot; checking whether Kura can rebuild from an empty state","error":"NativeExecutionReplayRequired"},"target":"irohad::startup_preparation"}"#;
+    let published = r#"{"fields":{"message":"Successfully created a snapshot of state","at_height":186},"target":"iroha_core::snapshot"}"#;
+    for wrong in [
+        refused.replace("::startup_preparation", "::other"),
+        refused.replace(
+            "NativeExecutionReplayRequired",
+            "SuccessorRequired { snapshot_height: 186 }",
+        ),
+        refused.replace("NativeExecutionReplayRequired", "Serialization"),
+        refused.replace("error", "err"),
+        refused.replace("Kura", "other"),
+        published.to_owned(),
+    ] {
+        fs::write(&logs[0], wrong)?;
+        assert!(!declined_world_only_snapshot(&logs)?);
+    }
+    fs::write(&logs[0], refused)?;
+    assert!(declined_world_only_snapshot(&logs)?);
+    fs::write(&logs[0], published)?;
+    assert!(published_snapshot(&logs, 186)?);
+    assert!(!published_snapshot(&logs, 187)?);
+    fs::write(&logs[0], published.replace("::snapshot", "::other"))?;
+    assert!(!published_snapshot(&logs, 186)?);
+    Ok(())
+}
+
+#[test]
+fn snapshot_height_requires_a_complete_baseline_generation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    assert_eq!(snapshot_height(root.path())?, None);
+    let digest = "a".repeat(64);
+    let generation = root.path().join("generations").join(&digest);
+    fs::create_dir_all(&generation)?;
+    fs::write(root.path().join("current"), digest)?;
+    for sidecar in [
+        "snapshot.sha256",
+        "snapshot.sig",
+        "snapshot.fast.norito",
+        "snapshot.merkle.json",
+    ] {
+        fs::write(generation.join(sidecar), "fixture")?;
+    }
+    let data = generation.join("snapshot.data");
+    let baseline = iroha_core::runtime::release_catalog()?
+        .baseline
+        .commitment_profile;
+    let mut foreign = baseline;
+    foreign.0[0] ^= 1;
+    for profile in [foreign, baseline] {
+        let snapshot = norito::json!({
+            "world": {"runtime_selection": {"blocks": {"commitment_profile": profile}}},
+            "block_hashes": ["first", "second"]
+        });
+        fs::write(&data, json::to_vec(&snapshot)?)?;
+        if profile == baseline {
+            assert_eq!(snapshot_height(root.path())?, Some(2));
+        } else {
+            assert!(snapshot_height(root.path()).is_err());
+        }
+    }
+    fs::write(generation.join("snapshot.sig"), [])?;
+    assert!(snapshot_height(root.path()).is_err());
+    Ok(())
 }

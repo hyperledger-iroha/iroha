@@ -49,13 +49,13 @@ extension ToriiClient {
     }
 
     @discardableResult
-    public func submitGovernanceDeployContractProposal(
+    public func draftGovernanceDeployContractProposal(
         _ requestBody: ToriiGovernanceDeployContractProposalRequest,
         canonicalAuth: ToriiCanonicalRequestAuth,
         completion: @escaping (Result<ToriiGovernanceProposalResponse, Swift.Error>) -> Void
     ) -> Task<Void, Never> {
         runTask(completion) {
-            try await self.submitGovernanceDeployContractProposal(
+            try await self.draftGovernanceDeployContractProposal(
                 requestBody, canonicalAuth: canonicalAuth
             )
         }

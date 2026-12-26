@@ -86,7 +86,6 @@ final class PipelinePreflightFixtureTests: XCTestCase {
         XCTAssertEqual(preflight.pipeline.signatureBatchMaxBls, 24)
         XCTAssertEqual(preflight.pipeline.overlayMaxInstructions, 2_048)
         XCTAssertEqual(preflight.pipeline.ivmMaxCyclesUpperBound, 2_000_000)
-        XCTAssertEqual(preflight.pipeline.ivmAdmissionCycleLimit, 1_000_000)
         XCTAssertEqual(preflight.pipeline.ivmMaxDecodedInstructions, 131_072)
         XCTAssertEqual(preflight.queue.size, 3)
         XCTAssertEqual(preflight.queue.queued, 2)
@@ -109,6 +108,33 @@ final class PipelinePreflightFixtureTests: XCTestCase {
             fees["successful_claim_fee_exempt_authorities"] as? [String]
         )
         XCTAssertEqual(preflight.fees.successfulClaimFeeExemptAuthorities.count, 1)
+    }
+
+    func testIVMLimitsPreserveUnsignedWireRange() throws {
+        let maximum = try decode(mutated("pipeline") {
+            $0["ivm_max_cycles_upper_bound"] = UInt64.max
+            $0["ivm_max_decoded_instructions"] = UInt64.max
+        })
+        XCTAssertEqual(maximum.pipeline.ivmMaxCyclesUpperBound, UInt64.max)
+        XCTAssertEqual(maximum.pipeline.ivmMaxDecodedInstructions, UInt64.max)
+        let minimum = try decode(mutated("pipeline") {
+            $0["ivm_max_cycles_upper_bound"] = 1
+            $0["ivm_max_decoded_instructions"] = 0
+        })
+        XCTAssertEqual(minimum.pipeline.ivmMaxCyclesUpperBound, 1)
+        XCTAssertEqual(minimum.pipeline.ivmMaxDecodedInstructions, 0)
+    }
+
+    func testIVMLimitsRejectInvalidAndRetiredFields() throws {
+        let invalidValues: [Any] = [-1, 1.5, "12", true, NSDecimalNumber(string: "18446744073709551616")]
+        for field in ["ivm_max_cycles_upper_bound", "ivm_max_decoded_instructions"] {
+            for invalid in invalidValues {
+                XCTAssertThrowsError(try decode(mutated("pipeline") { $0[field] = invalid }), field)
+            }
+            XCTAssertThrowsError(try decode(mutated("pipeline") { $0[field] = nil }), field)
+        }
+        XCTAssertThrowsError(try decode(mutated("pipeline") { $0["ivm_max_cycles_upper_bound"] = 0 }))
+        XCTAssertThrowsError(try decode(mutated("pipeline") { $0["ivm_admission_cycle_limit"] = 1 }))
     }
 
     func testStallThresholdIsTwentyServedBlockCadences() throws {

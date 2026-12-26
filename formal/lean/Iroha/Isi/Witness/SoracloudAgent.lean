@@ -67,6 +67,17 @@ theorem approve_succeeds : (Approve.exec alice ⟨50, 1, sig, true⟩).succeeds 
   decide +kernel
 witness "soracloud::ApproveSoracloudAgentWalletSpend" := approve_succeeds
 
+/-- When literal 2 starts resolving to the same asset, its earlier, stricter
+limit applies to the already pending request. -/
+theorem rebound_limit_blocks_approval :
+    let policy := { manifest with limits := [⟨2, 5, 500⟩, ⟨1, 100, 500⟩] }
+    let installed := after (Deploy.exec alice ⟨policy, 1000, 100, sig, true⟩) base
+    let pending := after (Request.exec alice ⟨50, 1, 1, 10, sig, true⟩) installed
+    let approve := Approve.exec alice ⟨50, 1, sig, true⟩
+    approve.succeeds pending = true ∧
+      approve.succeeds {pending with fam.env.resolveAsset := fun _ => some usd} = false := by
+  decide +kernel
+
 /-! ## Mailbox: the apartment writes to its own mailbox, then acknowledges the message -/
 
 def toSelf : Enqueue.Args := ⟨50, 50, 1, 77, 16, sig, true⟩

@@ -9,6 +9,19 @@ namespace Sumeragi.KuraDurability
 
 abbrev Bytes := List UInt8
 
+/-- Post-write extent observation on the same regular file under the writer fence.
+An absent observation covers an unsupported descriptor or a failed metadata read.
+All staged rewrites and any mismatch still require the original resize. A skipped
+resize supplies no evidence for any sync or marker transition. -/
+def keepsExtent (staged : Bool) (observed : Option Nat) (target : Nat) : Prop :=
+  staged = false ∧ observed = some target
+
+theorem kept_extent_exact (staged : Bool) (actual target : Nat) (observed : Option Nat)
+    (faithful : ∀ n, observed = some n → n = actual)
+    (kept : keepsExtent staged observed target) :
+    staged = false ∧ actual = target :=
+  ⟨kept.1, (faithful target kept.2).symm⟩
+
 structure Frame where
   height : Nat
   headerHash : Nat

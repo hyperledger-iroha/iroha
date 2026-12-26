@@ -8,15 +8,15 @@ mod policy_history_tests;
 
 #[path = "runtime_reward_history_tests.rs"]
 mod history_tests;
+#[path = "runtime_staking_fee_tests.rs"]
+mod staking_fee_tests;
 
 use super::*;
-use crate::{smartcontracts::Execute as _, sumeragi::test_chain::CertifiedTestChain};
+use crate::sumeragi::test_chain::CertifiedTestChain;
 use iroha_data_model::{
-    isi::{Mint, staking::ClaimPublicLaneRewards},
-    nexus::{
-        PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1, PublicLaneStakeShare,
-        PublicLaneValidatorRecord, PublicLaneValidatorStatus,
-    },
+    fee_evidence::{FeeEvidencePayloadV1, FeeEvidenceTrustAnchorV1, FeeEvidenceWindowProofV1},
+    isi::staking::ClaimPublicLaneRewards,
+    nexus::{DelegationTerms, PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
     oracle::{
         FeedConfigVersion, Observation, ObservationBody, ObservationOutcome, ObservationValue,
     },
@@ -34,16 +34,246 @@ use std::collections::BTreeMap;
 // historical instants straddle the Honiara earning-month boundary.
 const CONVERSION_TIME: u64 = 1_735_689_600_000;
 const EARNING_TIME: u64 = CONVERSION_TIME - 2 * 86_400_000;
+const STAKE_PER_VALIDATOR: u32 = 5_000;
+const SELF_BOND: u32 = 1_000;
+const NOMINATIONS: [(u8, u32); 2] = [(3, 1_500), (4, 2_500)];
+const COMMISSION_BPS: u16 = 1_250;
 
 struct ScheduledRewardFixture {
     chain: CertifiedTestChain,
     binding: ValidationFeeTreasuryPayoutBindingV1,
     pool: WrapperFixture,
+    issued_supply: [Quantity; 2],
     validator: AccountId,
     period: u64,
     production_pool: bool,
     two_validators: bool,
     prefix_hash: Hash,
+}
+
+impl ScheduledRewardFixture {
+    fn assert_supply_preserved(&self, world: &impl WorldReadOnly) {
+        assert_eq!(self.pool.reconciled_supply(world), self.issued_supply);
+        assert_reward_stake(world, self.two_validators);
+    }
+}
+
+/// The signed stake escrow is separate from the payout pool and every claimant.
+fn assert_reward_stake(world: &impl WorldReadOnly, two_validators: bool) {
+    let policy = world.parameters().require_staking_policy().unwrap();
+    assert_eq!(policy.stake_asset_id, xor_asset());
+    assert_eq!(policy.stake_escrow_account_id, account(7));
+    let escrow = AssetId::new(
+        policy.stake_asset_id.clone(),
+        policy.stake_escrow_account_id.clone(),
+    );
+    let npos = world.sumeragi_npos_parameters().unwrap().unwrap();
+    let mut total = Quantity::zero();
+    for seed in [2, 5].into_iter().take(if two_validators { 2 } else { 1 }) {
+        let key = (LaneId::SINGLE, account(seed));
+        let record = world.public_lane_validators().get(&key).unwrap();
+        assert!(record.self_stake >= npos.min_self_bond);
+        assert_eq!(record.total_stake, Quantity::from(STAKE_PER_VALIDATOR));
+        assert_eq!(
+            world.public_lane_stake_custody().get(&key),
+            Some(&(escrow.clone(), record.total_stake.clone()))
+        );
+        total = total.checked_add(&record.total_stake).unwrap();
+    }
+    assert_eq!(
+        world.public_lane_stake_reserves().get(&escrow),
+        Some(&total)
+    );
+    assert_eq!(world.assets().get(&escrow).unwrap().as_ref(), &total);
+}
+
+fn reward_stake_config(
+    deployer: &AccountId,
+    start: u64,
+    two_validators: bool,
+    commission_bps: u16,
+) -> crate::sumeragi::test_chain::TestChainConfig {
+    use crate::sumeragi::test_chain::fixture_validators;
+    use iroha_data_model::{
+        block::consensus::PublicLaneStakingPolicy, isi::staking::RegisterPublicLaneValidator,
+        nexus::PublicLaneMonetaryPlanV1, parameter::Parameter,
+    };
+    use iroha_model_base::metadata::Metadata;
+
+    let mut config = validation_fee_payout_config(deployer, start);
+    let xor = xor_asset();
+    let escrow = AssetId::new(xor.clone(), account(7));
+    let staking = iroha_genesis::default_staking_policy(xor.clone(), account(7), account(9));
+    let original = config.genesis_parameters.iter_mut().find(|parameter| {
+        matches!(parameter, Parameter::Custom(custom) if custom.id() == &PublicLaneStakingPolicy::parameter_id())
+    }).expect("fixture authors the original monetary policy");
+    *original = Parameter::Custom(staking.into_custom_parameter().unwrap());
+    let terms = |operator: u8| {
+        let mut metadata = Metadata::default();
+        let rate = if operator == 2 { commission_bps } else { 0 };
+        metadata.insert(
+            DelegationTerms::COMMISSION.parse().unwrap(),
+            u32::from(rate),
+        );
+        metadata
+    };
+
+    let seats = fixture_validators();
+    for (index, seed) in [2, 5]
+        .into_iter()
+        .take(if two_validators { 2 } else { 1 })
+        .enumerate()
+    {
+        let validator = account(seed);
+        let source = AssetId::new(xor.clone(), validator.clone());
+        let amount = Quantity::from(if seed == 2 {
+            SELF_BOND
+        } else {
+            STAKE_PER_VALIDATOR
+        });
+        config
+            .genesis_instructions
+            .push(Mint::asset_quantity(amount.clone(), source.clone()).into());
+        config.genesis_instructions.push(
+            RegisterPublicLaneValidator::new(
+                LaneId::SINGLE,
+                validator.clone(),
+                seats[index].0.clone(),
+                validator,
+                amount.clone(),
+                terms(seed),
+                PublicLaneMonetaryPlanV1::genesis_registration(source, escrow.clone(), amount),
+            )
+            .into(),
+        );
+    }
+    config
+}
+
+fn prepared_nomination(
+    chain: &CertifiedTestChain,
+    seed: u8,
+    amount: u32,
+) -> iroha_data_model::isi::staking::BondPublicLaneStake {
+    use crate::smartcontracts::isi::staking::preparation::prepare_public_lane_plan;
+    use iroha_data_model::{
+        isi::staking::BondPublicLaneStake,
+        nexus::{
+            PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
+            PublicLanePrepareBondV1, PublicLanePreparedPlanV1,
+        },
+    };
+    let validator = account(2);
+    let staker = account(seed);
+    let amount = Quantity::from(amount);
+    let prepared = prepare_public_lane_plan(
+        &chain.state().view(),
+        PublicLanePreparationRequestV1 {
+            lane_id: LaneId::SINGLE,
+            valid_for_blocks: 1,
+            operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+                validator: validator.clone(),
+                staker: staker.clone(),
+                amount: amount.clone(),
+            }),
+        },
+    )
+    .unwrap();
+    let PublicLanePreparedPlanV1::Monetary(monetary_plan) = prepared.plan else {
+        panic!("expected a nomination plan");
+    };
+    assert_eq!(
+        monetary_plan.source_asset,
+        AssetId::new(xor_asset(), staker.clone())
+    );
+    assert_eq!(
+        monetary_plan.destination_asset,
+        AssetId::new(xor_asset(), account(7))
+    );
+    BondPublicLaneStake {
+        lane_id: LaneId::SINGLE,
+        validator,
+        staker,
+        amount,
+        metadata: chain
+            .state()
+            .view()
+            .world
+            .public_lane_validators()
+            .get(&(LaneId::SINGLE, account(2)))
+            .unwrap()
+            .metadata
+            .clone(),
+        monetary_plan,
+    }
+}
+
+/// Execute the signed genesis registrations and both owner-signed nominations
+/// before the payout lifecycle starts capturing service.
+#[inline(never)]
+fn funded_reward_chain(
+    deployer: &AccountId,
+    two_validators: bool,
+    commission_bps: u16,
+) -> CertifiedTestChain {
+    let start = EARNING_TIME - 30_000;
+    let mut config = reward_stake_config(deployer, start, two_validators, commission_bps);
+    let xor = xor_asset();
+    let seats = crate::sumeragi::test_chain::fixture_validators();
+    for (seed, amount) in NOMINATIONS {
+        config
+            .genesis_instructions
+            .push(Mint::asset_quantity(amount, AssetId::new(xor.clone(), account(seed))).into());
+    }
+    let (mut chain, _, _, _) =
+        signed_original_fixtures::signed_fee_registry_root_fixture_with_config(config);
+    assert_eq!(chain.validators(), seats.as_slice());
+    for (seed, amount) in NOMINATIONS {
+        let bond = prepared_nomination(&chain, seed, amount);
+        let at = start + chain.height() * 1_000;
+        let signed = chain.sign(&key_pair(seed), [bond.into()], at);
+        assert_eq!(chain.commit_at(at, vec![signed]), vec![true]);
+    }
+    assert_reward_stake(&chain.state().view().world, two_validators);
+    chain
+}
+
+#[test]
+fn signed_reward_stake_uses_eligible_principal_and_original_nomination_lots() {
+    let chain = funded_reward_chain(&account(55), true, COMMISSION_BPS);
+    let view = chain.state().view();
+    let world = view.world();
+    assert_eq!(
+        world.asset_total_amount(&xor_asset()).unwrap(),
+        Quantity::from(10_000_u32)
+    );
+    for (operator, seed, first, amount) in [
+        (2, 2, 1, SELF_BOND),
+        (2, 3, 3, 1_500),
+        (2, 4, 4, 2_500),
+        (5, 5, 1, STAKE_PER_VALIDATOR),
+    ] {
+        let share = world
+            .public_lane_stake_shares()
+            .get(&(LaneId::SINGLE, account(operator), account(seed)))
+            .unwrap();
+        assert_eq!(
+            share.lots,
+            BTreeMap::from([(first, Quantity::from(amount))])
+        );
+        assert!(share.pending_unbonds.is_empty());
+        if operator != seed {
+            let terms = DelegationTerms::read(&share.metadata).unwrap().unwrap();
+            assert_eq!(terms.commission_bps, COMMISSION_BPS);
+        }
+        assert!(
+            world
+                .assets()
+                .get(&AssetId::new(xor_asset(), account(seed)))
+                .is_none_or(|balance| balance.as_ref().is_zero())
+        );
+    }
+    crate::state::validate_public_lane_stake_reserves_for_restore(world).unwrap();
 }
 
 fn install_reference_observations(
@@ -68,11 +298,7 @@ fn install_reference_observations(
             timestamp_ms: Some(now),
         };
         let observation = ValidationFeeReferenceObservation {
-            observation: Observation {
-                signature: iroha_crypto::SignatureOf::try_new(key_pair(seed).private_key(), &body)
-                    .unwrap(),
-                body,
-            },
+            observation: Observation::try_sign(body, key_pair(seed).private_key()).unwrap(),
             admitted_height: stx.block_height() - 1,
             admitted_at_ms: now,
         };
@@ -96,9 +322,12 @@ fn prepare_scheduled_reward_fixture(
     two_validators: bool,
 ) -> ScheduledRewardFixture {
     let deployer = account(55);
-    let config = validation_fee_payout_config(&deployer, EARNING_TIME - 30_000);
-    let (mut chain, _, _, _) =
-        signed_original_fixtures::signed_fee_registry_root_fixture_with_config(config);
+    let commission_bps = if production_pool && two_validators {
+        COMMISSION_BPS
+    } else {
+        0
+    };
+    let mut chain = funded_reward_chain(&deployer, two_validators, commission_bps);
     while chain.height() < 19 {
         chain.commit_at(EARNING_TIME - 30_000 + chain.height() * 1_000, Vec::new());
     }
@@ -121,23 +350,24 @@ fn prepare_scheduled_reward_fixture(
     let validator = account(2);
     let mut positions = vec![(
         validator.clone(),
+        commission_bps,
         BTreeMap::from([
-            (validator.clone(), Quantity::from(20_u32)),
-            (account(3), Quantity::from(30_u32)),
-            (account(4), Quantity::from(50_u32)),
+            (validator.clone(), Quantity::from(SELF_BOND)),
+            (account(3), Quantity::from(1_500_u32)),
+            (account(4), Quantity::from(2_500_u32)),
         ]),
     )];
     if two_validators {
         positions.push((
             account(5),
-            BTreeMap::from([(account(5), Quantity::from(100_u32))]),
+            0,
+            BTreeMap::from([(account(5), Quantity::from(STAKE_PER_VALIDATOR))]),
         ));
     }
     {
         let mut setup = setup_block.transaction_for_callback_testing();
-        // Governance, original collected credit and funded staking positions are
-        // explicit component prestate. Service, exposure, funded allocations,
-        // entitlements and claims below are produced only by native execution.
+        // Governance and collected credit are explicit component prestate.
+        // The signed staking prefix already holds the principal in escrow.
         let registry = iroha_data_model::validation_fee::ValidationFeePolicyRegistryV1 {
             history: None,
             registered_policies: Vec::new(),
@@ -168,53 +398,7 @@ fn prepare_scheduled_reward_fixture(
             key(&format!("Pending/{period:020}")),
             norito::to_bytes(&1_000_u64).unwrap(),
         );
-        // Each actual service-earning validator retains funded principal in its
-        // own canonical stake account, separate from the governed reward pool.
-        for (peer_index, (validator, stakes)) in positions.iter().enumerate() {
-            let custody = AssetId::new(binding.xor_asset_id.clone(), validator.clone());
-            Mint::asset_quantity(Quantity::from(100_u32), custody.clone())
-                .execute(&deployer, &mut setup)
-                .unwrap();
-            crate::smartcontracts::isi::staking::prepare_stake_custody_credit(
-                &setup.world,
-                LaneId::SINGLE,
-                validator,
-                &custody,
-                &Quantity::from(100_u32),
-                &Quantity::from(100_u32),
-            )
-            .unwrap()
-            .apply(&mut setup.world);
-            setup.world.public_lane_validators.insert(
-                (LaneId::SINGLE, validator.clone()),
-                PublicLaneValidatorRecord {
-                    lane_id: LaneId::SINGLE,
-                    validator: validator.clone(),
-                    peer_id: chain.validators()[peer_index].0.clone(),
-                    stake_account: validator.clone(),
-                    total_stake: Quantity::from(100_u32),
-                    self_stake: stakes[validator].clone(),
-                    metadata: iroha_model_base::metadata::Metadata::default(),
-                    status: PublicLaneValidatorStatus::Active,
-                    activation_height: 1,
-                    election_exit_height: None,
-                    deactivation_height: None,
-                },
-            );
-            for (staker, bonded) in stakes {
-                setup.world.public_lane_stake_shares.insert(
-                    (LaneId::SINGLE, validator.clone(), staker.clone()),
-                    PublicLaneStakeShare {
-                        lane_id: LaneId::SINGLE,
-                        validator: validator.clone(),
-                        staker: staker.clone(),
-                        bonded: bonded.clone(),
-                        pending_unbonds: BTreeMap::new(),
-                        metadata: iroha_model_base::metadata::Metadata::default(),
-                    },
-                );
-            }
-        }
+        assert_reward_stake(&setup.world, two_validators);
         crate::state::validate_public_lane_stake_reserves(&setup.world)
             .expect("canonical funded component staking custody");
         // Activation already installs this original pre-commit time trigger;
@@ -235,23 +419,38 @@ fn prepare_scheduled_reward_fixture(
         );
         setup.apply();
     }
+    // Capture actual issuance after every validator's stake has been funded.
+    let issued_supply = pool.reconciled_supply(&setup_block.world);
     setup_block.commit_world_overlay_for_testing().unwrap();
+    // Enactment at 19 makes 20 the first eligible parent. Its commission
+    // and positions must first appear in the certified successor at 21.
+    let service_key =
+        validation_fee_reward_state_key(&binding, &format!("Service/{period:020}")).unwrap();
     chain.commit_at(EARNING_TIME + 2, Vec::new());
+    assert_eq!(chain.height(), 20);
+    assert!(
+        state
+            .view()
+            .world
+            .smart_contract_state
+            .get(&service_key)
+            .is_none()
+    );
     chain.commit_at(EARNING_TIME + 1_002, Vec::new());
+    assert_eq!(chain.height(), 21);
     {
         let view = state.view();
-        let key =
-            validation_fee_reward_state_key(&binding, &format!("Service/{period:020}")).unwrap();
         let captured: ValidationFeeServiceSnapshot =
-            norito::decode_from_bytes(view.world.smart_contract_state.get(&key).unwrap()).unwrap();
+            norito::decode_from_bytes(view.world.smart_contract_state.get(&service_key).unwrap())
+                .unwrap();
         assert_eq!(
             captured.service_blocks,
             positions
                 .iter()
-                .map(|(validator, _)| (validator.clone(), 1))
+                .map(|(validator, ..)| (validator.clone(), 1))
                 .collect()
         );
-        for (validator, stakes) in &positions {
+        for (validator, rate, stakes) in &positions {
             let page_key =
                 validation_fee_exposure_page_key(&binding, period, validator, 0).unwrap();
             let page: ValidationFeeExposurePage =
@@ -260,6 +459,7 @@ fn prepare_scheduled_reward_fixture(
             assert_eq!(
                 page.exposure,
                 vec![ValidationFeeRewardExposure {
+                    commission_bps: *rate,
                     service_blocks: 1,
                     stakes: stakes.clone(),
                 }]
@@ -276,6 +476,7 @@ fn prepare_scheduled_reward_fixture(
         chain,
         binding,
         pool,
+        issued_supply,
         validator,
         period,
         production_pool,
@@ -312,6 +513,7 @@ fn replay_scheduled_reward_fixture(source: &ScheduledRewardFixture) -> Scheduled
         .chain
         .replay_from(&source.chain)
         .expect("replaying the same original suffix is idempotent");
+    source.assert_supply_preserved(&restored.chain.state().view().world);
     assert_eq!(
         crate::snapshot::canonical_state_snapshot_hash(restored.chain.state()).unwrap(),
         original
@@ -322,6 +524,11 @@ fn replay_scheduled_reward_fixture(source: &ScheduledRewardFixture) -> Scheduled
 #[test]
 fn scheduled_production_conversion_automatically_funds_nominator_signed_claims() {
     scheduled_conversion_automatically_funds_nominator_signed_claims(true, false);
+}
+
+#[test]
+fn scheduled_production_conversion_replays_two_validators_and_both_nominator_claims() {
+    scheduled_conversion_automatically_funds_nominator_signed_claims(true, true);
 }
 
 #[test]
@@ -374,6 +581,7 @@ fn scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries() 
     );
     let observe_monetary = |fixture: &ScheduledRewardFixture| {
         let view = fixture.chain.state().view();
+        fixture.assert_supply_preserved(&view.world);
         let key = |leaf: &str| validation_fee_reward_state_key(&fixture.binding, leaf).unwrap();
         let state: ValidationFeeRewardsState =
             norito::decode_from_bytes(view.world.smart_contract_state.get(&key("State")).unwrap())
@@ -626,17 +834,17 @@ fn scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries() 
         let signed = fixture.chain.sign(&key_pair(seed), [claim.into()], now);
         assert_eq!(fixture.chain.commit_at(now, vec![signed]), vec![true]);
         let view = fixture.chain.state().view();
-        let principal = if seed == 2 { 100 } else { 0 };
         assert_eq!(
             view.world
                 .assets
                 .get(&AssetId::new(xor.clone(), claimant))
                 .unwrap()
                 .as_ref(),
-            &Quantity::from(principal + expected)
+            &Quantity::from(expected)
         );
     }
     let view = fixture.chain.state().view();
+    fixture.assert_supply_preserved(&view.world);
     let state_key = validation_fee_reward_state_key(&fixture.binding, "State").unwrap();
     let state: ValidationFeeRewardsState =
         norito::decode_from_bytes(view.world.smart_contract_state.get(&state_key).unwrap())
@@ -656,19 +864,97 @@ fn scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries() 
             .get(&AssetId::new(xor.clone(), fixture.pool.reward_pool.clone()))
             .is_none()
     );
-    assert_eq!(
-        view.world
-            .public_lane_stake_reserves
-            .get(&AssetId::new(xor, fixture.validator.clone())),
-        Some(&Quantity::from(100_u32))
-    );
     crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).expect(
         "failed conversion and exact retry preserve funded principal and reward conservation",
     );
 }
 
 #[test]
-fn signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay() {
+fn unserved_months_remain_reserved_across_replay_and_later_conversion() {
+    // Split the same backed credit across two skipped months and the actual
+    // service month. Rebuild this component prefix independently for replay.
+    let prepare = || {
+        let fixture = prepare_scheduled_reward_fixture(false, false);
+        let second = crate::validation_fee_rewards::earning_month(fixture.period - 1).unwrap();
+        let first = crate::validation_fee_rewards::earning_month(second - 1).unwrap();
+        fixture.chain.setup_world_at(CONVERSION_TIME, |stx| {
+            for (period, amount) in [(first, 40_u64), (second, 60), (fixture.period, 900)] {
+                let key = validation_fee_reward_state_key(
+                    &fixture.binding,
+                    &format!("Pending/{period:020}"),
+                )
+                .unwrap();
+                stx.world
+                    .smart_contract_state
+                    .insert(key, norito::to_bytes(&amount).unwrap());
+            }
+        });
+        (fixture, first, second)
+    };
+    let (mut source, first, second) = prepare();
+    let key = |leaf: &str| validation_fee_reward_state_key(&source.binding, leaf).unwrap();
+    source.chain.commit_at(CONVERSION_TIME + 2, Vec::new());
+    {
+        let view = source.chain.state().view();
+        let read = |leaf: &str| {
+            view.world
+                .smart_contract_state
+                .get(&key(leaf))
+                .map(|bytes| norito::decode_from_bytes::<u64>(bytes).unwrap())
+        };
+        assert_eq!(read(&format!("Unserved/{first:020}")), Some(40));
+        assert_eq!(read(&format!("Pending/{first:020}")), None);
+        assert_eq!(read(&format!("Pending/{second:020}")), Some(60));
+        assert_eq!(read(&format!("Pending/{:020}", source.period)), Some(900));
+        assert!(
+            view.world
+                .smart_contract_state
+                .get(&key("Allocation/0"))
+                .is_none()
+        );
+        crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).unwrap();
+    }
+    let (mut restored, _, _) = prepare();
+    restored.chain.replay_from(&source.chain).unwrap();
+    assert_eq!(
+        crate::snapshot::canonical_state_snapshot_hash(restored.chain.state()).unwrap(),
+        crate::snapshot::canonical_state_snapshot_hash(source.chain.state()).unwrap()
+    );
+    restored
+        .chain
+        .commit_at(CONVERSION_TIME + 1_002, Vec::new());
+    let view = restored.chain.state().view();
+    let rows = &view.world.smart_contract_state;
+    for (period, amount) in [(first, 40_u64), (second, 60)] {
+        assert!(rows.get(&key(&format!("Pending/{period:020}"))).is_none());
+        assert_eq!(
+            norito::decode_from_bytes::<u64>(
+                rows.get(&key(&format!("Unserved/{period:020}"))).unwrap()
+            )
+            .unwrap(),
+            amount
+        );
+    }
+    let allocation: ValidationFeeRewardAllocation =
+        norito::decode_from_bytes(rows.get(&key("Allocation/0")).unwrap()).unwrap();
+    assert_eq!(allocation.earning_period_start_ms, source.period);
+    assert_eq!(allocation.sbd_minor, 900);
+    let state: ValidationFeeRewardsState =
+        norito::decode_from_bytes(rows.get(&key("State")).unwrap()).unwrap();
+    assert_eq!(state.pending_sbd_total, 100);
+    assert_eq!(
+        view.world
+            .assets
+            .get(&restored.pool.treasury_sbd)
+            .unwrap()
+            .as_ref(),
+        &Quantity::one()
+    );
+    crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).unwrap();
+}
+
+#[test]
+fn signed_nominator_claims_are_independent_and_failed_batches_roll_back() {
     let mut fixture = prepare_scheduled_reward_fixture(false, false);
     fixture.chain.commit_at(CONVERSION_TIME + 2, Vec::new());
     fixture.chain.commit_at(CONVERSION_TIME + 1_002, Vec::new());
@@ -784,72 +1070,39 @@ fn signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay(
     );
 
     let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
-    let signed = fixture
+    // Independent quotes were prepared from the same custody snapshot. Execution
+    // assigns consecutive receipt numbers without changing either signed quote.
+    let first_signed = fixture
         .chain
         .sign(&key_pair(3), [first.clone().into()], timestamp);
-    assert_eq!(fixture.chain.commit_at(timestamp, vec![signed]), vec![true]);
-    let paid = observe(&fixture);
-    assert_eq!(paid.0, 14_000_000_000);
-    assert_eq!(paid.1, 1);
-    assert_eq!(
-        paid.2,
-        [
-            Quantity::from(14_u32),
-            Quantity::from(6_u32),
-            Quantity::zero()
-        ]
-    );
-    assert!(paid.3[0].is_none());
-    assert_eq!(paid.3[1].as_ref().unwrap().expected_claim_sequence, 1);
-
-    // Two independently signed nominator quotes share the global sequence. A
-    // successful first claim invalidates the other quote without losing its credit.
-    let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
-    let signed = fixture
+    let parallel_signed = fixture
         .chain
         .sign(&key_pair(4), [parallel.into()], timestamp);
     assert_eq!(
-        fixture.chain.commit_at(timestamp, vec![signed]),
-        vec![false]
-    );
-    assert_eq!(observe(&fixture), paid);
-    let output = format!(
-        "{:?}",
         fixture
             .chain
-            .committed(fixture.chain.height())
-            .block()
-            .network_output_at(0)
+            .commit_at(timestamp, vec![first_signed, parallel_signed]),
+        vec![true, true]
     );
-    assert!(
-        output.contains("exact current signed monetary plan"),
-        "{output}"
-    );
-    let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
-    let signed = fixture.chain.sign(&key_pair(3), [first.into()], timestamp);
-    assert_eq!(
-        fixture.chain.commit_at(timestamp, vec![signed]),
-        vec![false]
-    );
-    assert_eq!(
-        observe(&fixture),
-        paid,
-        "a newly signed replay cannot pay twice"
-    );
-    let refreshed = ClaimPublicLaneRewards {
-        lane_id: LaneId::SINGLE,
-        account: account(4),
-        claim_plan: PublicLaneRewardClaimPlanV1 {
-            network_scope: PublicLaneMonetaryScopeV1::Network(fixture.chain.network_id()),
-            valid_until_height: deadline,
-            fee_claim: paid.3[1].clone().unwrap(),
-        },
-    };
-    let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
-    let signed = fixture
-        .chain
-        .sign(&key_pair(4), [refreshed.into()], timestamp);
-    assert_eq!(fixture.chain.commit_at(timestamp, vec![signed]), vec![true]);
+    {
+        let view = fixture.chain.state().view();
+        let mut beneficiaries = std::collections::BTreeSet::new();
+        for sequence in 0..2 {
+            let key =
+                validation_fee_reward_state_key(&fixture.binding, &format!("Claim/{sequence}"))
+                    .unwrap();
+            let claim: iroha_data_model::validation_fee_rewards::ValidationFeeRewardClaim =
+                norito::decode_from_bytes(view.world.smart_contract_state.get(&key).unwrap())
+                    .unwrap();
+            assert_eq!(claim.sequence, sequence);
+            beneficiaries.insert(claim.beneficiary_id);
+        }
+        assert_eq!(
+            beneficiaries,
+            std::collections::BTreeSet::from([account(3), account(4)])
+        );
+        crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).unwrap();
+    }
     let after = observe(&fixture);
     assert_eq!(
         after.0, 4_000_000_000,
@@ -865,6 +1118,17 @@ fn signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay(
         ]
     );
     assert!(after.3.iter().all(Option::is_none));
+    let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
+    let signed = fixture.chain.sign(&key_pair(3), [first.into()], timestamp);
+    assert_eq!(
+        fixture.chain.commit_at(timestamp, vec![signed]),
+        vec![false]
+    );
+    assert_eq!(
+        observe(&fixture),
+        after,
+        "a newly signed replay cannot pay twice"
+    );
     fixture = replay_scheduled_reward_fixture(&fixture);
     assert_eq!(observe(&fixture), after);
     crate::state::validate_public_lane_stake_reserves_for_restore(
@@ -885,6 +1149,15 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
     two_validators: bool,
 ) {
     let mut fixture = prepare_scheduled_reward_fixture(production_pool, two_validators);
+    // Pin the certified opening custody before conversion. The component registry
+    // and collected SBD are prestate, outside the accounting interval under test.
+    let opening_checkpoint = (production_pool && two_validators).then(|| {
+        crate::sumeragi::finality::build_checkpoint(
+            &fixture.chain.state().view(),
+            fixture.chain.height(),
+        )
+        .expect("authenticated pre-conversion checkpoint")
+    });
     let mut validators = vec![fixture.validator.clone()];
     if two_validators {
         validators.push(account(5));
@@ -905,12 +1178,13 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         })
         .collect();
     let expected_xor_minor = if production_pool {
-        9_960_039_960
+        9_960_034_988
     } else {
         20_000_000_000
     };
     {
         let view = fixture.chain.state().view();
+        fixture.assert_supply_preserved(&view.world);
         let key = validation_fee_reward_state_key(&fixture.binding, "Allocation/0").unwrap();
         if view.world.smart_contract_state.get(&key).is_none() {
             let state_key = validation_fee_reward_state_key(&fixture.binding, "State").unwrap();
@@ -986,13 +1260,15 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         assert!(view.world.assets.get(&fixture.pool.treasury_sbd).is_none());
     }
     let expected_claims = match (production_pool, two_validators) {
-        (true, false) => vec![(2, "1.992007992"), (3, "2.988011988"), (4, "4.98001998")],
+        (true, false) => vec![(2, "1.992006998"), (3, "2.988010496"), (4, "4.980017494")],
         (false, false) => vec![(2, "4"), (3, "6"), (4, "10")],
+        // Validator 2 earns floor(4,980,017,494 / 8) = 622,502,186 minor units.
+        // Its 20% self position wins the last unit after the 20/30/50 split.
         (true, true) => vec![
-            (2, "0.996003996"),
-            (3, "1.494005994"),
-            (4, "2.49000999"),
-            (5, "4.98001998"),
+            (2, "1.494005248"),
+            (3, "1.307254592"),
+            (4, "2.178757654"),
+            (5, "4.980017494"),
         ],
         (false, true) => vec![(2, "2"), (3, "3"), (4, "5"), (5, "10")],
     };
@@ -1064,6 +1340,8 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
             view.world.smart_contract_state.get(&cursor).is_none(),
             "each funded page credits exactly once"
         );
+        crate::state::validate_public_lane_stake_reserves_for_restore(&view.world)
+            .expect("the final hot entitlement still authenticates its compacted funding");
     }
     for &(seed, expected) in &expected_claims {
         let claimant = account(seed);
@@ -1077,31 +1355,25 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         .unwrap()
         .expect("automatic entitlement needs no validator payout instruction");
         assert_eq!(fee_claim.amount, expected.parse::<Quantity>().unwrap());
+        let retry_after_restart = production_pool && two_validators && seed == 2;
         let claim = ClaimPublicLaneRewards {
             lane_id: LaneId::SINGLE,
             account: claimant.clone(),
             claim_plan: PublicLaneRewardClaimPlanV1 {
                 network_scope: PublicLaneMonetaryScopeV1::Network(fixture.chain.network_id()),
-                valid_until_height: next_height,
+                valid_until_height: next_height + u64::from(retry_after_restart),
                 fee_claim,
             },
         };
         let timestamp = CONVERSION_TIME + next_height * 1_000;
         let signed = fixture
             .chain
-            .sign(&key_pair(seed), [claim.into()], timestamp);
+            .sign(&key_pair(seed), [claim.clone().into()], timestamp);
         assert_eq!(fixture.chain.commit_at(timestamp, vec![signed]), vec![true]);
         {
             let view = fixture.chain.state().view();
-            let expected_balance = expected
-                .parse::<Quantity>()
-                .unwrap()
-                .checked_add(&if validators.contains(&claimant) {
-                    Quantity::from(100_u32)
-                } else {
-                    Quantity::zero()
-                })
-                .unwrap();
+            fixture.assert_supply_preserved(&view.world);
+            let expected_balance = expected.parse::<Quantity>().unwrap();
             assert_eq!(
                 view.world
                     .assets
@@ -1125,6 +1397,25 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
             // An independently reconstructed node replays the paid first claim;
             // the two nominators then make new authenticated withdrawals there.
             fixture = replay_scheduled_reward_fixture(&fixture);
+            if retry_after_restart {
+                use iroha_data_model::isi::error::InstructionExecutionError;
+
+                // A fresh carrier signs the identical, still-valid instruction.
+                // Only the consumed entitlement should prevent another payment.
+                let at = timestamp + 1_000;
+                let retry = fixture.chain.sign(&key_pair(seed), [claim.into()], at);
+                assert_eq!(fixture.chain.commit_at(at, vec![retry]), [false]);
+                let rejected = fixture.chain.committed(fixture.chain.height());
+                let (_, output) = rejected.block().network_output_at(0).unwrap();
+                assert_eq!(
+                    output.result.as_ref().unwrap_err(),
+                    &TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+                        InstructionExecutionError::InvariantViolation(
+                            "signed fee reward claim has no eligible reserved credit".into(),
+                        ),
+                    ))
+                );
+            }
         }
     }
     // One later certified block compacts the final signed claim only after its
@@ -1160,6 +1451,7 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
     let key = validation_fee_reward_state_key(&fixture.binding, "State").unwrap();
     let final_state: ValidationFeeRewardsState =
         norito::decode_from_bytes(view.world.smart_contract_state.get(&key).unwrap()).unwrap();
+    fixture.assert_supply_preserved(&view.world);
     assert_eq!(final_state.reserved_xor, 0);
     assert_eq!(final_state.next_allocation, 1);
     assert_eq!(
@@ -1176,28 +1468,120 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
             .is_none()
     );
     for validator in &validators {
-        let principal_asset = AssetId::new(fixture.pool.xor.clone(), validator.clone());
-        assert_eq!(
-            view.world.public_lane_stake_reserves.get(&principal_asset),
-            Some(&Quantity::from(100_u32))
-        );
+        let recipient = AssetId::new(fixture.pool.xor.clone(), validator.clone());
         let (_, expected) = expected_claims
             .iter()
             .find(|(seed, _)| account(*seed) == *validator)
             .unwrap();
         assert_eq!(
-            view.world.assets.get(&principal_asset).unwrap().as_ref(),
-            &Quantity::from(100_u32)
-                .checked_add(&expected.parse::<Quantity>().unwrap())
-                .unwrap()
+            view.world.assets.get(&recipient).unwrap().as_ref(),
+            &expected.parse::<Quantity>().unwrap()
         );
     }
     crate::state::validate_public_lane_stake_reserves_for_restore(&view.world)
         .expect("every withdrawal leaves both validators' original funded principal reserved");
     drop(view);
     if two_validators {
+        // Pin the original closing decision independently of the recovering
+        // node that will serve the archived receipts.
+        let anchor = opening_checkpoint.map(|opening_checkpoint| FeeEvidenceTrustAnchorV1 {
+            network_id: fixture.chain.network_id(),
+            opening_checkpoint,
+            closing_height: fixture.chain.height(),
+            closing_block_hash: fixture.chain.committed(fixture.chain.height()).block_hash(),
+        });
         // Replay every original signed withdrawal, then replay the same suffix
         // again to prove no second payment or entitlement can be fabricated.
-        let _replayed_claims = replay_scheduled_reward_fixture(&fixture);
+        let replayed_claims = replay_scheduled_reward_fixture(&fixture);
+        if let Some(anchor) = anchor {
+            assert_replayed_reward_window(
+                &replayed_claims,
+                &anchor,
+                &validators,
+                expected_xor_minor,
+                &expected_claims,
+            );
+        }
+    }
+}
+
+#[inline(never)]
+fn assert_replayed_reward_window(
+    replayed: &ScheduledRewardFixture,
+    anchor: &FeeEvidenceTrustAnchorV1,
+    validators: &[AccountId],
+    expected_xor_minor: u128,
+    expected_claims: &[(u8, &str)],
+) {
+    use crate::query::native_receipts::fee_evidence_window_proof;
+    use crate::validation_fee_rewards::{claim_evidence::SignedClaims, minor_units};
+    use iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier;
+
+    let proof = fee_evidence_window_proof(&replayed.chain.state().view(), anchor)
+        .expect("replay retains the complete certified window after hot receipts retire");
+    let bytes = norito::encode_canonical(&proof).unwrap();
+    let window: FeeEvidenceWindowProofV1 = norito::decode_canonical(&bytes).unwrap();
+    window.verify(anchor).expect("portable native fee window");
+
+    let checkpoint = &anchor.opening_checkpoint;
+    let mut verifier = SumeragiFinalityVerifier::from_trusted_checkpoint(
+        checkpoint,
+        &anchor.network_id,
+        checkpoint.chain_id(),
+    )
+    .unwrap();
+    let mut signed = SignedClaims::default();
+    let mut custody = Vec::new();
+    let mut funding = Vec::new();
+    let mut pages = Vec::new();
+    let mut claims = Vec::new();
+    for (index, block) in window.blocks.iter().enumerate() {
+        if index > 0 {
+            let verified = verifier.verify(&block.finality).unwrap();
+            signed
+                .observe(&verified, &block.evidence.records, &anchor.network_id)
+                .unwrap();
+        }
+        for record in &block.evidence.records {
+            match &record.payload {
+                FeeEvidencePayloadV1::RewardCustody(snapshot) => {
+                    assert_eq!(snapshot.binding, replayed.binding);
+                    custody.push((
+                        snapshot.state.pending_sbd_total,
+                        snapshot.state.reserved_xor,
+                        snapshot.reward_pool_xor_minor,
+                    ));
+                }
+                FeeEvidencePayloadV1::RewardAllocation(allocation) => {
+                    funding.push((allocation.sbd_minor, allocation.xor_minor));
+                }
+                FeeEvidencePayloadV1::RewardEntitlement(page) => {
+                    pages.push(page.validator.clone());
+                }
+                FeeEvidencePayloadV1::RewardClaim(claim) => {
+                    assert!(signed.paid(claim.sequence));
+                    assert_eq!(claim.beneficiary_id, claim.account_id);
+                    claims.push((index, claim));
+                }
+                _ => (),
+            }
+        }
+    }
+    assert_eq!(custody.len(), window.blocks.len());
+    assert_eq!(custody[0], (1_000, 0, 0));
+    assert_eq!(custody[1], (0, expected_xor_minor, expected_xor_minor));
+    assert_eq!(custody.last(), Some(&(0, 0, 0)));
+    assert_eq!(funding, [(1_000, expected_xor_minor)]);
+    assert_eq!(pages, validators);
+    assert_eq!(claims.len(), expected_claims.len());
+    let paid_at = claims[0].0;
+    assert_eq!(custody[paid_at + 1], custody[paid_at], "retry moved funds");
+    for ((_, claim), &(seed, amount)) in claims.into_iter().zip(expected_claims) {
+        assert_eq!(signed.replayed(claim.sequence), seed == 2);
+        assert_eq!(claim.account_id, account(seed));
+        assert_eq!(
+            claim.xor_minor,
+            minor_units(&amount.parse().unwrap(), 9).unwrap()
+        );
     }
 }

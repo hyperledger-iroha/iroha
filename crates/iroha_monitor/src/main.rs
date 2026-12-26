@@ -1,4 +1,9 @@
 //! Animated Iroha monitor with torii ASCII art and festival metrics.
+//!
+//! The intro and interactive UI require both stdin and stdout to be terminals.
+//! Interactive updates share a short redraw window independent of polling.
+//! Redirecting either stream selects headless summaries with the same frame cap
+//! as a terminal setup failure.
 mod ascii;
 mod etenraku;
 mod fetch;
@@ -11,8 +16,8 @@ mod synth;
 mod theme;
 use crate::{
     fetch::{
-        NoticeLevel, PeerFetcher, PeerNotice, PeerSnapshot, PeerUpdate, STATUS_BODY_LIMIT,
-        StatusPayload, spawn_stub_cluster,
+        NoticeLevel, PeerFetcher, PeerSnapshot, PeerUpdate, STATUS_BODY_LIMIT, StatusPayload,
+        spawn_stub_cluster,
     },
     theme::{ThemeIntro, ThemeOptions},
 };
@@ -24,12 +29,13 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, Wrap},
 };
 use std::{
     collections::VecDeque,
-    io::{self, Write},
+    io::{self, IsTerminal as _, Write},
+    ops::Range,
     time::Duration,
 };
 use tokio::{signal, sync::mpsc, time, time::MissedTickBehavior};
@@ -89,14 +95,15 @@ struct Args {
     /// Set the ASCII art palette (night, dawn, sakura)
     #[arg(long = "art-theme", value_enum, default_value_t = ArtThemeArg::Night)]
     art_theme: ArtThemeArg,
-    /// Maximum frames to render when the monitor falls back to headless mode (0 = unlimited)
+    /// Maximum frames in headless mode, including redirected input or output (0 = unlimited)
     #[arg(long = "headless-max-frames")]
     headless_max_frames: Option<u64>,
 }
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let theme_playback = if args.no_theme {
+    let interactive = interactive_terminal(io::stdin().is_terminal(), io::stdout().is_terminal());
+    let theme_playback = if args.no_theme || !interactive {
         None
     } else {
         let intro = ThemeIntro::new();
@@ -123,7 +130,7 @@ async fn main() -> Result<()> {
         speed: args.art_speed,
         theme: args.art_theme.into(),
     };
-    let monitor_result = run_monitor(&args, endpoints, ascii_config).await;
+    let monitor_result = run_monitor(&args, endpoints, ascii_config, interactive).await;
     if let Some(mut playback) = theme_playback {
         playback.stop().await;
     }
@@ -211,6 +218,9 @@ const MONITOR_THEME: MonitorTheme = MonitorTheme {
     selected_bg: Color::Rgb(94, 211, 255),
     selected_fg: Color::Black,
 };
+fn interactive_terminal(stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    stdin_is_terminal && stdout_is_terminal
+}
 fn headless_limit_from_args(args: &Args) -> Option<usize> {
     match args.headless_max_frames {
         Some(0) => None,
@@ -222,27 +232,30 @@ async fn run_monitor(
     args: &Args,
     endpoints: Vec<String>,
     ascii_config: ascii::AsciiConfig,
+    interactive: bool,
 ) -> Result<()> {
     let refresh = Duration::from_millis(args.refresh_ms.max(200));
-    let headless_limit = headless_limit_from_args(args);
+    let headless = |endpoints| {
+        let limit = headless_limit_from_args(args);
+        if let Some(limit) = limit {
+            eprintln!(
+                "iroha_monitor: automatic exit after {limit} headless frame(s); pass --headless-max-frames 0 to keep running"
+            );
+        }
+        run_monitor_headless(endpoints, refresh, ascii_config, args.show_gas_trend, limit)
+    };
+    if !interactive {
+        eprintln!(
+            "iroha_monitor: stdin or stdout is redirected, falling back to headless output. Press Ctrl+C to exit."
+        );
+        return headless(endpoints).await;
+    }
     if let Err(err) = crossterm::terminal::enable_raw_mode() {
         if should_fallback_to_headless(&err) {
             eprintln!(
                 "iroha_monitor: terminal raw mode unavailable ({err}); falling back to headless output. Press Ctrl+C to exit."
             );
-            if let Some(limit) = headless_limit {
-                eprintln!(
-                    "iroha_monitor: automatic exit after {limit} headless frame(s); pass --headless-max-frames 0 to keep running"
-                );
-            }
-            return run_monitor_headless(
-                endpoints,
-                refresh,
-                ascii_config,
-                args.show_gas_trend,
-                headless_limit,
-            )
-            .await;
+            return headless(endpoints).await;
         }
         return Err(err.into());
     }
@@ -253,19 +266,7 @@ async fn run_monitor(
             eprintln!(
                 "iroha_monitor: alternate-screen access denied ({err}); using headless fallback. Press Ctrl+C to exit."
             );
-            if let Some(limit) = headless_limit {
-                eprintln!(
-                    "iroha_monitor: automatic exit after {limit} headless frame(s); pass --headless-max-frames 0 to keep running"
-                );
-            }
-            return run_monitor_headless(
-                endpoints,
-                refresh,
-                ascii_config,
-                args.show_gas_trend,
-                headless_limit,
-            )
-            .await;
+            return headless(endpoints).await;
         }
         return Err(err.into());
     }
@@ -399,50 +400,63 @@ async fn run_monitor_loop(
     let (tx_input, mut rx_input) = mpsc::channel::<InputEvent>(16);
     spawn_input_listener(tx_input);
     loop {
-        tokio::select! {
-            update = fetcher.recv() => {
-                if let Some(update) = update {
-                    app.update_peer(update);
-                } else {
-                    break;
-                }
-            }
-            Some(input) = rx_input.recv() => {
-                match input {
-                    InputEvent::Key(code, modifiers) => {
-                        if app.handle_key(code, modifiers) {
-                            break;
-                        }
-                        if let Err(err) = terminal.draw(|frame| render_ui(frame, &app)) {
-                            return Err(err.into());
-                        }
-                    }
-                    InputEvent::Resize => {
-                        terminal.clear()?;
-                        if let Err(err) = terminal.draw(|frame| render_ui(frame, &app)) {
-                            return Err(err.into());
-                        }
-                    }
-                }
-            }
-            _ = ticker.tick() => {
-                app.advance_animation();
-                if let Err(err) = terminal.draw(|frame| render_ui(frame, &app)) {
-                    return Err(err.into());
-                }
-            }
-            _ = signal::ctrl_c() => {
-                break;
-            }
+        match next_frame(&mut app, &mut fetcher, &mut rx_input, &mut ticker).await {
+            FrameAction::Quit => break,
+            FrameAction::Resize => terminal.clear()?,
+            FrameAction::Draw => {}
         }
+        terminal.draw(|frame| render_ui(frame, &app))?;
     }
     Ok(())
+}
+
+enum FrameAction {
+    Draw,
+    Resize,
+    Quit,
+}
+
+/// Batch updates from the same poll, including the animation tick, into one
+/// frame. The first event sets the deadline so later updates cannot postpone
+/// it. Input always draws immediately and includes any pending updates.
+async fn next_frame(
+    app: &mut AppState,
+    fetcher: &mut PeerFetcher,
+    input: &mut mpsc::Receiver<InputEvent>,
+    ticker: &mut time::Interval,
+) -> FrameAction {
+    const FRAME_WINDOW: Duration = Duration::from_millis(33);
+    let mut pending = false;
+    let mut redraw = std::pin::pin!(time::sleep(Duration::ZERO));
+    loop {
+        tokio::select! {
+            update = fetcher.recv() => {
+                let Some(update) = update else { return FrameAction::Quit };
+                app.update_peer(update);
+            }
+            Some(event) = input.recv() => {
+                return match event {
+                    InputEvent::Key(code, modifiers) if app.handle_key(code, modifiers) => FrameAction::Quit,
+                    InputEvent::Key(..) => FrameAction::Draw,
+                    InputEvent::Resize => FrameAction::Resize,
+                };
+            }
+            _ = ticker.tick() => app.advance_animation(),
+            _ = &mut redraw, if pending => return FrameAction::Draw,
+            _ = signal::ctrl_c() => return FrameAction::Quit,
+        }
+        if !pending {
+            redraw.as_mut().reset(time::Instant::now() + FRAME_WINDOW);
+            pending = true;
+        }
+    }
 }
 const MAX_GAS_HISTORY: usize = 180;
 struct AppState {
     refresh: Duration,
     ascii: ascii::AsciiAnimator,
     peers: Vec<PeerSlot>,
+    // Always a visible peer, or None when the current filters hide every peer.
     focus: Option<usize>,
     events: VecDeque<EventEntry>,
     show_gas_trend: bool,
@@ -468,8 +482,8 @@ impl AppState {
         Self {
             refresh,
             ascii: ascii::AsciiAnimator::with_config(ascii_config),
+            focus: (!peers.is_empty()).then_some(0),
             peers,
-            focus: (!events.is_empty()).then_some(0),
             events,
             show_gas_trend,
             gas_history: VecDeque::with_capacity(MAX_GAS_HISTORY),
@@ -501,98 +515,83 @@ impl AppState {
         }
     }
     fn update_peer(&mut self, update: PeerUpdate) {
-        if let Some(slot) = self.peers.get_mut(update.index) {
-            slot.update(update.snapshot, &mut self.events);
+        let Some(slot) = self.peers.get_mut(update.index) else {
+            return;
+        };
+        slot.update(update.snapshot, &mut self.events);
+        // Only this peer can have entered or left the visible set.
+        if self.focus == Some(update.index) {
+            self.normalize_focus();
+        } else if self.focus.is_none() && self.is_visible(update.index) {
+            self.focus = Some(update.index);
         }
-        self.normalize_focus();
     }
-    fn focus_next(&mut self) {
+    fn focus_position(&self, visible: &[usize]) -> usize {
+        self.focus
+            .and_then(|index| visible.iter().position(|&candidate| candidate == index))
+            .unwrap_or(0)
+    }
+    fn move_focus(&mut self, step: FocusStep) {
         let visible = self.visible_peer_indices();
         if visible.is_empty() {
             return;
         }
-        let current = self.selected_index();
-        let pos = current
-            .and_then(|index| visible.iter().position(|&candidate| candidate == index))
-            .unwrap_or(0);
-        self.focus = Some(visible[(pos + 1) % visible.len()]);
-    }
-    fn focus_prev(&mut self) {
-        let visible = self.visible_peer_indices();
-        if visible.is_empty() {
-            return;
-        }
-        let current = self.selected_index();
-        let pos = current
-            .and_then(|index| visible.iter().position(|&candidate| candidate == index))
-            .unwrap_or(0);
-        let prev = if pos == 0 { visible.len() - 1 } else { pos - 1 };
-        self.focus = Some(visible[prev]);
+        let pos = self.focus_position(&visible);
+        let next = match step {
+            FocusStep::Next => (pos + 1) % visible.len(),
+            FocusStep::Previous => pos.checked_sub(1).unwrap_or(visible.len() - 1),
+        };
+        self.focus = Some(visible[next]);
     }
     fn ascii_lines(&self, width: u16, max_lines: Option<u16>) -> Vec<String> {
         let limit = max_lines.map(usize::from);
         self.ascii.frame_with_height(width, limit)
     }
-    fn show_gas_trend(&self) -> bool {
-        self.show_gas_trend
-    }
     fn gas_history(&self) -> impl Iterator<Item = u64> + '_ {
         self.gas_history.iter().copied()
     }
+    fn matching_peers(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.peers.len()).filter(|&index| self.is_visible(index))
+    }
     fn visible_peer_indices(&self) -> Vec<usize> {
-        let mut visible = (0..self.peers.len())
-            .filter(|&index| {
-                let slot = &self.peers[index];
-                (!self.filter_issues_only || !matches!(peer_health(slot), PeerHealth::Healthy))
-                    && self.matches_search(slot)
-            })
-            .collect::<Vec<_>>();
+        let mut visible: Vec<_> = self.matching_peers().collect();
         visible.sort_by(|&left, &right| self.compare_peers(left, right));
         visible
     }
-    fn matches_search(&self, slot: &PeerSlot) -> bool {
+    fn is_visible(&self, index: usize) -> bool {
+        let slot = &self.peers[index];
+        if self.filter_issues_only && matches!(peer_health(slot), PeerHealth::Healthy) {
+            return false;
+        }
         if self.search_query.is_empty() {
             return true;
         }
-        let needle = self.search_query.to_ascii_lowercase();
-        slot.display_name().to_ascii_lowercase().contains(&needle)
-            || slot.endpoint.to_ascii_lowercase().contains(&needle)
+        let needle = self.search_query.as_bytes();
+        let matches = |text: &str| {
+            text.as_bytes()
+                .windows(needle.len())
+                .any(|part| part.eq_ignore_ascii_case(needle))
+        };
+        matches(&slot.endpoint) || slot.alias().is_some_and(matches)
     }
     fn compare_peers(&self, left: usize, right: usize) -> std::cmp::Ordering {
-        let left_slot = &self.peers[left];
-        let right_slot = &self.peers[right];
+        let (left, right) = (&self.peers[left], &self.peers[right]);
+        let by_health = || peer_health_rank(right).cmp(&peer_health_rank(left));
+        let by_height = || right.latest_height().cmp(&left.latest_height());
+        let by_name = || left.display_name().cmp(right.display_name());
         match self.sort {
-            PeerSort::Health => peer_health_rank(right_slot)
-                .cmp(&peer_health_rank(left_slot))
-                .then_with(|| right_slot.latest_height().cmp(&left_slot.latest_height()))
-                .then_with(|| left_slot.display_name().cmp(&right_slot.display_name())),
-            PeerSort::Height => right_slot
-                .latest_height()
-                .cmp(&left_slot.latest_height())
-                .then_with(|| peer_health_rank(right_slot).cmp(&peer_health_rank(left_slot)))
-                .then_with(|| left_slot.display_name().cmp(&right_slot.display_name())),
-            PeerSort::Latency => right_slot
+            PeerSort::Health => by_health().then_with(by_height).then_with(by_name),
+            PeerSort::Height => by_height().then_with(by_health).then_with(by_name),
+            PeerSort::Latency => right
                 .latency_millis()
-                .cmp(&left_slot.latency_millis())
-                .then_with(|| peer_health_rank(right_slot).cmp(&peer_health_rank(left_slot)))
-                .then_with(|| left_slot.display_name().cmp(&right_slot.display_name())),
-            PeerSort::Name => left_slot
-                .display_name()
-                .cmp(&right_slot.display_name())
-                .then_with(|| right_slot.latest_height().cmp(&left_slot.latest_height())),
+                .cmp(&left.latency_millis())
+                .then_with(by_health)
+                .then_with(by_name),
+            PeerSort::Name => by_name().then_with(by_height),
         }
-    }
-    fn selected_index(&self) -> Option<usize> {
-        let visible = self.visible_peer_indices();
-        if visible.is_empty() {
-            return None;
-        }
-        self.focus
-            .filter(|idx| visible.iter().any(|candidate| candidate == idx))
-            .or_else(|| visible.first().copied())
     }
     fn selected_peer(&self) -> Option<(usize, &PeerSlot)> {
-        let idx = self.selected_index()?;
+        let idx = self.focus?;
         Some((idx, &self.peers[idx]))
     }
     fn latest_event(&self) -> Option<&str> {
@@ -648,8 +647,10 @@ impl AppState {
         }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
-            KeyCode::Char('n') | KeyCode::Right | KeyCode::Down => self.focus_next(),
-            KeyCode::Char('p') | KeyCode::Left | KeyCode::Up => self.focus_prev(),
+            KeyCode::Char('n') | KeyCode::Right | KeyCode::Down => self.move_focus(FocusStep::Next),
+            KeyCode::Char('p') | KeyCode::Left | KeyCode::Up => {
+                self.move_focus(FocusStep::Previous)
+            }
             KeyCode::Char('s') => self.cycle_sort(),
             KeyCode::Char('f') => self.toggle_issue_filter(),
             KeyCode::Char('/') => self.begin_search(),
@@ -657,6 +658,13 @@ impl AppState {
             _ => {}
         }
         false
+    }
+    fn filter_label(&self) -> &'static str {
+        if self.filter_issues_only {
+            "issues"
+        } else {
+            "all"
+        }
     }
     fn search_status(&self) -> String {
         if self.search_query.is_empty() {
@@ -672,8 +680,19 @@ impl AppState {
         }
     }
     fn normalize_focus(&mut self) {
-        self.focus = self.selected_index();
+        if !self.focus.is_some_and(|index| self.is_visible(index)) {
+            // min_by preserves the first equal peer, like the stable table sort.
+            let first = self
+                .matching_peers()
+                .min_by(|&left, &right| self.compare_peers(left, right));
+            self.focus = first;
+        }
     }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusStep {
+    Next,
+    Previous,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PeerSort {
@@ -754,22 +773,20 @@ impl PeerHealth {
 struct PeerSlot {
     endpoint: String,
     latest: Option<PeerSnapshot>,
-    current_alert: Option<PeerNotice>,
 }
 impl PeerSlot {
     fn new(endpoint: String) -> Self {
         Self {
             endpoint,
             latest: None,
-            current_alert: None,
         }
     }
     fn update(&mut self, snapshot: PeerSnapshot, events: &mut VecDeque<EventEntry>) {
         let name = snapshot
             .status
             .as_ref()
-            .and_then(|s| s.alias.clone())
-            .unwrap_or_else(|| self.endpoint.clone());
+            .and_then(|s| s.alias.as_deref())
+            .unwrap_or(&self.endpoint);
         let was_online = self
             .latest
             .as_ref()
@@ -794,9 +811,10 @@ impl PeerSlot {
                 format!("{name}: telemetry restored"),
             );
         }
-        let next_alert = snapshot.primary_notice().cloned();
-        if next_alert != self.current_alert {
-            match (&self.current_alert, &next_alert) {
+        let current_alert = self.latest.as_ref().and_then(PeerSnapshot::primary_notice);
+        let next_alert = snapshot.primary_notice();
+        if next_alert != current_alert {
+            match (current_alert, next_alert) {
                 (_, Some(alert)) => {
                     push_event(
                         events,
@@ -814,14 +832,13 @@ impl PeerSlot {
                 _ => {}
             }
         }
-        self.current_alert = next_alert;
         self.latest = Some(snapshot);
     }
-    fn display_name(&self) -> String {
-        self.latest
-            .as_ref()
-            .and_then(|snap| snap.status.as_ref()?.alias.clone())
-            .unwrap_or_else(|| self.endpoint.clone())
+    fn alias(&self) -> Option<&str> {
+        self.latest.as_ref()?.status.as_ref()?.alias.as_deref()
+    }
+    fn display_name(&self) -> &str {
+        self.alias().unwrap_or(&self.endpoint)
     }
     fn latest_height(&self) -> u64 {
         self.latest
@@ -882,15 +899,14 @@ fn render_ui(frame: &mut ratatui::Frame<'_>, app: &AppState) {
         render_compact_ui(frame, app);
         return;
     }
-    let footer_height = 1u16.min(size.height);
-    let header_height = if size.height >= 30 { 8 } else { 7 }.min(size.height);
-    let body_height = size.height.saturating_sub(header_height + footer_height);
+    let header_height = if size.height >= 30 { 8 } else { 7 };
+    let body_height = size.height - header_height - 1;
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_height),
             Constraint::Length(body_height),
-            Constraint::Length(footer_height),
+            Constraint::Length(1),
         ])
         .split(size);
     if layout[0].width >= 110 {
@@ -908,7 +924,7 @@ fn render_ui(frame: &mut ratatui::Frame<'_>, app: &AppState) {
         .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
         .split(layout[1]);
     render_peer_table(frame, body_split[0], app);
-    let side_constraints = if app.show_gas_trend() && body_split[1].height >= 17 {
+    let side_constraints = if app.show_gas_trend && body_split[1].height >= 17 {
         vec![
             Constraint::Length(7),
             Constraint::Min(6),
@@ -922,15 +938,11 @@ fn render_ui(frame: &mut ratatui::Frame<'_>, app: &AppState) {
         .constraints(side_constraints)
         .split(body_split[1]);
     render_focus_panel(frame, side_split[0], app);
-    if side_split.len() >= 2 {
-        render_events(frame, side_split[1], app);
+    render_events(frame, side_split[1], app);
+    if let Some(&trend) = side_split.get(2) {
+        render_gas_trend(frame, trend, app);
     }
-    if side_split.len() >= 3 {
-        render_gas_trend(frame, side_split[2], app);
-    }
-    if footer_height > 0 {
-        render_footer(frame, layout[2], app);
-    }
+    render_footer(frame, layout[2], app);
 }
 fn format_summary_text(app: &AppState) -> String {
     let stats = collect_summary(app);
@@ -946,39 +958,24 @@ fn format_summary_text(app: &AppState) -> String {
         compact_u64(stats.approved),
         compact_u64(stats.rejected),
         compact_u64(stats.gas),
-        stats
-            .avg_latency_ms
-            .map_or_else(|| "-".to_string(), |value| format!("{value} ms")),
+        metric_with_unit(stats.avg_latency_ms, " ms"),
         app.refresh.as_millis()
     )
 }
-fn peer_table_title(
-    app: &AppState,
-    visible: &[usize],
-    start: usize,
-    end: usize,
-    capacity: usize,
-) -> String {
-    if visible.is_empty() {
+fn peer_table_title(app: &AppState, total: usize, window: &Range<usize>) -> String {
+    if total == 0 {
         if app.peers.is_empty() {
             return "Peer Mesh".to_string();
         }
         return format!("Peer Mesh  no matches  {}", app.search_status());
     }
-    let row_span = if capacity == 0 {
-        format!("1-{}", visible.len().min(1))
-    } else {
-        format!("{}-{end}", start + 1)
-    };
+    // A header-only table still names the first matching row.
     format!(
-        "Peer Mesh  rows {row_span}/{}  sort {}  filter {}  {}",
-        visible.len(),
+        "Peer Mesh  rows {}-{}/{total}  sort {}  filter {}  {}",
+        window.start + 1,
+        window.end.max(1),
         app.sort.label(),
-        if app.filter_issues_only {
-            "issues"
-        } else {
-            "all"
-        },
+        app.filter_label(),
         app.search_status()
     )
 }
@@ -995,21 +992,30 @@ fn paint_background(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect)
         area,
     );
 }
+fn panel_style(foreground: Color) -> Style {
+    Style::default().fg(foreground).bg(MONITOR_THEME.panel)
+}
 fn panel_block(title: impl Into<String>, border: Color) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border))
-        .style(
-            Style::default()
-                .fg(MONITOR_THEME.text)
-                .bg(MONITOR_THEME.panel),
-        )
+        .style(panel_style(MONITOR_THEME.text))
         .title(Span::styled(
             title.into(),
             Style::default()
                 .fg(MONITOR_THEME.title)
                 .add_modifier(Modifier::BOLD),
         ))
+}
+fn text_panel<'a>(
+    title: impl Into<String>,
+    border: Color,
+    content: impl Into<Text<'a>>,
+) -> Paragraph<'a> {
+    Paragraph::new(content)
+        .block(panel_block(title, border))
+        .style(panel_style(MONITOR_THEME.text))
+        .wrap(Wrap { trim: true })
 }
 fn label_span(label: impl Into<String>) -> Span<'static> {
     Span::styled(
@@ -1031,18 +1037,21 @@ fn muted_span(value: impl Into<String>) -> Span<'static> {
 fn separator_span() -> Span<'static> {
     Span::styled("  |  ", Style::default().fg(MONITOR_THEME.border))
 }
-fn push_metric(
-    spans: &mut Vec<Span<'static>>,
-    label: &'static str,
-    value: impl Into<String>,
-    color: Color,
-) {
-    if !spans.is_empty() {
-        spans.push(separator_span());
+fn metric_line<const N: usize>(metrics: [(&'static str, String, Color); N]) -> Line<'static> {
+    let mut spans = Vec::with_capacity(4 * N);
+    for (label, value, color) in metrics {
+        if !spans.is_empty() {
+            spans.push(separator_span());
+        }
+        spans.extend([label_span(label), Span::raw(" "), value_span(value, color)]);
     }
-    spans.push(label_span(label));
-    spans.push(Span::raw(" "));
-    spans.push(value_span(value.into(), color));
+    Line::from(spans)
+}
+fn compact_metric(value: Option<u64>) -> String {
+    value.map_or_else(|| "-".into(), compact_u64)
+}
+fn metric_with_unit(value: Option<impl std::fmt::Display>, unit: &str) -> String {
+    value.map_or_else(|| "-".into(), |value| format!("{value}{unit}"))
 }
 fn health_color(health: PeerHealth) -> Color {
     match health {
@@ -1062,135 +1071,61 @@ fn event_color(severity: EventSeverity) -> Color {
 }
 fn overview_lines(app: &AppState) -> Vec<Line<'static>> {
     let stats = collect_summary(app);
+    let theme = &MONITOR_THEME;
+    let online = format!("{}/{} online", stats.online, stats.peer_count);
+    let blocks = format!(
+        "{} blocks / {} non-empty",
+        compact_u64(stats.blocks),
+        compact_u64(stats.non_empty)
+    );
+    let txs = format!(
+        "{} ok / {} rej",
+        compact_u64(stats.approved),
+        compact_u64(stats.rejected)
+    );
+    let filter_color = if app.filter_issues_only {
+        theme.warning
+    } else {
+        theme.text
+    };
+    let search_color = if app.search_editing {
+        theme.accent
+    } else {
+        theme.text
+    };
     vec![
-        overview_network_line(&stats),
-        overview_ledger_line(&stats),
-        overview_flow_line(&stats),
-        overview_view_line(app),
+        metric_line([
+            ("NETWORK", online, theme.accent),
+            ("OK", stats.healthy.to_string(), theme.healthy),
+            ("WARN", stats.degraded.to_string(), theme.warning),
+            ("DOWN", stats.offline.to_string(), theme.danger),
+            ("REPORTED", stats.reported.to_string(), theme.text),
+        ]),
+        metric_line([
+            ("LEDGER", blocks, theme.text),
+            ("QUEUE", compact_u64(stats.queue), theme.accent_alt),
+        ]),
+        metric_line([
+            ("FLOW", txs, theme.text),
+            ("GAS", compact_u64(stats.gas), theme.accent),
+            (
+                "AVG LAT",
+                metric_with_unit(stats.avg_latency_ms, " ms"),
+                theme.text,
+            ),
+        ]),
+        metric_line([
+            ("VIEW", format!("sort {}", app.sort.label()), theme.text),
+            ("FILTER", app.filter_label().into(), filter_color),
+            ("SEARCH", app.search_status(), search_color),
+            (
+                "REFRESH",
+                format!("{} ms", app.refresh.as_millis()),
+                theme.muted,
+            ),
+        ]),
         overview_focus_line(app),
     ]
-}
-fn overview_network_line(stats: &SummaryStats) -> Line<'static> {
-    let mut network = Vec::new();
-    push_metric(
-        &mut network,
-        "NETWORK",
-        format!("{}/{} online", stats.online, stats.peer_count),
-        MONITOR_THEME.accent,
-    );
-    push_metric(
-        &mut network,
-        "OK",
-        stats.healthy.to_string(),
-        MONITOR_THEME.healthy,
-    );
-    push_metric(
-        &mut network,
-        "WARN",
-        stats.degraded.to_string(),
-        MONITOR_THEME.warning,
-    );
-    push_metric(
-        &mut network,
-        "DOWN",
-        stats.offline.to_string(),
-        MONITOR_THEME.danger,
-    );
-    push_metric(
-        &mut network,
-        "REPORTED",
-        stats.reported.to_string(),
-        MONITOR_THEME.text,
-    );
-    Line::from(network)
-}
-fn overview_ledger_line(stats: &SummaryStats) -> Line<'static> {
-    let mut ledger = Vec::new();
-    push_metric(
-        &mut ledger,
-        "LEDGER",
-        format!(
-            "{} blocks / {} non-empty",
-            compact_u64(stats.blocks),
-            compact_u64(stats.non_empty)
-        ),
-        MONITOR_THEME.text,
-    );
-    push_metric(
-        &mut ledger,
-        "QUEUE",
-        compact_u64(stats.queue),
-        MONITOR_THEME.accent_alt,
-    );
-    Line::from(ledger)
-}
-fn overview_flow_line(stats: &SummaryStats) -> Line<'static> {
-    let mut flow = Vec::new();
-    push_metric(
-        &mut flow,
-        "FLOW",
-        format!(
-            "{} ok / {} rej",
-            compact_u64(stats.approved),
-            compact_u64(stats.rejected)
-        ),
-        MONITOR_THEME.text,
-    );
-    push_metric(
-        &mut flow,
-        "GAS",
-        compact_u64(stats.gas),
-        MONITOR_THEME.accent,
-    );
-    push_metric(
-        &mut flow,
-        "AVG LAT",
-        stats
-            .avg_latency_ms
-            .map_or_else(|| "-".to_string(), |value| format!("{value} ms")),
-        MONITOR_THEME.text,
-    );
-    Line::from(flow)
-}
-fn overview_view_line(app: &AppState) -> Line<'static> {
-    let mut view = Vec::new();
-    push_metric(
-        &mut view,
-        "VIEW",
-        format!("sort {}", app.sort.label()),
-        MONITOR_THEME.text,
-    );
-    push_metric(
-        &mut view,
-        "FILTER",
-        if app.filter_issues_only {
-            "issues".to_string()
-        } else {
-            "all".to_string()
-        },
-        if app.filter_issues_only {
-            MONITOR_THEME.warning
-        } else {
-            MONITOR_THEME.text
-        },
-    );
-    push_metric(
-        &mut view,
-        "SEARCH",
-        app.search_status(),
-        if app.search_editing {
-            MONITOR_THEME.accent
-        } else {
-            MONITOR_THEME.text
-        },
-    );
-    push_metric(
-        &mut view,
-        "REFRESH",
-        format!("{} ms", app.refresh.as_millis()),
-        MONITOR_THEME.muted,
-    );
-    Line::from(view)
 }
 fn overview_focus_line(app: &AppState) -> Line<'static> {
     let mut focus = Vec::new();
@@ -1218,83 +1153,18 @@ fn render_peer_table(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect
         return;
     }
     let visible = app.visible_peer_indices();
-    let (start, end, capacity) = visible_peer_window(app, &visible, area.height);
-    let title = peer_table_title(app, &visible, start, end, capacity);
-    let header = Row::new(vec![
-        Cell::from("Peer"),
-        Cell::from("Height"),
-        Cell::from("Tx ok/rej"),
-        Cell::from("Q"),
-        Cell::from("Gas"),
-        Cell::from("RTT"),
-        Cell::from("Signal"),
-    ])
-    .style(
+    let window = visible_peer_window(app, &visible, area.height);
+    let title = peer_table_title(app, visible.len(), &window);
+    let header = Row::new(["Peer", "Height", "Tx ok/rej", "Q", "Gas", "RTT", "Signal"]).style(
         Style::default()
             .fg(MONITOR_THEME.selected_fg)
             .bg(MONITOR_THEME.accent)
             .add_modifier(Modifier::BOLD),
     );
-    let rows = visible
+    let rows = visible[window]
         .iter()
-        .skip(start)
-        .take(end.saturating_sub(start))
         .enumerate()
-        .map(|(row_offset, &idx)| {
-            let slot = &app.peers[idx];
-            let highlight = app.focus == Some(idx);
-            let (name, blocks, txs, queue, gas, latency, note, health) = peer_row_data(slot);
-            let health_color = health_color(health);
-            let mut row = Row::new(vec![
-                Cell::from(Span::styled(
-                    name,
-                    Style::default()
-                        .fg(if matches!(health, PeerHealth::Healthy) {
-                            MONITOR_THEME.title
-                        } else {
-                            health_color
-                        })
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Cell::from(Span::styled(
-                    blocks,
-                    Style::default().fg(MONITOR_THEME.text),
-                )),
-                Cell::from(Span::styled(txs, Style::default().fg(MONITOR_THEME.text))),
-                Cell::from(Span::styled(
-                    queue,
-                    Style::default().fg(MONITOR_THEME.accent_alt),
-                )),
-                Cell::from(Span::styled(gas, Style::default().fg(MONITOR_THEME.accent))),
-                Cell::from(Span::styled(
-                    latency,
-                    Style::default().fg(MONITOR_THEME.text),
-                )),
-                Cell::from(Span::styled(
-                    note,
-                    Style::default()
-                        .fg(health_color)
-                        .add_modifier(Modifier::BOLD),
-                )),
-            ]);
-            if highlight {
-                row = row.style(
-                    Style::default()
-                        .fg(MONITOR_THEME.selected_fg)
-                        .bg(MONITOR_THEME.selected_bg)
-                        .add_modifier(Modifier::BOLD),
-                );
-            } else {
-                let background = if row_offset % 2 == 0 {
-                    MONITOR_THEME.panel
-                } else {
-                    MONITOR_THEME.panel_alt
-                };
-                row = row.style(Style::default().fg(MONITOR_THEME.text).bg(background));
-            }
-            row
-        })
-        .collect::<Vec<_>>();
+        .map(|(offset, &idx)| peer_row(&app.peers[idx], app.focus == Some(idx), offset));
     let widths = [
         Constraint::Percentage(22),
         Constraint::Percentage(10),
@@ -1304,13 +1174,9 @@ fn render_peer_table(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect
         Constraint::Percentage(9),
         Constraint::Percentage(24),
     ];
-    let table = Table::new(rows, widths).header(header).block(
-        panel_block(title, MONITOR_THEME.border).style(
-            Style::default()
-                .fg(MONITOR_THEME.text)
-                .bg(MONITOR_THEME.panel),
-        ),
-    );
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(panel_block(title, MONITOR_THEME.border));
     frame.render_widget(table, area);
 }
 fn render_gas_trend(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, app: &AppState) {
@@ -1337,77 +1203,77 @@ fn render_gas_trend(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect,
     if data.is_empty() {
         let help = Paragraph::new("Waiting for gas metrics...")
             .block(block)
-            .style(
-                Style::default()
-                    .fg(MONITOR_THEME.muted)
-                    .bg(MONITOR_THEME.panel),
-            );
+            .style(panel_style(MONITOR_THEME.muted));
         frame.render_widget(help, area);
         return;
     }
     let spark = Sparkline::default()
         .block(block)
-        .style(
-            Style::default()
-                .fg(MONITOR_THEME.accent)
-                .bg(MONITOR_THEME.panel),
-        )
+        .style(panel_style(MONITOR_THEME.accent))
         .data(&data)
         .max(max);
     frame.render_widget(spark, area);
 }
-fn peer_row_data(
-    slot: &PeerSlot,
-) -> (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    PeerHealth,
-) {
+fn peer_row(slot: &PeerSlot, selected: bool, offset: usize) -> Row<'_> {
+    let theme = &MONITOR_THEME;
     let health = peer_health(slot);
-    let name = slot.display_name();
-    let mut blocks = "-".to_string();
-    let mut queue = "-".to_string();
-    let mut txs = "-".to_string();
-    let mut gas = "-".to_string();
-    let mut latency = "-".to_string();
-    let mut note = peer_note(slot);
-    if let Some(snapshot) = &slot.latest {
-        if let Some(status) = &snapshot.status {
-            if let Some(b) = status.blocks {
-                blocks = compact_u64(b);
-            }
-            let ok = status.txs_approved.unwrap_or(0);
-            let rej = status.txs_rejected.unwrap_or(0);
-            txs = format!("{}/{}", compact_u64(ok), compact_u64(rej));
-            if let Some(q) = status.queue_size {
-                queue = compact_u64(q);
-            }
-        }
-        if let Some(g) = snapshot.metrics.gas_used {
-            gas = compact_u64(g);
-        }
-        if let Some(lat) = snapshot.latency {
-            let millis = lat.as_millis();
-            latency = format!("{millis}ms");
-        }
+    let color = health_color(health);
+    let name_color = if health == PeerHealth::Healthy {
+        theme.title
     } else {
-        note = "waiting for first sample".to_string();
-    }
-    (
-        name,
-        blocks,
-        txs,
-        queue,
-        gas,
-        latency,
-        format!("{} {}", health.label(), note),
-        health,
-    )
+        color
+    };
+    let snapshot = slot.latest.as_ref();
+    let status = snapshot.and_then(|sample| sample.status.as_ref());
+    let txs = status.map_or_else(
+        || "-".into(),
+        |status| {
+            format!(
+                "{}/{}",
+                compact_u64(status.txs_approved.unwrap_or(0)),
+                compact_u64(status.txs_rejected.unwrap_or(0))
+            )
+        },
+    );
+    let blocks = compact_metric(status.and_then(|status| status.blocks));
+    let queue = compact_metric(status.and_then(|status| status.queue_size));
+    let gas = compact_metric(snapshot.and_then(|sample| sample.metrics.gas_used));
+    let latency = snapshot
+        .and_then(|sample| sample.latency)
+        .map(|value| value.as_millis());
+    let note = if snapshot.is_some() {
+        peer_note(slot)
+    } else {
+        "waiting for first sample".into()
+    };
+    let style = if selected {
+        Style::default()
+            .fg(theme.selected_fg)
+            .bg(theme.selected_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        let background = if offset.is_multiple_of(2) {
+            theme.panel
+        } else {
+            theme.panel_alt
+        };
+        Style::default().fg(theme.text).bg(background)
+    };
+    let plain = |value, color| Cell::from(Span::styled(value, Style::default().fg(color)));
+    let bold = |color| Style::default().fg(color).add_modifier(Modifier::BOLD);
+    Row::new([
+        Cell::from(Span::styled(slot.display_name(), bold(name_color))),
+        plain(blocks, theme.text),
+        plain(txs, theme.text),
+        plain(queue, theme.accent_alt),
+        plain(gas, theme.accent),
+        plain(metric_with_unit(latency, "ms"), theme.text),
+        Cell::from(Span::styled(
+            format!("{} {note}", health.label()),
+            bold(color),
+        )),
+    ])
+    .style(style)
 }
 fn render_events(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, app: &AppState) {
     if area.height < 3 || area.width < 20 {
@@ -1433,31 +1299,21 @@ fn render_events(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, ap
             })
             .collect()
     };
-    let events = Paragraph::new(lines)
-        .block(panel_block(
-            format!("Alerts & Activity  last {}", app.events.len()),
-            MONITOR_THEME.border,
-        ))
-        .style(
-            Style::default()
-                .fg(MONITOR_THEME.text)
-                .bg(MONITOR_THEME.panel),
-        )
-        .wrap(Wrap { trim: true });
+    let events = text_panel(
+        format!("Alerts & Activity  last {}", app.events.len()),
+        MONITOR_THEME.border,
+        lines,
+    );
     frame.render_widget(events, area);
 }
 fn render_compact_ui(frame: &mut ratatui::Frame<'_>, app: &AppState) {
     let size = frame.area();
-    paint_background(frame, size);
     if size.height < 8 || size.width < 42 {
-        let summary = Paragraph::new(format_summary_text(app))
-            .block(panel_block("Iroha Monitor", MONITOR_THEME.accent))
-            .style(
-                Style::default()
-                    .fg(MONITOR_THEME.text)
-                    .bg(MONITOR_THEME.panel),
-            )
-            .wrap(Wrap { trim: true });
+        let summary = text_panel(
+            "Iroha Monitor",
+            MONITOR_THEME.accent,
+            format_summary_text(app),
+        );
         frame.render_widget(summary, size);
         return;
     }
@@ -1485,17 +1341,11 @@ fn render_overview_panel(
     if area.height < 3 || area.width < 20 {
         return;
     }
-    let overview = Paragraph::new(overview_lines(app))
-        .block(panel_block(
-            "Iroha Monitor - Live Network",
-            MONITOR_THEME.accent,
-        ))
-        .style(
-            Style::default()
-                .fg(MONITOR_THEME.text)
-                .bg(MONITOR_THEME.panel),
-        )
-        .wrap(Wrap { trim: true });
+    let overview = text_panel(
+        "Iroha Monitor - Live Network",
+        MONITOR_THEME.accent,
+        overview_lines(app),
+    );
     frame.render_widget(overview, area);
 }
 fn render_banner_panel(
@@ -1512,82 +1362,65 @@ fn render_banner_panel(
     );
     let banner = Paragraph::new(banner_lines.join("\n"))
         .block(panel_block("Festival Signal", MONITOR_THEME.accent_alt))
-        .style(
-            Style::default()
-                .fg(MONITOR_THEME.muted)
-                .bg(MONITOR_THEME.panel),
-        );
+        .style(panel_style(MONITOR_THEME.muted));
     frame.render_widget(banner, area);
 }
 fn render_focus_panel(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, app: &AppState) {
     if area.height < 3 || area.width < 20 {
         return;
     }
-    let panel = Paragraph::new(focus_panel_lines(app))
-        .block(panel_block(focus_panel_title(app), focus_panel_border(app)))
-        .style(
-            Style::default()
-                .fg(MONITOR_THEME.text)
-                .bg(MONITOR_THEME.panel),
-        )
-        .wrap(Wrap { trim: true });
+    let (title, border, lines) = match app.selected_peer() {
+        Some((index, slot)) => {
+            let health = peer_health(slot);
+            (
+                format!("Selected Peer - {}", health.label()),
+                health_color(health),
+                selected_peer_focus_lines(app, index, slot, health),
+            )
+        }
+        None => {
+            let message = if app.peers.is_empty() {
+                "No peers configured"
+            } else {
+                "No peers match the current view"
+            };
+            (
+                "Selected Peer".to_string(),
+                MONITOR_THEME.border,
+                vec![Line::from(muted_span(message))],
+            )
+        }
+    };
+    let panel = text_panel(title, border, lines);
     frame.render_widget(panel, area);
 }
-fn focus_panel_lines(app: &AppState) -> Vec<Line<'static>> {
-    app.selected_peer().map_or_else(
-        || empty_focus_panel_lines(app),
-        |(index, slot)| selected_peer_focus_lines(app, index, slot),
-    )
-}
-fn focus_panel_border(app: &AppState) -> Color {
-    app.selected_peer()
-        .map_or(MONITOR_THEME.border, |(_, slot)| {
-            health_color(peer_health(slot))
-        })
-}
-fn focus_panel_title(app: &AppState) -> String {
-    app.selected_peer().map_or_else(
-        || "Selected Peer".to_string(),
-        |(_, slot)| format!("Selected Peer - {}", peer_health(slot).label()),
-    )
-}
-fn empty_focus_panel_lines(app: &AppState) -> Vec<Line<'static>> {
-    vec![Line::from(if app.peers.is_empty() {
-        muted_span("No peers configured")
-    } else {
-        muted_span("No peers match the current view")
-    })]
-}
-fn selected_peer_focus_lines(app: &AppState, index: usize, slot: &PeerSlot) -> Vec<Line<'static>> {
-    let health = peer_health(slot);
-    let status_color = health_color(health);
-    let mut rows = vec![
-        selected_peer_header_line(app, index, slot),
-        endpoint_line(slot),
-    ];
-    push_selected_peer_snapshot_lines(&mut rows, slot);
+fn selected_peer_focus_lines(
+    app: &AppState,
+    index: usize,
+    slot: &PeerSlot,
+    health: PeerHealth,
+) -> Vec<Line<'static>> {
+    let color = health_color(health);
+    let header = Line::from(vec![
+        label_span("PEER"),
+        Span::raw(" "),
+        value_span(slot.display_name(), MONITOR_THEME.title),
+        separator_span(),
+        value_span(health.label(), color),
+        Span::raw(format!("  {}/{}", index + 1, app.peers.len())),
+    ]);
+    let mut rows = vec![header, endpoint_line(slot)];
+    if let Some(snapshot) = &slot.latest
+        && let Some(status) = &snapshot.status
+    {
+        rows.extend(snapshot_lines(snapshot, status));
+    }
     rows.push(Line::from(vec![
         label_span("NOTE"),
         Span::raw(" "),
-        Span::styled(peer_note(slot), Style::default().fg(status_color)),
+        Span::styled(peer_note(slot), Style::default().fg(color)),
     ]));
     rows
-}
-fn selected_peer_header_line(app: &AppState, index: usize, slot: &PeerSlot) -> Line<'static> {
-    let health = peer_health(slot);
-    Line::from(vec![
-        label_span("PEER"),
-        Span::raw(" "),
-        Span::styled(
-            slot.display_name(),
-            Style::default()
-                .fg(MONITOR_THEME.title)
-                .add_modifier(Modifier::BOLD),
-        ),
-        separator_span(),
-        value_span(health.label(), health_color(health)),
-        Span::raw(format!("  {}/{}", index + 1, app.peers.len())),
-    ])
 }
 fn endpoint_line(slot: &PeerSlot) -> Line<'static> {
     Line::from(vec![
@@ -1599,102 +1432,47 @@ fn endpoint_line(slot: &PeerSlot) -> Line<'static> {
         ),
     ])
 }
-fn push_selected_peer_snapshot_lines(rows: &mut Vec<Line<'static>>, slot: &PeerSlot) {
-    if let Some(snapshot) = &slot.latest
-        && let Some(status) = &snapshot.status
-    {
-        let mut ledger = Vec::new();
-        push_metric(
-            &mut ledger,
-            "HEIGHT",
-            status.blocks.map_or_else(|| "-".to_string(), compact_u64),
-            MONITOR_THEME.text,
-        );
-        push_metric(
-            &mut ledger,
-            "TX",
-            format!(
-                "{} / {}",
-                status
-                    .txs_approved
-                    .map_or_else(|| "-".to_string(), compact_u64),
-                status
-                    .txs_rejected
-                    .map_or_else(|| "-".to_string(), compact_u64)
+fn snapshot_lines(snapshot: &PeerSnapshot, status: &StatusPayload) -> [Line<'static>; 3] {
+    let theme = &MONITOR_THEME;
+    let txs = format!(
+        "{} / {}",
+        compact_metric(status.txs_approved),
+        compact_metric(status.txs_rejected)
+    );
+    let latency = snapshot.latency.map(|value| value.as_millis());
+    [
+        metric_line([
+            ("HEIGHT", compact_metric(status.blocks), theme.text),
+            ("TX", txs, theme.text),
+            ("QUEUE", compact_metric(status.queue_size), theme.accent_alt),
+        ]),
+        metric_line([
+            ("LATENCY", metric_with_unit(latency, " ms"), theme.text),
+            (
+                "COMMIT",
+                metric_with_unit(status.commit_time_ms, " ms"),
+                theme.text,
             ),
-            MONITOR_THEME.text,
-        );
-        push_metric(
-            &mut ledger,
-            "QUEUE",
-            status
-                .queue_size
-                .map_or_else(|| "-".to_string(), compact_u64),
-            MONITOR_THEME.accent_alt,
-        );
-        rows.push(Line::from(ledger));
-        rows.push(selected_peer_timing_line(snapshot, status));
-        rows.push(selected_peer_resource_line(snapshot, status));
-    }
-}
-fn selected_peer_timing_line(snapshot: &PeerSnapshot, status: &StatusPayload) -> Line<'static> {
-    let mut timing = Vec::new();
-    push_metric(
-        &mut timing,
-        "LATENCY",
-        snapshot.latency.map_or_else(
-            || "-".to_string(),
-            |value| format!("{} ms", value.as_millis()),
-        ),
-        MONITOR_THEME.text,
-    );
-    push_metric(
-        &mut timing,
-        "COMMIT",
-        status
-            .commit_time_ms
-            .map_or_else(|| "-".to_string(), |value| format!("{value} ms")),
-        MONITOR_THEME.text,
-    );
-    push_metric(
-        &mut timing,
-        "VIEWS",
-        status
-            .view_changes
-            .map_or_else(|| "-".to_string(), |value| value.to_string()),
-        MONITOR_THEME.warning,
-    );
-    Line::from(timing)
-}
-fn selected_peer_resource_line(snapshot: &PeerSnapshot, status: &StatusPayload) -> Line<'static> {
-    let mut resources = Vec::new();
-    push_metric(
-        &mut resources,
-        "UPTIME",
-        status
-            .uptime
-            .map_or_else(|| "-".to_string(), |value| format!("{value} s")),
-        MONITOR_THEME.text,
-    );
-    push_metric(
-        &mut resources,
-        "GAS",
-        snapshot
-            .metrics
-            .gas_used
-            .map_or_else(|| "-".to_string(), compact_u64),
-        MONITOR_THEME.accent,
-    );
-    push_metric(
-        &mut resources,
-        "FEES",
-        snapshot
-            .metrics
-            .fee_units
-            .map_or_else(|| "-".to_string(), compact_u64),
-        MONITOR_THEME.text,
-    );
-    Line::from(resources)
+            (
+                "VIEWS",
+                metric_with_unit(status.view_changes, ""),
+                theme.warning,
+            ),
+        ]),
+        metric_line([
+            ("UPTIME", metric_with_unit(status.uptime, " s"), theme.text),
+            (
+                "GAS",
+                compact_metric(snapshot.metrics.gas_used),
+                theme.accent,
+            ),
+            (
+                "FEES",
+                compact_metric(snapshot.metrics.fee_units),
+                theme.text,
+            ),
+        ]),
+    ]
 }
 fn render_footer(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, app: &AppState) {
     if area.height == 0 {
@@ -1740,6 +1518,7 @@ fn render_footer(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, ap
     );
     frame.render_widget(footer, area);
 }
+#[derive(Default)]
 struct SummaryStats {
     peer_count: usize,
     online: usize,
@@ -1756,80 +1535,50 @@ struct SummaryStats {
     avg_latency_ms: Option<u128>,
 }
 fn collect_summary(app: &AppState) -> SummaryStats {
-    let mut online = 0usize;
-    let mut healthy = 0usize;
-    let mut degraded = 0usize;
-    let mut offline = 0usize;
-    let mut reported = 0u64;
-    let mut blocks = 0u64;
-    let mut non_empty = 0u64;
-    let mut approved = 0u64;
-    let mut rejected = 0u64;
-    let mut queue = 0u64;
-    let mut gas = 0u64;
+    let mut stats = SummaryStats {
+        peer_count: app.peers.len(),
+        ..SummaryStats::default()
+    };
     let mut latency_total = 0u128;
     let mut latency_count = 0u128;
     for slot in &app.peers {
         match peer_health(slot) {
-            PeerHealth::Healthy => healthy += 1,
-            PeerHealth::Degraded => degraded += 1,
-            PeerHealth::Offline => offline += 1,
-            PeerHealth::Pending => {}
+            PeerHealth::Healthy => stats.healthy += 1,
+            PeerHealth::Degraded => stats.degraded += 1,
+            PeerHealth::Offline => stats.offline += 1,
+            PeerHealth::Pending => continue,
         }
-        if let Some(snapshot) = &slot.latest {
-            if snapshot.status.is_some() {
-                online += 1;
-            }
-            if let Some(status) = &snapshot.status {
-                blocks += status.blocks.unwrap_or(0);
-                non_empty += status.blocks_non_empty.unwrap_or(0);
-                approved += status.txs_approved.unwrap_or(0);
-                rejected += status.txs_rejected.unwrap_or(0);
-                queue += status.queue_size.unwrap_or(0);
-                reported = reported.max(status.peers.unwrap_or(0));
-            }
-            gas += snapshot.metrics.gas_used.unwrap_or(0);
-            if let Some(latency) = snapshot.latency {
-                latency_total += latency.as_millis();
-                latency_count += 1;
-            }
+        let Some(snapshot) = &slot.latest else {
+            continue;
+        };
+        if let Some(status) = &snapshot.status {
+            stats.online += 1;
+            stats.blocks += status.blocks.unwrap_or(0);
+            stats.non_empty += status.blocks_non_empty.unwrap_or(0);
+            stats.approved += status.txs_approved.unwrap_or(0);
+            stats.rejected += status.txs_rejected.unwrap_or(0);
+            stats.queue += status.queue_size.unwrap_or(0);
+            stats.reported = stats.reported.max(status.peers.unwrap_or(0));
+        }
+        stats.gas += snapshot.metrics.gas_used.unwrap_or(0);
+        if let Some(latency) = snapshot.latency {
+            latency_total += latency.as_millis();
+            latency_count += 1;
         }
     }
-    SummaryStats {
-        peer_count: app.peers.len(),
-        online,
-        healthy,
-        degraded,
-        offline,
-        reported,
-        blocks,
-        non_empty,
-        approved,
-        rejected,
-        queue,
-        gas,
-        avg_latency_ms: latency_total.checked_div(latency_count),
-    }
+    stats.avg_latency_ms = latency_total.checked_div(latency_count);
+    stats
 }
-fn visible_peer_window(
-    app: &AppState,
-    visible: &[usize],
-    area_height: u16,
-) -> (usize, usize, usize) {
-    let total = visible.len();
+fn visible_peer_window(app: &AppState, visible: &[usize], area_height: u16) -> Range<usize> {
     let capacity = usize::from(area_height.saturating_sub(3));
-    if total == 0 || capacity == 0 {
-        return (0, total.min(capacity), capacity);
+    if capacity == 0 || visible.len() <= capacity {
+        return 0..visible.len().min(capacity);
     }
-    let selected = app
-        .selected_index()
-        .and_then(|index| visible.iter().position(|&candidate| candidate == index))
-        .unwrap_or(0)
-        .min(total - 1);
-    let max_start = total.saturating_sub(capacity);
-    let start = selected.saturating_sub(capacity / 2).min(max_start);
-    let end = (start + capacity).min(total);
-    (start, end, capacity)
+    let start = app
+        .focus_position(visible)
+        .saturating_sub(capacity / 2)
+        .min(visible.len() - capacity);
+    start..start + capacity
 }
 fn peer_health(slot: &PeerSlot) -> PeerHealth {
     let Some(snapshot) = &slot.latest else {
@@ -2117,6 +1866,23 @@ mod tests {
         );
     }
     #[test]
+    fn interactive_monitor_requires_terminal_input_and_output() {
+        assert!(interactive_terminal(true, true));
+        assert!(!interactive_terminal(true, false));
+        assert!(!interactive_terminal(false, true));
+        assert!(!interactive_terminal(false, false));
+    }
+    #[test]
+    fn headless_frame_limit_preserves_default_and_unlimited_modes() {
+        let mut args = Args::parse_from(["iroha_monitor"]);
+        assert_eq!(
+            headless_limit_from_args(&args),
+            Some(DEFAULT_HEADLESS_MAX_FRAMES)
+        );
+        args.headless_max_frames = Some(0);
+        assert_eq!(headless_limit_from_args(&args), None);
+    }
+    #[test]
     fn headless_fallback_accepts_non_tty_errors() {
         let err = io::Error::from_raw_os_error(6);
         assert!(should_fallback_to_headless(&err));
@@ -2185,7 +1951,7 @@ mod tests {
         app.search_query = "beta".to_string();
         app.normalize_focus();
         assert_eq!(app.visible_peer_indices(), vec![1]);
-        assert_eq!(app.selected_index(), Some(1));
+        assert_eq!(app.focus, Some(1));
         app.search_query = "peer-c".to_string();
         app.normalize_focus();
         assert_eq!(app.visible_peer_indices(), vec![2]);
@@ -2193,6 +1959,179 @@ mod tests {
         app.sort = PeerSort::Name;
         app.normalize_focus();
         assert_eq!(app.visible_peer_indices(), vec![1, 2]);
+    }
+    #[tokio::test]
+    async fn interactive_frame_renders_a_response_before_the_next_poll() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let refresh = Duration::from_secs(60);
+        let endpoints = vec!["stub://peer/1/1".to_owned()];
+        let mut fetcher = PeerFetcher::new(endpoints.clone(), refresh).unwrap();
+        let mut app = AppState::new(endpoints, refresh, ascii::AsciiConfig::default(), true);
+        let (tx, mut input) = mpsc::channel(2);
+        let mut ticker = time::interval_at(time::Instant::now() + refresh, refresh);
+        let action = time::timeout(
+            Duration::from_secs(10),
+            next_frame(&mut app, &mut fetcher, &mut input, &mut ticker),
+        )
+        .await
+        .expect("the first response should trigger a redraw without an animation tick");
+        assert!(matches!(action, FrameAction::Draw));
+        assert_eq!(app.peers[0].latest_height(), 43);
+        assert!(app.gas_history.is_empty(), "only ticks should add samples");
+
+        tx.try_send(InputEvent::Resize).unwrap();
+        tx.try_send(InputEvent::Key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(
+            next_frame(&mut app, &mut fetcher, &mut input, &mut ticker).await,
+            FrameAction::Resize
+        ));
+        assert!(matches!(
+            next_frame(&mut app, &mut fetcher, &mut input, &mut ticker).await,
+            FrameAction::Quit
+        ));
+    }
+    #[test]
+    fn focus_tracks_visibility_across_updates_and_navigation() {
+        let mut app = AppState::new(
+            vec!["peer-0".into(), "peer-1".into(), "peer-2".into()],
+            Duration::from_millis(500),
+            ascii::AsciiConfig::default(),
+            false,
+        );
+        let update = |index, alias: &str, blocks| PeerUpdate {
+            index,
+            snapshot: PeerSnapshot {
+                status: Some(StatusPayload {
+                    alias: Some(alias.into()),
+                    blocks: Some(blocks),
+                    ..Default::default()
+                }),
+                metrics: MetricsSnapshot::default(),
+                latency: None,
+                notices: Vec::new(),
+            },
+        };
+        app.search_query = "祭A".into();
+        app.normalize_focus();
+        assert!(app.selected_peer().is_none());
+        app.update_peer(update(2, "祭a", 5));
+        assert_eq!(app.focus, Some(2));
+        app.update_peer(update(0, "祭a", 9));
+        app.update_peer(update(1, "祭a", 9));
+        // A newly higher peer must not steal focus. The one-row window follows it.
+        let visible = app.visible_peer_indices();
+        assert_eq!(visible, [0, 1, 2]);
+        assert_eq!(visible_peer_window(&app, &visible, 4), 2..3);
+        app.move_focus(FocusStep::Next);
+        assert_eq!(app.focus, Some(0));
+        app.move_focus(FocusStep::Previous);
+        assert_eq!(app.focus, Some(2));
+
+        app.update_peer(update(2, "hidden", 10));
+        let (index, slot) = app.selected_peer().expect("first peer among equal ranks");
+        assert_eq!(index, 0);
+        let mut terminal = Terminal::new(TestBackend::new(110, 6)).unwrap();
+        terminal
+            .draw(|frame| render_peer_table(frame, frame.area(), &app))
+            .unwrap();
+        let cells = terminal.backend().buffer().content();
+        assert!(
+            cells
+                .windows(3)
+                .any(|row| row[0].symbol() == "祭" && row[2].symbol() == "a")
+        );
+        let rows = selected_peer_focus_lines(&app, index, slot, peer_health(slot));
+        assert!(line_text(&rows[0]).contains("祭a"));
+        app.toggle_issue_filter();
+        assert!(app.selected_peer().is_none());
+        app.update_peer(update(1, "祭a", 12));
+        assert!(app.selected_peer().is_none());
+        app.toggle_issue_filter();
+        assert_eq!(app.focus, Some(1));
+    }
+    #[test]
+    fn peer_window_centers_focus_and_clamps_at_the_edges() {
+        let mut app = AppState::new(
+            (0..6).map(|index| format!("peer-{index}")).collect(),
+            Duration::from_secs(1),
+            ascii::AsciiConfig::default(),
+            false,
+        );
+        let visible = [5, 3, 2, 1, 0];
+        assert_eq!(visible_peer_window(&app, &visible, 6), 2..5);
+        app.focus = Some(2);
+        assert_eq!(visible_peer_window(&app, &visible, 6), 1..4);
+        app.focus = Some(5);
+        assert_eq!(visible_peer_window(&app, &visible, 6), 0..3);
+        assert_eq!(visible_peer_window(&app, &visible, 10), 0..5);
+        let empty = visible_peer_window(&app, &visible, 3);
+        assert!(empty.is_empty());
+        assert!(peer_table_title(&app, visible.len(), &empty).contains("rows 1-1/5"));
+    }
+    #[test]
+    fn partial_snapshots_keep_distinct_table_and_detail_formats() {
+        let mut app = AppState::new(
+            vec!["alpha".into(), "beta".into(), "gamma".into()],
+            Duration::from_secs(1),
+            ascii::AsciiConfig::default(),
+            false,
+        );
+        let status = StatusPayload {
+            blocks: Some(42),
+            uptime: Some(90),
+            ..Default::default()
+        };
+        let snapshot = PeerSnapshot {
+            status: Some(status.clone()),
+            latency: Some(Duration::from_millis(7)),
+            metrics: MetricsSnapshot {
+                fee_units: Some(19),
+                ..Default::default()
+            },
+            notices: Vec::new(),
+        };
+        let [ledger, timing, resources] =
+            snapshot_lines(&snapshot, &status).map(|line| line_text(&line));
+        assert_eq!(ledger, "HEIGHT 42  |  TX - / -  |  QUEUE -");
+        assert_eq!(timing, "LATENCY 7 ms  |  COMMIT -  |  VIEWS -");
+        assert_eq!(resources, "UPTIME 90 s  |  GAS -  |  FEES 19");
+        app.update_peer(PeerUpdate { index: 0, snapshot });
+        app.update_peer(PeerUpdate {
+            index: 1,
+            snapshot: PeerSnapshot {
+                status: None,
+                latency: Some(Duration::from_millis(14)),
+                metrics: MetricsSnapshot {
+                    gas_used: Some(3),
+                    ..Default::default()
+                },
+                notices: Vec::new(),
+            },
+        });
+        let stats = collect_summary(&app);
+        assert_eq!(
+            (stats.online, stats.offline, stats.gas, stats.avg_latency_ms),
+            (1, 1, 3, Some(10))
+        );
+        app.show_gas_trend = true;
+        app.record_gas_snapshot();
+        let mut terminal = Terminal::new(TestBackend::new(240, 38)).unwrap();
+        terminal.draw(|frame| render_ui(frame, &app)).unwrap();
+        let cells: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(cells.contains("0/0"));
+        assert!(cells.contains("7ms"));
+        assert!(cells.contains("INIT waiting for first sample"));
+        assert!(cells.contains("Selected Peer - OK"));
+        assert!(cells.contains("Gas Trend"));
+        assert!(cells.contains("Alerts & Activity"));
+        assert!(cells.contains("Festival Signal"));
     }
     #[test]
     fn peer_table_title_tracks_window_filter_and_search() {
@@ -2208,13 +2147,12 @@ mod tests {
         );
         app.filter_issues_only = true;
         app.search_query = "beta".to_string();
-        let visible = vec![1usize];
-        let title = peer_table_title(&app, &visible, 0, 1, 4);
+        let title = peer_table_title(&app, 1, &(0..1));
         assert!(title.contains("Peer Mesh  rows 1-1/1"));
         assert!(title.contains("filter issues"));
         assert!(title.contains("search /beta"));
         app.search_query = "missing".to_string();
-        let title = peer_table_title(&app, &[], 0, 0, 4);
+        let title = peer_table_title(&app, 0, &(0..0));
         assert!(title.contains("no matches"));
         assert!(title.contains("search /missing"));
     }

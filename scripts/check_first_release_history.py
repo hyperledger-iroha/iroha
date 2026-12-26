@@ -73,6 +73,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 
 INVENTORY = "specs/first_release_history_cutover.json"
@@ -154,9 +155,7 @@ PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_]\w*\Z")
 # Program forms: the header of one IVM program, of every IVM program an artifact map lists in
 # its third column, of every hexadecimal IVM program in the tab-separated rows of a compiler
 # capture, or of every base64 IVM program embedded in a text fixture. An entry may state
-# several forms; each must hold. An artifact map entry may name its `carrier_owners`: only rows
-# of those owners carry the ABI V1 hash, and every other row belongs to another engine profile
-# (the explicitly selected C10 predecoder fixtures), whose own tests keep it fresh.
+# several forms. Every row of the artifact map carries the ordinary ABI V1 hash.
 ABI_TEXT_FORMS = ("hex", "HEX", "hex_wrapped")
 ABI_HASH_FORMS = (
     *ABI_TEXT_FORMS,
@@ -165,14 +164,9 @@ ABI_HASH_FORMS = (
     "ivm_hex_rows",
     "ivm_base64",
 )
-# ABI V1 is the interface profile, the frozen baseline engine: its program starts with magic,
-# version, mode, vector length, cycle bound and ABI version, and the ABI hash is the last field
-# of that fixed 49-byte header.
+# specs/ivm_header.md: magic, major, minor, mode, ZK trace bound, ABI version and hash.
 IVM_MAGIC = b"IVM\0"
-IVM_ABI_HASH_SPAN = (17, 49)
-# Where the ABI hash of a program of each other engine profile ends its fixed header: C10's
-# 48-byte header has no vector length, so its hash starts one byte earlier.
-PROFILE_ENGINE_ABI_HASH_SPANS = {"c10": (16, 48)}
+IVM_HEADER = struct.Struct("<4sBBBQB32s")
 HEX_WRAPPING = re.compile(rb'[\s"]+')
 IVM_MAGIC_HEX = IVM_MAGIC.hex()
 HEX_TEXT = re.compile(r"(?:[0-9a-f]{2})+\Z")
@@ -410,7 +404,6 @@ def load_inventory(root: Path) -> tuple[dict, list[str]]:
         "retired_store_artifacts": list,
         "incompatible_change_surfaces": list,
         "declared_abi_cutover": dict,
-        "declared_profile_abi_hashes": list,
         "obsolete_history_evidence": dict,
         "future_checkpoint_rule": dict,
         "test_prerequisites": list,
@@ -848,6 +841,28 @@ def check_pinned_history(root: Path, sources: Sources, inventory: dict) -> list[
         errors.append(f"{relative}: pinned history format must be {pinned['format']}")
     if not isinstance(blocks, list) or len(blocks) < 2:
         return errors + [f"{relative}: a pinned history is a genesis and at least one block"]
+    if not all(isinstance(block, dict) for block in blocks):
+        return errors + [f"{relative}: each pinned block must be an object"]
+    # Do not accept a checkpoint left over from a different capture. Rust's
+    # replay test also reconstructs every field from the actual genesis.
+    observer = manifest.get("observer_checkpoint")
+    genesis = blocks[0].get("block_hash")
+    chain = manifest.get("chain_id")
+    if (
+        not isinstance(observer, dict)
+        or type(observer.get("height")) is not int
+        or observer.get("height") != 1
+        or type(observer.get("wire_profile")) is not int
+        or observer.get("wire_profile") != 2
+        or not isinstance(genesis, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", genesis)
+        or observer.get("block_hash") != genesis
+        or observer.get("genesis_hash") != genesis
+        or not isinstance(chain, str)
+        or not chain
+        or observer.get("chain_id_hex") != chain.encode().hex()
+    ):
+        errors.append(f"{relative}: observer checkpoint must match this history's genesis and chain")
     history = hashlib.sha256()
     directory = (root / relative).parent
     for index, block in enumerate(blocks):
@@ -1136,25 +1151,6 @@ def carrier_forms(target: dict) -> tuple[str, ...] | None:
     return tuple(forms)
 
 
-def carrier_owners_of(target: dict) -> tuple[str, ...] | None:
-    """The artifact map owners whose rows carry the ABI hash.
-
-    `()` when the target names none (every row carries it); `None` when `carrier_owners` is not a
-    non-empty list of distinct non-empty owner names.
-    """
-    stated = target.get("carrier_owners")
-    if stated is None:
-        return ()
-    if (
-        not isinstance(stated, list)
-        or not stated
-        or any(not isinstance(owner, str) or not owner for owner in stated)
-        or len(set(stated)) != len(stated)
-    ):
-        return None
-    return tuple(stated)
-
-
 def regeneration_errors(root: Path, surface: str, target: dict) -> list[str]:
     """One regeneration target names a concrete artifact and what produces or checks it.
 
@@ -1178,13 +1174,8 @@ def regeneration_errors(root: Path, surface: str, target: dict) -> list[str]:
             f"form `{target.get('carries')}`; use one of {', '.join(ABI_HASH_FORMS)}, or a list "
             "of distinct ones"
         ]
-    if target.get("carrier_owners") is not None and (
-        "artifact_map" not in forms or carrier_owners_of(target) is None
-    ):
-        return [
-            f"{artifact}: `carrier_owners` is a non-empty list of distinct owners of an "
-            "`artifact_map` carrier"
-        ]
+    if "carrier_owners" in target:
+        return [f"{artifact}: ABI V1 covers every artifact map row"]
     occurrences = target.get("occurrences")
     if occurrences is not None and (
         type(occurrences) is not int
@@ -1274,22 +1265,20 @@ def check_surfaces(root: Path, inventory: dict) -> list[str]:
     return errors
 
 
-def ivm_program_abi_hash(
-    program: bytes, span: tuple[int, int] = IVM_ABI_HASH_SPAN
-) -> bytes | None:
-    """The ABI hash field of an IVM program header, or `None` when the bytes are no IVM program.
-
-    `span` is where the hash lies in the fixed header of the engine profile the program declares
-    (the baseline's by default).
-    """
-    start, end = span
-    if len(program) < end or not program.startswith(IVM_MAGIC):
+def ivm_program_abi_hash(program: bytes) -> bytes | None:
+    """Read the ABI hash only from a well-formed fixed IVM 1.1 header."""
+    if len(program) < IVM_HEADER.size:
         return None
-    return program[start:end]
+    magic, major, minor, mode, bound, abi_version, abi_hash = IVM_HEADER.unpack_from(program)
+    if magic != IVM_MAGIC or (major, minor, abi_version) != (1, 1, 1):
+        return None
+    if mode not in (0, 1) or (mode == 1) != (bound != 0):
+        return None
+    return abi_hash
 
 
 def abi_carrier_errors(
-    root: Path, target: dict, declared: str, span: tuple[int, int] = IVM_ABI_HASH_SPAN
+    root: Path, target: dict, declared: str
 ) -> list[str]:
     """One regeneration target carries the declared ABI hash in every form its entry states.
 
@@ -1314,8 +1303,6 @@ def abi_carrier_errors(
     for form in carrier_forms(target) or ():
         if form == "artifact_map":
             programs = 0
-            carrier_owners = carrier_owners_of(target) or ()
-            owners_seen: set[str] = set()
             for line in data.decode("utf-8", errors="replace").splitlines():
                 if not line or line.startswith("#"):
                     continue
@@ -1325,22 +1312,16 @@ def abi_carrier_errors(
                         f"{artifact}: artifact map row `{line}` is not owner, source, artifact"
                     )
                     continue
-                owners_seen.add(fields[0])
-                if carrier_owners and fields[0] not in carrier_owners:
-                    continue
                 programs += 1
                 try:
                     program = (root / fields[2]).read_bytes()
                 except OSError:
                     errors.append(f"{fields[2]}: IVM program listed in {artifact} is missing")
                     continue
-                if ivm_program_abi_hash(program, span) != raw:
+                if ivm_program_abi_hash(program) != raw:
                     errors.append(f"{fields[2]}: IVM program header {stale}")
             if not programs:
                 errors.append(f"{artifact}: artifact map lists no IVM program")
-            for owner in carrier_owners:
-                if owner not in owners_seen:
-                    errors.append(f"{artifact}: carrier owner `{owner}` owns no row of the map")
         elif form == "ivm_hex_rows":
             rows = 0
             for number, line in enumerate(
@@ -1356,7 +1337,7 @@ def abi_carrier_errors(
                     errors.append(f"{artifact}:{number}: capture row holds no IVM program")
                 elif not all(
                     HEX_TEXT.match(program)
-                    and ivm_program_abi_hash(bytes.fromhex(program), span) == raw
+                    and ivm_program_abi_hash(bytes.fromhex(program)) == raw
                     for program in programs
                 ):
                     errors.append(f"{artifact}:{number}: IVM program header {stale}")
@@ -1371,10 +1352,10 @@ def abi_carrier_errors(
                     program = base64.b64decode(image, validate=True)
                 except ValueError:
                     program = b""
-                if ivm_program_abi_hash(program, span) != raw:
+                if ivm_program_abi_hash(program) != raw:
                     errors.append(f"{artifact}: base64 IVM program header {stale}")
         elif form == "ivm_header":
-            if ivm_program_abi_hash(data, span) != raw:
+            if ivm_program_abi_hash(data) != raw:
                 errors.append(f"{artifact}: {stale}")
         else:
             if form == "hex":
@@ -1463,7 +1444,6 @@ def check_abi_cutover(root: Path, inventory: dict) -> list[str]:
         target
         for target in surface["regenerate"]
         if carrier_forms(target)
-        and carrier_owners_of(target) is not None
         and not target.get("document")
     ]
     if golden["path"] not in {target["artifact"] for target in carriers}:
@@ -1499,143 +1479,6 @@ def check_abi_cutover(root: Path, inventory: dict) -> list[str]:
             "ABI hash (a contract or runtime-ABI record), so this cutover also needs a fresh "
             "genesis: regenerate the history and declare `fresh_genesis`"
         )
-    return errors
-
-
-def check_profile_abi_hashes(root: Path, inventory: dict) -> list[str]:
-    """Every other engine profile's ABI hash is declared with the fixtures that carry it.
-
-    ABI V1 (`declared_abi_cutover`) is the frozen baseline every live path admits. A fixture of
-    another engine profile (C10's own ABI V1 surface, selected explicitly by its tests) carries
-    that profile's hash instead. Each such hash is declared once, with its golden and every
-    carrier, so neither a stale baseline carrier nor a stale profile carrier can hide behind the
-    other. Every row of an artifact map belongs to exactly one declared profile, and no profile
-    hash may sit in the pinned history (a contract of that profile would need its own cutover).
-    The check reads bytes; it computes no ABI hash.
-    """
-    declarations = inventory["declared_profile_abi_hashes"]
-    baseline = inventory["declared_abi_cutover"]
-    surfaces = {
-        str(entry.get("id")): entry for entry in inventory["incompatible_change_surfaces"]
-    }
-    surface = surfaces.get(str(baseline.get("surface", "")))
-    if surface is None:
-        # `check_abi_cutover` reports the missing surface.
-        return []
-    targets = {str(target.get("artifact")): target for target in surface["regenerate"]}
-    errors: list[str] = []
-    seen_hashes = {str(baseline.get("abi_hash", ""))}
-    claims: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
-    for target in surface["regenerate"]:
-        forms = carrier_forms(target)
-        if forms and "artifact_map" in forms and carrier_owners_of(target) is not None:
-            claims.setdefault(target["artifact"], []).append(
-                ("ABI V1", carrier_owners_of(target) or ())
-            )
-    frames = pinned_frames(root, inventory)
-    for index, declaration in enumerate(declarations):
-        where = f"{INVENTORY}: `declared_profile_abi_hashes[{index}]`"
-        reported = len(errors)
-        if not isinstance(declaration, dict):
-            errors.append(f"{where} must be an object")
-            continue
-        profile = declaration.get("profile")
-        engine = declaration.get("engine")
-        declared = str(declaration.get("abi_hash", ""))
-        golden = declaration.get("golden")
-        carriers = declaration.get("carriers")
-        if not isinstance(profile, str) or not profile:
-            errors.append(f"{where} names its `profile`")
-        if not isinstance(engine, str) or engine not in PROFILE_ENGINE_ABI_HASH_SPANS:
-            errors.append(
-                f"{where} names an engine with a known header layout, one of "
-                f"{', '.join(sorted(PROFILE_ENGINE_ABI_HASH_SPANS))}"
-            )
-        if not SHA256_HEX.match(declared):
-            errors.append(f"{where} records `abi_hash` as 64 hex digits")
-        elif declared in seen_hashes:
-            errors.append(
-                f"{where} declares {declared}, which another declaration (or ABI V1) already "
-                "declares"
-            )
-        seen_hashes.add(declared)
-        if (
-            not isinstance(golden, dict)
-            or not isinstance(golden.get("path"), str)
-            or not isinstance(golden.get("prefix"), str)
-            or not golden["path"]
-            or not golden["prefix"]
-        ):
-            errors.append(f"{where} names the `golden` path and prefix")
-        if not declaration.get("change"):
-            errors.append(f"{where} states the `change` it declares")
-        if not isinstance(carriers, list) or not carriers:
-            errors.append(f"{where} lists the `carriers` of the hash")
-        if len(errors) > reported:
-            continue
-        text = read(root / golden["path"])
-        if text is None or text.count(golden["prefix"]) != 1:
-            errors.append(
-                f"{golden['path']}: the {profile} golden must hold `{golden['prefix']}` exactly "
-                "once"
-            )
-        else:
-            start = text.index(golden["prefix"]) + len(golden["prefix"])
-            if text[start : start + 64] != declared:
-                errors.append(
-                    f"{golden['path']}: the {profile} golden is not the hash {INVENTORY} "
-                    f"declares ({declared})"
-                )
-        span = PROFILE_ENGINE_ABI_HASH_SPANS[engine]
-        for carrier in carriers:
-            artifact = str(carrier.get("artifact", "")) if isinstance(carrier, dict) else ""
-            forms = carrier_forms(carrier) if isinstance(carrier, dict) else None
-            if not artifact or not forms or carrier_owners_of(carrier) is None:
-                errors.append(
-                    f"{where}: carrier `{artifact}` states how it `carries` the hash in known "
-                    "forms"
-                )
-                continue
-            if artifact not in targets:
-                errors.append(
-                    f"{artifact}: carrier of the {profile} hash must be a regeneration target "
-                    f"of `{surface['id']}`"
-                )
-                continue
-            if targets[artifact].get("carries") is not None and "artifact_map" not in forms:
-                errors.append(
-                    f"{artifact}: carries the ABI V1 hash and cannot also carry the {profile} "
-                    "hash"
-                )
-            merged = dict(carrier)
-            merged.setdefault("generator", targets[artifact].get("generator"))
-            errors += abi_carrier_errors(root, merged, declared, span)
-            if "artifact_map" in forms:
-                claims.setdefault(artifact, []).append(
-                    (str(profile), carrier_owners_of(carrier) or ())
-                )
-        raw = bytes.fromhex(declared)
-        if any(raw in frame for frame in frames):
-            errors.append(
-                f"{inventory['pinned_history'].get('manifest')}: the pinned history holds the "
-                f"{profile} ABI hash; a contract of that profile needs its own declared cutover"
-            )
-    for artifact, holders in claims.items():
-        data = read(root / artifact) or ""
-        owners = {
-            line.split("\t")[0]
-            for line in data.splitlines()
-            if line and not line.startswith("#")
-        }
-        for owner in sorted(owners):
-            claimed = [
-                name for name, listed in holders if not listed or owner in listed
-            ]
-            if len(claimed) != 1:
-                errors.append(
-                    f"{artifact}: rows of owner `{owner}` must carry exactly one declared ABI "
-                    f"hash, not {len(claimed)} ({', '.join(claimed) or 'none'})"
-                )
     return errors
 
 
@@ -1776,7 +1619,6 @@ def check(root: Path) -> tuple[str, ...]:
     errors += check_retired_store_artifacts(root, sources, inventory)
     errors += check_surfaces(root, inventory)
     errors += check_abi_cutover(root, inventory)
-    errors += check_profile_abi_hashes(root, inventory)
     errors += check_evidence(root, inventory)
     errors += check_checkpoint_rule(root, inventory)
     errors += check_test_prerequisites(root, inventory)

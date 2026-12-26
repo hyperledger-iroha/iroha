@@ -184,9 +184,7 @@ Generate, start, verify, and select a localnet without supplying configuration
 * `--with-storage` — Provision local storage and package-registry services when creating this network
 * `--timeout <TIMEOUT>` — Complete generation and readiness budget in seconds.
 
-   A ready localnet returns as soon as all four validators are verified; the budget only bounds slow first starts, such as debug builds on a loaded machine.
-
-  Default value: `120`
+   A ready localnet returns as soon as all four validators are verified; the budget only bounds slow starts. Defaults to 120 seconds, or 600 for a storage network.
 
 
 
@@ -284,6 +282,16 @@ Generate a developer network bundle without starting validators
 * `-p`, `--peers <COUNT>` — Number of peers to generate (minimum four)
 
   Default value: `4`
+* `--validator-algorithm <VALIDATOR_ALGORITHM>` — Native Sumeragi suite. ML-DSA-65 also selects separate ML-DSA genesis and client keys. NPoS still requires a threshold BLS beacon for epoch selection
+
+  Default value: `bls_normal`
+
+  Possible values:
+  - `bls_normal`:
+    BLS-normal with aggregate signatures
+  - `ml-dsa`:
+    ML-DSA-65 with individually verified signatures
+
 * `-s`, `--seed <SEED>` — Optional UTF-8 seed for deterministic development keys.
 
    Omit this option to generate independent keys from operating-system entropy.
@@ -293,7 +301,7 @@ Generate a developer network bundle without starting validators
 * `--chain-discriminant <PREFIX>` — Account-address chain prefix written into genesis and client/peer configs
 * `--perf-profile <PROFILE>` — Sign the selected throughput profile into the generated developer genesis
 
-  Possible values: `10k-permissioned`, `10k-npos`, `20k-transfers`
+  Possible values: `10k-permissioned`, `10k-npos`, `20k-transfers`, `20k-transfers-1s`
 
 * `--bind-host <HOST>` — Host to bind P2P and Torii listeners to (host/IP only, no port)
 
@@ -316,6 +324,7 @@ Generate a developer network bundle without starting validators
   Default value: `false`
 * `--asset-definition-id <ASSET_DEFINITION_ID>` — Register additional asset definition IDs owned by the generated client signer. Repeat the flag to register more than one asset definition. A localnet reserve is minted to the generated client signer for each requested asset definition
 * `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Defaults to 100 ms with a throughput profile, or one second without a profile
+* `--npos-epoch-blocks <BLOCKS>` — Signed NPoS epoch length in blocks. NPoS requires at least three blocks per epoch
 * `--consensus-mode <MODE>` — Consensus mode to emit in genesis/configs. Defaults to `permissioned`; perf profiles select their own mode
 
   Possible values: `permissioned`, `npos`
@@ -346,6 +355,16 @@ Create a node's validator, SoraNet transport and streaming keys plus a starter c
 * `--dir <DIR>` — Node directory: keys go to `<DIR>/secrets/`, state to `<DIR>/state/`.
 
    It is created owner-only when missing; an existing `secrets/` or `config.toml` is never replaced.
+* `--validator-algorithm <VALIDATOR_ALGORITHM>` — Native Sumeragi suite, identical across all validators in this network
+
+  Default value: `bls_normal`
+
+  Possible values:
+  - `bls_normal`:
+    BLS-normal with aggregate signatures
+  - `ml-dsa`:
+    ML-DSA-65 with individually verified signatures
+
 * `--public-address <HOST:PORT>` — P2P address other peers dial (`host:port`); the node binds the same port on all interfaces in the address's IP family (IPv4 for a DNS name)
 
   Default value: `127.0.0.1:1337`
@@ -377,7 +396,7 @@ Sign genesis for `kagami node init` validators and write the files every node sh
 
 * `--validator <PUBLIC_KEY@HOST:PORT=POP_HEX>` — One genesis validator, exactly as `kagami node init` prints it on the validator's host.
 
-   Repeat once per validator. The roster must be an exact Sumeragi `3f + 1` committee (4, 7, 10, ...) of distinct BLS-normal keys, each with a valid proof of possession and a distinct `HOST:PORT` that the other validators dial.
+   Repeat once per validator. The roster must be an exact Sumeragi `3f + 1` committee (4, 7, 10, ...) of distinct keys, all bls_normal or all ml-dsa. Each must have a valid proof of possession and a distinct `HOST:PORT` that other validators dial. NPoS uses threshold BLS randomness with either validator signature suite.
 * `--out-dir <DIR>` — Output directory, created owner-only; an existing directory must be empty
 * `--chain-id <CHAIN_ID>` — Canonical chain identifier; a fresh random UUID when omitted
 * `--chain-discriminant <PREFIX>` — Account-address chain prefix written into genesis and the shared configuration.
@@ -798,12 +817,12 @@ Generate a Sora network bundle without starting validators
     State Bank of Pakistan dataspace (id 10, lane 3)
   - `cbuae`:
     Central Bank of the UAE dataspace (id 12, lane 4)
-  - `bpng`:
-    Bank of Papua New Guinea local dataspace (id 8648377547929788715, lane 5)
 
+* `--ed25519-faucet` — Use Ed25519 for the shared ledger client and faucet signer on a disposable Nexus network
 * `-p`, `--peers <COUNT>` — Number of validators to generate (an exact `3f + 1` committee, minimum four)
 
   Default value: `4`
+* `--taira-max-validators <COUNT>` — Sign a future global election ceiling for fresh Taira genesis (4, 7, …, 31). Taira still starts with four validators. Defaults to four
 * `-s`, `--seed <SEED>` — Optional UTF-8 seed for deterministic keys.
 
    Omit this option to generate independent keys from operating-system entropy.
@@ -825,6 +844,16 @@ Generate a Sora network bundle without starting validators
   Default value: `1337`
 * `-o`, `--out-dir <DIR>` — Output directory for configs/genesis/scripts
 * `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Leave unset to use the one-second default cadence
+* `--runtime-foundation <FOUNDATION>` — Found the network on one compiled runtime addition instead of the plain baseline. Inrou guests run on the plain baseline
+
+  Possible values:
+  - `private-swap`:
+    The baseline and the isolated private swap module
+  - `sorafs-reliability`:
+    The baseline and the complete SoraFS reliability rules
+  - `citizen-referenda`:
+    The baseline and public referenda that citizens create
+
 
 
 
@@ -863,7 +892,7 @@ Generate cryptographic key pairs and optional validator Proofs-of-Possession
 * `--out-dir <DIR>` — Write the key pair into a new owner-only custody directory.
 
    The directory must be fresh. The complete key pair publishes atomically. Files are written as `public.key` and `private.key`; `--pop` also writes `pop.hex`. The private key never passes through standard output.
-* `--pop` — Also output a BLS Proof-of-Possession (PoP) for this key (BLS-normal only). Written as `pop.hex` in the custody directory
+* `--pop` — Write a native Sumeragi proof of possession for bls_normal or ml-dsa to `pop.hex`
 
 
 
@@ -951,6 +980,16 @@ Generate a genesis configuration and standard-output in JSON format
   Possible values: `permissioned`, `npos`
 
 * `--lane-policy <PATH>` — Optional path to a JSON Sumeragi lane policy (fixed lanes, routes, autoscale) to set in genesis. If omitted, the chain has lane 0 only until governance sets a policy
+* `--runtime-foundation <FOUNDATION>` — Found a new global network on one compiled runtime addition instead of the plain baseline. A running network adopts the same addition through a governed change set
+
+  Possible values:
+  - `private-swap`:
+    The baseline and the isolated private swap module
+  - `sorafs-reliability`:
+    The baseline and the complete SoraFS reliability rules
+  - `citizen-referenda`:
+    The baseline and public referenda that citizens create
+
 * `--allowed-signing <ALGO>` — Explicit ordinary signing/controller algorithms in ascending canonical tag order. Repeat this flag for every selected member; duplicates and omissions are not filled in
 
 
@@ -1162,7 +1201,7 @@ Generate per-client CLI configs from a base client.toml
 ###### **Options:**
 
 * `--base-config <PATH>` — Base client config to copy the chain, exact network identity, account network context, Torii URL, and credentials from
-* `--out-dir <DIR>` — Output directory for generated client configs (default: <base-config-dir>/clients)
+* `--out-dir <DIR>` — Output directory for generated client configs (default: `<base-config-dir>/clients`)
 * `--seed-hex <HEX>` — A 32-byte secret master seed encoded as 64 hexadecimal characters.
 
    Per-client keys are derived with an explicit domain and client name. Omit this option for independent operating-system-random keys.

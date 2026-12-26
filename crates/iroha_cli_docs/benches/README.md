@@ -3,7 +3,7 @@
 From the workspace root, using the ordinary warm Cargo target:
 
 ```sh
-cargo iroha-fast -- bench -p iroha_cli_docs --bench render
+scripts/cargo_fast.sh -- bench -p iroha_cli_docs --bench render
 ```
 
 The standard-library harness builds 100 and 1,000 leaf commands under ten groups.

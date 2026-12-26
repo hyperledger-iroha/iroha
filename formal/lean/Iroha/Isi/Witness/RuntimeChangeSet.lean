@@ -1,12 +1,13 @@
 import Iroha.Core.Witness
 import Iroha.Isi.Runtime.ParliamentBootstrap
+import Iroha.Isi.Runtime.ParliamentCandidate
 import Iroha.Isi.Runtime.ChangeSetCatalog
 import Iroha.Isi.Runtime.ChildAttest
 
 /-! Success witnesses of the change-set instructions: the support attestation of a universal change
 set, the child-administrator actions (schedule, cancel, rotate), the child support attestation and the
-Taira activations. Signatures, digests and the selection projection are the constant `true` or
-the length function. -/
+Taira activations and the separate unanimous Parliament candidate schedule. Cryptographic
+and release projections are abstract. The candidate witness checks key and plan order. -/
 
 namespace Iroha.Isi.Witness.RuntimeChangeSet
 open Iroha.Isi.Runtime Iroha.Isi.Runtime.ChangeSets
@@ -15,13 +16,13 @@ def emptyLedger : Ledger := ⟨fun _ => none, fun _ => none, fun _ => 0, fun _ =
 def emptyAuthz : Authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
 
 def crypto : Crypto :=
-  ⟨List.length, fun _ => true, fun _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
+  ⟨fun _ => true, fun _ _ _ => true, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
 
 def keys : Keys := ⟨fun _ => 1, fun _ _ => true, fun _ => true, fun _ => 5, fun _ => 9⟩
 
 def childRoot : ChildRoot := ⟨1, 2, 3, 4⟩
 
-def policy : AdminPolicy := ⟨1, [1, 2, 3], 2, ⟨1, 1, 1⟩, ⟨2, 2, 2⟩, none, true⟩
+def policy : AdminPolicy := ⟨1, [1, 2, 3], 2, ⟨1, 1, 1⟩, ⟨2, 2, 2⟩, 2, none, true⟩
 
 def baseState : State :=
   { network := 1, height := 10, nowMs := 1000, committee := [1, 2, 3, 4], selection := 0, bindings := [],
@@ -30,16 +31,16 @@ def baseState : State :=
     admin := some ⟨childRoot, policy, 0⟩, taira := true, chain := 1, roster := [1, 2, 3, 4],
     boundary := none, receipts := fun _ => none }
 
-def universalSet : ChangeSet := ⟨7, 1, .universal, 100, 3, 4, false, [], []⟩
-def childSet (id : Nat) : ChangeSet := ⟨id, 1, .dataspace 3, 100, 3, 4, false, [], []⟩
+def universalSet : ChangeSet := ⟨7, 1, .universal, 100, 3, 4, false, false, [], []⟩
+def childSet (id : Nat) : ChangeSet := ⟨id, 1, .dataspace 3, 100, 3, 4, false, false, [], []⟩
 
-def scheduledRecord (cs : ChangeSet) : Record := ⟨cs, .scheduled, 0, 0, 0, ⟨1, 1, 1⟩, []⟩
+def scheduledRecord (cs : ChangeSet) : Record := ⟨cs, .scheduled, 0, 0, 0, ⟨1, 1, 1⟩, 2, []⟩
 
 def withRecord (cs : ChangeSet) : World State :=
   ⟨emptyLedger, emptyAuthz, { baseState with
     records := fun i => if i = cs.id then some (scheduledRecord cs) else none }⟩
 
-def attestation (root : Root) : Attestation := ⟨1, root, 7, 3, 4, 4, 0, 200, 2, 0⟩
+def attestation (root : Root) : Attestation := ⟨1, root, 7, 3, 4, 0, 200, 0, 2, 0⟩
 
 theorem attest_succeeds :
     (attest crypto ⟨1⟩ (attestation .universal)).succeeds (withRecord universalSet) = true := by decide +kernel
@@ -109,6 +110,65 @@ theorem bootstrap_succeeds :
     (scheduleBootstrap crypto [] ⟨1⟩ certificate).succeeds bootstrapWorld = true := by decide +kernel
 
 witness "iroha.runtime.taira_parliament_bootstrap.schedule.v1" := bootstrap_succeeds
+
+/-! ## Candidate admission with an original network receipt and a full support window -/
+
+def candidatePlan : Candidate.Plan :=
+  ⟨1, 1, { universalSet with named := [8], disables := true }, 7, ⟨3, 0, 0⟩, [1, 2, 3, 4], 5000⟩
+
+def consent : Candidate.Consent := ⟨candidatePlan, [11, 12, 13, 14], 42⟩
+
+def candidateChecks : Candidate.Checks :=
+  { soleSigned := fun a _ => a == ⟨1⟩
+    framed := fun signed => signed.frame == 42
+    verifies := fun key p sig => p == candidatePlan && sig == key + 10
+    draft := fun _ height digest =>
+      if height == 100 && digest == 7 then some candidatePlan.changeSet else none
+    projects := fun _ cs => cs == candidatePlan.changeSet }
+
+def candidateWorld : World Candidate.Tables :=
+  ⟨emptyLedger, emptyAuthz,
+   { host := { baseState with identity := none, admin := none, taira := false, globalScope := true, selection := 3 }
+     index := []
+     covers := by simp [baseState]
+     original := ⟨3, true, some ⟨1, true, true, true, true⟩⟩
+     qualified := false
+     activationNotice := ⟨1, 0, 0⟩
+     disableNotice := candidatePlan.notice
+     window := 12
+     provenanceAllowsEmpty := true
+     marker := none
+     receipt := none }⟩
+
+theorem candidate_succeeds :
+    (Candidate.schedule candidateChecks ⟨1⟩ consent).succeeds candidateWorld = true := by
+  decide +kernel
+
+witness "iroha.runtime.parliament_candidate_activation.schedule.v1" := candidate_succeeds
+
+theorem candidate_refuses_foreign_grant_permuted_signatures_and_changed_notice :
+    (Candidate.schedule candidateChecks ⟨1⟩ consent).succeeds
+      { candidateWorld with fam := { candidateWorld.fam with
+        original := ⟨3, true, some ⟨2, true, true, true, true⟩⟩ } } = false ∧
+    (Candidate.schedule candidateChecks ⟨1⟩ { consent with signatures := [12, 11, 13, 14] }).succeeds
+      candidateWorld = false ∧
+    (Candidate.schedule candidateChecks ⟨1⟩ consent).succeeds
+      { candidateWorld with fam := { candidateWorld.fam with disableNotice := ⟨1, 0, 0⟩ } } = false := by
+  decide +kernel
+
+theorem candidate_requires_original_direct_grant_without_deployment_authority :
+    (Candidate.schedule candidateChecks ⟨1⟩ consent).succeeds
+      { candidateWorld with fam := { candidateWorld.fam with
+        original := ⟨3, true, none⟩, opaqueGrant := some 1 } } = false ∧
+    (Candidate.schedule candidateChecks ⟨1⟩ consent).succeeds
+      { candidateWorld with fam := { candidateWorld.fam with
+        original := ⟨3, true, some ⟨1, true, false, true, true⟩⟩ } } = false ∧
+    (Candidate.schedule candidateChecks ⟨1⟩ consent).succeeds
+      { candidateWorld with fam := { candidateWorld.fam with
+        host := { candidateWorld.fam.host with taira := true } } } = false ∧
+    (Candidate.schedule candidateChecks ⟨1⟩ consent).succeeds
+      { candidateWorld with fam := { candidateWorld.fam with qualified := true } } = false := by
+  decide +kernel
 
 /-- Each keyed step is certified in a fresh, universal-scope signed overlay. -/
 def keyedWorld (step : KeyedStep) : World State :=

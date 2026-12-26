@@ -133,6 +133,36 @@ pub(super) fn checkpoint(
     Ok(read_from_world(world, &state_key(binding, "HistoryCheckpoint")?)?.unwrap_or_default())
 }
 
+/// At block H, settlement has already compacted the previous block's journal.
+/// Only H's own receipts can remain journaled, even when funding is inactive.
+/// The receipt-level reconciliation separately checks journal keys and hashes.
+pub(super) fn validate_cut(
+    world: &impl WorldReadOnly,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    height: u64,
+) -> Result<(), ExecutionAttemptError<Error>> {
+    let compacted = checkpoint(world, binding)?.height;
+    if compacted != 0 && compacted >= height {
+        return Err(fail("reward history checkpoint must precede the restored block").into());
+    }
+    let prefix = state_key(binding, "HistoryJournal/")?;
+    let current = state_key(binding, &format!("HistoryJournal/{height:020}/"))?;
+    for (index, (key, _)) in world
+        .smart_contract_state()
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.as_ref().starts_with(prefix.as_ref()))
+        .enumerate()
+    {
+        if index >= MAX_FEE_EVIDENCE_RECORDS_V1 as usize {
+            return Err(fail("reward retirement journal exceeds block capacity").into());
+        }
+        if height == 0 || !key.as_ref().starts_with(current.as_ref()) {
+            return Err(fail("reward retirement journal belongs to another block").into());
+        }
+    }
+    Ok(())
+}
+
 /// Require an exact, bounded journal for every uncheckpointed immutable receipt.
 /// The only archived receipt allowed to remain hot is the active allocation.
 pub(super) fn validate_journals(
@@ -147,6 +177,15 @@ pub(super) fn validate_journals(
         .ok_or_else(|| fail("invalid reward history scope"))?;
     let cursor: Option<settlement::RewardAllocationCursor> =
         read_from_world(world, &state_key(binding, "AllocationCursor")?)?;
+    // Compaction runs before accrual. The last page consumes the cursor, but
+    // its hot entitlement still needs the original allocation for verification
+    // until the next block compacts that entitlement. No older funding can be
+    // in use, since only one conversion can be unfinished at a time.
+    let last_compacted = checkpoint.next_allocation.checked_sub(1);
+    let mut needs_funding = cursor
+        .as_ref()
+        .is_some_and(|cursor| Some(cursor.allocation_sequence) == last_compacted);
+    let mut keeps_funding = false;
     let mut expected = BTreeMap::new();
     let mut actual = BTreeMap::new();
     let scope: StatePath = prefix
@@ -194,17 +233,20 @@ pub(super) fn validate_journals(
         let (height, canonical, retained_allocation) = if suffix.starts_with("Allocation/") {
             let value: ValidationFeeRewardAllocation = read_from_world(world, key)?
                 .ok_or_else(|| fail("reward allocation disappeared"))?;
+            let retained = Some(value.sequence) == last_compacted;
+            if value.sequence < checkpoint.next_allocation && !retained {
+                return Err(fail("superseded reward allocation remains hot").into());
+            }
+            keeps_funding |= retained;
             (
                 value.converted_at_height,
                 state_key(binding, &format!("Allocation/{}", value.sequence))?,
-                value.sequence < checkpoint.next_allocation
-                    && cursor
-                        .as_ref()
-                        .is_some_and(|cursor| cursor.allocation_sequence == value.sequence),
+                retained,
             )
         } else if suffix.starts_with("Entitlement/") {
             let value: ValidationFeeRewardEntitlement = read_from_world(world, key)?
                 .ok_or_else(|| fail("reward entitlement disappeared"))?;
+            needs_funding |= Some(value.allocation_sequence) == last_compacted;
             (
                 value.recorded_at_height,
                 iroha_data_model::validation_fee_rewards::validation_fee_entitlement_key(
@@ -283,6 +325,9 @@ pub(super) fn validate_journals(
         {
             return Err(fail("reward journal source exceeds its bounded hot suffix").into());
         }
+    }
+    if keeps_funding != needs_funding {
+        return Err(fail("retained reward allocation differs from outstanding pages").into());
     }
     if expected != actual {
         return Err(fail("reward retirement journal does not exactly cover hot receipts").into());
@@ -525,7 +570,7 @@ pub(super) fn compact(
             add(&mut checkpoint.credited, *amount)?;
         }
     }
-    for (sequence, claim) in claims {
+    for (&sequence, claim) in &claims {
         if sequence != checkpoint.next_claim {
             return Err(fail("compacted reward claim sequence has a gap"));
         }
@@ -534,6 +579,20 @@ pub(super) fn compact(
             .ok_or_else(|| fail("reward claim sequence exhausted"))?;
         change(&claim.beneficiary_id, claim.xor_minor, true)?;
         add(&mut checkpoint.paid, claim.xor_minor)?;
+    }
+    for claim in claims.values() {
+        let mut beneficiary = claim_sequence(&stx.world, binding, &claim.beneficiary_id)
+            .map_err(|error| stx.world.attempt_error_to_instruction_error(error))?;
+        beneficiary.compacted = beneficiary
+            .compacted
+            .checked_add(1)
+            .filter(|count| *count <= beneficiary.next)
+            .ok_or_else(|| fail("archived claims exceed the beneficiary claim sequence"))?;
+        write(
+            stx,
+            claim_sequence_key(binding, &claim.beneficiary_id)?,
+            &beneficiary,
+        )?;
     }
     for (beneficiary, value) in balances {
         let amount = value

@@ -15,10 +15,7 @@ mod cursor;
 #[path = "action_frame_custody.rs"]
 mod custody;
 
-use crate::{
-    account::prepared_decode::{AccountDecodeError, AccountDestination},
-    trigger::action::Action,
-};
+use crate::{account::AccountId, trigger::action::Action};
 use iroha_allocation::{AllocationBudget, AllocationReservation, ChargedBuffer};
 use iroha_primitives::json::MAX_JSON_BYTES;
 use norito::core::{self as ncore, DecodeBudgetContext, DecodeLimits};
@@ -48,8 +45,9 @@ pub enum ActionFrameScanFailureV1 {
     Codec(norito::Error),
     /// Original cumulative encoder work or exact-comparison refusal.
     Encode(ncore::BoundedEncodeWorkError),
-    /// Original funded account decoder failure, without replacement or retry.
-    Authority(AccountDecodeError),
+    /// Original failure of `AccountId`'s own decoder on the authority payload,
+    /// without replacement or retry.
+    Authority(norito::Error),
     /// Original exact-backing admission or allocator refusal, before any copy.
     Capture(iroha_allocation::ChargedBufferError),
     /// Original admission refusal for audited semantic-normalization scratch.
@@ -101,17 +99,12 @@ impl From<norito::Error> for ActionFrameScanFailureV1 {
         Self::Codec(error)
     }
 }
-impl From<AccountDecodeError> for ActionFrameScanFailureV1 {
-    fn from(error: AccountDecodeError) -> Self {
-        Self::Authority(error)
-    }
-}
 
 /// One cumulative, fail-closed scan range. There is no default or reset method.
 ///
 /// Borrowed `scan` requires the caller's existing immutable frame custody.
 /// `capture_and_scan` first funds and owns an exact copy of the supplied bytes.
-/// The pool also funds actual account backing and decode counter control, but
+/// The pool also funds decode counter control, but
 /// neither path funds the original source or enclosing execution journal.
 pub struct BoundedActionFrameScannerV1<'pool> {
     pool: &'pool AllocationBudget,
@@ -426,37 +419,12 @@ impl<'pool> BoundedActionFrameScannerV1<'pool> {
         mut authority: Cursor<'_>,
     ) -> Result<(), ActionFrameScanFailureV1> {
         let bytes = authority.full_bytes();
-        // Traverse the complete controller shape under the same field, depth and
-        // element limits before its physically funded semantic decoder runs.
-        match authority.u32(&mut self.budget)? {
-            0 => {
-                let _public_key = authority.field(&mut self.budget)?;
-            }
-            1 => {
-                let mut policy = authority.field(&mut self.budget)?;
-                let mut version = policy.field(&mut self.budget)?;
-                version.byte(&mut self.budget)?;
-                version.finish()?;
-                let mut threshold = policy.field(&mut self.budget)?;
-                threshold.byte(&mut self.budget)?;
-                threshold.byte(&mut self.budget)?;
-                threshold.finish()?;
-                let mut members = policy.field(&mut self.budget)?;
-                let count = members.u64(&mut self.budget)?;
-                self.budget.elements(count)?;
-                for _ in 0..count {
-                    let mut member = members.field(&mut self.budget)?;
-                    let _public_key = member.field(&mut self.budget)?;
-                    let mut weight = member.field(&mut self.budget)?;
-                    weight.byte(&mut self.budget)?;
-                    weight.byte(&mut self.budget)?;
-                    weight.finish()?;
-                    member.finish()?;
-                }
-                members.finish()?;
-                policy.finish()?;
-            }
-            _ => return Err(ScanError::UnsupportedAuthority.into()),
+        // An account ID is the payload of a byte vector holding its 50 ID bytes
+        // (`specs/account_id_commitment.md` section 2.3); any other count is no
+        // ID. The section 2.3 parser runs in the decoder below.
+        let id = authority.byte_vector(&mut self.budget)?;
+        if id.len() != crate::account::commitment::ACCOUNT_ID_LEN {
+            return Err(ScanError::UnsupportedAuthority.into());
         }
         authority.finish()?;
         // Bound the additional payload decode and exact serialization traversals
@@ -472,7 +440,6 @@ impl<'pool> BoundedActionFrameScannerV1<'pool> {
             max_depth: (self.budget.limits.max_depth as usize)
                 .saturating_sub(authority.enclosing_depth()),
         };
-        let mut destination = AccountDestination::new(self.pool);
         let decode_work = self.account_work.with_enclosing_depth(
             authority.enclosing_depth(),
             self.budget.limits.max_depth as usize,
@@ -484,17 +451,23 @@ impl<'pool> BoundedActionFrameScannerV1<'pool> {
                         bytes,
                         SCANNER_FLAGS,
                         || -> Result<(), ActionFrameScanFailureV1> {
-                            destination.decode(bytes, self.pool, None)?;
-                            if !destination.belongs_to(self.pool) {
-                                return Err(ScanError::InvalidValue.into());
+                            // `AccountId`'s own decoder over the exact payload.
+                            let (account, used) =
+                                <AccountId as ncore::DecodeFromSlice>::decode_from_slice(bytes)
+                                    .map_err(ActionFrameScanFailureV1::Authority)?;
+                            if used != bytes.len() {
+                                return Err(ActionFrameScanFailureV1::Authority(
+                                    norito::Error::LengthMismatch,
+                                ));
                             }
-                            let account = destination
-                                .complete
-                                .as_ref()
-                                .ok_or(ScanError::InvalidValue)?;
+                            ncore::finish_context_fields(
+                                ncore::Archived::<()>::start_of(bytes),
+                                used,
+                            )
+                            .map_err(ActionFrameScanFailureV1::Authority)?;
                             // Exact stream comparison rejects normalization without a
-                            // second account or replacement output allocation.
-                            norito::codec::verify_exact_payload(&account.value, bytes)?;
+                            // replacement output allocation.
+                            norito::codec::verify_exact_payload(&account, bytes)?;
                             Ok(())
                         },
                     )
@@ -502,7 +475,6 @@ impl<'pool> BoundedActionFrameScannerV1<'pool> {
             )
         })
         .map_err(ActionFrameScanFailureV1::Encode)?
-        // Destination drops the actual account before its retained charge.
     }
 }
 

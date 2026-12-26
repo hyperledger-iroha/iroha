@@ -14,6 +14,7 @@ import tempfile
 import time
 import tomllib
 
+from check_genesis_roster import anchor_command
 from check_native_peer import ROOT, receipts
 from check_transfer_state import same_except_commit_qc, stored_block
 
@@ -225,7 +226,7 @@ def native_genesis_anchor(binary, genesis, checkpoint, chain, issuer, expected_h
         raise ValueError("the stock test requires the pinned Ed25519 genesis issuer")
     signed = genesis.read_bytes()
     digest = hashlib.sha256(signed).hexdigest()
-    subprocess.run([binary, "genesis-anchor", genesis, digest, checkpoint["execution_result"],
+    subprocess.run([binary, anchor_command(checkpoint), genesis, digest, checkpoint["execution_result"],
                     native_anchor, chain, issuer[6:].lower()],
                    env={**os.environ, "PATH": ""}, check=True, timeout=180)
     encoded = json.loads((native_anchor / "checkpoint.json").read_text())

@@ -7,7 +7,10 @@ import java.util.Arrays;
 import org.hyperledger.iroha.android.address.AccountAddress;
 import org.hyperledger.iroha.android.connect.ConnectCrypto;
 import org.hyperledger.iroha.android.connect.ConnectProtocolException;
-import org.hyperledger.iroha.android.multisig.MultisigSpec;
+import org.hyperledger.iroha.sdk.address.MultisigMemberPayload;
+import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload;
+import org.hyperledger.iroha.sdk.core.model.instructions.MultisigRegisterInstruction;
+import org.hyperledger.iroha.sdk.multisig.MultisigSpec;
 import org.hyperledger.iroha.android.nexus.UaidPortfolioQuery;
 import org.hyperledger.iroha.android.testing.TestEd25519Keys;
 import org.hyperledger.iroha.android.testing.TestNetworkIds;
@@ -47,8 +50,14 @@ public final class AccountLiteralHardCutTests {
     expectIllegalArgument(() -> ForceTransferRwaInstruction.builder().setDestinationAccountId(nonCanonical));
     expectIllegalArgument(() -> TransferAssetInstruction.builder().setDestinationAccountId(nonCanonical));
     expectIllegalArgument(() -> RegisterAccountInstruction.builder().setAccountId(nonCanonical));
-    expectIllegalArgument(() -> MultisigRegisterInstruction.builder().setAccountId(nonCanonical));
-    expectIllegalArgument(() -> MultisigSpec.builder().addSignatory(nonCanonical, 1));
+    final MultisigMemberPayload member = new MultisigMemberPayload(1, 1, TestEd25519Keys.publicKey(0x11));
+    final MultisigSpec spec =
+        new MultisigSpec(MultisigPolicyPayload.of(1, 1, java.util.Collections.singletonList(member)), 1);
+    expectIllegalArgument(() -> new MultisigRegisterInstruction(nonCanonical, spec));
+    final java.util.Map<String, String> args = new java.util.LinkedHashMap<>(
+        new MultisigRegisterInstruction(spec.accountAddress.toI105Default(), spec).getArguments());
+    args.put("spec.policy.members.0.public_key", nonCanonical);
+    expectIllegalArgument(() -> MultisigRegisterInstruction.fromArguments(args));
   }
 
   @Test
@@ -80,6 +89,9 @@ public final class AccountLiteralHardCutTests {
     final byte[] walletPublic = fill(0x30, 1088);
     final byte[] relayAuth = fill(0x55, 32);
     final String account = sampleI105(0x44);
+    final byte[] accountKey =
+        org.hyperledger.iroha.sdk.connect.ConnectCrypto.accountPublicKeyFrame(
+            org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.ED25519, TestEd25519Keys.publicKey(0x44));
 
     final byte[] preimage =
         ConnectCrypto.buildApprovePreimage(
@@ -88,6 +100,7 @@ public final class AccountLiteralHardCutTests {
             appPublic,
             walletPublic,
             account,
+            accountKey,
             null,
             null,
             relayAuth);
@@ -107,6 +120,8 @@ public final class AccountLiteralHardCutTests {
         : "preimage wallet key mismatch";
     assert account.equals(readTaggedUtf8(preimageReader, "account_id"))
         : "preimage account mismatch";
+    assert Arrays.equals(accountKey, readTagged(preimageReader, "account_public_key"))
+        : "preimage account key mismatch";
     assert Arrays.equals(relayAuth, readTagged(preimageReader, "relay_auth"))
         : "preimage relay auth mismatch";
     assert !preimageReader.hasRemaining() : "preimage has unexpected trailing fields";
@@ -118,6 +133,7 @@ public final class AccountLiteralHardCutTests {
           appPublic,
           walletPublic,
           account + "@banka.dataspace",
+          accountKey,
           null,
           null,
           relayAuth);

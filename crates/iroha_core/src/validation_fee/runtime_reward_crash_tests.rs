@@ -114,10 +114,10 @@ fn run_child(root: &Path, case: usize, mode: &str) -> (std::process::ExitStatus,
     // All child temporaries belong to this disposable parent directory,
     // including the Kura whose destructor process::exit deliberately skips.
     io_fixture::configure_temporary_directories(&mut command, root);
-    let mut child = command
+    command
         .stdout(File::create(&stdout_path).unwrap())
-        .stderr(File::create(&stderr_path).unwrap())
-        .spawn()
+        .stderr(File::create(&stderr_path).unwrap());
+    let mut child = crate::unit_test_support::spawn_test_child(|| command.spawn())
         .expect("run only this disposable reward test subprocess");
     let deadline = started + CHILD_TIMEOUT;
     let status = loop {
@@ -327,14 +327,20 @@ fn recover(root: &Path, transition: Transition, boundary: Boundary) {
         canonical.exists(),
         matches!(boundary, Boundary::CanonicalSynced | Boundary::Complete)
     );
-    #[cfg(not(windows))]
+    let linked = cfg!(all(
+        unix,
+        not(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "android"
+        ))
+    ));
     assert_eq!(
         stage.exists(),
-        matches!(boundary, Boundary::StageSynced | Boundary::CanonicalSynced)
+        boundary == Boundary::StageSynced || (linked && boundary == Boundary::CanonicalSynced)
     );
     #[cfg(windows)]
     {
-        assert_eq!(stage.exists(), boundary == Boundary::StageSynced);
         if canonical.exists() {
             let file = fs::File::open(&canonical).unwrap();
             assert_eq!(iroha_fs::FileMetadata::of(&file).unwrap().links(), 1);
@@ -342,13 +348,15 @@ fn recover(root: &Path, transition: Transition, boundary: Boundary) {
         }
     }
     #[cfg(unix)]
-    if boundary == Boundary::CanonicalSynced {
+    if canonical.exists() {
         use std::os::unix::fs::MetadataExt as _;
-        assert_eq!(
-            fs::metadata(&canonical).unwrap().ino(),
-            fs::metadata(&stage).unwrap().ino()
-        );
-        assert_eq!(fs::metadata(&canonical).unwrap().nlink(), 2);
+        let metadata = fs::metadata(&canonical).unwrap();
+        if stage.exists() {
+            assert_eq!(metadata.ino(), fs::metadata(&stage).unwrap().ino());
+            assert_eq!(metadata.nlink(), 2);
+        } else {
+            assert_eq!(metadata.nlink(), 1);
+        }
     }
     let original_bytes = if canonical.exists() {
         Some(fs::read(&canonical).unwrap())
@@ -441,6 +449,7 @@ fn recover(root: &Path, transition: Transition, boundary: Boundary) {
 
 fn assert_cut(fixture: &ScheduledRewardFixture, transition: Transition) {
     let view = fixture.chain.state().view();
+    fixture.assert_supply_preserved(&view.world);
     let key = |leaf: &str| validation_fee_reward_state_key(&fixture.binding, leaf).unwrap();
     let state: ValidationFeeRewardsState =
         norito::decode_canonical(view.world.smart_contract_state.get(&key("State")).unwrap())
@@ -477,11 +486,6 @@ fn assert_cut(fixture: &ScheduledRewardFixture, transition: Transition) {
         let owner = account(seed);
         let paid = transition == Transition::Checkpoint
             || (transition == Transition::NominatorClaim && seed == 3);
-        let principal = if matches!(seed, 2 | 5) {
-            Quantity::from(100_u32)
-        } else {
-            Quantity::zero()
-        };
         let balance = view
             .world
             .assets
@@ -489,22 +493,12 @@ fn assert_cut(fixture: &ScheduledRewardFixture, transition: Transition) {
             .map_or_else(Quantity::zero, |value| value.as_ref().clone());
         assert_eq!(
             balance,
-            principal
-                .checked_add(&if paid {
-                    expected(seed)
-                } else {
-                    Quantity::zero()
-                })
-                .unwrap()
+            if paid {
+                expected(seed)
+            } else {
+                Quantity::zero()
+            }
         );
-        if matches!(seed, 2 | 5) {
-            assert_eq!(
-                view.world
-                    .public_lane_stake_reserves
-                    .get(&AssetId::new(fixture.pool.xor.clone(), owner.clone())),
-                Some(&principal)
-            );
-        }
         if let Some(pending) = crate::validation_fee_rewards::pending_fee_reward(
             &view.world,
             fixture.chain.height(),

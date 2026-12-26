@@ -68,8 +68,8 @@ class RegisterRoleInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RegisterRoleInstruction {
-            val roleId = requireArg(arguments, "role")
-            val owner = requireArg(arguments, "owner")
+            val roleId = arguments.requiredArgument("role")
+            val owner = arguments.requiredArgument("owner")
             val permissionsValue = arguments["permissions"]
             val permissions = if (!permissionsValue.isNullOrBlank()) {
                 permissionsValue.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -77,12 +77,6 @@ class RegisterRoleInstruction private constructor(
                 emptyList()
             }
             return RegisterRoleInstruction(roleId, owner, permissions, LinkedHashMap(arguments))
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

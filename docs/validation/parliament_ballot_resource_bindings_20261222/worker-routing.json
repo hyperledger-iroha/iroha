@@ -1,0 +1,1098 @@
+{
+  "allocation_stubs": [
+    "_malloc",
+    "_posix_memalign",
+    "_realloc"
+  ],
+  "assumptions": [
+    "Trusted local disassembly, symbol names, ABI and reviewed source compilation.",
+    "The zero-offset byte of the charged image's merged storage corresponds to private ACTIVE.",
+    "Ordinary verifier entry follows worker activation. No alias, callback or concurrent clear changes the byte before completion. The conditional graph uses nonzero acquire results at ordinary entries of the listed allocators and no normal return at the listed fatal calls.",
+    "Removing failure entries is a separate projection. All their callers retain ordinary continuations."
+  ],
+  "complete_allocation_coverage": false,
+  "complete_native_cost_certificate": false,
+  "complete_workspace_certificate": false,
+  "excluded": [
+    "Indirect targets, callbacks, unsupported instructions, register restoration and actual unwinds",
+    "Noninterference proof, unrecognized aliases, free provenance and actual runtime allocation",
+    "Native, thread and TLS costs, stack depth, time and all-input completion"
+  ],
+  "failure_entries": [
+    "core::panicking::panic_fmt",
+    "core::panicking::panic_nounwind_fmt",
+    "alloc::alloc::handle_alloc_error"
+  ],
+  "independent_review": false,
+  "inputs_unchanged": true,
+  "production_qualified": false,
+  "profile_qualified": false,
+  "schema": "parliament-arm64-worker-routing-v1",
+  "scope": "Static direct sites for the named stubs. Counts measure distinct sites, not invocations or bytes.",
+  "tool_sha256": {
+    "check_parliament_ballot_canonical_resources.py": "0f136757bad68bad5b902aa5a88591aabb7827eabeec94bb418da42b8c64d0e3",
+    "parliament_ballot_allocator_activation.py": "83d59d7c3bd2f05121d0674bf24a9cea92df45f39c67a68e308de0f41c31dfe0",
+    "parliament_ballot_current_correspondence.py": "3c90c6805dbba9da5b9b1d9beb8fcf612557c815f6f5bbdb8b58602bfc413953",
+    "parliament_ballot_exception_coverage.py": "3693abdecf793fc2d1aac32679cf394c9843c5c3dcbc0befb74510a61db94c4d",
+    "parliament_ballot_worker_exceptions.py": "2dd3af850cf9034e6d18990ad596c01232d4ff169e559051c2f689d13b4d3ef9",
+    "parliament_ballot_worker_provider.py": "e9028daacfe7f99cf84e228e563576a3bcd2ad948e9d311760bb3c2ae1255503",
+    "parliament_ballot_worker_routing.py": "463246316176245b0506c22353bdf9d0d47d2306ed26e5f3272c70a7922db65c",
+    "parliament_ballot_worker_tls.py": "0b7a24e8146cb2d15b657095dcffa0f1fd2cb89c20cd0a0a96b2ad166e480f4e"
+  },
+  "tracked_stubs": [
+    "_free",
+    "_malloc",
+    "_mmap",
+    "_munmap",
+    "_posix_memalign",
+    "_realloc"
+  ],
+  "unconditional_activation": false,
+  "worker_executed": false,
+  "workers": {
+    "canonical/accel": {
+      "activation": {
+        "flag_accesses": {
+          "<canonical_resource_probe::workspace::Routed as core::alloc::global::GlobalAlloc>::alloc": [
+            {
+              "address": "0x100001f70",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "canonical_resource_probe::workspace::run": [
+            {
+              "address": "0x100001788",
+              "instruction": "stlrb wzr, [x8]",
+              "kind": "store",
+              "value": 0
+            }
+          ],
+          "canonical_resource_probe::workspace::worker": [
+            {
+              "address": "0x100001a1c",
+              "instruction": "stlrb w27, [x26]",
+              "kind": "store",
+              "value": 1
+            },
+            {
+              "address": "0x100001dd8",
+              "instruction": "stlrb wzr, [x26]",
+              "kind": "store",
+              "value": 0
+            }
+          ]
+        },
+        "guards": {
+          "<canonical_resource_probe::workspace::Routed as core::alloc::global::GlobalAlloc>::alloc": {
+            "branch": "0x100001f74",
+            "inactive_target": "0x100001fb8",
+            "load": "0x100001f70",
+            "ordinary_sites": {
+              "0x100001fd8": "_malloc",
+              "0x10000206c": "_posix_memalign"
+            },
+            "requires_no_normal_return": {
+              "0x100001fb4": "__exit"
+            }
+          }
+        },
+        "known_writers": [
+          "0x100001588",
+          "0x1000018b0"
+        ],
+        "verification_call": "0x100001b24",
+        "worker_activation": "0x100001a1c",
+        "worker_clear": "0x100001dd8"
+      },
+      "binary_sha256": "75a643c9a7f10219a554b33659780c7acfc76b0a8c858fc68653367f514233b4",
+      "build_record_sha256": "6db3a1514c0a252e17ab8c47a26f88870ee6c6f923ebde8ad229ff9b9e0ff266",
+      "entries": {
+        "alloc::alloc::handle_alloc_error": "0x1000a8ca0",
+        "canonical_resource_probe::verify::cold": "0x10000758c",
+        "canonical_resource_probe::workspace::worker": "0x1000018b0",
+        "core::panicking::panic_fmt": "0x1000a9110",
+        "core::panicking::panic_nounwind_fmt": "0x1000a8fb0",
+        "std::sys::sync::once::queue::wait": "0x10008e33c",
+        "std::sys::thread_local::destructors::list::register": "0x10008e12c"
+      },
+      "flag_location": "0x10014a7a8",
+      "flag_symbol": "__RNvNtCsa6T0RVyDPP4_24canonical_resource_probe9workspace6ACTIVE.0",
+      "image_binding_sha256": "dae390d88e434c4ec055edc0832ab912a9a3888e3e2d5026f72eb9b3a35c034d",
+      "merged_byte_inferred": false,
+      "stack_audit_sha256": "944edaee7376e653e4e2dedb6af63899d755a795963a8b4311633e669267492b",
+      "verifier": {
+        "ordinary": {
+          "conditional_allocation": {
+            "ordinary_guarded": 2,
+            "remaining_if_active": 4,
+            "remaining_if_active_outside_failure_entries": 4,
+            "remaining_sites_if_active": [
+              {
+                "address": "0x100082410",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::sync::once::queue::wait"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_malloc"
+              },
+              {
+                "address": "0x100082450",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::sync::once::queue::wait"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_posix_memalign"
+              },
+              {
+                "address": "0x1000a83c4",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::thread_local::destructors::list::register"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_realloc"
+              },
+              {
+                "address": "0x1000a83d8",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::thread_local::destructors::list::register"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_malloc"
+              }
+            ],
+            "unrestricted": 6
+          },
+          "frontiers": {
+            "function_fallthrough": 206,
+            "indirect_branch": 11,
+            "indirect_call": 132,
+            "native_edge": 304,
+            "trap_or_system_control": 783,
+            "unsupported_instruction": 257
+          },
+          "graph_sha256": "647abe97bc84452e0b6c4ea565daa015f5a079b5a99bc651377f4137ba5b2597",
+          "unrestricted_sites": {
+            "_free": 8,
+            "_malloc": 3,
+            "_posix_memalign": 2,
+            "_realloc": 1
+          }
+        },
+        "with_landing_pads": {
+          "additional_sites": [],
+          "conditional_allocation": {
+            "ordinary_guarded": 2,
+            "remaining_if_active": 4,
+            "remaining_if_active_outside_failure_entries": 4,
+            "remaining_sites_if_active": [
+              {
+                "address": "0x100082410",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::sync::once::queue::wait"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_malloc"
+              },
+              {
+                "address": "0x100082450",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::sync::once::queue::wait"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_posix_memalign"
+              },
+              {
+                "address": "0x1000a83c4",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::thread_local::destructors::list::register"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_realloc"
+              },
+              {
+                "address": "0x1000a83d8",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::thread_local::destructors::list::register"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_malloc"
+              }
+            ],
+            "unrestricted": 6
+          },
+          "frontiers": {
+            "function_fallthrough": 376,
+            "indirect_branch": 12,
+            "indirect_call": 138,
+            "native_edge": 495,
+            "trap_or_system_control": 1378,
+            "unsupported_instruction": 257
+          },
+          "graph_sha256": "6c182e08248d78863c8ca118bd3e1666111f6b03a31e8a300ae9bef81d8bdaa9",
+          "unrestricted_sites": {
+            "_free": 8,
+            "_malloc": 3,
+            "_posix_memalign": 2,
+            "_realloc": 1
+          }
+        }
+      },
+      "worker": {
+        "ordinary": {
+          "frontiers": {
+            "function_fallthrough": 213,
+            "indirect_branch": 11,
+            "indirect_call": 136,
+            "native_edge": 319,
+            "trap_or_system_control": 786,
+            "unsupported_instruction": 258
+          },
+          "graph_sha256": "f8e2d741594a47d1de7ebb3f40cbe2dfb06f663ec07b3d557ce0ce155feacb1a",
+          "unrestricted_sites": {
+            "_free": 14,
+            "_malloc": 3,
+            "_posix_memalign": 2,
+            "_realloc": 1
+          }
+        },
+        "with_landing_pads": {
+          "additional_sites": [
+            [
+              "0x100000958",
+              "_free"
+            ],
+            [
+              "0x100000b18",
+              "_free"
+            ]
+          ],
+          "frontiers": {
+            "function_fallthrough": 388,
+            "indirect_branch": 12,
+            "indirect_call": 146,
+            "native_edge": 518,
+            "trap_or_system_control": 1392,
+            "unsupported_instruction": 258
+          },
+          "graph_sha256": "872c9596ebe160fc0c108e3fd9b6e5ac854966f1f809951f5611914ab8465505",
+          "unrestricted_sites": {
+            "_free": 16,
+            "_malloc": 3,
+            "_posix_memalign": 2,
+            "_realloc": 1
+          }
+        }
+      },
+      "worker_address": "0x1000018b0",
+      "worker_root": "canonical_resource_probe::workspace::worker",
+      "workspace_sha256": "46f806c22267c2e57c70769d6d830f97ed57f6c7be1df0b42331f978192d2604"
+    },
+    "canonical/portable": {
+      "activation": {
+        "flag_accesses": {
+          "<canonical_resource_probe::workspace::Routed as core::alloc::global::GlobalAlloc>::alloc": [
+            {
+              "address": "0x100001f70",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "canonical_resource_probe::workspace::run": [
+            {
+              "address": "0x100001788",
+              "instruction": "stlrb wzr, [x8]",
+              "kind": "store",
+              "value": 0
+            }
+          ],
+          "canonical_resource_probe::workspace::worker": [
+            {
+              "address": "0x100001a1c",
+              "instruction": "stlrb w27, [x26]",
+              "kind": "store",
+              "value": 1
+            },
+            {
+              "address": "0x100001dd8",
+              "instruction": "stlrb wzr, [x26]",
+              "kind": "store",
+              "value": 0
+            }
+          ]
+        },
+        "guards": {
+          "<canonical_resource_probe::workspace::Routed as core::alloc::global::GlobalAlloc>::alloc": {
+            "branch": "0x100001f74",
+            "inactive_target": "0x100001fb8",
+            "load": "0x100001f70",
+            "ordinary_sites": {
+              "0x100001fd8": "_malloc",
+              "0x10000206c": "_posix_memalign"
+            },
+            "requires_no_normal_return": {
+              "0x100001fb4": "__exit"
+            }
+          }
+        },
+        "known_writers": [
+          "0x100001588",
+          "0x1000018b0"
+        ],
+        "verification_call": "0x100001b24",
+        "worker_activation": "0x100001a1c",
+        "worker_clear": "0x100001dd8"
+      },
+      "binary_sha256": "af2b6dc5f85cf86d0aa733f29cf3626d4ce1e07a3aa19018f097a02ae1fe83d3",
+      "build_record_sha256": "6cf8670a19e78983cc9c6595a34056f577ee7eb4162b84ad6c5362fe2824a246",
+      "entries": {
+        "alloc::alloc::handle_alloc_error": "0x1000aa320",
+        "canonical_resource_probe::verify::cold": "0x10000758c",
+        "canonical_resource_probe::workspace::worker": "0x1000018b0",
+        "core::panicking::panic_fmt": "0x1000aa790",
+        "core::panicking::panic_nounwind_fmt": "0x1000aa630",
+        "std::sys::sync::once::queue::wait": "0x10008f9bc",
+        "std::sys::thread_local::destructors::list::register": "0x10008f7ac"
+      },
+      "flag_location": "0x10014a7a8",
+      "flag_symbol": "__RNvNtCs9zA3DXzOE6u_24canonical_resource_probe9workspace6ACTIVE.0",
+      "image_binding_sha256": "0757c22095be8891ca79460a5189b3410e1d661f793e223970b97fff566f98be",
+      "merged_byte_inferred": false,
+      "stack_audit_sha256": "d74b70f1aa58dad809a022408384280b7e4de961177b058b0672209385deab61",
+      "verifier": {
+        "ordinary": {
+          "conditional_allocation": {
+            "ordinary_guarded": 2,
+            "remaining_if_active": 4,
+            "remaining_if_active_outside_failure_entries": 4,
+            "remaining_sites_if_active": [
+              {
+                "address": "0x100083a90",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::sync::once::queue::wait"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_malloc"
+              },
+              {
+                "address": "0x100083ad0",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::sync::once::queue::wait"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_posix_memalign"
+              },
+              {
+                "address": "0x1000a9a44",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::thread_local::destructors::list::register"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_realloc"
+              },
+              {
+                "address": "0x1000a9a58",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::thread_local::destructors::list::register"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_malloc"
+              }
+            ],
+            "unrestricted": 6
+          },
+          "frontiers": {
+            "function_fallthrough": 210,
+            "indirect_branch": 11,
+            "indirect_call": 132,
+            "native_edge": 310,
+            "trap_or_system_control": 847,
+            "unsupported_instruction": 123
+          },
+          "graph_sha256": "c3a055471391226efceb3f4876a9360a1ea2fad35159c0517f71f7d8362b3a0e",
+          "unrestricted_sites": {
+            "_free": 8,
+            "_malloc": 3,
+            "_posix_memalign": 2,
+            "_realloc": 1
+          }
+        },
+        "with_landing_pads": {
+          "additional_sites": [],
+          "conditional_allocation": {
+            "ordinary_guarded": 2,
+            "remaining_if_active": 4,
+            "remaining_if_active_outside_failure_entries": 4,
+            "remaining_sites_if_active": [
+              {
+                "address": "0x100083a90",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::sync::once::queue::wait"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_malloc"
+              },
+              {
+                "address": "0x100083ad0",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::sync::once::queue::wait"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_posix_memalign"
+              },
+              {
+                "address": "0x1000a9a44",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::thread_local::destructors::list::register"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_realloc"
+              },
+              {
+                "address": "0x1000a9a58",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [
+                  "std::sys::thread_local::destructors::list::register"
+                ],
+                "requires_failure_entry": false,
+                "stub": "_malloc"
+              }
+            ],
+            "unrestricted": 6
+          },
+          "frontiers": {
+            "function_fallthrough": 379,
+            "indirect_branch": 12,
+            "indirect_call": 137,
+            "native_edge": 500,
+            "trap_or_system_control": 1442,
+            "unsupported_instruction": 123
+          },
+          "graph_sha256": "bb840f4d2a6f0b85930d303d4885de4b3325856fbc8be345b5562dd902720ee1",
+          "unrestricted_sites": {
+            "_free": 8,
+            "_malloc": 3,
+            "_posix_memalign": 2,
+            "_realloc": 1
+          }
+        }
+      },
+      "worker": {
+        "ordinary": {
+          "frontiers": {
+            "function_fallthrough": 217,
+            "indirect_branch": 11,
+            "indirect_call": 136,
+            "native_edge": 325,
+            "trap_or_system_control": 850,
+            "unsupported_instruction": 124
+          },
+          "graph_sha256": "4df8faf907904e26b79f3f11147047625f4bf2fc3eb68bcc4ca121430c120ab9",
+          "unrestricted_sites": {
+            "_free": 14,
+            "_malloc": 3,
+            "_posix_memalign": 2,
+            "_realloc": 1
+          }
+        },
+        "with_landing_pads": {
+          "additional_sites": [
+            [
+              "0x100000958",
+              "_free"
+            ],
+            [
+              "0x100000b18",
+              "_free"
+            ]
+          ],
+          "frontiers": {
+            "function_fallthrough": 391,
+            "indirect_branch": 12,
+            "indirect_call": 145,
+            "native_edge": 523,
+            "trap_or_system_control": 1456,
+            "unsupported_instruction": 124
+          },
+          "graph_sha256": "3f6662c052f9045521eab221f163a60a46dcf0f32c03eeb6a6e39f25a4b677fc",
+          "unrestricted_sites": {
+            "_free": 16,
+            "_malloc": 3,
+            "_posix_memalign": 2,
+            "_realloc": 1
+          }
+        }
+      },
+      "worker_address": "0x1000018b0",
+      "worker_root": "canonical_resource_probe::workspace::worker",
+      "workspace_sha256": "46f806c22267c2e57c70769d6d830f97ed57f6c7be1df0b42331f978192d2604"
+    },
+    "charged/accel": {
+      "activation": {
+        "flag_accesses": {
+          "__rustc::__rust_alloc": [
+            {
+              "address": "0x100001274",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "__rustc::__rust_alloc_zeroed": [
+            {
+              "address": "0x100001714",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "__rustc::__rust_realloc": [
+            {
+              "address": "0x1000014f0",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "resource_contract::main": [
+            {
+              "address": "0x1000018d4",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "resource_contract::workspace::run": [
+            {
+              "address": "0x1000025a0",
+              "instruction": "stlrb wzr, [x21]",
+              "kind": "store",
+              "value": 0
+            }
+          ],
+          "resource_contract::workspace::worker": [
+            {
+              "address": "0x1000028e8",
+              "instruction": "stlrb w21, [x22]",
+              "kind": "store",
+              "value": 1
+            },
+            {
+              "address": "0x1000028f4",
+              "instruction": "ldaprb w8, [x22]",
+              "kind": "load"
+            },
+            {
+              "address": "0x100002ac0",
+              "instruction": "stlrb wzr, [x22]",
+              "kind": "store",
+              "value": 0
+            }
+          ]
+        },
+        "guards": {
+          "__rustc::__rust_alloc": {
+            "branch": "0x100001278",
+            "inactive_target": "0x1000012a0",
+            "load": "0x100001274",
+            "ordinary_sites": {
+              "0x1000012b8": "_malloc",
+              "0x1000012e4": "_posix_memalign"
+            },
+            "requires_no_normal_return": {}
+          },
+          "__rustc::__rust_alloc_zeroed": {
+            "branch": "0x100001718",
+            "inactive_target": "0x10000174c",
+            "load": "0x100001714",
+            "ordinary_sites": {
+              "0x10000175c": "_malloc",
+              "0x10000178c": "_posix_memalign"
+            },
+            "requires_no_normal_return": {}
+          },
+          "__rustc::__rust_realloc": {
+            "branch": "0x1000014fc",
+            "inactive_target": "0x100001588",
+            "load": "0x1000014f0",
+            "ordinary_sites": {
+              "0x100001598": "_malloc",
+              "0x1000016ac": "_posix_memalign"
+            },
+            "requires_no_normal_return": {}
+          },
+          "resource_contract::workspace::worker": {
+            "branch": "0x1000028f8",
+            "inactive_target": "0x100002920",
+            "load": "0x1000028f4",
+            "ordinary_sites": {
+              "0x10000292c": "<std::alloc::System as core::alloc::global::GlobalAlloc>::alloc"
+            },
+            "requires_no_normal_return": {
+              "0x10000291c": "resource_contract::workspace::exhausted"
+            }
+          }
+        },
+        "known_writers": [
+          "0x1000023dc",
+          "0x1000026a4"
+        ],
+        "verification_call": "0x1000029c4",
+        "worker_activation": "0x1000028e8",
+        "worker_clear": "0x100002ac0"
+      },
+      "binary_sha256": "89dc3665c7b9457227590aa797037af6339c50261500e3b4ea3b41fde2cceb32",
+      "build_record_sha256": "b0376cc3a74afe871bcc1232b94925563cc66664ab60d6fe5b77704947c18424",
+      "entries": {
+        "<resource_contract::budget::Reservation>::verify": "0x10000555c",
+        "alloc::alloc::handle_alloc_error": "0x1000591c4",
+        "core::panicking::panic_fmt": "0x1000595d0",
+        "core::panicking::panic_nounwind_fmt": "0x100059470",
+        "resource_contract::workspace::worker": "0x1000026a4",
+        "std::sys::sync::once::queue::wait": "0x10003fbbc",
+        "std::sys::thread_local::destructors::list::register": "0x10003f9ac"
+      },
+      "flag_location": "0x1000d4e10",
+      "flag_symbol": "__MergedGlobals",
+      "image_binding_sha256": "20156b9c4776ea280cc1a2eda403ec4a2900ff7002c1cc64e96aa4caaf9aef9d",
+      "merged_byte_inferred": true,
+      "stack_audit_sha256": "2036a37b62e07a1dff10e405eef1e0963e68d36d43bb9362a0c0a5172e733c34",
+      "verifier": {
+        "ordinary": {
+          "conditional_allocation": {
+            "ordinary_guarded": 6,
+            "remaining_if_active": 4,
+            "remaining_if_active_outside_failure_entries": 0,
+            "remaining_sites_if_active": [
+              {
+                "address": "0x100033d90",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_malloc"
+              },
+              {
+                "address": "0x100033dd0",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_posix_memalign"
+              },
+              {
+                "address": "0x100058a04",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_realloc"
+              },
+              {
+                "address": "0x100058a18",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_malloc"
+              }
+            ],
+            "unrestricted": 10
+          },
+          "frontiers": {
+            "function_fallthrough": 99,
+            "indirect_branch": 5,
+            "indirect_call": 34,
+            "native_edge": 154,
+            "trap_or_system_control": 423,
+            "unsupported_instruction": 179
+          },
+          "graph_sha256": "b66fa383cbd48d295862245f379530d32668bcbc2165da4f3034d64139b3c2cf",
+          "unrestricted_sites": {
+            "_free": 6,
+            "_malloc": 5,
+            "_posix_memalign": 4,
+            "_realloc": 1
+          }
+        },
+        "with_landing_pads": {
+          "additional_sites": [],
+          "conditional_allocation": {
+            "ordinary_guarded": 6,
+            "remaining_if_active": 4,
+            "remaining_if_active_outside_failure_entries": 0,
+            "remaining_sites_if_active": [
+              {
+                "address": "0x100033d90",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_malloc"
+              },
+              {
+                "address": "0x100033dd0",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_posix_memalign"
+              },
+              {
+                "address": "0x100058a04",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_realloc"
+              },
+              {
+                "address": "0x100058a18",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_malloc"
+              }
+            ],
+            "unrestricted": 10
+          },
+          "frontiers": {
+            "function_fallthrough": 154,
+            "indirect_branch": 5,
+            "indirect_call": 35,
+            "native_edge": 217,
+            "trap_or_system_control": 563,
+            "unsupported_instruction": 179
+          },
+          "graph_sha256": "b354f961d9e3673a479154beee29b61d7bcb90c9f9a51a3c6ce647c4f7ab8278",
+          "unrestricted_sites": {
+            "_free": 6,
+            "_malloc": 5,
+            "_posix_memalign": 4,
+            "_realloc": 1
+          }
+        }
+      },
+      "worker": {
+        "ordinary": {
+          "frontiers": {
+            "function_fallthrough": 105,
+            "indirect_branch": 6,
+            "indirect_call": 37,
+            "native_edge": 180,
+            "trap_or_system_control": 439,
+            "unsupported_instruction": 181
+          },
+          "graph_sha256": "6f25504b5ce7fabdd2a215d81e25bcbf2e581878bee08d2b6cc8b89438f0d0d8",
+          "unrestricted_sites": {
+            "_free": 8,
+            "_malloc": 6,
+            "_posix_memalign": 5,
+            "_realloc": 1
+          }
+        },
+        "with_landing_pads": {
+          "additional_sites": [],
+          "frontiers": {
+            "function_fallthrough": 162,
+            "indirect_branch": 6,
+            "indirect_call": 38,
+            "native_edge": 245,
+            "trap_or_system_control": 597,
+            "unsupported_instruction": 181
+          },
+          "graph_sha256": "a75d679f993219ff1957990374947d28d4bb4eead1823690c636ad95b0b1cb31",
+          "unrestricted_sites": {
+            "_free": 8,
+            "_malloc": 6,
+            "_posix_memalign": 5,
+            "_realloc": 1
+          }
+        }
+      },
+      "worker_address": "0x1000026a4",
+      "worker_root": "resource_contract::workspace::worker",
+      "workspace_sha256": "875e767119f2f462bf0608c57dcadfd3838cbea1e8c7585c1bdb5605cbaa0dca"
+    },
+    "charged/portable": {
+      "activation": {
+        "flag_accesses": {
+          "__rustc::__rust_alloc": [
+            {
+              "address": "0x100001e18",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "__rustc::__rust_alloc_zeroed": [
+            {
+              "address": "0x100002294",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "__rustc::__rust_realloc": [
+            {
+              "address": "0x100002070",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "resource_contract::main": [
+            {
+              "address": "0x100001394",
+              "instruction": "ldaprb w8, [x8]",
+              "kind": "load"
+            }
+          ],
+          "resource_contract::workspace::run": [
+            {
+              "address": "0x1000025a0",
+              "instruction": "stlrb wzr, [x21]",
+              "kind": "store",
+              "value": 0
+            }
+          ],
+          "resource_contract::workspace::worker": [
+            {
+              "address": "0x1000028e8",
+              "instruction": "stlrb w21, [x22]",
+              "kind": "store",
+              "value": 1
+            },
+            {
+              "address": "0x1000028f4",
+              "instruction": "ldaprb w8, [x22]",
+              "kind": "load"
+            },
+            {
+              "address": "0x100002ac0",
+              "instruction": "stlrb wzr, [x22]",
+              "kind": "store",
+              "value": 0
+            }
+          ]
+        },
+        "guards": {
+          "__rustc::__rust_alloc": {
+            "branch": "0x100001e1c",
+            "inactive_target": "0x100001e44",
+            "load": "0x100001e18",
+            "ordinary_sites": {
+              "0x100001e5c": "_malloc",
+              "0x100001e88": "_posix_memalign"
+            },
+            "requires_no_normal_return": {}
+          },
+          "__rustc::__rust_alloc_zeroed": {
+            "branch": "0x100002298",
+            "inactive_target": "0x1000022cc",
+            "load": "0x100002294",
+            "ordinary_sites": {
+              "0x1000022dc": "_malloc",
+              "0x10000230c": "_posix_memalign"
+            },
+            "requires_no_normal_return": {}
+          },
+          "__rustc::__rust_realloc": {
+            "branch": "0x10000207c",
+            "inactive_target": "0x100002108",
+            "load": "0x100002070",
+            "ordinary_sites": {
+              "0x100002118": "_malloc",
+              "0x10000222c": "_posix_memalign"
+            },
+            "requires_no_normal_return": {}
+          },
+          "resource_contract::workspace::worker": {
+            "branch": "0x1000028f8",
+            "inactive_target": "0x100002920",
+            "load": "0x1000028f4",
+            "ordinary_sites": {
+              "0x10000292c": "<std::alloc::System as core::alloc::global::GlobalAlloc>::alloc"
+            },
+            "requires_no_normal_return": {
+              "0x10000291c": "resource_contract::workspace::exhausted"
+            }
+          }
+        },
+        "known_writers": [
+          "0x1000023dc",
+          "0x1000026a4"
+        ],
+        "verification_call": "0x1000029c4",
+        "worker_activation": "0x1000028e8",
+        "worker_clear": "0x100002ac0"
+      },
+      "binary_sha256": "cf00059102289b0fb62e9d32a13a32e331cbe82f2731f792418d16daa1085463",
+      "build_record_sha256": "b0376cc3a74afe871bcc1232b94925563cc66664ab60d6fe5b77704947c18424",
+      "entries": {
+        "<resource_contract::budget::Reservation>::verify": "0x10000555c",
+        "alloc::alloc::handle_alloc_error": "0x10005a784",
+        "core::panicking::panic_fmt": "0x10005ab90",
+        "core::panicking::panic_nounwind_fmt": "0x10005aa30",
+        "resource_contract::workspace::worker": "0x1000026a4",
+        "std::sys::sync::once::queue::wait": "0x10004117c",
+        "std::sys::thread_local::destructors::list::register": "0x100040f6c"
+      },
+      "flag_location": "0x1000d4e10",
+      "flag_symbol": "__MergedGlobals",
+      "image_binding_sha256": "60afcffb4d8964bcbfae4e11b92c13ca3e6832d9ecce589eb1b68f8841453d8b",
+      "merged_byte_inferred": true,
+      "stack_audit_sha256": "66f25d906bb39842ab759e1dcb27c6b847430591a12af647a761a822392c5a47",
+      "verifier": {
+        "ordinary": {
+          "conditional_allocation": {
+            "ordinary_guarded": 6,
+            "remaining_if_active": 4,
+            "remaining_if_active_outside_failure_entries": 0,
+            "remaining_sites_if_active": [
+              {
+                "address": "0x100035350",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_malloc"
+              },
+              {
+                "address": "0x100035390",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_posix_memalign"
+              },
+              {
+                "address": "0x100059fc4",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_realloc"
+              },
+              {
+                "address": "0x100059fd8",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_malloc"
+              }
+            ],
+            "unrestricted": 10
+          },
+          "frontiers": {
+            "function_fallthrough": 103,
+            "indirect_branch": 5,
+            "indirect_call": 34,
+            "native_edge": 160,
+            "trap_or_system_control": 480,
+            "unsupported_instruction": 45
+          },
+          "graph_sha256": "a1ba260f9fefa023e67f3747df937b576df56bd5878f5efb3d824d3e8ccc5726",
+          "unrestricted_sites": {
+            "_free": 6,
+            "_malloc": 5,
+            "_posix_memalign": 4,
+            "_realloc": 1
+          }
+        },
+        "with_landing_pads": {
+          "additional_sites": [],
+          "conditional_allocation": {
+            "ordinary_guarded": 6,
+            "remaining_if_active": 4,
+            "remaining_if_active_outside_failure_entries": 0,
+            "remaining_sites_if_active": [
+              {
+                "address": "0x100035350",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_malloc"
+              },
+              {
+                "address": "0x100035390",
+                "owner": "<std::thread::thread::Thread>::new",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_posix_memalign"
+              },
+              {
+                "address": "0x100059fc4",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_realloc"
+              },
+              {
+                "address": "0x100059fd8",
+                "owner": "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow",
+                "required_runtime_entries_outside_failures": [],
+                "requires_failure_entry": true,
+                "stub": "_malloc"
+              }
+            ],
+            "unrestricted": 10
+          },
+          "frontiers": {
+            "function_fallthrough": 157,
+            "indirect_branch": 5,
+            "indirect_call": 34,
+            "native_edge": 222,
+            "trap_or_system_control": 638,
+            "unsupported_instruction": 45
+          },
+          "graph_sha256": "5c9b5006378228359d6420a65b33fbde544247c94a20805e9fd63d8965f21aef",
+          "unrestricted_sites": {
+            "_free": 6,
+            "_malloc": 5,
+            "_posix_memalign": 4,
+            "_realloc": 1
+          }
+        }
+      },
+      "worker": {
+        "ordinary": {
+          "frontiers": {
+            "function_fallthrough": 109,
+            "indirect_branch": 6,
+            "indirect_call": 37,
+            "native_edge": 186,
+            "trap_or_system_control": 496,
+            "unsupported_instruction": 47
+          },
+          "graph_sha256": "f033cc89796ee40e5d4cc8a39b7216077f87126d131b07a429d82206fd43050d",
+          "unrestricted_sites": {
+            "_free": 8,
+            "_malloc": 6,
+            "_posix_memalign": 5,
+            "_realloc": 1
+          }
+        },
+        "with_landing_pads": {
+          "additional_sites": [],
+          "frontiers": {
+            "function_fallthrough": 165,
+            "indirect_branch": 6,
+            "indirect_call": 37,
+            "native_edge": 250,
+            "trap_or_system_control": 672,
+            "unsupported_instruction": 47
+          },
+          "graph_sha256": "29370c51657ab2c7be24a48e2e77cbf899dd4659817973d905ae816cbebb5a85",
+          "unrestricted_sites": {
+            "_free": 8,
+            "_malloc": 6,
+            "_posix_memalign": 5,
+            "_realloc": 1
+          }
+        }
+      },
+      "worker_address": "0x1000026a4",
+      "worker_root": "resource_contract::workspace::worker",
+      "workspace_sha256": "875e767119f2f462bf0608c57dcadfd3838cbea1e8c7585c1bdb5605cbaa0dca"
+    }
+  }
+}

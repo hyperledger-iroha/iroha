@@ -129,26 +129,50 @@ pub fn open_wallet_state(
     account: &H256,
     wallet_id: u32,
     memory: &Memory<'_>,
-) -> Result<u32, TonNativeSourceError> {
-    let hash = authenticated_account_hash(network, block_id, header, state_proof, account, memory)?;
-    account_seqno(account_state, &hash, account, wallet_id, memory)
-        .ok_or(TonNativeSourceError::InvalidBoc)
+) -> Result<WalletSequence, TonNativeSourceError> {
+    let entry = authenticated_account(network, block_id, header, state_proof, account, memory)?;
+    let seqno = account_seqno(account_state, &entry.hash, account, wallet_id, memory)
+        .ok_or(TonNativeSourceError::InvalidBoc)?;
+    Ok(WalletSequence {
+        seqno,
+        as_of_s: entry.as_of_s,
+    })
+}
+
+/// A standard wallet's sequence in one finalized shard block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalletSequence {
+    /// Sequence number the wallet accepts next.
+    pub seqno: u32,
+    /// Generation time (seconds) of the shard block. No later block of the shard is older.
+    pub as_of_s: u32,
+}
+
+/// One account's entry in the state of a finalized shard block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountEntry {
+    /// Representation hash of the account state.
+    pub hash: H256,
+    /// Generation time (seconds) of the shard block.
+    pub as_of_s: u32,
+    /// Logical time of the account's last transaction in that state.
+    pub last_lt: u64,
 }
 
 /// Authenticate the exact account entry through the shard block's state update.
 ///
 /// # Errors
 /// Refuses malformed proofs and mismatched block/state/account commitments.
-pub fn authenticated_account_hash(
+pub fn authenticated_account(
     network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header: &[u8],
     state_proof: &[u8],
     account: &H256,
     memory: &Memory<'_>,
-) -> Result<H256, TonNativeSourceError> {
+) -> Result<AccountEntry, TonNativeSourceError> {
     let invalid = TonNativeSourceError::InvalidBoc;
-    ton_open_shard_block_with(network, block_id, header, memory)?;
+    let as_of_s = ton_open_shard_block_with(network, block_id, header, memory)?.gen_utime;
     let (header_boc, header_hashes, header_root) =
         ton_open_canonical_with(header, &block_id.root_hash, memory)?;
     let state_hash = ton_parse_block(&header_boc, &header_hashes, header_root)
@@ -191,9 +215,14 @@ pub fn authenticated_account_hash(
     skip_balance(&mut leaf).ok_or(invalid)?;
     let account_cell = leaf.read_ref().ok_or(invalid)?;
     leaf.read_h256().ok_or(invalid)?;
-    leaf.read_u64(64).ok_or(invalid)?;
+    let last_lt = leaf.read_u64(64).ok_or(invalid)?;
     if !leaf.exhausted() {
         return Err(invalid);
     }
-    ton_original_tree_hash(&computed, account_cell).ok_or(invalid)
+    let hash = ton_original_tree_hash(&computed, account_cell).ok_or(invalid)?;
+    Ok(AccountEntry {
+        hash,
+        as_of_s,
+        last_lt,
+    })
 }

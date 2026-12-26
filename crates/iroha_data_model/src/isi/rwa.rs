@@ -268,133 +268,56 @@ impl_into_box! {
 => RwaInstructionBox
 }
 impl crate::seal::Instruction for RwaInstructionBox {}
-fn rwa_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_rwa_decode_from_slice {
-    ($ty:ty { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = rwa_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_rwa_decode_from_slice!(RegisterRwa { rwa: NewRwa });
-impl_rwa_decode_from_slice!(TransferRwa {
+super::impl_aos_decode_from_slice!(RegisterRwa { rwa: NewRwa });
+super::impl_aos_decode_from_slice!(TransferRwa {
     source: AccountId,
     rwa: RwaId,
     quantity: Quantity,
     destination: AccountId,
 });
-impl_rwa_decode_from_slice!(MergeRwas {
+super::impl_aos_decode_from_slice!(MergeRwas {
     parents: Vec<RwaParentRef>,
     primary_reference: String,
     status: Option<Name>,
     metadata: Metadata,
 });
-impl_rwa_decode_from_slice!(RedeemRwa {
+super::impl_aos_decode_from_slice!(RedeemRwa {
     rwa: RwaId,
     quantity: Quantity,
 });
-impl_rwa_decode_from_slice!(FreezeRwa { rwa: RwaId });
-impl_rwa_decode_from_slice!(UnfreezeRwa { rwa: RwaId });
-impl_rwa_decode_from_slice!(HoldRwa {
+super::impl_aos_decode_from_slice!(FreezeRwa { rwa: RwaId });
+super::impl_aos_decode_from_slice!(UnfreezeRwa { rwa: RwaId });
+super::impl_aos_decode_from_slice!(HoldRwa {
     rwa: RwaId,
     quantity: Quantity,
 });
-impl_rwa_decode_from_slice!(ReleaseRwa {
+super::impl_aos_decode_from_slice!(ReleaseRwa {
     rwa: RwaId,
     quantity: Quantity,
 });
-impl_rwa_decode_from_slice!(ForceTransferRwa {
+super::impl_aos_decode_from_slice!(ForceTransferRwa {
     rwa: RwaId,
     quantity: Quantity,
     destination: AccountId,
 });
-impl_rwa_decode_from_slice!(SetRwaControls {
+super::impl_aos_decode_from_slice!(SetRwaControls {
     rwa: RwaId,
     controls: RwaControlPolicy,
 });
-impl<'a> norito::core::DecodeFromSlice<'a> for RwaInstructionBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = rwa_decode_flags();
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Register(super::decode_aos_slice_field::<RegisterRwa>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::Transfer(super::decode_aos_slice_field::<TransferRwa>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::Merge(super::decode_aos_slice_field::<MergeRwas>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            3 => Self::Redeem(super::decode_aos_slice_field::<RedeemRwa>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            4 => Self::Freeze(super::decode_aos_slice_field::<FreezeRwa>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            5 => Self::Unfreeze(super::decode_aos_slice_field::<UnfreezeRwa>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            6 => Self::Hold(super::decode_aos_slice_field::<HoldRwa>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            7 => Self::Release(super::decode_aos_slice_field::<ReleaseRwa>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            8 => Self::ForceTransfer(super::decode_aos_slice_field::<ForceTransferRwa>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            9 => Self::SetControls(super::decode_aos_slice_field::<SetRwaControls>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            10 => Self::SetKeyValue(super::decode_aos_slice_field::<SetKeyValue<Rwa>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            11 => Self::RemoveKeyValue(super::decode_aos_slice_field::<RemoveKeyValue<Rwa>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid RwaInstructionBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
+super::impl_box_decode_from_slice!(RwaInstructionBox {
+    0 => Register(RegisterRwa),
+    1 => Transfer(TransferRwa),
+    2 => Merge(MergeRwas),
+    3 => Redeem(RedeemRwa),
+    4 => Freeze(FreezeRwa),
+    5 => Unfreeze(UnfreezeRwa),
+    6 => Hold(HoldRwa),
+    7 => Release(ReleaseRwa),
+    8 => ForceTransfer(ForceTransferRwa),
+    9 => SetControls(SetRwaControls),
+    10 => SetKeyValue(SetKeyValue<Rwa>),
+    11 => RemoveKeyValue(RemoveKeyValue<Rwa>),
+});
 #[cfg(test)]
 mod tests {
     use super::*;

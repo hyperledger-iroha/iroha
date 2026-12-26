@@ -624,11 +624,11 @@ mod tests {
     #[test]
     fn summary_json_handles_optional_fields() {
         let json_text = build_summary_json(
-            "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+            "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
             "Signatory alice",
             "Metadata keys: foo",
             Some("test"),
-            Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"),
+            Some("soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"),
             None,
         );
         let parsed: json::Value = json::from_str(&json_text).expect("summary json");
@@ -637,12 +637,12 @@ mod tests {
         };
         assert_eq!(
             map.get("title").and_then(|v| v.as_str()),
-            Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+            Some("soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
         );
         assert_eq!(map.get("domain").and_then(|v| v.as_str()), Some("test"));
         assert_eq!(
             map.get("owner").and_then(|v| v.as_str()),
-            Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+            Some("soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
         );
         assert!(!map.contains_key("asset_definition"));
         let json_text_with_definition = build_summary_json(
@@ -1214,18 +1214,28 @@ mod tests {
                 .header("content-type", "application/json")
                 .body(r#"{"items": [], "next_cursor": null}"#);
         });
-        let stopped = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}/", listener.local_addr().unwrap())
-        };
+        // A connect to an unused port can outlast the per-reader timeout on
+        // Windows. Accept and disconnect to exercise an immediate transport
+        // failure independently of the silent validator.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let disconnecting = format!("http://{}/", listener.local_addr().unwrap());
         let readers = [
             reader(&answering.url("/")),
             reader(&fresh.url("/")),
             reader(&silent.url("/")),
-            reader(&stopped),
+            reader(&disconnecting),
         ];
         let started = std::time::Instant::now();
-        let tips = newest_blocks(&readers, Duration::from_millis(300)).await;
+        let (tips, ()) = tokio::join!(
+            newest_blocks(&readers, Duration::from_millis(300)),
+            async move {
+                let (socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("fourth validator was contacted")
+                    .unwrap();
+                drop(socket);
+            }
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "validators are read concurrently and a silent one is cut off"

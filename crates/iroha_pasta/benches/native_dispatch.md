@@ -8,8 +8,8 @@ an oracle dependency to the workspace graph.
 Run the serial and Rayon variants separately from the workspace root:
 
 ```sh
-cargo iroha-fast -- test --locked -p iroha_pasta --test halo2_native_dispatch
-cargo iroha-fast -- test --locked -p iroha_pasta --features halo2curves/std --test halo2_native_dispatch
+scripts/cargo_fast.sh -- test --locked -p iroha_pasta --test halo2_native_dispatch
+scripts/cargo_fast.sh -- test --locked -p iroha_pasta --features halo2curves/std --test halo2_native_dispatch
 ```
 
 The tests compare MSM against an algebraic reference at both sides of the
@@ -25,8 +25,8 @@ are outside measurement. It uses a four-worker pool; without `halo2curves/std`,
 the vendored kernels still execute sequentially.
 
 ```sh
-cargo iroha-fast -- test --locked -p iroha_pasta --test halo2_native_dispatch benchmark_native_dispatch -- --ignored --nocapture
-cargo iroha-fast -- test --locked -p iroha_pasta --features halo2curves/std --test halo2_native_dispatch benchmark_native_dispatch -- --ignored --nocapture
+scripts/cargo_fast.sh -- test --locked -p iroha_pasta --test halo2_native_dispatch benchmark_native_dispatch -- --ignored --nocapture
+scripts/cargo_fast.sh -- test --locked -p iroha_pasta --features halo2curves/std --test halo2_native_dispatch benchmark_native_dispatch -- --ignored --nocapture
 ```
 
 For a before/after comparison, compile the original and current `msm.rs` and

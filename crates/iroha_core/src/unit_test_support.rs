@@ -1,7 +1,128 @@
 //! Crate-wide fixtures shared by unit tests.
 
+pub(crate) mod archive;
+
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{NetworkId, block::BlockHeader};
+
+/// Read exactly the observed bytes of a fixture file and check for substitution or growth.
+/// An EOF probe on a zero-length Kura lock would trip Windows mandatory byte-range locking.
+pub(crate) fn read_fixture_extent(
+    path: &std::path::Path,
+    metadata: &iroha_fs::FileMetadata,
+) -> Vec<u8> {
+    use std::io::Read as _;
+
+    assert!(
+        metadata.is_file(),
+        "expected regular file {}",
+        path.display()
+    );
+    let mut original = std::fs::File::open(path).unwrap();
+    let held = iroha_fs::FileMetadata::of(&original).unwrap();
+    assert_eq!(held.identity(), metadata.identity());
+    let mut bytes = vec![0; usize::try_from(held.len()).unwrap()];
+    original
+        .read_exact(&mut bytes)
+        .unwrap_or_else(|error| panic!("snapshot {}: {error}", path.display()));
+    let after = iroha_fs::FileMetadata::of(&original).unwrap();
+    let named = iroha_fs::FileMetadata::symlink_metadata(path).unwrap();
+    for observed in [metadata, &after, &named] {
+        assert_eq!(observed.identity(), held.identity());
+        assert_eq!(observed.links(), held.links());
+        assert_eq!(observed.len(), held.len());
+        assert_eq!(observed.modified().unwrap(), held.modified().unwrap());
+    }
+    bytes
+}
+
+/// The forgery input of `specs/account_id_commitment.md` section 4 for `victim`: the same
+/// payload, so the victim's authority, with the attacker's single-key witness and the attacker's
+/// signature over the payload hash.
+///
+/// No builder makes it, because every builder attaches a witness that binds. It reaches a node
+/// decoded, so it is decoded here: from the victim's JSON with the witness replaced by the one
+/// the attacker's own transaction carries, then re-signed by the attacker.
+pub fn forged_witness_transaction(
+    victim: &iroha_data_model::transaction::SignedTransaction,
+    attacker: &iroha_crypto::KeyPair,
+) -> iroha_data_model::transaction::SignedTransaction {
+    use iroha_data_model::transaction::{
+        SignedTransaction, TransactionBuilder, signed::TransactionSignature,
+    };
+    // The witness does not depend on the network, so a genesis victim gets a synthetic one.
+    let own = TransactionBuilder::new(
+        victim
+            .network_id()
+            .copied()
+            .unwrap_or_else(|| synthetic_network_id("forged witness")),
+        iroha_data_model::account::AccountId::new(attacker.public_key().clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .sign(attacker.private_key());
+    let witness = norito::json::to_value(&own)
+        .expect("the attacker's transaction JSON")
+        .as_object()
+        .and_then(|fields| fields.get("authority_witness").cloned())
+        .expect("a signed transaction carries its witness");
+    let mut fields = norito::json::to_value(victim).expect("the victim's transaction JSON");
+    fields
+        .as_object_mut()
+        .expect("signed transaction object")
+        .insert("authority_witness".to_owned(), witness);
+    let mut forged: SignedTransaction =
+        norito::json::from_value(fields).expect("decoding does not check the binding");
+    let signature = iroha_crypto::SignatureOf::try_new(attacker.private_key(), forged.payload())
+        .expect("the attacker signs the victim's payload");
+    forged.set_signature(TransactionSignature(signature));
+    forged
+}
+
+/// `signed` with its witness replaced by the single-key witness `key_text`, a key in the
+/// `PublicKey` multihash spelling that need not be well formed, and its signature kept.
+///
+/// A malformed witness reaches a node only decoded, and no builder makes one; the JSON decoder
+/// reads the key's algorithm and bytes and leaves its structure to step W3
+/// (`specs/account_id_commitment.md` section 5.3).
+pub fn with_single_witness_text(
+    signed: &iroha_data_model::transaction::SignedTransaction,
+    key_text: &str,
+) -> iroha_data_model::transaction::SignedTransaction {
+    let mut witness = norito::json::Map::new();
+    witness.insert("kind".to_owned(), norito::json!("Single"));
+    witness.insert("payload".to_owned(), norito::json!(key_text));
+    let mut fields = norito::json::to_value(signed).expect("the transaction JSON");
+    fields
+        .as_object_mut()
+        .expect("signed transaction object")
+        .insert(
+            "authority_witness".to_owned(),
+            norito::json::Value::Object(witness),
+        );
+    norito::json::from_value(fields).expect("decoding leaves the witness structure to W3")
+}
+
+/// Two real step W3 refusals with different diagnostics: an honest transaction's witness
+/// replaced by a one-byte Ed25519 key, and by a secp256k1 key with an uncompressed prefix.
+pub fn malformed_witness_errors()
+-> [iroha_data_model::transaction::signed::TransactionSignatureError; 2] {
+    use iroha_data_model::transaction::{FeePaymentIntent, TransactionBuilder};
+    let keys = iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::Ed25519);
+    let honest = TransactionBuilder::new(
+        synthetic_network_id("malformed witness errors"),
+        iroha_data_model::account::AccountId::new(keys.public_key().clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .sign(keys.private_key());
+    ["ed0101AA".to_owned(), format!("e70121{}{}", "04", "11".repeat(32))].map(|key_text| {
+        match with_single_witness_text(&honest, &key_text).bound_authority_witness() {
+            Err(
+                error @ iroha_data_model::transaction::signed::TransactionSignatureError::MalformedAuthorityWitness(_),
+            ) => error,
+            other => panic!("{key_text}: a malformed witness is refused at step W3: {other:?}"),
+        }
+    })
+}
 
 /// Build a deterministic exact network identity for protocol fixtures.
 pub fn synthetic_network_id(seed: &str) -> NetworkId {
@@ -27,6 +148,60 @@ pub fn release_registration(
     registration
 }
 
+/// Exercise a collector pass between a fixture's baseline and its exact refund check.
+///
+/// Each test owns its State pool. The process also has a shared epoch collector
+/// that can refund retired setup generations to that pool on any test thread.
+pub(crate) fn exercise_fixture_reclamation() {
+    crossbeam_epoch::pin().flush();
+    std::thread::spawn(|| {
+        for _ in 0..256 {
+            crossbeam_epoch::pin().flush();
+        }
+    })
+    .join()
+    .expect("run the concurrent fixture collector");
+}
+
+/// Launch bound for one disposable Core test child on macOS.
+///
+/// The unoptimized Core test image spans about 2 GiB and nearly fills the
+/// addresses below the dyld shared region. When the random slide of a launch
+/// leaves the image end just below that region, the OS refuses the launch with
+/// ESRCH before a child exists. At worst this is about one launch in twelve,
+/// and every launch draws a new slide.
+#[cfg(target_os = "macos")]
+const MAX_TEST_CHILD_LAUNCHES: usize = 8;
+
+/// Start a disposable Core test child. On macOS launch again, up to
+/// `MAX_TEST_CHILD_LAUNCHES` in total, while the OS refuses with ESRCH.
+/// Never retry another error, a wait, a child exit or a failed test assertion.
+pub(crate) fn spawn_test_child(
+    mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
+) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "macos")]
+    for launch in 1..MAX_TEST_CHILD_LAUNCHES {
+        match spawn() {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                eprintln!("Core test child launch {launch} returned ESRCH on macOS, retrying");
+            }
+            started_or_failed => return started_or_failed,
+        }
+    }
+    spawn()
+}
+
+/// Run one disposable Core test child to its end and collect its output.
+pub(crate) fn test_child_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    spawn_test_child(|| command.spawn())?.wait_with_output()
+}
+
 /// Run one exact test in this harness with private process-wide globals.
 ///
 /// Returns `true` in the parent after the child completes exactly once, and
@@ -38,16 +213,16 @@ pub fn run_in_isolated_harness(exact: &str) -> bool {
     }
     let status_dir = tempfile::tempdir().expect("create isolated test status directory");
     let status_path = status_dir.path().join("libtest.log");
-    let output = std::process::Command::new(
+    let mut command = std::process::Command::new(
         std::env::current_exe().expect("resolve Core unit-test executable"),
-    )
-    .arg(exact)
-    .args(["--exact", "--nocapture", "--test-threads=1"])
-    .arg("--logfile")
-    .arg(&status_path)
-    .env(CHILD, exact)
-    .output()
-    .expect("execute exact isolated test");
+    );
+    command
+        .arg(exact)
+        .args(["--exact", "--nocapture", "--test-threads=1"])
+        .arg("--logfile")
+        .arg(&status_path)
+        .env(CHILD, exact);
+    let output = test_child_output(&mut command).expect("run exact isolated test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -124,6 +299,44 @@ pub fn prove_axt_bound_batch_when_available(
 
 mod tests {
     use super::synthetic_network_id;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disposable_test_spawn_bounds_launches_and_retries_only_esrch() {
+        for (code, expected_calls) in [
+            (libc::ESRCH, super::MAX_TEST_CHILD_LAUNCHES),
+            (libc::ENOENT, 1),
+            (libc::EACCES, 1),
+        ] {
+            let mut calls = 0;
+            let error = super::spawn_test_child(|| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(code))
+            })
+            .expect_err("persistent spawn errors must reach the original test");
+            assert_eq!(calls, expected_calls);
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disposable_test_spawn_returns_the_first_started_child_even_on_failure() {
+        // Two refusals in a row are ordinary: at worst about one child in 144.
+        for refused in [0, 1, 2, super::MAX_TEST_CHILD_LAUNCHES - 1] {
+            let mut calls = 0;
+            let mut child = super::spawn_test_child(|| {
+                calls += 1;
+                if calls <= refused {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                std::process::Command::new("/usr/bin/false").spawn()
+            })
+            .expect("start the failing child");
+            assert!(!child.wait().expect("collect failure").success());
+            assert_eq!(calls, refused + 1);
+        }
+    }
 
     #[test]
     fn isolated_child_failure_preserves_cause_without_duplicate_libtest_records() {

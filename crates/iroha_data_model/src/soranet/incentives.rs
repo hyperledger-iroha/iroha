@@ -10,11 +10,12 @@ use super::{Digest32, RelayId};
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
-    account::AccountId,
+    NetworkId,
+    account::{AccountId, SignerKeyError},
     asset::{AssetDefinitionId, AssetId},
     isi::{InstructionBox, Transfer},
 };
-use iroha_crypto::{PrivateKey, PublicKey, Signature, SignatureOf};
+use iroha_crypto::{PrivateKey, PublicKey, Signature};
 use iroha_model_base::metadata::Metadata;
 use iroha_primitives::numeric::Quantity;
 use iroha_schema::IntoSchema;
@@ -23,6 +24,8 @@ use norito::codec::{Decode, Encode};
 use norito::json::{self, JsonDeserialize, JsonSerialize, Parser};
 /// Identifier assigned to blinded measurement clients.
 pub type MeasurementId = Digest32;
+/// Purpose of a bandwidth proof signature. No other use of a verifier key signs under it.
+const BANDWIDTH_PROOF_CONTEXT: &str = "iroha.soranet.relay-bandwidth-proof.v1";
 /// Canonical payload signed by a blinded measurement client for relay bandwidth proofs.
 #[derive(
     Debug,
@@ -38,6 +41,8 @@ pub type MeasurementId = Digest32;
 )]
 #[norito_schema(name = "iroha_data_model::soranet::incentives::RelayBandwidthProofPayloadV1")]
 pub struct RelayBandwidthProofPayloadV1 {
+    /// Genesis lineage of the network whose relay was measured.
+    pub network_id: NetworkId,
     /// Relay fingerprint for which the bandwidth was measured.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub relay_id: RelayId,
@@ -58,17 +63,28 @@ pub struct RelayBandwidthProofPayloadV1 {
     #[norito(default)]
     pub metadata: Metadata,
 }
+impl RelayBandwidthProofPayloadV1 {
+    /// Digest that the verifier signs: the canonical payload under the fixed purpose.
+    fn signing_digest(&self) -> Result<Digest32, iroha_crypto::Error> {
+        let wire = norito::encode_canonical(self)
+            .map_err(|error| iroha_crypto::Error::Other(error.to_string()))?;
+        Ok(blake3::derive_key(BANDWIDTH_PROOF_CONTEXT, &wire))
+    }
+}
 /// Errors raised during relay bandwidth proof signature verification.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RelayBandwidthProofSignatureError {
-    /// The verifier account is not single-signatory, so the embedded signature has no verifier.
-    #[error("relay bandwidth proof verifier account has no single signatory")]
-    MissingVerifierSignatory,
+    /// The carried verifier key does not bind `verifier_id`: the verifier is a
+    /// multisig or protocol account, or the key is another account's
+    /// (`specs/account_id_commitment.md` section 6.2). Reported before the
+    /// signature is verified.
+    #[error("relay bandwidth proof verifier key does not match the verifier")]
+    VerifierKeyMismatch,
     /// The verifier signature is malformed or does not verify.
     #[error("relay bandwidth proof signature verification failed: {0}")]
     Signature(#[from] iroha_crypto::Error),
 }
-/// Configuration knobs controlling relay bonding and slashing policy.
+/// Bond requirement and uptime floor for relays.
 #[derive(
     Debug,
     Clone,
@@ -85,13 +101,8 @@ pub struct RelayBondPolicyV1 {
     pub minimum_exit_bond: Quantity,
     /// XOR asset definition used for bonding and payouts.
     pub bond_asset_id: AssetDefinitionId,
-    /// Minimum uptime ratio (per mille) required to avoid slashing in a given epoch.
+    /// Minimum uptime ratio (per mille). An epoch below it earns nothing.
     pub uptime_floor_per_mille: u16,
-    /// Slash penalty applied when uptime drops below the configured floor, measured in basis points.
-    pub slash_penalty_basis_points: u16,
-    /// Optional grace window (epochs) before a newly admitted relay is subject to slashing.
-    #[norito(default)]
-    pub activation_grace_epochs: u16,
 }
 impl RelayBondPolicyV1 {
     /// Returns `true` when the configured uptime floor exceeds 100%.
@@ -172,6 +183,8 @@ impl BandwidthConfidenceV1 {
     DeriveJsonDeserialize,
 )]
 pub struct RelayBandwidthProofV1 {
+    /// Genesis lineage of the network whose relay was measured.
+    pub network_id: NetworkId,
     /// Relay fingerprint for which the bandwidth was measured.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub relay_id: RelayId,
@@ -190,6 +203,11 @@ pub struct RelayBandwidthProofV1 {
     pub confidence: BandwidthConfidenceV1,
     /// Signature covering the Norito payload to prevent tampering.
     pub signature: Signature,
+    /// The verifier's key, carried after the signature and outside the signed
+    /// payload (`specs/account_id_commitment.md` section 6.2). Private: it is
+    /// read only through [`Self::verifier_key`], which binds it to
+    /// [`Self::verifier_id`].
+    verifier_key: PublicKey,
     /// Optional metadata surfaced to treasury/observability dashboards.
     #[norito(default)]
     pub metadata: Metadata,
@@ -206,13 +224,30 @@ impl RelayBandwidthProofV1 {
         private_key: &PrivateKey,
     ) -> Result<Self, iroha_crypto::Error> {
         let verifier_public_key = PublicKey::from(private_key.clone());
-        if payload.verifier_id.try_signatory() != Some(&verifier_public_key) {
+        if payload
+            .verifier_id
+            .bind_signer_key(&verifier_public_key)
+            .is_err()
+        {
             return Err(iroha_crypto::Error::Other(
                 "relay bandwidth proof verifier_id does not match signing private key".to_owned(),
             ));
         }
-        let signature = SignatureOf::try_new(private_key, &payload)?.into();
-        Ok(Self {
+        let signature = Signature::try_new(private_key, &payload.signing_digest()?)?;
+        Ok(Self::new(payload, signature, verifier_public_key))
+    }
+    /// Assemble a proof from its signed payload, a signature produced elsewhere
+    /// and the verifier's key. Nothing is checked here:
+    /// [`Self::verify_signature`] binds the key and verifies the signature, as
+    /// for a decoded proof.
+    #[must_use]
+    pub fn new(
+        payload: RelayBandwidthProofPayloadV1,
+        signature: Signature,
+        verifier_key: PublicKey,
+    ) -> Self {
+        Self {
+            network_id: payload.network_id,
             relay_id: payload.relay_id,
             measurement_id: payload.measurement_id,
             epoch: payload.epoch,
@@ -221,13 +256,15 @@ impl RelayBandwidthProofV1 {
             issued_at_unix: payload.issued_at_unix,
             confidence: payload.confidence,
             signature,
+            verifier_key,
             metadata: payload.metadata,
-        })
+        }
     }
     /// Return the canonical signed payload view of this proof.
     #[must_use]
     pub fn payload(&self) -> RelayBandwidthProofPayloadV1 {
         RelayBandwidthProofPayloadV1 {
+            network_id: self.network_id,
             relay_id: self.relay_id,
             measurement_id: self.measurement_id,
             epoch: self.epoch,
@@ -238,22 +275,40 @@ impl RelayBandwidthProofV1 {
             metadata: self.metadata.clone(),
         }
     }
-    /// Verify the blinded measurement client signature over the canonical proof payload.
+    /// Verify the blinded measurement client signature over the canonical proof payload, in the
+    /// order of `specs/account_id_commitment.md` section 6.2: the verifier's class and the
+    /// carried key's binding, then the signature. The caller must also compare [`Self::network_id`]
+    /// with its own network.
     ///
     /// # Errors
     ///
-    /// Returns [`RelayBandwidthProofSignatureError`] when the verifier account is not
-    /// single-signatory, the signature payload is malformed, or signature verification fails.
+    /// Returns [`RelayBandwidthProofSignatureError`] when the carried verifier key does not bind
+    /// the verifier, the signature payload is malformed, or signature verification fails.
     pub fn verify_signature(&self) -> Result<(), RelayBandwidthProofSignatureError> {
         let verifier_public_key = self
-            .verifier_id
-            .try_signatory()
-            .ok_or(RelayBandwidthProofSignatureError::MissingVerifierSignatory)?;
+            .verifier_key()
+            .map_err(|_| RelayBandwidthProofSignatureError::VerifierKeyMismatch)?;
         let signature =
             super::signature_for_public_key_algorithm(verifier_public_key, &self.signature)?;
-        SignatureOf::<RelayBandwidthProofPayloadV1>::from_signature(signature)
-            .verify(verifier_public_key, &self.payload())
-            .map_err(RelayBandwidthProofSignatureError::Signature)
+        signature.verify(verifier_public_key, &self.payload().signing_digest()?)?;
+        Ok(())
+    }
+    /// The carried verifier key, once it binds [`Self::verifier_id`] as
+    /// `AccountId::new(verifier_key) == verifier_id`
+    /// (`specs/account_id_commitment.md` section 6.2). The class is checked
+    /// first.
+    ///
+    /// A verifier maps both errors to
+    /// [`RelayBandwidthProofSignatureError::VerifierKeyMismatch`] before it
+    /// verifies the signature.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol verifier,
+    /// and [`SignerKeyError::KeyMismatch`] for a key that is not the
+    /// verifier's.
+    pub fn verifier_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.verifier_id.bind_signer_key(&self.verifier_key)
     }
     /// Returns `true` when the proof falls within the supplied epoch window.
     #[must_use]
@@ -346,7 +401,8 @@ pub struct RelayEpochMetricsV1 {
     pub compliance: RelayComplianceStatusV1,
     /// Reward score calculated by the treasury pipeline.
     pub reward_score: u64,
-    /// Minimum confidence observed across accepted bandwidth proofs (per-mille).
+    /// Lowest confidence that a verifier signed for an accepted proof (per-mille). Zero without
+    /// proofs.
     pub confidence_floor_per_mille: u16,
     /// Blinded measurement identifiers attached to the record for auditability.
     #[norito(default)]
@@ -601,8 +657,6 @@ mod tests {
         minimum_exit_bond: Numeric,
         bond_asset_id: AssetDefinitionId,
         uptime_floor_per_mille: u16,
-        slash_penalty_basis_points: u16,
-        activation_grace_epochs: u16,
     }
     #[derive(Encode)]
     struct ForgedRelayBondLedgerEntryV1 {
@@ -641,8 +695,6 @@ mod tests {
             minimum_exit_bond: Numeric::new(-1_i32, 0),
             bond_asset_id: xor_asset_id(),
             uptime_floor_per_mille: 900,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
         };
         let encoded = forged.encode();
         let mut input = encoded.as_slice();
@@ -716,8 +768,14 @@ mod tests {
             "relay reward dispute must reject a forged negative requested quantity"
         );
     }
+    fn network(seed: u8) -> NetworkId {
+        NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new([seed]),
+        ))
+    }
     fn sample_bandwidth_payload() -> RelayBandwidthProofPayloadV1 {
         RelayBandwidthProofPayloadV1 {
+            network_id: network(1),
             relay_id: [0_u8; 32],
             measurement_id: [1_u8; 32],
             epoch: 42,
@@ -754,8 +812,6 @@ mod tests {
                 "xor".parse().unwrap(),
             ),
             uptime_floor_per_mille: 950,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 2,
         };
         let entry = RelayBondLedgerEntryV1 {
             relay_id: [0_u8; 32],
@@ -807,8 +863,6 @@ mod tests {
                 "xor".parse().unwrap(),
             ),
             uptime_floor_per_mille: 950,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
         };
         let entry = RelayBondLedgerEntryV1 {
             relay_id: [0_u8; 32],
@@ -831,8 +885,6 @@ mod tests {
                 "xor".parse().unwrap(),
             ),
             uptime_floor_per_mille: 1_250,
-            slash_penalty_basis_points: 100,
-            activation_grace_epochs: 0,
         };
         assert!(policy.uptime_floor_is_strict());
     }
@@ -857,13 +909,209 @@ mod tests {
             .verify_signature()
             .expect("checked bandwidth proof signature verifies");
     }
+    fn multisig_verifier() -> AccountId {
+        AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(
+                1,
+                vec![
+                    crate::account::MultisigMember::new(sample_keypair(1).public_key().clone(), 1)
+                        .expect("member"),
+                    crate::account::MultisigMember::new(sample_keypair(2).public_key().clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        )
+    }
+    /// The forgery input: a proof naming verifier 1, carrying and signed by
+    /// key 2 over the unchanged payload.
+    fn forged_bandwidth_proof() -> RelayBandwidthProofV1 {
+        let forger = sample_keypair(2);
+        let payload = sample_bandwidth_payload();
+        let signature = Signature::try_new(
+            forger.private_key(),
+            &payload.signing_digest().expect("digest"),
+        )
+        .expect("the forger signs");
+        RelayBandwidthProofV1::new(payload, signature, forger.public_key().clone())
+    }
+    #[test]
+    fn bandwidth_proof_carries_the_verifier_key_right_after_the_signature() {
+        #[derive(Encode)]
+        struct ExpectedLayout {
+            network_id: NetworkId,
+            relay_id: RelayId,
+            measurement_id: MeasurementId,
+            epoch: u32,
+            verified_bytes: u128,
+            verifier_id: AccountId,
+            issued_at_unix: u64,
+            confidence: BandwidthConfidenceV1,
+            signature: Signature,
+            verifier_key: PublicKey,
+            metadata: Metadata,
+        }
+        let proof = signed_bandwidth_proof();
+        let expected = ExpectedLayout {
+            network_id: proof.network_id,
+            relay_id: proof.relay_id,
+            measurement_id: proof.measurement_id,
+            epoch: proof.epoch,
+            verified_bytes: proof.verified_bytes,
+            verifier_id: proof.verifier_id.clone(),
+            issued_at_unix: proof.issued_at_unix,
+            confidence: proof.confidence,
+            signature: proof.signature.clone(),
+            verifier_key: sample_keypair(1).public_key().clone(),
+            metadata: proof.metadata.clone(),
+        };
+        assert_eq!(proof.encode(), expected.encode());
+        let text = json::to_json(&proof).expect("bandwidth proof JSON");
+        let at = |member: &str| {
+            text.find(&format!("\"{member}\""))
+                .unwrap_or_else(|| panic!("bandwidth proof JSON lacks `{member}`"))
+        };
+        assert!(at("signature") < at("verifier_key") && at("verifier_key") < at("metadata"));
+    }
+    #[test]
+    fn bandwidth_proof_try_sign_keeps_the_payload_and_carries_the_bound_key() {
+        let proof = signed_bandwidth_proof();
+        // The signed bytes are the payload's, without the key.
+        assert_eq!(proof.payload(), sample_bandwidth_payload());
+        let digest = sample_bandwidth_payload().signing_digest().expect("digest");
+        let expected = Signature::try_new(sample_keypair(1).private_key(), &digest)
+            .expect("sign the unchanged payload");
+        assert_eq!(proof.signature, expected);
+        assert_eq!(proof.verifier_key(), Ok(sample_keypair(1).public_key()));
+        assert_eq!(proof.verify_signature(), Ok(()));
+    }
+    #[test]
+    fn bandwidth_proof_signature_is_bound_to_its_network_and_purpose() {
+        let mut moved = signed_bandwidth_proof();
+        moved.network_id = network(2);
+        assert!(matches!(
+            moved.verify_signature(),
+            Err(RelayBandwidthProofSignatureError::Signature(
+                iroha_crypto::Error::BadSignature
+            ))
+        ));
+        // Signing the same payload for any other purpose does not make a measurement.
+        let payload = sample_bandwidth_payload();
+        let key = sample_keypair(1);
+        let wire = norito::encode_canonical(&payload).expect("encode");
+        for signature in [
+            iroha_crypto::SignatureOf::try_new(key.private_key(), &payload)
+                .expect("typed signature")
+                .into(),
+            Signature::try_new(key.private_key(), &wire).expect("plain signature"),
+            Signature::try_new(key.private_key(), &blake3::derive_key("other", &wire))
+                .expect("other purpose"),
+        ] {
+            let proof =
+                RelayBandwidthProofV1::new(payload.clone(), signature, key.public_key().clone());
+            assert!(proof.verify_signature().is_err());
+        }
+    }
+    #[test]
+    fn bandwidth_proof_verifier_key_binds_the_carried_key_to_the_verifier() {
+        assert_eq!(
+            forged_bandwidth_proof().verifier_key(),
+            Err(SignerKeyError::KeyMismatch)
+        );
+        let mut multisig = signed_bandwidth_proof();
+        multisig.verifier_id = multisig_verifier();
+        assert_eq!(
+            multisig.verifier_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
+        );
+    }
+    #[test]
+    fn bandwidth_proof_verification_refuses_an_unbound_key_before_the_signature() {
+        // The forger's signature verifies under the carried key, so only the
+        // binding refuses the proof.
+        let forged = forged_bandwidth_proof();
+        assert_eq!(
+            forged.verify_signature(),
+            Err(RelayBandwidthProofSignatureError::VerifierKeyMismatch)
+        );
+        // The binding is reported before the signature: a mismatched key with
+        // a signature that verifies under no key.
+        let mut unsigned = forged_bandwidth_proof();
+        unsigned.signature = Signature::from_bytes(&[0u8; 64]);
+        assert_eq!(
+            unsigned.verify_signature(),
+            Err(RelayBandwidthProofSignatureError::VerifierKeyMismatch)
+        );
+        // A multisig verifier is refused by its class with the same error.
+        let mut multisig = signed_bandwidth_proof();
+        multisig.verifier_id = multisig_verifier();
+        assert_eq!(
+            multisig.verify_signature(),
+            Err(RelayBandwidthProofSignatureError::VerifierKeyMismatch)
+        );
+        assert_eq!(
+            RelayBandwidthProofSignatureError::VerifierKeyMismatch.to_string(),
+            "relay bandwidth proof verifier key does not match the verifier"
+        );
+    }
+    #[test]
+    fn bandwidth_proof_decoders_and_encoders_agree_and_require_the_verifier_key() {
+        let proof = signed_bandwidth_proof();
+        let bytes = proof.encode();
+        assert_eq!(
+            RelayBandwidthProofV1::decode(&mut bytes.as_slice()).expect("decode bandwidth proof"),
+            proof
+        );
+        for cut in 0..bytes.len() {
+            assert!(
+                RelayBandwidthProofV1::decode(&mut &bytes[..cut]).is_err(),
+                "a proof cut at byte {cut} decodes"
+            );
+        }
+        let value = json::to_value(&proof).expect("bandwidth proof JSON");
+        assert_eq!(
+            json::from_value::<RelayBandwidthProofV1>(value.clone()).unwrap(),
+            proof
+        );
+        let mut missing = value;
+        missing
+            .as_object_mut()
+            .expect("bandwidth proof JSON object")
+            .remove("verifier_key");
+        assert!(json::from_value::<RelayBandwidthProofV1>(missing).is_err());
+    }
     #[test]
     fn bandwidth_proof_try_sign_rejects_verifier_private_key_mismatch() {
         let wrong_key = sample_keypair(2);
         let err =
             RelayBandwidthProofV1::try_sign(sample_bandwidth_payload(), wrong_key.private_key())
                 .expect_err("verifier mismatch must reject before signing");
-        assert!(matches!(err, iroha_crypto::Error::Other(_)));
+        let refused = |err: &iroha_crypto::Error| {
+            matches!(
+                err,
+                iroha_crypto::Error::Other(message)
+                    if message
+                        == "relay bandwidth proof verifier_id does not match signing private key"
+            )
+        };
+        assert!(refused(&err));
+        // A multisig verifier has no single signing key, even for a member's key.
+        let mut payload = sample_bandwidth_payload();
+        payload.verifier_id = AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(
+                1,
+                vec![
+                    crate::account::MultisigMember::new(sample_keypair(1).public_key().clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        let err = RelayBandwidthProofV1::try_sign(payload, sample_keypair(1).private_key())
+            .expect_err("a multisig verifier must reject before signing");
+        assert!(refused(&err));
     }
     #[test]
     fn bandwidth_proof_signature_rejects_tampered_payload() {
@@ -1033,8 +1281,6 @@ mod tests {
                 "xor".parse().unwrap(),
             ),
             uptime_floor_per_mille: 900,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
         };
         let metrics = RelayEpochMetricsV1 {
             relay_id: [0_u8; 32],

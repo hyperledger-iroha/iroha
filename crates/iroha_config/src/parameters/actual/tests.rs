@@ -133,8 +133,8 @@ mod tests {
         expanded.dataspace_catalog = DataSpaceCatalog::new(vec![
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
-                id: DataSpaceId::new(8_648_377_547_929_788_715),
-                alias: "bpng".to_owned(),
+                id: DataSpaceId::new(3_023_328_293_465_740_382),
+                alias: "public".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -331,9 +331,30 @@ mod tests {
             sumeragi_nexus_amx_context_hash(&baseline, Some(&baseline.fees), &pipeline, &[], &[]);
         let mut records = baseline.clone();
         records.atomic_private_settlement.sidecar_max_records = NonZeroU32::new(1).unwrap();
-        let mut bytes = baseline;
+        let mut bytes = baseline.clone();
         bytes.atomic_private_settlement.sidecar_max_total_bytes = NonZeroU64::new(1).unwrap();
-        for (label, changed) in [("record capacity", records), ("byte capacity", bytes)] {
+        let mut sponsor_records = baseline.clone();
+        sponsor_records
+            .atomic_private_settlement
+            .sidecar_max_unbound_records_per_sponsor = NonZeroU32::new(1).unwrap();
+        let mut sponsor_bytes = baseline.clone();
+        sponsor_bytes
+            .atomic_private_settlement
+            .sidecar_max_unbound_bytes_per_sponsor = NonZeroU64::new(1).unwrap();
+        let mut inflight = baseline.clone();
+        inflight.atomic_private_settlement.max_inflight_requests = NonZeroU32::new(1).unwrap();
+        let mut inflight_per_account = baseline;
+        inflight_per_account
+            .atomic_private_settlement
+            .max_inflight_requests_per_account = NonZeroU32::new(1).unwrap();
+        for (label, changed) in [
+            ("record capacity", records),
+            ("byte capacity", bytes),
+            ("per-sponsor record quota", sponsor_records),
+            ("per-sponsor byte quota", sponsor_bytes),
+            ("in-flight request bound", inflight),
+            ("per-account in-flight bound", inflight_per_account),
+        ] {
             assert_eq!(
                 nexus_consensus_policy_digest(&changed, Some(&changed.fees)).unwrap(),
                 policy,
@@ -911,6 +932,7 @@ mod tests {
 
     fn execution_policy_hash(config: &Root) -> [u8; 32] {
         execution_policy_digest_v1(
+            &config.common.chain,
             &config.pipeline,
             &config.oracle,
             &config.fraud_monitoring,
@@ -946,6 +968,25 @@ mod tests {
         );
         let mut policy = ExecutionPolicyFieldsV1::default();
         policy.push_frozen_runtime_provenance_v1();
+        assert_eq!(hex::encode(policy.fields.encode()), expected);
+    }
+    #[test]
+    fn frozen_parliament_tle_signer_binding_v1_keeps_its_absent_signed_slots() {
+        // Independently encoded from the three signed V1 slots of the deleted signer
+        // binding: each value is an absent option of its original type (String, u64 and
+        // [u8; 32]), which is what a node without that signer always committed.
+        let expected = concat!(
+            "03000000000000004c4140676f7665726e616e63652e7061726c69616d656e745f",
+            "746c655f7061727469616c5f72656c656173655f7369676e65725f70726f766964",
+            "65725f68616e646c65090100000000000000004e4342676f7665726e616e63652e",
+            "7061726c69616d656e745f746c655f7061727469616c5f72656c656173655f7369",
+            "676e65725f70726f76696465725f7265766973696f6e0901000000000000000053",
+            "4847676f7665726e616e63652e7061726c69616d656e745f746c655f7061727469",
+            "616c5f72656c656173655f7369676e65725f70726f76696465725f706f6c696379",
+            "5f64696765737409010000000000000000",
+        );
+        let mut policy = ExecutionPolicyFieldsV1::default();
+        policy.push_frozen_parliament_tle_signer_binding_v1();
         assert_eq!(hex::encode(policy.fields.encode()), expected);
     }
     #[test]
@@ -987,6 +1028,72 @@ mod tests {
     }
 
     #[test]
+    fn execution_policy_binds_parliament_tle_limits() {
+        let baseline = super::sora_profile_tests::minimal_root();
+        let expected = execution_policy_hash(&baseline);
+        let check = |field, alter: fn(&mut Governance)| {
+            let mut changed = baseline.clone();
+            alter(&mut changed.gov);
+            assert_ne!(execution_policy_hash(&changed), expected, "{field}");
+        };
+        check("session lifetime", |gov| {
+            gov.parliament_tle_key_lifecycle.session_lifetime_blocks += 1;
+        });
+        check("fresh ballots", |gov| {
+            gov.parliament_tle_key_lifecycle
+                .max_fresh_ballots_per_session += 1;
+        });
+    }
+
+    #[test]
+    fn execution_policy_binds_governance_sequences_as_stored_in_state() {
+        let mut baseline = super::sora_profile_tests::minimal_root();
+        let first = Hash::new("first");
+        let second = Hash::new("second");
+        let viral = &mut baseline.gov.viral_incentives;
+        viral.deny_uaids = vec![
+            UniversalAccountId::from_hash(first),
+            UniversalAccountId::from_hash(second),
+        ];
+        viral.deny_binding_digests = vec![first, second];
+        let telemetry = &mut baseline.gov.sorafs_telemetry;
+        let account = viral.incentive_pool_account.clone();
+        telemetry.submitters = vec![account.clone()];
+        let provider = ProviderId::new([1; 32]);
+        telemetry
+            .per_provider_submitters
+            .insert(provider, vec![account.clone()]);
+
+        let expected = execution_policy_hash(&baseline);
+        let mut changed = baseline.clone();
+        changed.gov.viral_incentives.deny_uaids.reverse();
+        assert_ne!(execution_policy_hash(&changed), expected, "UAID order");
+        let mut changed = baseline.clone();
+        changed.gov.viral_incentives.deny_binding_digests.reverse();
+        assert_ne!(execution_policy_hash(&changed), expected, "digest order");
+        let mut changed = baseline.clone();
+        changed
+            .gov
+            .sorafs_telemetry
+            .submitters
+            .push(account.clone());
+        assert_ne!(execution_policy_hash(&changed), expected, "submitter count");
+        let mut changed = baseline;
+        changed
+            .gov
+            .sorafs_telemetry
+            .per_provider_submitters
+            .get_mut(&provider)
+            .unwrap()
+            .push(account);
+        assert_ne!(
+            execution_policy_hash(&changed),
+            expected,
+            "provider submitter count"
+        );
+    }
+
+    #[test]
     fn execution_policy_digest_binds_every_process_local_decision_family() {
         let baseline = super::sora_profile_tests::minimal_root();
         let expected = execution_policy_hash(&baseline);
@@ -997,6 +1104,9 @@ mod tests {
                 "{label} must change the execution-policy identity"
             );
         };
+        let mut changed = baseline.clone();
+        changed.common.chain = ChainId::from("another-chain");
+        assert_changed("chain identity", changed);
         let mut changed = baseline.clone();
         changed.pipeline.overlay_max_bytes = changed.pipeline.overlay_max_bytes.saturating_add(1);
         assert_changed("pipeline validity policy", changed);
@@ -1073,6 +1183,7 @@ mod tests {
         ] {
             assert_ne!(
                 execution_policy_digest_v1(
+                    &fixed.common.chain,
                     &fixed.pipeline,
                     &fixed.oracle,
                     &fixed.fraud_monitoring,
@@ -1241,7 +1352,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(hash.as_ref()),
-            "e7a1a6d899bbd33e460e086999297b34ec8600fd2b812bc6378f314341bce12f",
+            "dba9e146d052c90ca06d00aed03a56338a42be80af3cf99e6b233f594c39d133",
         );
         assert_eq!(
             <[u8; 32]>::from(hash),
@@ -1700,12 +1811,12 @@ mod tests {
         }
     }
     /// The fresh eight-lane Taira catalog shape: universal core/governance/zk lanes, Restricted
-    /// participant lanes and the Public `bpng` lane 5 with no account route.
+    /// participant lanes and public test lane 5 with no account route.
     pub(super) fn taira_eight_lane_nexus() -> Nexus {
         let participants = [
             (3, "dpn", LaneVisibility::Restricted),
             (4, "is2", LaneVisibility::Restricted),
-            (5, "bpng", LaneVisibility::Public),
+            (5, "public", LaneVisibility::Public),
             (6, "cbsi", LaneVisibility::Restricted),
             (7, "is", LaneVisibility::Restricted),
         ];
@@ -1814,9 +1925,9 @@ mod tests {
         let pipeline = Pipeline::default();
         let taira = taira_eight_lane_nexus();
         assert_eq!(
-            taira_dataspace_id("bpng"),
-            DataSpaceId::new(8_648_377_547_929_788_715),
-            "the fresh BPNG identity is the SNS dataspace-alias name hash"
+            taira_dataspace_id("public"),
+            DataSpaceId::new(3_023_328_293_465_740_382),
+            "the fresh public test identity is the SNS dataspace-alias name hash"
         );
         let cases = [
             (
@@ -1828,7 +1939,7 @@ mod tests {
                     &[],
                     &[],
                 ),
-                "e7a1a6d899bbd33e460e086999297b34ec8600fd2b812bc6378f314341bce12f",
+                "dba9e146d052c90ca06d00aed03a56338a42be80af3cf99e6b233f594c39d133",
             ),
             (
                 "sora",
@@ -1839,7 +1950,7 @@ mod tests {
                     &golden_validators(),
                     &golden_lineage()[..3],
                 ),
-                "c73eac6773210f04e0136882903a1d9c8222740b19f6a664b43933920e54c8fd",
+                "5e173bbfd3e77a75efd1b3bc31309cda2bcdc7cdd03dc5c9f45708f0bc3ba3fb",
             ),
             (
                 "taira",
@@ -1850,7 +1961,7 @@ mod tests {
                     &golden_validators(),
                     &golden_lineage(),
                 ),
-                "70968361b56d3429985653e174bc46cbc52638af3539a461a730d07ae360d22d",
+                "7ddf5fab6e3da742579d5fb7e886332186d4bd7ad7673e78391dabd80a16bcb3",
             ),
         ];
         let mut failures = Vec::new();
@@ -1937,12 +2048,16 @@ mod tests {
             &[],
         ))
         .expect("taira catalog");
-        let bpng = catalog.lane(LaneId::new(5)).expect("bpng lane");
+        let test_lane = catalog.lane(LaneId::new(5)).expect("public lane");
         assert_eq!(
-            (bpng.alias(), bpng.dataspace_id(), bpng.visibility()),
             (
-                "bpng",
-                DataSpaceId::new(8_648_377_547_929_788_715),
+                test_lane.alias(),
+                test_lane.dataspace_id(),
+                test_lane.visibility()
+            ),
+            (
+                "public",
+                DataSpaceId::new(3_023_328_293_465_740_382),
                 LaneVisibility::Public
             )
         );
@@ -1951,7 +2066,7 @@ mod tests {
                 .rules()
                 .iter()
                 .all(|rule| rule.lane() != LaneId::new(5)),
-            "the fresh Taira catalog routes bpng by target dataspace only"
+            "the fresh Taira catalog routes the public test lane by target data space only"
         );
     }
     /// The field-level view walks every field the writer emits, names each node value by its

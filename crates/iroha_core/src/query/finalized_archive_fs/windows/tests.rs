@@ -4,6 +4,39 @@ use super::*;
 use std::fs;
 
 const SUFFIX: &str = ".archive.to";
+
+#[test]
+fn native_archive_rejects_nonlocal_or_unnormalized_roots_before_creation() {
+    for path in [
+        r"C:",
+        r"C:\",
+        r"C:relative",
+        r"\\?\C:",
+        r"\\?\C:\",
+        r"\\server\share\archive",
+        r"\\?\UNC\server\share\archive",
+        r"\\.\C:\archive",
+    ] {
+        assert!(!normalized_drive_root(Path::new(path)), "{path}");
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let verbatim = fs::canonicalize(temporary.path()).unwrap();
+    let verbatim = verbatim.to_str().unwrap();
+    for base in [verbatim, verbatim.strip_prefix(r"\\?\").unwrap()] {
+        for bad in [
+            r"missing\..\archive",
+            r"missing\.\archive",
+            r"missing\\archive",
+        ] {
+            // Joining verbatim paths would normalize away the input being tested.
+            let path = PathBuf::from(format!(r"{base}\{bad}"));
+            let error = NativeArchive::open(&path, &[("records", SUFFIX)], 1024, 64).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path:?}");
+            assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
+        }
+    }
+}
+
 fn archive(maximum: u64) -> (tempfile::TempDir, NativeArchive) {
     let temporary = tempfile::tempdir().unwrap();
     let archive = NativeArchive::open(

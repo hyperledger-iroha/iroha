@@ -120,9 +120,10 @@ fn intrinsic_body_rejection_keeps_only_pipeline_gas_transfer_under_the_original_
             Transfer::asset_quantity(alice.clone(), 1_u32, BOB_ID.clone()).into(),
             Transfer::asset_quantity(alice.clone(), 1_u32, BOB_ID.clone()).into(),
         ];
-        let expected_gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
+        let instruction_gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
             .expect("gas quote must complete for this fixture");
-        assert!(expected_gas > 0 && expected_gas < 1_000_000_000);
+        let expected_gas = instruction_gas + alice_controller_record_gas(state.view().world());
+        assert!(instruction_gas > 0 && expected_gas < 1_000_000_000);
         let fee = Quantity::from(expected_gas);
         let remaining = initial.checked_sub(&fee).unwrap();
         let entry = input(
@@ -474,7 +475,7 @@ fn transfer_mint_transfer_keeps_one_accounted_entry_before_d7_relation_activatio
                 })
             })
             .unwrap();
-        block.verify_execution_output_seal(&source).unwrap();
+        block.verified_execution_output(&source).unwrap();
         let inventory = block.fastpq_source_inventory().unwrap().unwrap();
         assert_eq!(inventory.entries().len(), 1);
         assert_eq!(inventory.entries()[0].entry_hash, hash);

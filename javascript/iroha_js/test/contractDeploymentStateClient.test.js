@@ -73,9 +73,11 @@ test("deployment-state client signs the exact body and validates the exact DTO",
     },
     {
       authAccountId: "operator@universal",
+      headers: [["X-Request-ID", "active-deployment"]],
       timestampMs,
       nonce,
       sign: ({ message }) => ed25519.sign(message, PRIVATE_KEY),
+      publicKey: ed25519.getPublicKey(PRIVATE_KEY),
     },
   );
 
@@ -85,6 +87,8 @@ test("deployment-state client signs the exact body and validates the exact DTO",
     JSON.stringify({ authority: AUTHORITY, contract_alias: "demo::universal" }),
   );
   assert.equal(observed.init.headers["X-Iroha-Account"], "operator@universal");
+  assert.equal(observed.init.headers["X-Request-ID"], "active-deployment");
+  assert.equal(Object.hasOwn(observed.init.headers, "0"), false);
   const message = canonicalRequestSignatureMessage({
     networkId: NETWORK_ID,
     method: "POST",

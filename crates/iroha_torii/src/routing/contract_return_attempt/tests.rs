@@ -15,17 +15,13 @@ const LIMIT: usize = 128 * 1024 * 1024;
 fn completed_return() -> (IVM, AllocationBudget, EntrypointValueTypeV1) {
     let original = AllocationBudget::new(LIMIT);
     let mut vm = IVM::try_new_with_memory_budget(100_000, &original).unwrap();
+    vm.attach_access_logs();
     let program = kotodama_lang::compiler::Compiler::new()
         .compile_source(
             "seiyaku ReturnAttempt { view fn main() authorize(anyone) -> bool { true } }",
         )
         .unwrap();
-    vm.load_program_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .unwrap();
+    vm.load_program(&program).unwrap();
     vm.select_entrypoint("main").unwrap();
     let schema = vm
         .contract_interface()

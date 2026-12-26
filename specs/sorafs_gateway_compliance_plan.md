@@ -178,10 +178,16 @@ evidence and cannot mark gateway compliance ready.
   Controller evidence also carries bounded, signed `source_anchors` and proves
   predecessor validation, durable history reconciliation, last-known-good
   recovery, and atomic replacement. Enforcement and adversarial probe rows must
-  record exact HTTP 451 responses with
-  `error = "gateway_compliance_denied"`, a recognized `source` of `baseline` or
-  `legal_safety_hold`, the lowercase promoted catalog digest, and the canonical
-  private no-store cache policy. Enforcement source coverage is derived from
+  summarize exact HTTP 451 responses after validating the canonical Torii JSON
+  envelope: `code="gateway_compliance_denied"`, a human-readable `message`, and
+  exactly four `details` fields: `layer="gateway_compliance"`,
+  `reject_code="baseline"` or `"legal_safety_hold"`,
+  `field="catalog_digest_hex"`, and `actual` containing the lowercase promoted
+  catalog digest. The payload-free evidence rows retain their own schema:
+  `error` records the validated code, `source` records `details.reject_code`, and
+  `catalog_digest_hex` records `details.actual`; they also record the canonical
+  private no-store cache policy. Raw HTTP bodies and human messages are excluded
+  from rollout evidence. Enforcement source coverage is derived from
   `routes[].source` and must include both recognized denial paths. Adversarial
   coverage is derived from `probes[].attack` and must include exactly
   `stale_catalog`, `wrong_predecessor`, `invalid_signature`, and

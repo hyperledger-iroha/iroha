@@ -8,7 +8,7 @@
 //! the public reset retains its existing origins and storage selection.
 
 use super::*;
-use iroha::data_model::NetworkId;
+use iroha::{config::HttpTransportPolicy, data_model::NetworkId};
 use iroha_crypto::{ExposedPrivateKey, KeyPair};
 use zeroize::Zeroizing;
 
@@ -415,12 +415,17 @@ fn parse_private_text(bytes: &[u8], label: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(key.to_owned()))
 }
 
-fn checked_key_pair(public: &str, private: &str, label: &str) -> Result<PublicKey> {
+fn checked_key_pair(
+    public: &str,
+    private: &str,
+    algorithm: Algorithm,
+    label: &str,
+) -> Result<PublicKey> {
     let public_key: PublicKey = public
         .parse()
         .map_err(|_| eyre!("{label} public key is invalid"))?;
-    if public_key.to_string() != public || public_key.try_algorithm()? != Algorithm::Ed25519 {
-        return Err(eyre!("{label} public key must be canonical Ed25519"));
+    if public_key.to_string() != public || public_key.try_algorithm()? != algorithm {
+        return Err(eyre!("{label} public key must be canonical {algorithm}"));
     }
     let private_key: ExposedPrivateKey = private
         .parse()
@@ -443,11 +448,15 @@ fn parse_base(bytes: &[u8], staging: Option<&StagedRuntimeLayout>) -> Result<tom
             .map(|layout| layout.local_origin(0))
             .transpose()?
             .unwrap_or_else(|| "http://127.0.0.1:8080/".into());
-        if table.len() != 6
+        if table.len() != 7
             || table.get("chain").and_then(toml::Value::as_str) != Some(CHAIN_ID)
             || table.get("network_id_file").and_then(toml::Value::as_str)
                 != Some("genesis.expected_hash")
             || table.get("torii_url").and_then(toml::Value::as_str) != Some(origin.as_str())
+            || table
+                .get("http_transport_policy")
+                .and_then(toml::Value::as_str)
+                != Some(HttpTransportPolicy::Ordinary.as_str())
         {
             return Err(eyre!(
                 "generated base client is not the exact selected localnet"
@@ -477,7 +486,14 @@ fn parse_base(bytes: &[u8], staging: Option<&StagedRuntimeLayout>) -> Result<tom
         }
         let admin_public = toml_text(account, "public_key")?;
         let admin_private = toml_text(account, "private_key")?;
-        checked_key_pair(admin_public, admin_private, "generated maintenance account")?;
+        // Kagami's ledger client also funds the faucet. Canary and runtime
+        // signers have independent Ed25519 keys and never inherit this key.
+        checked_key_pair(
+            admin_public,
+            admin_private,
+            Algorithm::MlDsa,
+            "generated maintenance account",
+        )?;
         let auth = toml_table(&table, &["basic_auth"])?;
         if auth.len() != 2 || !auth.contains_key("web_login") || !auth.contains_key("password") {
             return Err(eyre!("generated basic auth shape differs"));
@@ -508,6 +524,10 @@ fn render_client(
         toml::Value::String(network.to_string()),
     );
     root.insert("torii_url".into(), toml::Value::String(origin.into()));
+    root.insert(
+        "http_transport_policy".into(),
+        toml::Value::String(HttpTransportPolicy::Ordinary.as_str().into()),
+    );
     let mut transaction = toml::Table::new();
     for field in ["time_to_live_ms", "status_timeout_ms", "nonce"] {
         transaction.insert(
@@ -551,11 +571,15 @@ fn canonical_account(text: &str, public: &PublicKey, label: &str) -> Result<()> 
     Ok(())
 }
 
+/// `faucet_public_key` is the generated operator key, which the localnet uses as the faucet
+/// authority; the returned policy carries it only after `validate_faucet_policy` binds it to the
+/// configured faucet authority.
 fn peer_config(
     config: &[u8],
     row: &LaneManifestValidator,
     index: usize,
     staging: Option<&StagedRuntimeLayout>,
+    faucet_public_key: &str,
 ) -> Result<(PublicKey, FaucetPolicyV1)> {
     let text = std::str::from_utf8(config)
         .map_err(|_| eyre!("generated validator config is not UTF-8"))?;
@@ -614,6 +638,7 @@ fn peer_config(
         }
         let policy = FaucetPolicyV1 {
             authority: toml_text(faucet, "authority")?.to_owned(),
+            authority_public_key: faucet_public_key.to_owned(),
             asset_definition_id: toml_text(faucet, "asset_definition_id")?.to_owned(),
             amount: amount_text
                 .parse()
@@ -772,7 +797,12 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             )?,
             "canary private key",
         )?;
-        let canary_public = checked_key_pair(&canary_public_text, &canary_private, "canary")?;
+        let canary_public = checked_key_pair(
+            &canary_public_text,
+            &canary_private,
+            Algorithm::Ed25519,
+            "canary",
+        )?;
         if canary_public != public.canary_public_key || canary_public.to_string() == admin {
             return Err(eyre!(
                 "canary identity differs from native public inputs or maintenance admin"
@@ -783,7 +813,7 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             .as_ref()
             .map(|layout| layout.local_origin(0))
             .transpose()?
-            .unwrap_or_else(|| "https://taira.sora.org/".into());
+            .unwrap_or_else(|| format!("{PUBLIC_ROOT}/"));
         let mut files: Vec<(&'static str, Zeroizing<Vec<u8>>)> = vec![(
             "runtime-client.toml",
             render_client(
@@ -802,7 +832,8 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             let path = args.localnet_dir.join(format!("peer{index}.toml"));
             let config =
                 private_bytes(&path, MAX_CLIENT_INPUT_BYTES, "generated validator config")?;
-            let (signer_public, policy) = peer_config(&config, row, index, staging.as_ref())?;
+            let (signer_public, policy) =
+                peer_config(&config, row, index, staging.as_ref(), admin)?;
             let private = parse_private_text(
                 &private_bytes(
                     &args.localnet_dir.join(format!(
@@ -816,6 +847,7 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             checked_key_pair(
                 &signer_public.to_string(),
                 &private,
+                Algorithm::Ed25519,
                 "validator runtime signer",
             )?;
             if signer_public == canary_public
@@ -1013,7 +1045,7 @@ mod tests {
         let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let peer = KeyPair::from_seed(b"peer-fixture".to_vec(), Algorithm::BlsNormal);
         let signer = KeyPair::from_seed(b"runtime-signer-fixture".to_vec(), Algorithm::Ed25519);
-        let faucet = KeyPair::from_seed(b"faucet-fixture".to_vec(), Algorithm::Ed25519);
+        let faucet = KeyPair::from_seed(b"faucet-fixture".to_vec(), Algorithm::MlDsa);
         let (_, bytes) = signer.public_key().try_to_bytes().unwrap();
         let account = AccountId::new(signer.public_key().clone()).to_string();
         let row = LaneManifestValidator {
@@ -1032,21 +1064,35 @@ mod tests {
             AccountId::new(faucet.public_key().clone()).to_string(),
             crate::taira::DEFAULT_GAS_ASSET_ID,
         );
-        let (actual_signer, policy) = peer_config(config.as_bytes(), &row, 0, None).unwrap();
+        let faucet_key = faucet.public_key().to_string();
+        let (actual_signer, policy) =
+            peer_config(config.as_bytes(), &row, 0, None, &faucet_key).unwrap();
         assert_eq!(actual_signer, *signer.public_key());
         assert_eq!(policy.amount, Quantity::from(100_u32));
+        assert_eq!(policy.authority_public_key, faucet_key);
+        // A key that does not bind the configured faucet authority is refused.
+        assert!(
+            peer_config(
+                config.as_bytes(),
+                &row,
+                0,
+                None,
+                &signer.public_key().to_string()
+            )
+            .is_err()
+        );
         let wrong_address = json::to_json(&iroha_primitives::addr::SocketAddr::from((
             [127, 0, 0, 1],
             8081,
         )))
         .unwrap();
         let wrong_port = config.replace(&address, &wrong_address);
-        assert!(peer_config(wrong_port.as_bytes(), &row, 0, None).is_err());
+        assert!(peer_config(wrong_port.as_bytes(), &row, 0, None, &faucet_key).is_err());
         let wrong_account = LaneManifestValidator {
             validator: AccountId::new(faucet.public_key().clone()).to_string(),
             peer_id: row.peer_id.clone(),
         };
-        assert!(peer_config(config.as_bytes(), &wrong_account, 0, None).is_err());
+        assert!(peer_config(config.as_bytes(), &wrong_account, 0, None, &faucet_key).is_err());
         let layout = staged_selection(28080, 21337).layout().unwrap().unwrap();
         let staging_address =
             iroha_primitives::addr::SocketAddr::from(([127, 0, 0, 1], 28080)).to_literal();
@@ -1056,32 +1102,60 @@ mod tests {
             "{}\n[network]\naddress = {p2p_address:?}\npublic_address = {p2p_address:?}\n",
             config.replace(&address, &format!("{staging_address:?}"))
         );
-        let (staged_signer, staged_policy) =
-            peer_config(staging_config.as_bytes(), &row, 0, Some(&layout)).unwrap();
+        let (staged_signer, staged_policy) = peer_config(
+            staging_config.as_bytes(),
+            &row,
+            0,
+            Some(&layout),
+            &faucet_key,
+        )
+        .unwrap();
         assert_eq!(staged_signer, actual_signer);
         assert_eq!(staged_policy, policy);
-        assert!(peer_config(config.as_bytes(), &row, 0, Some(&layout)).is_err());
-        assert!(peer_config(staging_config.as_bytes(), &row, 1, Some(&layout)).is_err());
+        assert!(peer_config(config.as_bytes(), &row, 0, Some(&layout), &faucet_key).is_err());
+        assert!(
+            peer_config(
+                staging_config.as_bytes(),
+                &row,
+                1,
+                Some(&layout),
+                &faucet_key
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn rendered_clients_bind_exact_identity_and_hide_input_secret_on_error() {
+        let admin = KeyPair::from_seed(b"generated-maintenance".to_vec(), Algorithm::MlDsa);
         let kp = KeyPair::from_seed(b"runtime-client-fixture".to_vec(), Algorithm::Ed25519);
+        let runtime_private = ExposedPrivateKey(kp.private_key().clone()).to_string();
+        let admin_private = ExposedPrivateKey(admin.private_key().clone()).to_string();
         let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
             Hash::new(b"runtime-client-test"),
         ));
         let base = format!(
-            "chain = {CHAIN_ID:?}\nnetwork_id_file = \"genesis.expected_hash\"\ntorii_url = \"http://127.0.0.1:8080/\"\n[transaction]\ntime_to_live_ms = 30000\nstatus_timeout_ms = 30000\nnonce = false\n[account]\nchain_discriminant = 369\npublic_key = {:?}\nprivate_key = \"fixture-secret-invalid\"\n[basic_auth]\nweb_login = \"fixture-user\"\npassword = \"fixture-password\"\n",
-            kp.public_key().to_string(),
+            r#"chain = {CHAIN_ID:?}
+network_id_file = "genesis.expected_hash"
+torii_url = "http://127.0.0.1:8080/"
+http_transport_policy = "ordinary"
+[transaction]
+time_to_live_ms = 600000
+status_timeout_ms = 300000
+nonce = false
+[account]
+chain_discriminant = 369
+public_key = {:?}
+private_key = "fixture-secret-invalid"
+[basic_auth]
+web_login = "fixture-user"
+password = "fixture-password"
+"#,
+            admin.public_key().to_string(),
         );
         let error = parse_base(base.as_bytes(), None).unwrap_err();
         assert!(!format!("{error:#}").contains("fixture-secret"));
-        let valid = base.replace(
-            "fixture-secret-invalid",
-            &iroha_crypto::ExposedPrivateKey(kp.private_key().clone())
-                .try_to_multihash_string()
-                .unwrap(),
-        );
+        let valid = base.replace("fixture-secret-invalid", &admin_private);
         let mut parsed = parse_base(valid.as_bytes(), None).unwrap();
         for foreign in [
             valid.replace(
@@ -1089,6 +1163,12 @@ mod tests {
                 &format!("network_id = {:?}", network.to_string()),
             ),
             valid.replace("genesis.expected_hash", "../foreign.expected_hash"),
+            valid.replace("http_transport_policy = \"ordinary\"\n", ""),
+            valid.replace("ordinary", "direct_loopback"),
+            valid.replace(&admin_private, &runtime_private).replace(
+                &admin.public_key().to_string(),
+                &kp.public_key().to_string(),
+            ),
         ] {
             assert!(parse_base(foreign.as_bytes(), None).is_err());
         }
@@ -1115,14 +1195,19 @@ mod tests {
             private_client["network_id"].as_str(),
             Some(network.to_string().as_str())
         );
+        assert_eq!(
+            private_client["http_transport_policy"].as_str(),
+            Some("ordinary")
+        );
         crate::soracloud::zeroize_taira_toml_table(&mut private_client);
         crate::soracloud::zeroize_taira_toml_table(&mut staged_base);
+        let canary_origin = format!("{PUBLIC_ROOT}/");
         let output = render_client(
             &parsed,
             &network,
-            "https://taira.sora.org/",
+            &canary_origin,
             kp.public_key(),
-            "fixture-secret-marker",
+            &runtime_private,
         )
         .unwrap();
         let rendered: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
@@ -1133,17 +1218,36 @@ mod tests {
         );
         assert_eq!(
             rendered.get("torii_url").and_then(toml::Value::as_str),
-            Some("https://taira.sora.org/")
+            Some(canary_origin.as_str())
         );
-        assert_eq!(
-            toml_table(&rendered, &["account"])
-                .unwrap()
-                .get("private_key")
-                .and_then(toml::Value::as_str),
-            Some("fixture-secret-marker")
-        );
+        assert_eq!(rendered["http_transport_policy"].as_str(), Some("ordinary"));
+        let (loaded, _) = iroha::config::Config::load_bytes_with_musubi_publication(
+            "runtime-client.toml",
+            &output,
+        )
+        .unwrap();
+        assert_eq!(loaded.http_transport_policy, HttpTransportPolicy::Ordinary);
+        assert_eq!(loaded.key_pair.public_key(), kp.public_key());
+        assert_eq!(loaded.network_id, network);
         assert!(!rendered.contains_key("network_id_file"));
         crate::soracloud::zeroize_taira_toml_table(&mut parsed);
+    }
+
+    #[test]
+    fn runtime_keys_require_the_exact_algorithm_and_matching_private_key() {
+        for (expected, wrong) in [
+            (Algorithm::Ed25519, Algorithm::MlDsa),
+            (Algorithm::MlDsa, Algorithm::Ed25519),
+        ] {
+            let pair = KeyPair::from_seed(b"matching".to_vec(), expected);
+            let other = KeyPair::from_seed(b"different".to_vec(), expected);
+            let public = pair.public_key().to_string();
+            let private = ExposedPrivateKey(pair.private_key().clone()).to_string();
+            let different = ExposedPrivateKey(other.private_key().clone()).to_string();
+            assert!(checked_key_pair(&public, &private, expected, "fixture").is_ok());
+            assert!(checked_key_pair(&public, &private, wrong, "fixture").is_err());
+            assert!(checked_key_pair(&public, &different, expected, "fixture").is_err());
+        }
     }
 
     fn staged_selection(api: u16, p2p: u16) -> StagedRuntimeArgs {

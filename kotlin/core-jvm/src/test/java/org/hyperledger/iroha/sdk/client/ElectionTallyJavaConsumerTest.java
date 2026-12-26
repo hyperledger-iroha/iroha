@@ -18,6 +18,7 @@ import java.util.concurrent.CompletionException;
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest;
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys;
 import org.junit.jupiter.api.Test;
 
 /** Java applications use the Kotlin-owned authenticated election tally query. */
@@ -38,7 +39,7 @@ final class ElectionTallyJavaConsumerTest {
     final ToriiCanonicalRequestAuth auth = new ToriiCanonicalRequestAuth(
         "alice@universal",
         RequestSigner.ed25519(KeyPairGenerator.getInstance("Ed25519").generateKeyPair().getPrivate()),
-        1_700_000_000_100L, "java-election-tally");
+        1_700_000_000_100L, "java-election-tally", TestEd25519Keys.publicKey(0x01));
     try (HttpClientTransport client = new HttpClientTransport(executor, config)) {
       final ElectionTallyV1 response = client.getElectionTally("election-1", auth).join();
       assertEquals(new BigInteger("18446744073709551615"), response.evaluatedBlockHeight);
@@ -72,7 +73,7 @@ final class ElectionTallyJavaConsumerTest {
     final ToriiCanonicalRequestAuth auth = new ToriiCanonicalRequestAuth(
         "alice@universal",
         RequestSigner.ed25519(KeyPairGenerator.getInstance("Ed25519").generateKeyPair().getPrivate()),
-        1_700_000_000_100L, "java-election-tally-invalid");
+        1_700_000_000_100L, "java-election-tally-invalid", TestEd25519Keys.publicKey(0x01));
     try (HttpClientTransport client = new HttpClientTransport(executor, config)) {
       assertThrows(CompletionException.class, () -> client.getElectionTally("election-1", auth).join());
     }

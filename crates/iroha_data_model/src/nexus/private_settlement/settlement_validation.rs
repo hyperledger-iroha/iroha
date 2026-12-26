@@ -6,12 +6,89 @@ impl AtomicPrivateSettlementV1 {
     /// Supported manifest version.
     pub const VERSION: u8 = ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1;
 
+    /// Assemble a manifest from its fields, unchecked.
+    ///
+    /// `sponsor_policy` is the sponsor's multisig policy, `None` for a single-key sponsor
+    /// (`specs/account_id_commitment.md` section 6.2). This is the only way to set the sponsor
+    /// and its policy, always together; [`Self::validate_sponsor`] binds the policy to
+    /// `sponsor`, and the manifest validators check the other fields.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        version: u8,
+        network_id: NetworkId,
+        bundle_id: Hash,
+        authority_context_height: u64,
+        expiry_height: u64,
+        sponsor: AccountId,
+        sponsor_policy: Option<MultisigPolicy>,
+        public_fee_intent: FeePaymentIntent,
+        fee_intent_digest: Hash,
+        reimbursement_terms_commitment: Hash,
+        reimbursement_leg_ordinal: u8,
+        legs: Vec<PrivateSettlementLegCommitmentV1>,
+    ) -> Self {
+        Self {
+            version,
+            network_id,
+            bundle_id,
+            authority_context_height,
+            expiry_height,
+            sponsor,
+            sponsor_policy,
+            public_fee_intent,
+            fee_intent_digest,
+            reimbursement_terms_commitment,
+            reimbursement_leg_ordinal,
+            legs,
+        }
+    }
+
+    /// The public fee sponsor, which submits and funds the global carrier. Its carried policy
+    /// is read through [`Self::sponsor_policy`].
+    #[must_use]
+    pub fn sponsor(&self) -> &AccountId {
+        &self.sponsor
+    }
+
+    /// The carried multisig policy, once it binds [`Self::sponsor`]
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key sponsor. The bundle ID and the carrier transaction's payload
+    /// cover the policy, but neither makes it the sponsor's.
+    ///
+    /// [`Self::validate_sponsor`] maps the error to `SponsorWitness`.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerPolicyError`] for a protocol sponsor, for a policy whose
+    /// presence does not match the sponsor's class, and for a policy that is
+    /// not the sponsor's.
+    pub fn sponsor_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.sponsor
+            .bind_signer_policy(self.sponsor_policy.as_ref())
+    }
+
+    /// Check the sponsor (section 6.2): that the carried policy binds it, then
+    /// that a multisig sponsor's quorum fits the native carrier signing bound
+    /// ([`validate_private_settlement_sponsor_v1`]).
+    ///
+    /// # Errors
+    ///
+    /// [`PrivateSettlementValidityErrorV1::SponsorWitness`] when the carried
+    /// policy does not bind the sponsor, and
+    /// [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when the bound
+    /// threshold needs more than the fixed maximum number of signatures.
+    pub fn validate_sponsor(&self) -> Result<(), PrivateSettlementValidityErrorV1> {
+        validate_private_settlement_sponsor_v1(&self.sponsor, self.sponsor_policy.as_ref())
+    }
+
     pub(super) fn bundle_id_material(&self) -> PrivateSettlementBundleIdMaterialV1 {
         PrivateSettlementBundleIdMaterialV1 {
             network_id: self.network_id,
             authority_context_height: self.authority_context_height,
             expiry_height: self.expiry_height,
             sponsor: self.sponsor.clone(),
+            sponsor_policy: self.sponsor_policy.clone(),
             fee_intent_digest: self.fee_intent_digest,
             reimbursement_terms_commitment: self.reimbursement_terms_commitment,
             reimbursement_leg_ordinal: self.reimbursement_leg_ordinal,
@@ -131,7 +208,7 @@ impl PrivateSettlementProofProfileV1 {
     #[must_use]
     pub fn digest(self) -> Hash {
         match self {
-            Self::IvmPrivateNoteFixed2In3Out => Hash::prehashed(
+            Self::IvmPrivateNoteFixed2In3OutMaskedQuotient => Hash::prehashed(
                 Sha256::digest(PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1).into(),
             ),
         }
@@ -159,13 +236,18 @@ impl PrivateSettlementProofStatementV1 {
                 actual: self.version,
             });
         }
-        if self.proof_profile_digest != self.profile.digest()
+        if self.account_funding.is_some_and(|f| {
+            hash_is_zero(&f.batch_digest)
+                || f.commitment.is_zero()
+                || f.retirement_nonce == [0; 32]
+                || f.root.is_zero()
+                || f.root == self.anchor_root
+        }) || self.proof_profile_digest != self.profile.digest()
             || hash_is_zero(&self.bundle_id)
             || hash_is_zero(&self.route.lane_incarnation)
             || self.pool_id.is_zero()
             || hash_is_zero(&self.asset_binding_commitment)
-            || self.old_root.is_zero()
-            || self.new_root.is_zero()
+            || self.anchor_root.is_zero()
             || hash_is_zero(&self.audit_plaintext_commitment)
             || self.audit_input_commitment == [0; 32]
             || hash_is_zero(&self.audit_capsule_digest)
@@ -175,10 +257,8 @@ impl PrivateSettlementProofStatementV1 {
         {
             return Err(PrivateSettlementValidationError::ZeroCommitment);
         }
-        if self.old_root == self.new_root
-            || self.authority_context_height == 0
-            || self.old_epoch == 0
-            || self.old_epoch.checked_add(1) != Some(self.new_epoch)
+        if self.authority_context_height == 0
+            || self.anchor_epoch == 0
             || self.audit_key_epoch == 0
             || self.expiry_height <= self.authority_context_height
         {
@@ -226,14 +306,7 @@ impl PrivateSettlementProofStatementV1 {
             if output.recipient.is_zero()
                 || output.ephemeral_public_key.is_zero()
                 || output.commitment != self.output_commitments[index]
-                || output.ciphertext.len() != PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1
-                || output.ciphertext.get(..4) != Some(b"IPNE".as_slice())
-                || output.ciphertext[4..4 + PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1]
-                    .iter()
-                    .all(|byte| *byte == 0)
-                || output.ciphertext[4 + PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1..]
-                    .iter()
-                    .all(|byte| *byte == 0)
+                || !private_settlement_encrypted_output_has_codec_shape_v1(output)
             {
                 return Err(PrivateSettlementValidationError::InvalidEncryptedOutput { index });
             }
@@ -261,8 +334,8 @@ impl PrivateSettlementDeltaV1 {
     ///
     /// # Errors
     ///
-    /// Returns a typed error for a reserved digest, malformed route, invalid
-    /// epoch transition, duplicate state item, or malformed encrypted output.
+    /// Returns a typed error for a reserved digest, malformed route, zero
+    /// anchor epoch, duplicate state item, or malformed encrypted output.
     pub fn validate_public_shape(&self) -> Result<(), PrivateSettlementValidationError> {
         if self.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1 {
             return Err(PrivateSettlementValidationError::UnsupportedVersion {
@@ -273,8 +346,7 @@ impl PrivateSettlementDeltaV1 {
             || hash_is_zero(&self.route.lane_incarnation)
             || self.pool_id.is_zero()
             || hash_is_zero(&self.asset_binding_commitment)
-            || self.old_root.is_zero()
-            || self.new_root.is_zero()
+            || self.anchor_root.is_zero()
             || hash_is_zero(&self.statement_digest)
             || hash_is_zero(&self.proof_digest)
             || hash_is_zero(&self.capsule_digest)
@@ -282,11 +354,7 @@ impl PrivateSettlementDeltaV1 {
         {
             return Err(PrivateSettlementValidationError::ZeroCommitment);
         }
-        if self.old_root == self.new_root
-            || self.old_epoch == 0
-            || self.audit_key_epoch == 0
-            || self.old_epoch.checked_add(1) != Some(self.new_epoch)
-        {
+        if self.anchor_epoch == 0 || self.audit_key_epoch == 0 {
             return Err(PrivateSettlementValidationError::InvalidEpoch);
         }
         if self.nullifiers.len() != PRIVATE_SETTLEMENT_INPUT_SLOTS_V1
@@ -337,14 +405,7 @@ impl PrivateSettlementDeltaV1 {
             if output.recipient.is_zero()
                 || output.ephemeral_public_key.is_zero()
                 || output.commitment != self.output_commitments[index]
-                || output.ciphertext.len() != PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1
-                || output.ciphertext.get(..4) != Some(b"IPNE".as_slice())
-                || output.ciphertext[4..4 + PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1]
-                    .iter()
-                    .all(|byte| *byte == 0)
-                || output.ciphertext[4 + PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1..]
-                    .iter()
-                    .all(|byte| *byte == 0)
+                || !private_settlement_encrypted_output_has_codec_shape_v1(output)
             {
                 return Err(PrivateSettlementValidationError::InvalidEncryptedOutput { index });
             }
@@ -372,13 +433,15 @@ impl PrivateSettlementDeltaV1 {
             || self.route != statement.route
             || self.pool_id != statement.pool_id
             || self.asset_binding_commitment != statement.asset_binding_commitment
-            || self.old_root != statement.old_root
-            || self.new_root != statement.new_root
-            || self.old_epoch != statement.old_epoch
-            || self.new_epoch != statement.new_epoch
+            || self.anchor_root != statement.anchor_root
+            || self.anchor_epoch != statement.anchor_epoch
             || self.nullifiers != statement.nullifiers
             || self.output_commitments != statement.output_commitments
             || self.encrypted_outputs != statement.encrypted_outputs
+            || self.account_batch_digest
+                != statement
+                    .account_funding
+                    .map(|funding| funding.batch_digest)
             || self.capsule_digest != statement.audit_capsule_digest
             || self.audit_policy_digest != statement.audit_policy_digest
             || self.audit_key_epoch != statement.audit_key_epoch
@@ -386,5 +449,44 @@ impl PrivateSettlementDeltaV1 {
             return Err(PrivateSettlementValidationError::DeltaStatementMismatch);
         }
         Ok(())
+    }
+}
+
+impl PrivateSettlementBundleIdMaterialV1 {
+    /// The public fee sponsor. Its carried policy is read through [`Self::sponsor_policy`].
+    #[must_use]
+    pub fn sponsor(&self) -> &AccountId {
+        &self.sponsor
+    }
+
+    /// The carried multisig policy, once it binds [`Self::sponsor`]
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key sponsor. A [`PrivateSettlementProofIntentV1`] reaches it
+    /// through its material. The bundle ID covers the policy, but that does
+    /// not make it the sponsor's.
+    ///
+    /// [`Self::validate_sponsor`] maps the error to `SponsorWitness`.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerPolicyError`] for a protocol sponsor, for a policy whose
+    /// presence does not match the sponsor's class, and for a policy that is
+    /// not the sponsor's.
+    pub fn sponsor_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.sponsor
+            .bind_signer_policy(self.sponsor_policy.as_ref())
+    }
+
+    /// Check the sponsor as [`AtomicPrivateSettlementV1::validate_sponsor`]
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// [`PrivateSettlementValidityErrorV1::SponsorWitness`] when the carried
+    /// policy does not bind the sponsor, and
+    /// [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when the bound
+    /// threshold needs more than the fixed maximum number of signatures.
+    pub fn validate_sponsor(&self) -> Result<(), PrivateSettlementValidityErrorV1> {
+        validate_private_settlement_sponsor_v1(&self.sponsor, self.sponsor_policy.as_ref())
     }
 }

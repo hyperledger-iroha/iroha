@@ -70,11 +70,11 @@ fn capabilities_fields(
     light_client_profiles: Vec<SccpLcProfileStatusV1>,
     profiles_policy_hash: [u8; 32],
     path_templates: Vec<String>,
-) -> SccpCapabilitiesV1 {
+) -> Result<SccpCapabilitiesV1, native::SccpNativeReadError> {
     let world = view.world();
     let network_id = *view.network_id().as_bytes();
     let committed_height = u64::try_from(view.height()).unwrap_or(u64::MAX);
-    SccpCapabilitiesV1 {
+    Ok(SccpCapabilitiesV1 {
         network_id,
         consensus_instance: iroha_sumeragi::preimage::instance_id(
             &crate::sumeragi::crypto::BlsCrypto::new(),
@@ -105,8 +105,12 @@ fn capabilities_fields(
             }
         }),
         parliament_binding_ballot_available:
-            super::parliament_iface::parliament_binding_ballot_available(),
-        reconciliation_available: super::governance::sccp_reconciliation_available(),
+            super::parliament_iface::parliament_binding_ballot_available(world).map_err(|_| {
+                native::SccpNativeReadError::Unavailable("Parliament ballot authority")
+            })?,
+        reconciliation_available: super::governance::sccp_reconciliation_available(world).map_err(
+            |_| native::SccpNativeReadError::Unavailable("SCCP reconciliation authority"),
+        )?,
         parameters: *store::parameters::get(world),
         committed_height,
         light_client_profiles,
@@ -115,7 +119,7 @@ fn capabilities_fields(
         profiles_policy_hash,
         limits: SccpReadLimitsV1::v1(),
         path_templates,
-    }
+    })
 }
 
 /// Return the light-client profile every external source chain runs under at Taira height
@@ -206,11 +210,8 @@ pub fn governance_proposals(
                 return None;
             }
             let content_id = ProposalContentId::new(*content_id);
-            let latest_attempt =
-                crate::governance::parliament::canonical_governance_attempt_ids_v1(content_id)
-                    .map_while(|attempt_id| world.parliament_attempts().get(&attempt_id))
-                    .last()
-                    .map(|attempt| *attempt.attempt());
+            let latest_attempt = native::governance_metadata::latest_attempt(world, content_id)
+                .expect("test-only owned attempt view");
             Some(iroha_sccp::api::SccpGovernanceProposalStatusV1 {
                 content_id,
                 created_height: record.created_height,

@@ -52,9 +52,9 @@ use time_ironwood::{
     schedule_activation, selection_id, signer, tick, tip, unix_ms, upgrades, wait_until,
 };
 
-/// Taira's selection since its certified Time and Ironwood activation.
+/// Current synthetic composition pinned by Core's keyed State activation tests.
 const TIME_IRONWOOD_SELECTION: &str =
-    "fa2c12731914ae7b6de6f7cd8440aa174db2daf8eb2bb3336af2feeffae729d3";
+    "b343b344b90f6adf8b93146411a58c0abbd70deb26ec56064bc71be333126591";
 /// Daemon of the release that follows this one, for the cross-version leg. Its `--check-replay`
 /// must restore the keyed snapshot this network wrote and reproduce the block above it.
 const SUCCESSOR_ENV: &str = "TAIRA_KEYED_STATE_CAMPAIGN_SUCCESSOR_IROHAD";

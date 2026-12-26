@@ -41,6 +41,10 @@ pub(super) struct QuantityCommitmentJournal {
 }
 
 impl QuantityCommitmentJournal {
+    pub(super) fn plan_appends(&mut self, count: usize, scratch: &AllocationBudget) {
+        self.entries.plan_appends(count, scratch);
+    }
+
     pub(super) fn unsupported(&mut self, issue: CoverageGap) {
         if self.unsupported.is_none() {
             self.unsupported = Some(issue);
@@ -61,21 +65,22 @@ impl QuantityCommitmentJournal {
     }
 
     /// Verify original typed coverage before projecting any optional tape source seal.
+    /// Report physical presence separately: an explicit zero-count row participates
+    /// in the journal inventory, while an implicit empty commitment does not.
     pub(super) fn original(
         &self,
         context: FastpqExecutionEffectContextV1,
-    ) -> Result<FastpqExecutionEffectCommitmentV1, QuantityCaptureIssue> {
+    ) -> Result<(FastpqExecutionEffectCommitmentV1, bool), QuantityCaptureIssue> {
         if self.invalid || self.unsupported.is_some() {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        let commitment = self
-            .get(&context.entry.entry_hash)
-            .copied()
-            .unwrap_or_else(|| FastpqExecutionEffectCommitmentV1::new(context));
+        let Some(commitment) = self.get(&context.entry.entry_hash) else {
+            return Ok((FastpqExecutionEffectCommitmentV1::new(context), false));
+        };
         if commitment.context() != &context {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        Ok(commitment)
+        Ok((*commitment, true))
     }
 
     pub(super) fn entry_count(&self) -> usize {
@@ -84,6 +89,17 @@ impl QuantityCommitmentJournal {
 
     pub(super) fn get(&self, hash: &Hash) -> Option<&FastpqExecutionEffectCommitmentV1> {
         self.entries.get(hash).map(|entry| &entry.commitment)
+    }
+
+    /// Borrow live, covered rows in storage order. Indexed appends often keep
+    /// source order, but a merged run can place any key at the next position.
+    pub(super) fn covered_rows(
+        &self,
+    ) -> Option<impl Iterator<Item = (&Hash, &FastpqExecutionEffectCommitmentV1)>> {
+        if self.invalid || self.unsupported.is_some() {
+            return None;
+        }
+        Some(self.entries.iter().map(|(key, row)| (key, &row.commitment)))
     }
 
     /// Apply exactly the pre-admitted child replacements after original World apply.
@@ -97,21 +113,24 @@ impl QuantityCommitmentJournal {
         if let Some(issue) = pending.unsupported {
             self.unsupported(issue);
         }
+        let mut required = self.entries.len();
         for (hash, entry) in pending.entries.iter() {
             if entry.baseline.as_ref() != self.get(hash) {
                 self.invalid = true;
                 return;
             }
+            // This key is new iff its just-verified parent baseline was absent.
+            let Some(next) = required.checked_add(usize::from(entry.baseline.is_none())) else {
+                self.invalid = true;
+                return;
+            };
+            required = next;
         }
         if pending.entries.is_empty() {
             return;
         }
         let backing = pending.parent_backing.take();
-        if self
-            .entries
-            .merged_len(&pending.entries)
-            .is_none_or(|count| count > self.entries.capacity_after(backing.as_ref()))
-        {
+        if required > self.entries.capacity_after(backing.as_ref()) {
             self.invalid = true;
             return;
         }
@@ -150,6 +169,12 @@ pub(super) struct PreparedQuantityJournal {
     pub(super) write_plan: Option<QuantityWritePlan<QuantityWriteKey, Quantity>>,
 }
 
+/// Ephemeral measurement, never retained with the journal or its allocation.
+pub(super) struct MeasuredQuantityFrame {
+    pub(super) ordinal: u32,
+    pub(super) bytes: usize,
+}
+
 impl PreparedQuantityJournal {
     pub(super) fn prepare<'a, I>(
         state: &StateTransaction<'_, '_>,
@@ -157,16 +182,18 @@ impl PreparedQuantityJournal {
         authority_digest: Hash,
         authorization_context: Hash,
         kinds: I,
-    ) -> Result<Self, PrepareError>
+    ) -> Result<(Self, Option<MeasuredQuantityFrame>), PrepareError>
     where
         I: Clone + ExactSizeIterator<Item = Result<QuantityKindInput<'a>, QuantityCaptureIssue>>,
     {
         let hash = context.entry.entry_hash;
         let parent = &state.block_fastpq_quantity_candidate.commitments;
         let pending = &state.pending_fastpq_quantity_candidate.commitments;
-        let baseline = parent.get(&hash).copied();
-        let before = pending.get(&hash).copied().or(baseline);
-        if let Some(row) = pending.entries.get(&hash)
+        let insert = parent.entries.prepare_insert(&pending.entries, &hash);
+        let baseline = insert.baseline.map(|row| row.commitment);
+        let current = insert.current;
+        let before = current.map(|row| row.commitment).or(baseline);
+        if let Some(row) = current
             && row.baseline != baseline
         {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
@@ -176,26 +203,46 @@ impl PreparedQuantityJournal {
         if commitment.context() != &context {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
         }
+        let mut frame = None;
         for kind in kinds.clone() {
-            commitment
-                .append(FastpqExecutionEffectRefV1 {
-                    ordinal: commitment.count(),
+            let kind = kind?;
+            let ordinal = commitment.count();
+            // The caller froze a singleton before validation. Reuse only a complete
+            // match for the actual rollback-local prefix. Write and capacity permits
+            // below are always computed from the validated live operation.
+            if kinds.len() == 1
+                && ordinal == before.as_ref().map_or(0, |c| c.count())
+                && let Some((next, bytes)) = state.block_fastpq_quantity_candidate.prepared_step(
+                    state.current_entrypoint_index,
+                    before,
+                    context,
                     authority_digest,
                     authorization_context,
-                    kind: kind?.commitment_input(),
+                    kind,
+                )
+            {
+                commitment = next;
+                frame = Some(MeasuredQuantityFrame { ordinal, bytes });
+                continue;
+            }
+            let measured = commitment
+                .append_measured(FastpqExecutionEffectRefV1 {
+                    ordinal,
+                    authority_digest,
+                    authorization_context,
+                    kind: kind.commitment_input(),
                 })
                 .map_err(|_| PrepareError::Unsupported(QuantityCaptureIssue::InvalidFacts))?;
+            if kinds.len() == 1 {
+                frame = measured.map(|bytes| MeasuredQuantityFrame { ordinal, bytes });
+            }
         }
         let budget: &AllocationBudget = state.pipeline_ivm_prepared_cache.execution_budget();
-        let pending_capacity = pending
-            .entries
-            .len()
-            .checked_add(usize::from(pending.get(&hash).is_none()))
+        let pending_capacity = insert
+            .pending_capacity
             .ok_or_else(|| PrepareError::Deferred(AllocationRefusal::DemandOverflow.into()))?;
-        let parent_capacity = parent
-            .entries
-            .merged_len(&pending.entries)
-            .and_then(|size| size.checked_add(usize::from(before.is_none())))
+        let parent_capacity = insert
+            .parent_capacity
             .ok_or_else(|| PrepareError::Deferred(AllocationRefusal::DemandOverflow.into()))?;
         let max_ports = kinds
             .len()
@@ -221,7 +268,7 @@ impl PreparedQuantityJournal {
         if !state.quantity_pre_state_matches(&write_plan) {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
         }
-        Ok(Self {
+        let journal = Self {
             hash,
             before,
             pending_len: pending.entries.len(),
@@ -232,7 +279,8 @@ impl PreparedQuantityJournal {
             pending_backing,
             parent_backing,
             write_plan: Some(write_plan),
-        })
+        };
+        Ok((journal, frame))
     }
 
     /// Publish only after exact original permits and live poststate were verified.
@@ -244,7 +292,7 @@ impl PreparedQuantityJournal {
         let pending = &mut state.pending_fastpq_quantity_candidate.commitments;
         if self.pending_len != pending.entries.len()
             || self.row.baseline.as_ref() != parent.get(&self.hash)
-            || self.before.as_ref() != pending.get(&self.hash).or_else(|| parent.get(&self.hash))
+            || self.before.as_ref() != pending.get(&self.hash).or(self.row.baseline.as_ref())
         {
             return Err(QuantityCaptureIssue::InterruptedScope);
         }
@@ -286,6 +334,128 @@ mod tests {
                 dataspace_id: DataSpaceId::UNIVERSAL,
             },
         })
+    }
+
+    #[test]
+    fn covered_rows_preserve_physical_keys_and_require_live_coverage() {
+        let pool = AllocationBudget::new(4096 + 2 * size_of::<(Hash, Entry)>());
+        let mut keys = [Hash::new([1]), Hash::new([2])];
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+        for invalid in [false, true] {
+            let mut journal = QuantityCommitmentJournal::default();
+            journal.plan_appends(128, &pool);
+            journal
+                .entries
+                .grow(QuantityArchiveMap::reserve(2, &pool).unwrap());
+            for hash in keys {
+                journal.entries.insert_reserved(
+                    hash,
+                    Entry {
+                        commitment: original(hash),
+                        baseline: None,
+                    },
+                );
+            }
+            {
+                let mut rows = journal.covered_rows().unwrap().peekable();
+                assert!(rows.next_if(|(key, _)| **key == keys[1]).is_none());
+                for hash in keys {
+                    let (key, value) = rows.next().unwrap();
+                    assert_eq!(*key, hash);
+                    assert_eq!(Some(value), journal.get(key));
+                    assert_eq!(value.count(), 0);
+                }
+                assert!(rows.next().is_none());
+            }
+            if invalid {
+                journal.invalidate();
+            } else {
+                journal.unsupported(CoverageGap::RawQuantityWrite);
+            }
+            assert!(journal.covered_rows().is_none());
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn census_rejects_a_changed_commitment_in_the_matching_physical_row() {
+        super::super::tests::with_sealed_quantity_source_census(|block, _, _, _| {
+            let archive = &mut block.fields.as_mut().unwrap().fastpq_quantity_candidate;
+            let super::super::source_census::QuantitySourceCensusState::Sealed(census) =
+                &archive.source_census
+            else {
+                panic!("the original census must be live");
+            };
+            let first = census.entries()[0].commitment;
+            let key = first.context().entry.entry_hash;
+            assert_eq!(
+                archive.commitments.covered_rows().unwrap().next(),
+                Some((&key, &first))
+            );
+            assert!(first.count() > 0);
+            // Keep the exact key and context but remove the live effect chain.
+            archive.commitments.entries.for_each_mut(|row| {
+                if row.commitment == first {
+                    row.commitment = FastpqExecutionEffectCommitmentV1::new(*first.context());
+                }
+            });
+            block.observe_quantity_block_journals();
+            assert_eq!(
+                block.fastpq_quantity_candidate.issue,
+                Some(QuantityCaptureIssue::InvalidFacts)
+            );
+        });
+    }
+
+    #[test]
+    fn journal_counts_explicit_empty_rows_and_replacements_once() {
+        let pool = AllocationBudget::new(8 * size_of::<(Hash, Entry)>());
+        let mut parent = QuantityCommitmentJournal::default();
+        parent
+            .entries
+            .grow(QuantityArchiveMap::reserve(2, &pool).unwrap());
+        let first = Hash::new([1]);
+        let next = Hash::new([2]);
+        let empty = original(first);
+        assert_eq!(parent.original(*empty.context()).unwrap(), (empty, false));
+        parent.entries.insert_reserved(
+            first,
+            Entry {
+                commitment: empty,
+                baseline: None,
+            },
+        );
+        assert_eq!(parent.original(*empty.context()).unwrap(), (empty, true));
+
+        // One replacement and one addition fit exactly in the two admitted rows.
+        let mut child = QuantityCommitmentJournal::default();
+        child
+            .entries
+            .grow(QuantityArchiveMap::reserve(2, &pool).unwrap());
+        for (key, baseline) in [(first, Some(empty)), (next, None)] {
+            child.entries.insert_reserved(
+                key,
+                Entry {
+                    commitment: original(key),
+                    baseline,
+                },
+            );
+        }
+        parent.apply(child);
+        assert!(!parent.is_invalid());
+        assert_eq!(parent.entry_count(), 2);
+        for hash in [first, next] {
+            assert_eq!(
+                parent.original(*original(hash).context()).unwrap(),
+                (original(hash), true)
+            );
+        }
+        let mut changed = *empty.context();
+        changed.source.height += 1;
+        assert_eq!(
+            parent.original(changed),
+            Err(QuantityCaptureIssue::InvalidFacts)
+        );
     }
 
     #[test]

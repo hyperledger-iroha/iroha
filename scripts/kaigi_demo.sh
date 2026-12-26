@@ -165,10 +165,11 @@ host ledger asset transfer \
 log "host creates a private call"
 host app kaigi create \
   --domain "$DOMAIN" --call-name "$CALL_NAME" --host "$HOST_ACCOUNT" \
-  --privacy-mode zk-roster-v1 --secret-file "$RUN_DIR/host.secret" >/dev/null
+  --privacy-mode zk-roster-v1 --gas-rate-per-minute 345 --secret-file "$RUN_DIR/host.secret" >/dev/null
 show_call "the call is live, with an empty roster:"
 
-log "participant joins, proving against the current roster"
+log "participant joins, proving its own participation state"
+host app kaigi invite --domain "$DOMAIN" --call-name "$CALL_NAME" --participant "$PARTICIPANT_ACCOUNT" >/dev/null
 participant app kaigi join \
   --domain "$DOMAIN" --call-name "$CALL_NAME" --participant "$PARTICIPANT_ACCOUNT" \
   --host "$HOST_ACCOUNT" --secret-file "$RUN_DIR/participant.secret" >/dev/null
@@ -177,7 +178,7 @@ participant --output-format text app kaigi standing --domain "$DOMAIN" --call-na
 
 log "host records a usage segment"
 host app kaigi record-usage \
-  --domain "$DOMAIN" --call-name "$CALL_NAME" --duration-ms 60000 --billed-gas 345 \
+  --domain "$DOMAIN" --call-name "$CALL_NAME" --duration-ms 100 --billed-gas 1 \
   --secret-file "$RUN_DIR/host.secret" >/dev/null
 show_call "usage is recorded:"
 
@@ -186,6 +187,7 @@ participant app kaigi leave \
   --domain "$DOMAIN" --call-name "$CALL_NAME" --participant "$PARTICIPANT_ACCOUNT" \
   --secret-file "$RUN_DIR/participant.secret" >/dev/null
 log "participant rejoins at the next sequence, which the ledger now reveals with the host"
+host app kaigi invite --domain "$DOMAIN" --call-name "$CALL_NAME" --participant "$PARTICIPANT_ACCOUNT" >/dev/null
 participant app kaigi join \
   --domain "$DOMAIN" --call-name "$CALL_NAME" --participant "$PARTICIPANT_ACCOUNT" \
   --secret-file "$RUN_DIR/participant.secret" >/dev/null

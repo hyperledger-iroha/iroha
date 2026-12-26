@@ -96,10 +96,10 @@ use iroha_primitives::{
 #[cfg(feature = "telemetry")]
 use iroha_telemetry::metrics::Metrics;
 use iroha_test_samples::{
-    ALICE_ID, ALICE_KEYPAIR, BOB_ID, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
+    ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
 };
 use ivm::{IVM, pointer_abi::PointerType};
-use ivm_abi::baseline::encoding;
+use ivm_abi::encoding;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -107,6 +107,7 @@ use std::{
 };
 #[path = "committed_hash_journal_tests.rs"]
 mod committed_hash_journal_tests;
+mod family_writes;
 #[path = "tiered_stack_tests.rs"]
 mod tiered_stack_tests;
 #[path = "transaction_stack_tests.rs"]
@@ -375,6 +376,98 @@ fn account_role_ranges_borrow_state_without_retaining_lookup_accounts() {
     verify(&block);
     block.commit();
     verify(&world.view());
+}
+
+#[test]
+fn asset_scope_checks_borrow_the_live_definition_and_follow_rollback() {
+    let domain = DomainId::try_new("shop", "universal").unwrap();
+    let id = AssetDefinitionId::derive_from_components(domain.clone(), "coin".parse().unwrap());
+    let asset = AssetId::new(id.clone(), ALICE_ID.clone());
+    let build = |policy| {
+        AssetDefinition::numeric(id.clone(), "coin", policy, Some(domain.clone())).build(&ALICE_ID)
+    };
+    let mut world = World::default();
+    world
+        .asset_definitions
+        .insert(id.clone(), build(AssetBalancePolicy::Global));
+    let mut block = world.block();
+    let space = DataSpaceId::new(7);
+    {
+        let mut tx = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+        assert_eq!(
+            tx.resolve_asset_scope_for_hint(&asset, Some(space))
+                .unwrap(),
+            AssetBalanceScope::Global
+        );
+        tx.asset_definitions
+            .insert(id.clone(), build(AssetBalancePolicy::DataspaceRestricted));
+        assert!(tx.resolve_asset_balance_scope(&id).is_err());
+        assert_eq!(
+            tx.resolve_asset_scope_for_hint(&asset, Some(space))
+                .unwrap(),
+            AssetBalanceScope::Dataspace(space)
+        );
+        tx.current_dataspace_id = Some(space);
+        assert_eq!(
+            tx.resolve_asset_balance_scope(&id).unwrap(),
+            AssetBalanceScope::Dataspace(space)
+        );
+        assert_eq!(
+            tx.asset_definition(&id).unwrap().balance_scope_policy(),
+            AssetBalancePolicy::DataspaceRestricted
+        );
+        let stored = stored_asset_definition(&*tx, &id).unwrap();
+        assert!(std::ptr::eq(
+            asset_quantity_fields(&*tx, &id).unwrap().1,
+            stored.total_quantity()
+        ));
+        tx.asset_definitions.remove(id.clone());
+        assert!(matches!(
+            tx.resolve_asset_scope_for_hint(&asset, None),
+            Err(Error::Find(FindError::AssetDefinition(missing))) if missing == id
+        ));
+    }
+    let tx = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    assert_eq!(
+        tx.resolve_asset_balance_scope(&id).unwrap(),
+        AssetBalanceScope::Global
+    );
+}
+
+#[test]
+fn sibling_header_hash_matches_fresh_encoding_and_replays_scoped_work() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+
+    let original = BlockHeader::new(nonzero!(2_u64), None, None, 5, 0);
+    let next_view = BlockHeader::new(nonzero!(2_u64), None, None, 5, 1);
+    assert_ne!(original.hash(), next_view.hash());
+    for header in [original, original, next_view, original] {
+        assert_eq!(transaction_header_hash(&header), header.hash());
+    }
+    let measure = |hash: fn(&BlockHeader) -> HashOf<BlockHeader>| {
+        let mut budget = EncodeWorkBudget::new(1 << 20, 1 << 20);
+        let result = with_cumulative_encode_work(&mut budget, || {
+            let limits = EncodeWorkLimits {
+                max_frame_bytes: 1 << 20,
+                max_byte_visits: 1 << 20,
+                max_operations: 1 << 20,
+                max_depth: 64,
+            };
+            with_bounded_encode_work(limits, || Ok(hash(&original)))
+        })
+        .unwrap()
+        .unwrap();
+        (
+            result,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    let expected = measure(BlockHeader::hash);
+    assert!(expected.1 < 1 << 20);
+    assert_eq!(measure(transaction_header_hash), expected);
 }
 
 state_test! { sync current_block_hash_is_captured_once_and_follows_a_replaced_header
@@ -1437,20 +1530,6 @@ state_test! { sync trigger_batch_gas_budget_is_shared_across_items
     assert_eq!(remaining_trigger_batch_gas(125, 125), 0);
     assert_eq!(remaining_trigger_batch_gas(125, 200), 0);
 }
-state_test! { sync trigger_gas_limit_bounds_baseline_programs_by_their_cycle_budget
-    // C10: the block's remaining gas, or the default limit when unbounded.
-    assert_eq!(trigger_gas_limit(None, 125), 125);
-    assert_eq!(trigger_gas_limit(None, u64::MAX), DEFAULT_TRIGGER_GAS_LIMIT);
-    // Baseline: the anchor's `gas_limit_for_cycles(cycles).min(remaining)`.
-    let cycles = NonZeroU64::new(2).unwrap();
-    let per_cycle = ivm::gas::baseline::max_instruction_cost();
-    assert_eq!(trigger_gas_limit(Some(cycles), u64::MAX), 2 * per_cycle);
-    assert_eq!(trigger_gas_limit(Some(cycles), 125), 125);
-    assert_eq!(
-        trigger_gas_limit(Some(NonZeroU64::MAX), u64::MAX),
-        DEFAULT_TRIGGER_GAS_LIMIT
-    );
-}
 state_test! { sync trigger_batch_contract_calls_advance_nft_sequence
     let manifest_signing =
         crate::manifest_signing_test_support::ManifestSigningFixture::new();
@@ -1487,22 +1566,24 @@ ledger::nft::create_for_all_users();
         iroha_genesis::GENESIS_DOMAIN_ID.clone(),
         Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&contract_authority),
     );
-    Register::account(Account::new(contract_authority.clone()))
-        .execute(&authority, &mut state_transaction).expect("register exact native-network contract subject");
+    let artifact = iroha_data_model::smart_contract::ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
+    state_transaction.world.contract_code.insert(artifact, program);
+    state_transaction.world.contract_manifests.insert(artifact, manifest.try_signed(manifest_signing.context(), manifest_signing.max_frame_bytes(), &ALICE_KEYPAIR).expect("sign bounded fixture manifest"));
+    // The contract lifecycle creates the protocol account and its reverse binding.
+    state_transaction.world.bind_active_contract_subject_for_testing(
+        contract_address.clone(),
+        code_hash,
+    );
+    assert!(state_transaction.world.accounts.get(&contract_authority).is_some());
+    assert_eq!(
+        state_transaction.world.contract_subject_addresses.get(&contract_authority),
+        Some(&contract_address)
+    );
     let_row! { entrypoint_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanUseContractPermission {
         contract: contract_address.clone(), permission: "CanInvokeContractEntrypoint".parse().expect("valid contract permission name"),
     }.into() };
     state_transaction.world.account_permissions.insert(
         contract_authority.clone(), BTreeSet::from([entrypoint_permission]),
-    );
-    let artifact = iroha_data_model::smart_contract::ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
-    state_transaction.world.contract_code.insert(artifact, program);
-    state_transaction.world.contract_manifests.insert(artifact, manifest.try_signed(manifest_signing.context(), manifest_signing.max_frame_bytes(), &ALICE_KEYPAIR).expect("sign bounded fixture manifest"));
-    // The contract-call fixture needs a canonical active lifecycle and bound
-    // subject, not an orphan instance entry rejected by State initialization.
-    state_transaction.world.bind_active_contract_subject_for_testing(
-        contract_address.clone(),
-        code_hash,
     );
     let_row! { invocation = ContractInvocation { contract_address, expected_code_hash: code_hash, entrypoint: "run".to_owned(), arguments: None, } };
     let_row! { executable = ExecutableRef::Batch(ConstVec::from(vec![ ExecutableBatchItem::ContractCall(invocation.clone()), ExecutableBatchItem::ContractCall(invocation), ])) };
@@ -1650,12 +1731,19 @@ fn native_state_view_keeps_tip_and_canonical_hashes_in_one_generation() {
     }
 }
 
+// A top-level declaration ends at its unindented closing brace. The next
+// item may be a helper, a comment or a feature-specific implementation.
+fn world_struct_body(declaration: &str) -> &'static str {
+    include_str!("../state.rs")
+        .split_once(declaration)
+        .and_then(|(_, tail)| tail.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .unwrap_or_else(|| panic!("missing declaration or closing brace for {declaration}"))
+}
+
 state_test! { sync merge_write_set_encoder_mentions_every_persisted_world_block_field
     let source = include_str!("../state.rs");
-    let_row! { struct_start = source .find("pub struct WorldBlockFields<'world> {") .expect("WorldBlock declaration must remain discoverable") };
-    let struct_tail = &source[struct_start..];
-    let_row! { struct_end = struct_tail .find("\n}\nimpl WorldBlock<'_>") .expect("WorldBlock declaration terminator must remain discoverable") };
-    let struct_body = &struct_tail[..struct_end];
+    let struct_body = world_struct_body("pub struct WorldBlockFields<'world> {");
     let_row! { encoder_start = source .find("fn merge_execution_write_set_bytes(&self)") .expect("merge write-set encoder must exist") };
     let encoder_tail = &source[encoder_start..];
     let_row! { encoder_end = encoder_tail .find("pub struct WorldTransaction") .expect("merge write-set encoder terminator must remain discoverable") };
@@ -1695,11 +1783,17 @@ state_test! { sync world_and_world_block_keep_snapshot_skip_annotations_in_sync
         }
         annotations
     }
-    let source = include_str!("../state.rs");
-    let_row! { world = source .split_once("pub struct WorldData {") .and_then(|(_, tail)| tail.split_once("\n}\n/// One World execution owner")) .map(|(body, _)| body) .expect("World declaration must remain discoverable") };
-    let_row! { world_block = source .split_once("pub struct WorldBlockFields<'world> {") .and_then(|(_, tail)| tail.split_once("\n}\nimpl WorldBlock<'_>")) .map(|(body, _)| body) .expect("WorldBlock declaration must remain discoverable") };
+    let world = world_struct_body("pub struct WorldData {");
+    let world_block = world_struct_body("pub struct WorldBlockFields<'world> {");
     let world_annotations = snapshot_skip_annotations(world);
     let block_annotations = snapshot_skip_annotations(world_block);
+    let fields = crate::state::authority_registry::WORLD_FIELDS;
+    assert_eq!(world_annotations.len(), fields.len());
+    for field in fields {
+        let name = field.member;
+        assert!(world_annotations.contains_key(name), "missing World field `{name}`");
+        assert!(block_annotations.contains_key(name), "missing WorldBlock field `{name}`");
+    }
     assert_eq!(
         world_annotations.get("axt_policies"),
         Some(&false),
@@ -1755,13 +1849,17 @@ state_test! { sync world_and_world_block_keep_snapshot_skip_annotations_in_sync
         Some(&false),
         "non-reconstructible SoraFS alias authority and expiry state must be persisted"
     );
-    let parser_source = include_str!("deserialize_world.rs");
+    let parser_source = include_str!("deserialize_world.rs")
+        .split_whitespace()
+        .collect::<String>();
     for (field, skipped) in &world_annotations {
         if *skipped {
-            assert!(
-                !parser_source.contains(&format!("take_required(&mut map, \"{field}\")")),
-                "snapshot parser must not require skipped World field `{field}`"
-            );
+            for reader in ["take_required", "take_required_table"] {
+                assert!(
+                    !parser_source.contains(&format!("{reader}(&mutmap,\"{field}\"")),
+                    "snapshot parser must not require skipped World field `{field}`"
+                );
+            }
         }
     }
     for (field, world_skips) in &world_annotations {
@@ -1770,9 +1868,8 @@ state_test! { sync world_and_world_block_keep_snapshot_skip_annotations_in_sync
             // already-committed external event buffer for this block-local buffer.
             continue;
         }
-        let_row! { Some(block_skips) = block_annotations.get(field) else { continue; } };
         assert_eq!(
-            block_skips, world_skips,
+            block_annotations.get(field), Some(world_skips),
             "WorldBlock field `{field}` must match World's snapshot skip annotation"
         );
     }
@@ -1952,6 +2049,42 @@ fn configure_axt_fixture_lane_catalog(state: &mut State, lane_catalog: &LaneCata
     }
     world.commit();
 }
+state_test! { sync taira_bfv_restores_a_registered_policy_only_for_the_snapshot_chain
+    use iroha_crypto::{Algorithm, KeyPair, bfv_affine_policy_commitment, taira_bfv_key_material};
+    let id: RamLfeProgramId = "taira_restore".parse().unwrap();
+    let owner = AccountId::new(crate::state::checked_keypair().public_key().clone());
+    let signer = KeyPair::try_random_with_algorithm(Algorithm::MlDsa87).unwrap();
+    let context = norito::encode_canonical(&id).unwrap();
+    let chain = iroha_primitives::chain_id::TAIRA_CHAIN_ID;
+    let seed = [0x76; 32];
+    let (public, _, _) = taira_bfv_key_material(chain, 63, &seed, &context).unwrap();
+    let commitment = bfv_affine_policy_commitment(&seed, &norito::encode_canonical(&public).unwrap()).unwrap();
+    let mut policy = RamLfeProgramPolicy::new(
+        id.clone(), owner, RamLfeBackend::BfvAffineV1, RamLfeVerificationMode::Signed,
+        commitment, signer.public_key().clone(),
+    );
+    policy.active = true;
+    let mut world = World::default();
+    world.ram_lfe_program_policies.insert(id.clone(), policy.clone());
+    let mut snapshot = norito::json::to_value(&snapshot_state_from_world(world)).unwrap();
+    let error = deserialize_state_snapshot_value(snapshot.clone()).err().expect("BFV outside Taira");
+    assert!(error.to_string().contains("world.ram_lfe_program_policies.taira_restore"), "{error}");
+    snapshot.as_object_mut().unwrap().insert("chain_id".into(), norito::json::to_value(&ChainId::from(chain)).unwrap());
+    let restored = deserialize_state_snapshot_value(snapshot).expect("Taira restores its BFV policy");
+    let mut policies = Storage::default();
+    policies.insert(id.clone(), policy.clone());
+    // Codec work this node did not finish defers the restore; the snapshot is not invalid.
+    let unfinished = norito::core::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || deserialize::validate_ram_lfe_program_policies(&policies, Some(&ChainId::from(chain))),
+    );
+    assert!(matches!(
+        unfinished,
+        Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+    ));
+    let view = restored.view();
+    assert_eq!(view.world().ram_lfe_program_policies().get(&id), Some(&policy));
+}
 state_test! { sync deserialize_rejects_invalid_ram_lfe_program_policy_storage
     let owner = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let resolver = crate::state::checked_keypair();
@@ -1959,8 +2092,8 @@ state_test! { sync deserialize_rejects_invalid_ram_lfe_program_policy_storage
     let_row! { policy = RamLfeProgramPolicy::new( program_id.clone(), owner, RamLfeBackend::HkdfSha3_512PrfV1, RamLfeVerificationMode::Proof, PolicyCommitment { backend: RamLfeBackend::HkdfSha3_512PrfV1, policy_hash: Hash::new(b"policy"), public_parameters: Vec::new(), }, resolver.public_key().clone(), ) };
     let mut policies = Storage::default();
     policies.insert(program_id, policy);
-    let_row! { err = deserialize::validate_ram_lfe_program_policies(&policies) .expect_err("invalid policy must be rejected") };
-    let message = err.to_string();
+    let_row! { err = deserialize::validate_ram_lfe_program_policies(&policies, None) .expect_err("invalid policy must be rejected") };
+    let message = crate::execution_attempt::expect_completed_rejection(err).to_string();
     assert!(
         message.contains("world.ram_lfe_program_policies.test_program"),
         "expected field path in error, got {message}"
@@ -3489,7 +3622,7 @@ fn public_lane_staking_invariant_fixture() -> PublicLaneStakingInvariantFixture 
             stake_account: validator.clone(),
             total_stake: Quantity::from(30_u32),
             self_stake: Quantity::from(20_u32),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
             status: PublicLaneValidatorStatus::Active,
             activation_height: 1,
             election_exit_height: None,
@@ -3502,6 +3635,7 @@ fn public_lane_staking_invariant_fixture() -> PublicLaneStakingInvariantFixture 
             lane_id,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: [(1, Quantity::from(20_u32))].into(),
             bonded: Quantity::from(20_u32),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -3513,18 +3647,20 @@ fn public_lane_staking_invariant_fixture() -> PublicLaneStakingInvariantFixture 
             lane_id,
             validator: validator.clone(),
             staker: nominator.clone(),
+            lots: [(1, Quantity::from(10_u32))].into(),
             bonded: Quantity::from(10_u32),
             pending_unbonds: BTreeMap::from([(
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(1, Quantity::from(4_u32))].into(),
                     amount: Quantity::from(4_u32),
                     release_at_ms: 100,
                     slashable_through_height: 3,
                     liability_release_height: 7,
                 },
             )]),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
         },
     );
     world.public_lane_stake_custody.insert(
@@ -3693,15 +3829,17 @@ state_test! { sync public_lane_staking_quantity_invariant_rejects_malformed_pend
             .get_mut(&share_key)
             .expect("nominator share fixture")
             .pending_unbonds;
-        pending_unbonds
+        let pending = pending_unbonds
             .get_mut(&fixture.request_id)
-            .expect("pending unbond fixture")
-            .amount = maximum_staking_quantity();
+            .expect("pending unbond fixture");
+        pending.amount = maximum_staking_quantity();
+        pending.lots = [(1, pending.amount.clone())].into();
         let second_request = Hash::new("staking-invariant-overflow");
         pending_unbonds.insert(
             second_request,
             PublicLaneUnbonding {
                 request_id: second_request,
+                lots: [(1, Quantity::from(1_u32))].into(),
                 amount: Quantity::from(1_u32),
                 release_at_ms: 101,
                 slashable_through_height: 4,
@@ -3721,10 +3859,11 @@ state_test! { sync public_lane_staking_quantity_invariant_rejects_exposure_and_a
     );
     {
         let mut stake_shares = fixture.world.public_lane_stake_shares.block();
-        stake_shares
+        let share = stake_shares
             .get_mut(&nominator_key)
-            .expect("nominator share fixture")
-            .bonded = maximum_staking_quantity();
+            .expect("nominator share fixture");
+        share.bonded = maximum_staking_quantity();
+        share.lots = [(1, share.bonded.clone())].into();
         stake_shares.commit();
     }
     assert_public_lane_staking_invariant_error(
@@ -3740,10 +3879,11 @@ state_test! { sync public_lane_staking_quantity_invariant_rejects_exposure_and_a
     );
     {
         let mut stake_shares = fixture.world.public_lane_stake_shares.block();
-        stake_shares
+        let share = stake_shares
             .get_mut(&validator_share_key)
-            .expect("validator self-share fixture")
-            .bonded = maximum_staking_quantity();
+            .expect("validator self-share fixture");
+        share.bonded = maximum_staking_quantity();
+        share.lots = [(1, share.bonded.clone())].into();
         stake_shares.commit();
     }
     assert_public_lane_staking_invariant_error(&fixture.world, "bonded stake total overflowed");
@@ -4099,7 +4239,7 @@ state_test! { sync state_json_rejects_autoscale_committee_with_misaligned_pop
     assert!(
         error
             .to_string()
-            .contains("invalid BLS proof-of-possession"),
+            .contains("invalid validator proof-of-possession"),
         "unexpected snapshot rejection: {error}"
     );
 }
@@ -4674,12 +4814,11 @@ state_test! { sync kaigi_account_dependency_index_rebuilds_from_state_snapshot
     let restored = deserialize_state_snapshot_value(snapshot).expect("restore state snapshot");
     let view = restored.world_view();
     assert!(
-        view.kaigi_account_dependencies()
-            .get(&host)
-            .is_some_and(|dependencies| dependencies.iter().any(
-                |(_, indexed_domain, indexed_key)|
-                    indexed_domain == &domain_id && indexed_key == &metadata_key
-            )),
+        view.kaigi_account_dependencies().iter().any(
+            |((account, (_, indexed_domain, indexed_key)), ())| account == &host
+                && indexed_domain == &domain_id
+                && indexed_key == &metadata_key
+        ),
         "snapshot restore must rebuild active Kaigi account dependencies"
     );
 }
@@ -4904,11 +5043,11 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(ALICE_KEYPAIR.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_300_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(400_u32),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
             status: PublicLaneValidatorStatus::Active,
             activation_height: 1,
             election_exit_height: None,
@@ -4921,18 +5060,20 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, iroha_primitives::numeric::Quantity::from(900_u32))].into(),
             bonded: iroha_primitives::numeric::Quantity::from(900_u32),
             pending_unbonds: BTreeMap::from([(
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(1, iroha_primitives::numeric::Quantity::from(100_u32))].into(),
                     amount: iroha_primitives::numeric::Quantity::from(100_u32),
                     release_at_ms: 12_345,
                     slashable_through_height: 7,
                     liability_release_height: 17,
                 },
             )]),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
         },
     );
     world.public_lane_stake_shares.insert(
@@ -4941,6 +5082,7 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: [(1, iroha_primitives::numeric::Quantity::from(400_u32))].into(),
             bonded: iroha_primitives::numeric::Quantity::from(400_u32),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -4981,24 +5123,23 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
         &PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(ALICE_KEYPAIR.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_300_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(400_u32),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
             status: PublicLaneValidatorStatus::Active,
             activation_height: 1,
             election_exit_height: None,
             deactivation_height: None,
         }
     );
-    assert_eq!(
-        view.public_lane_stake_shares()
-            .get(&(LaneId::SINGLE, validator.clone(), staker.clone()))
-            .expect("stake share")
-            .bonded,
-        Quantity::from(900_u32)
-    );
+    let nomination = view.public_lane_stake_shares()
+        .get(&(LaneId::SINGLE, validator.clone(), staker.clone()))
+        .expect("stake share");
+    assert_eq!(nomination.bonded, Quantity::from(900_u32));
+    assert_eq!(nomination.metadata, crate::smartcontracts::isi::staking::tests::delegation_fixture_terms());
+    assert_eq!(nomination.pending_unbonds[&request_id].amount, Quantity::from(100_u32));
 
 }
 use crate::{
@@ -5256,7 +5397,7 @@ state_test! { sync account_scope_hierarchy_tracks_dataspaces_and_domains
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata { id: DataSpaceId::UNIVERSAL, alias: "universal".to_string(), description: None, fault_tolerance: 1, }, iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     Register::account(Account::new(authority.clone()))
@@ -5323,7 +5464,7 @@ state_test! { sync account_scope_directory_tracks_alias_bind_and_unbind
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     Register::account(Account::new(authority.clone()))
@@ -5719,7 +5860,7 @@ state_test! { sync account_scope_directory_uses_primary_label_materialization_fo
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let private_domain = DomainId::try_new("treasury", "retail").expect("domain");
@@ -5772,7 +5913,7 @@ state_test! { sync account_scope_directory_tracks_manifest_driven_uaid_binding_c
     let treasury_dataspace = DataSpaceId::new(18);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, iroha_data_model::nexus::DataSpaceMetadata { id: treasury_dataspace, alias: "treasury".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::account-scope-refresh"));
@@ -6019,6 +6160,26 @@ state_test! { sync trigger_args_preserve_sns_refusal_before_host_publication_and
     retry.world.smart_contract_state.insert(key, vec![0xff]);
     assert!(matches!(retry.trigger_args_from_data_event(&event), Err(crate::execution_attempt::ExecutionAttemptError::Rejected(_))));
 }
+// B10: trigger arguments share the one JSON rule. A refusal of a live local scope that an
+// observer owns arrives scoped; it defers instead of becoming a completed internal error.
+state_test! { sync trigger_args_defer_an_observed_local_refusal_of_their_json_value
+    let state = blank_test_state();
+    let source = new_dummy_block_with_payload(|_| {});
+    let mut block = state.block(source.as_ref().header());
+    let event = data_pre::DataEvent::Domain(data_pre::DomainEvent::Deleted(DomainId::try_new("wonderland", "universal").unwrap()));
+    let tx = block.transaction();
+    let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let observed = norito::with_decode_limits_scope(zero, || {
+        norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(tx.trigger_args_from_data_event(&event))).unwrap()
+    });
+    assert!(
+        matches!(observed, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(ref reason)) if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+        "{observed:?}"
+    );
+    let args = tx.trigger_args_from_data_event(&event).expect("the same event completes after relief");
+    let payload: norito::json::Value = args.try_into_any().unwrap();
+    assert_eq!(payload.as_object().unwrap().get("kind"), Some(&norito::json!("other")));
+}
 state_test! { sync has_committed_entrypoint_reads_transactions_index
     let state = blank_test_state();
     let tx = dummy_accepted_transaction();
@@ -6112,7 +6273,7 @@ std::collections::BTreeSet::default(),
         .expect("test block entrypoint hashes should match payload");
     let_row! { committed = crate::block::ValidBlock::new_unverified_for_tests(block) .commit_unchecked(crate::block::reserve_block_for_tests()) .unpack(|_| {}) };
     let state_block = state.block(committed.as_ref().header());
-    assert!(state_block.verify_execution_output_seal(committed.as_ref()).is_err(),
+    assert!(state_block.verified_execution_output(committed.as_ref()).is_err(),
         "a fabricated committed rejection must not bypass actual source execution");
     assert_eq!(state.committed_height(), 0, "rejected replay grants no State publication");
     let view = state.view();
@@ -7837,7 +7998,7 @@ state_test! { sync signed_lane_lifecycle_rejects_physical_replacement_without_mu
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
     let mut transaction = block.transaction();
     transaction.stage_consensus_lane_lifecycle(&payload).expect_err("physical lane replacement is prohibited");
-    assert_eq!(transaction.lane_incarnations, incarnations);
+    assert_eq!(*transaction.lane_incarnations, incarnations);
     drop(transaction);
     drop(block);
     assert_eq!(state.nexus_snapshot().lane_catalog, catalog);
@@ -8205,7 +8366,8 @@ fn exact_test_tree_fingerprint(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
         entries.sort();
         for path in entries {
             let_row! { relative = path .strip_prefix(root) .expect("fingerprint path remains below root") .to_path_buf() };
-            let metadata = std::fs::symlink_metadata(&path).expect("stat fingerprint entry");
+            let metadata =
+                iroha_fs::FileMetadata::symlink_metadata(&path).expect("stat fingerprint entry");
             if metadata.is_dir() {
                 out.push((relative, true, Vec::new()));
                 visit(root, &path, out);
@@ -8213,7 +8375,7 @@ fn exact_test_tree_fingerprint(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
                 out.push((
                     relative,
                     false,
-                    std::fs::read(&path).expect("read fingerprint file"),
+                    crate::unit_test_support::read_fixture_extent(&path, &metadata),
                 ));
             }
         }
@@ -8861,7 +9023,7 @@ state_test! { sync public_lane_economic_cleanup_keys_treat_key_or_record_lane_as
     let key_owned_staker = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let record_owned_staker = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let retained_staker = AccountId::new(crate::state::checked_keypair().public_key().clone());
-    let_row! { stake_record_for = |lane_id: LaneId, staker: AccountId| PublicLaneStakeShare { lane_id, validator: validator.clone(), staker, bonded: iroha_primitives::numeric::Quantity::from(100_u32), pending_unbonds: BTreeMap::new(), metadata: Metadata::default(), } };
+    let_row! { stake_record_for = |lane_id: LaneId, staker: AccountId| PublicLaneStakeShare { lane_id, validator: validator.clone(), staker, lots: [(1, iroha_primitives::numeric::Quantity::from(100_u32))].into(), bonded: iroha_primitives::numeric::Quantity::from(100_u32), pending_unbonds: BTreeMap::new(), metadata: Metadata::default(), } };
     let stake_key_owned = (reset_lane, validator.clone(), key_owned_staker.clone());
     let_row! { stake_record_owned = ( retained_lane, validator.clone(), record_owned_staker.clone(), ) };
     let stake_retained = (retained_lane, validator.clone(), retained_staker.clone());
@@ -8945,7 +9107,9 @@ fn seed_public_lane_validator_with_key_and_record_lanes_for_lifecycle_test(
         PublicLaneValidatorStatus::Exiting(_)
         | PublicLaneValidatorStatus::Exited
         | PublicLaneValidatorStatus::Slashed(_) => Some(activation_height.saturating_add(1)),
-        PublicLaneValidatorStatus::PendingActivation(_) | PublicLaneValidatorStatus::Active => None,
+        PublicLaneValidatorStatus::PendingActivation(_)
+        | PublicLaneValidatorStatus::AwaitingReadiness(_)
+        | PublicLaneValidatorStatus::Active => None,
     };
     let_row! { record = PublicLaneValidatorRecord { lane_id: record_lane_id, validator: validator.clone(), peer_id: peer_id.clone(), stake_account: validator.clone(), total_stake: iroha_primitives::numeric::Quantity::from(1_000_u32), self_stake: iroha_primitives::numeric::Quantity::from(1_000_u32), metadata: Metadata::default(), status, activation_height, election_exit_height: deactivation_height, deactivation_height, } };
     let mut block = state.world.block();
@@ -8959,6 +9123,7 @@ fn seed_public_lane_validator_with_key_and_record_lanes_for_lifecycle_test(
                 lane_id: record_lane_id,
                 validator: validator.clone(),
                 staker: validator.clone(),
+                lots: [(1, iroha_primitives::numeric::Quantity::from(1_000_u32))].into(),
                 bonded: iroha_primitives::numeric::Quantity::from(1_000_u32),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
@@ -8994,11 +9159,11 @@ fn seed_public_lane_economic_state_with_key_and_record_lanes_for_lifecycle_test(
             PublicLaneValidatorRecord {
                 lane_id: record_lane_id,
                 validator: validator.clone(),
-                peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+                peer_id: PeerId::from(validator_keypair.public_key().clone()),
                 stake_account: validator.clone(),
                 total_stake: iroha_primitives::numeric::Quantity::from(1_000_u32),
                 self_stake: iroha_primitives::numeric::Quantity::zero(),
-                metadata: Metadata::default(),
+                metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
                 status: PublicLaneValidatorStatus::Exited,
                 activation_height: 1,
                 election_exit_height: Some(2),
@@ -9012,9 +9177,10 @@ fn seed_public_lane_economic_state_with_key_and_record_lanes_for_lifecycle_test(
             lane_id: record_lane_id,
             validator: validator.clone(),
             staker,
+            lots: [(1, iroha_primitives::numeric::Quantity::from(1_000_u32))].into(),
             bonded: iroha_primitives::numeric::Quantity::from(1_000_u32),
             pending_unbonds: BTreeMap::new(),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
         },
     );
     block.commit();
@@ -11394,11 +11560,13 @@ state_test! { sync emergency_fast_restored_config_preserves_staking_owner_and_cu
                     .get_mut(&(LaneId::SINGLE, validator.clone(), validator.clone()))
                     .unwrap();
                 share.bonded = Quantity::zero();
+                share.lots.clear();
                 let request_id = Hash::new(b"retained emergency pending unbond");
                 share.pending_unbonds.insert(
                     request_id,
                     PublicLaneUnbonding {
                         request_id,
+                        lots: [(1, Quantity::from(100_u64))].into(),
                         amount: Quantity::from(100_u64),
                         release_at_ms: 1000,
                         slashable_through_height: 1,
@@ -13347,10 +13515,12 @@ state_test! { sync set_nexus_rejects_configured_lane_retirement_without_pruning_
     );
 }
 
-fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, Vec<AccountId>)]) {
+/// Install a native lane manifest registry whose validators are the accounts of `keypairs`,
+/// each bound to the peer of its own key.
+fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, Vec<KeyPair>)]) {
     let nexus = state.nexus_snapshot();
     let mut bindings_by_lane = BTreeMap::new();
-    for (lane_id, dataspace_id, validators) in lanes {
+    for (lane_id, dataspace_id, keypairs) in lanes {
         let lane = nexus
             .lane_catalog
             .lanes()
@@ -13361,7 +13531,7 @@ fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, 
             lane.dataspace_id, *dataspace_id,
             "manifest fixture binds the exact route"
         );
-        let_row! { validator_bindings = validators .iter() .map(|validator| ManifestValidatorBinding { validator: validator.clone(), peer_id: PeerId::from( validator .try_signatory() .expect("manifest test validators must be single-signatory") .clone(), ), torii_url: None, }) .collect() };
+        let_row! { validator_bindings = keypairs .iter() .map(|keypair| ManifestValidatorBinding { validator: AccountId::new(keypair.public_key().clone()), peer_id: peer_id_for_keypair(keypair), torii_url: None, }) .collect() };
         bindings_by_lane.insert(*lane_id, validator_bindings);
     }
     let registry = Arc::new(
@@ -13376,12 +13546,16 @@ fn install_lane_manifest_registry(state: &State, lanes: &[(LaneId, DataSpaceId, 
 /// Construct isolated stale route claims; they must never be installed as native authority.
 fn stale_lane_manifest_registry_for_test(
     state: &State,
-    lanes: &[(LaneId, DataSpaceId, Vec<AccountId>)],
+    lanes: &[(LaneId, DataSpaceId, Vec<KeyPair>)],
 ) -> LaneManifestRegistryHandle {
     let nexus = state.nexus_snapshot();
     let statuses = lanes
         .iter()
-        .map(|(lane_id, dataspace_id, validators)| {
+        .map(|(lane_id, dataspace_id, keypairs)| {
+            let validators = keypairs
+                .iter()
+                .map(|keypair| AccountId::new(keypair.public_key().clone()))
+                .collect::<Vec<_>>();
             let lane = nexus
                 .lane_catalog
                 .lanes()
@@ -13402,9 +13576,10 @@ fn stale_lane_manifest_registry_for_test(
                     validators: validators.clone(),
                     validator_bindings: validators
                         .iter()
-                        .map(|validator| ManifestValidatorBinding {
+                        .zip(keypairs)
+                        .map(|(validator, keypair)| ManifestValidatorBinding {
                             validator: validator.clone(),
-                            peer_id: peer_id_for_account(validator),
+                            peer_id: peer_id_for_keypair(keypair),
                             torii_url: None,
                         })
                         .collect(),
@@ -13422,9 +13597,8 @@ fn install_lane_manifest_registry_for_keypairs(
     lane_ids: &[LaneId],
     keypairs: &[KeyPair],
 ) {
-    let_row! { validators = keypairs .iter() .map(|keypair| AccountId::new(keypair.public_key().clone())) .collect::<Vec<_>>() };
     let nexus = state.nexus_snapshot();
-    let_row! { lanes = lane_ids .iter() .map(|lane_id| { let dataspace_id = nexus_catalog_geometry_lane_dataspace(*lane_id, &nexus) .expect("manifest fixture lane must exist in the Nexus catalog"); (*lane_id, dataspace_id, validators.clone()) }) .collect::<Vec<_>>() };
+    let_row! { lanes = lane_ids .iter() .map(|lane_id| { let dataspace_id = nexus_catalog_geometry_lane_dataspace(*lane_id, &nexus) .expect("manifest fixture lane must exist in the Nexus catalog"); (*lane_id, dataspace_id, keypairs.to_vec()) }) .collect::<Vec<_>>() };
     install_lane_manifest_registry(state, &lanes);
 }
 fn install_lane_manifest_registry_with_bindings(
@@ -13557,7 +13731,7 @@ state_test! { sync lane_manifest_fixtures_preserve_exact_catalog_identity_across
         if explicit_bindings {
             install_lane_manifest_registry_with_bindings(&state, lane.id, lane.dataspace_id, &(validators.clone()), bindings.clone());
         } else {
-            install_lane_manifest_registry(&state, &[(lane.id, lane.dataspace_id, validators.clone())]);
+            install_lane_manifest_registry(&state, &[(lane.id, lane.dataspace_id, keys.clone())]);
         }
         let assert_registry = |registry: &LaneManifestRegistry| {
             let status = registry.status(lane.id).unwrap();
@@ -13669,6 +13843,7 @@ fn insert_active_public_lane_validator_for_test(
             lane_id,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: [(1, Quantity::from(stake_quantity))].into(),
             bonded: Quantity::from(stake_quantity),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -13747,13 +13922,8 @@ fn seed_da_pin_intent_world_indexes_for_test(
     );
     block.commit();
 }
-fn peer_id_for_account(account: &AccountId) -> PeerId {
-    PeerId::from(
-        account
-            .try_signatory()
-            .expect("test validator account must be single-signatory")
-            .clone(),
-    )
+fn peer_id_for_keypair(keypair: &KeyPair) -> PeerId {
+    PeerId::new(keypair.public_key().clone())
 }
 fn seed_consensus_keys_with_pops(state: &State, keypairs: &[KeyPair]) {
     let mut world_block = state.world.block();
@@ -13905,7 +14075,7 @@ state_test! { sync lane_relay_validator_pool_uses_stake_when_no_manifest
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(validator_keypair.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_000_000_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(1_000_000_u32),
@@ -13976,11 +14146,11 @@ state_test! { sync same_dataspace_stake_authority_projects_to_public_sibling_lan
 
 state_test! { sync exact_size_lane_authority_bootstraps_without_beacon_entropy
     let state = blank_test_state();
-    let (validators, keypairs) = bls_accounts_in("validators", 4);
+    let (_, keypairs) = bls_accounts_in("validators", 4);
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, validators)],
+        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, keypairs.clone())],
     );
     {
         let world = state.world.view();
@@ -14007,11 +14177,11 @@ state_test! { sync exact_size_lane_authority_bootstraps_without_beacon_entropy
 
 state_test! { sync oversubscribed_lane_authority_still_requires_verified_beacon_entropy
     let state = blank_test_state();
-    let (validators, keypairs) = bls_accounts_in("validators", 5);
+    let (_, keypairs) = bls_accounts_in("validators", 5);
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, validators)],
+        &[(LaneId::SINGLE, DataSpaceId::UNIVERSAL, keypairs)],
     );
     assert!(matches!(
         state.resolve_lane_committee_at_height(
@@ -14034,7 +14204,13 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
 
     let source_lane = LaneId::SINGLE;
     let target_lane = LaneId::new(1);
-    let (mut validators, keypairs) = bls_accounts_in("validators", 4);
+    // These four keys put the account commitments and peer identities in different orders.
+    let keypairs = (1_u8..=4)
+        .map(|seed| {
+            KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
+                .expect("deterministic sibling lane validator")
+        })
+        .collect::<Vec<_>>();
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
@@ -14042,21 +14218,32 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
             (
                 source_lane,
                 DataSpaceId::UNIVERSAL,
-                validators.clone(),
+                keypairs.clone(),
             ),
             (target_lane, DataSpaceId::UNIVERSAL, Vec::new()),
         ],
     );
 
-    let mut expected_peers = keypairs
+    // Transport retains account-to-peer pairs in validator account order. Only the
+    // committee is ordered by peer identity (specs/sumeragi_lanes.md §1).
+    let mut expected_bindings = keypairs
         .iter()
-        .map(|keypair| PeerId::new(keypair.public_key().clone()))
+        .map(|keypair| ManifestValidatorBinding {
+            validator: AccountId::new(keypair.public_key().clone()),
+            peer_id: peer_id_for_keypair(keypair),
+            torii_url: None,
+        })
         .collect::<Vec<_>>();
+    expected_bindings.sort_by(|lhs, rhs| lhs.validator.cmp(&rhs.validator));
+    let mut expected_peers = keypairs.iter().map(peer_id_for_keypair).collect::<Vec<_>>();
     expected_peers.sort();
-    validators.sort();
+    assert!(
+        !expected_bindings.iter().map(|binding| &binding.peer_id).eq(&expected_peers),
+        "the fixture must distinguish account order from committee order"
+    );
     assert_eq!(
         state.authoritative_lane_validator_accounts(target_lane),
-        validators
+        expected_bindings.iter().map(|binding| binding.validator.clone()).collect::<Vec<_>>()
     );
     assert_eq!(
         state
@@ -14066,16 +14253,12 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
             )
             .expect("shared-dataspace manifest authority must resolve")
             .into_validators(),
-        expected_peers.clone()
+        expected_peers
     );
     assert_eq!(
-        state
-            .manifest_lane_validator_bindings(target_lane)
-            .into_iter()
-            .map(|binding| binding.peer_id)
-            .collect::<Vec<_>>(),
-        expected_peers,
-        "transport bindings must follow the same effective dataspace manifest authority"
+        state.manifest_lane_validator_bindings(target_lane),
+        expected_bindings,
+        "a policy-only sibling inherits the exact validator-to-peer bindings"
     );
 }
 
@@ -14099,12 +14282,12 @@ state_test! { sync static_manifest_authority_ignores_conflicting_autoscale_manif
             (
                 LaneId::SINGLE,
                 DataSpaceId::UNIVERSAL,
-                vec![static_validator.clone()],
+                vec![static_keypair],
             ),
             (
                 autoscale_lane,
                 DataSpaceId::UNIVERSAL,
-                vec![elastic_validator.clone()],
+                vec![elastic_keypair],
             ),
         ],
     );
@@ -14418,11 +14601,13 @@ state_test! { sync lifecycle_rejects_full_dataspace_retirement_with_exited_pendi
                 lane_id,
                 validator: validator.clone(),
                 staker: validator.clone(),
+                lots: Default::default(),
                 bonded: Quantity::zero(),
                 pending_unbonds: BTreeMap::from([(
                     request_id,
                     PublicLaneUnbonding {
                         request_id,
+                        lots: [(1, Quantity::from(1_000_000_u64))].into(),
                         amount: Quantity::from(1_000_000_u64),
                         release_at_ms: 100,
                         slashable_through_height: 2,
@@ -15379,16 +15564,16 @@ state_test! { sync autoscale_lane_creation_ignores_conflicting_existing_elastic_
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
 
-    let (static_validators, static_keypairs) = bls_accounts_in("validators", 4);
-    let (elastic_validators, elastic_keypairs) = bls_accounts_in("validators", 4);
+    let (_, static_keypairs) = bls_accounts_in("validators", 4);
+    let (_, elastic_keypairs) = bls_accounts_in("validators", 4);
     let mut live_keypairs = static_keypairs.clone();
-    live_keypairs.extend(elastic_keypairs);
+    live_keypairs.extend(elastic_keypairs.iter().cloned());
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
         &[
-            (LaneId::SINGLE, DataSpaceId::UNIVERSAL, static_validators),
-            (existing_lane, DataSpaceId::UNIVERSAL, elastic_validators),
+            (LaneId::SINGLE, DataSpaceId::UNIVERSAL, static_keypairs.clone()),
+            (existing_lane, DataSpaceId::UNIVERSAL, elastic_keypairs),
         ],
     );
 
@@ -15414,14 +15599,14 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_pin_creation_manifest_com
     );
     let height = seed_lane_committee_beacon_for_test(&state);
     seed_latest_lane_authority_height_for_test(&state, height);
-    let (manifest_validators, manifest_keypairs) = bls_accounts_in("validators", 6);
+    let (_, manifest_keypairs) = bls_accounts_in("validators", 6);
     let_row! { topology_keypairs: Vec<_> = (0..3) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     let mut live_keypairs = topology_keypairs.clone();
     live_keypairs.extend(manifest_keypairs.iter().cloned());
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_validators.clone())],
+        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_keypairs.clone())],
     );
     {
         let mut topology = state.commit_topology.block();
@@ -15432,7 +15617,7 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_pin_creation_manifest_com
         topology.commit();
     }
     let pinned = repin_autoscale_lane_from_current_sources_for_test(&state, lane_id, height);
-    let_row! { manifest_peers: BTreeSet<_> = manifest_validators .iter() .map(peer_id_for_account) .collect() };
+    let_row! { manifest_peers: BTreeSet<_> = manifest_keypairs .iter() .map(peer_id_for_keypair) .collect() };
     let committee = state
         .resolve_lane_committee_at_height(
             LaneAuthorityRoute::new(lane_id, DataSpaceId::UNIVERSAL),
@@ -15465,7 +15650,7 @@ state_test! { sync authoritative_lane_peers_for_autoscale_elastic_lane_require_p
         autoscale_elastic_catalog_lane_for_test(lane_id, 1),
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
-    let (manifest_validator, manifest_keypair) = bls_account_in("validators");
+    let (_, manifest_keypair) = bls_account_in("validators");
     let_row! { topology_keypairs: Vec<_> = (0..4) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     let mut live_keypairs = topology_keypairs.clone();
     live_keypairs.push(manifest_keypair.clone());
@@ -15475,7 +15660,7 @@ state_test! { sync authoritative_lane_peers_for_autoscale_elastic_lane_require_p
         &[(
             lane_id,
             DataSpaceId::UNIVERSAL,
-            vec![manifest_validator.clone()],
+            vec![manifest_keypair.clone()],
         )],
     );
     {
@@ -15545,14 +15730,10 @@ fn authoritative_lane_peers_for_autoscale_elastic_lane_do_not_fallback_from_stal
         autoscale_elastic_catalog_lane_for_test(lane_id, 1),
     );
     seed_latest_lane_authority_height_for_test(&state, 1);
-    let (stale_validator, _) = bls_account_in("validators");
+    let (_, stale_keypair) = bls_account_in("validators");
     install_lane_manifest_registry(
         &state,
-        &[(
-            lane_id,
-            DataSpaceId::UNIVERSAL,
-            vec![stale_validator.clone()],
-        )],
+        &[(lane_id, DataSpaceId::UNIVERSAL, vec![stale_keypair])],
     );
     let_row! { topology_keypairs: Vec<_> = (0..3) .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal)) .collect() };
     seed_consensus_keys_with_pops(&state, &topology_keypairs);
@@ -15647,7 +15828,7 @@ state_test! { sync autoscale_committee_rejects_misaligned_pinned_pop_without_liv
             false,
             true,
         ),
-        Err(LaneLifecycleError::InvalidAutoscaleManagedLane { reason: "autoscale committee contains an invalid BLS proof-of-possession", .. })
+        Err(LaneLifecycleError::InvalidAutoscaleManagedLane { reason: "autoscale committee contains an invalid validator proof-of-possession", .. })
     ));
     assert_eq!(state.nexus_snapshot().lane_catalog, catalog_before);
 }
@@ -15667,7 +15848,7 @@ state_test! { sync authoritative_lane_peers_ignore_future_created_autoscale_elas
     seed_consensus_keys_with_pops(&state, &live_keypairs);
     install_lane_manifest_registry(
         &state,
-        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_validators.clone())],
+        &[(lane_id, DataSpaceId::UNIVERSAL, manifest_keypairs.clone())],
     );
     {
         let mut topology = state.commit_topology.block();
@@ -15815,11 +15996,11 @@ state_test! { sync authoritative_lane_validators_ignore_stale_geometry_for_remov
         .expect("apply active catalog");
     let stale_lane = LaneId::new(1);
     let_row! { stale_geometry_catalog = LaneCatalog::new( NonZeroU32::new(2).expect("non-zero lane count"), vec![ LaneConfig::default(), LaneConfig { id: stale_lane, alias: "stale-geometry".to_owned(), ..LaneConfig::default() }, ], ) .expect("stale geometry catalog") };
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
-        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator.clone()])],
+        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator_keypair])],
     );
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
@@ -15855,11 +16036,11 @@ state_test! { sync authoritative_lane_validators_ignore_stale_manifest_for_unkno
     set_staking_minimum_for_test(&mut state.world, 1);
 
     let stale_lane = LaneId::new(1);
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
-        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator])],
+        &[(stale_lane, DataSpaceId::UNIVERSAL, vec![validator_keypair])],
     );
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
@@ -15940,9 +16121,9 @@ state_test! { sync authoritative_lane_validators_ignore_manifest_for_rebound_dat
             .expect("dataspace catalog"),
             ..iroha_config::parameters::actual::Nexus::default()
         });
-    let (validator, validator_keypair) = bls_account_in("validators");
+    let (_, validator_keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&validator_keypair));
-    let registry = stale_lane_manifest_registry_for_test(&state, &[(lane_id, stale_dataspace, vec![validator])]);
+    let registry = stale_lane_manifest_registry_for_test(&state, &[(lane_id, stale_dataspace, vec![validator_keypair])]);
     assert!(registry.validate_materialized_source_projection().is_err(),
         "status-only malformed input cannot become materialized native authority");
     let mut view = state.view();
@@ -15978,12 +16159,12 @@ state_test! { sync same_dataspace_authority_rejects_rebound_active_sibling_manif
 
     let target_lane = LaneId::SINGLE;
     let sibling_lane = LaneId::new(1);
-    let (validator, keypair) = bls_account_in("validators");
+    let (_, keypair) = bls_account_in("validators");
     seed_consensus_keys_with_pops(&state, std::slice::from_ref(&keypair));
     let registry = stale_lane_manifest_registry_for_test(
         &state,
         &[
-            (target_lane, DataSpaceId::UNIVERSAL, vec![validator]),
+            (target_lane, DataSpaceId::UNIVERSAL, vec![keypair]),
             (sibling_lane, DataSpaceId::new(9), Vec::new()),
         ],
     );
@@ -16076,7 +16257,7 @@ state_test! { sync manifest_lane_validator_bindings_reject_duplicate_peer_bindin
     );
     assert_ne!(
         shared_peer,
-        peer_id_for_account(&validators[0]),
+        peer_id_for_keypair(&ALICE_KEYPAIR),
         "test fixture should use an explicit peer binding rather than signatory inference"
     );
     assert!(state.try_view().is_ok(), "isolated malformed registry cannot contaminate native State");
@@ -16189,7 +16370,7 @@ state_test! { sync manifest_lane_validator_bindings_reject_undeclared_validator_
         "undeclared explicit bindings must not grant account authority or fall back to declared signatory inference"
     );
     assert_ne!(
-        peer_id_for_account(&declared_validator),
+        peer_id_for_keypair(&declared_keypair),
         rogue_peer,
         "test fixture should use different declared and rogue peers"
     );
@@ -16243,8 +16424,8 @@ state_test! { sync manifest_lane_validators_reject_duplicate_declared_validators
         "duplicate declared validators must fail closed instead of deduplicating into account authority"
     );
     assert_eq!(
-        peer_id_for_account(&validator),
-        PeerId::new(keypair.public_key().clone()),
+        validator,
+        AccountId::new(keypair.public_key().clone()),
         "test fixture should otherwise have a live signatory peer"
     );
     assert!(state.try_view().is_ok(), "isolated malformed registry cannot contaminate native State");
@@ -16289,21 +16470,27 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         .iter()
         .map(|keypair| PeerId::new(keypair.public_key().clone()))
         .collect::<Vec<_>>();
-    let (mut validators, _) = bls_accounts_in("validators", 4);
+    let (validators, validator_keypairs) = bls_accounts_in("validators", 4);
+    let bindings = validators
+        .iter()
+        .zip(&bound_peers)
+        .map(|(validator, peer_id)| ManifestValidatorBinding {
+            validator: validator.clone(),
+            peer_id: peer_id.clone(),
+            torii_url: None,
+        })
+        .collect::<Vec<_>>();
     install_lane_manifest_registry_with_bindings(
         &state,
         lane_id,
         dataspace_id,
-        &(validators.clone()),
-        validators
-            .iter()
-            .zip(&bound_peers)
-            .map(|(validator, peer_id)| ManifestValidatorBinding {
-                validator: validator.clone(),
-                peer_id: peer_id.clone(),
-                torii_url: None,
-            })
-            .collect(),
+        &validators,
+        bindings.clone(),
+    );
+    assert_eq!(
+        state.manifest_lane_validator_bindings(lane_id),
+        bindings,
+        "explicit peer assignments must stay paired with their validator accounts"
     );
     bound_peers.sort();
     assert_eq!(
@@ -16317,18 +16504,15 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         bound_peers,
         "explicit manifest binding should supply the authoritative peer"
     );
-    let mut actual_validators = state.authoritative_lane_validator_accounts(lane_id);
-    actual_validators.sort();
-    validators.sort();
     assert_eq!(
-        actual_validators, validators,
+        state.authoritative_lane_validator_accounts(lane_id),
+        validators,
         "account authority must follow explicit manifest peer bindings instead of inferring the validator account signatory as a peer"
     );
     assert!(
-        validators
+        validator_keypairs
             .iter()
-            .zip(&bound_peers)
-            .all(|(validator, peer)| peer_id_for_account(validator) != *peer),
+            .all(|keypair| !bound_peers.contains(&peer_id_for_keypair(keypair))),
         "test fixture must use explicit peer bindings instead of signatory inference"
     );
 }
@@ -16363,9 +16547,9 @@ state_test! { sync authoritative_lane_validator_accounts_use_manifest_for_admin_
             .expect("dataspace catalog"),
             ..iroha_config::parameters::actual::Nexus::default()
         });
-    let (manifest_validators, manifest_keypairs) = bls_accounts_in("validators", 2);
+    let (_, manifest_keypairs) = bls_accounts_in("validators", 2);
     seed_consensus_keys_with_pops(&state, &manifest_keypairs);
-    install_lane_manifest_registry(&state, &[(lane_id, dataspace_id, manifest_validators)]);
+    install_lane_manifest_registry(&state, &[(lane_id, dataspace_id, manifest_keypairs.clone())]);
     let_row! { mut expected: Vec<_> = manifest_keypairs .iter() .map(|keypair| AccountId::new(keypair.public_key().clone())) .collect() };
     expected.sort();
     assert_eq!(
@@ -16793,6 +16977,177 @@ state_test! { sync validate_da_shard_cursors_rejects_da_receipt_sequence_gap
             observed: 3
         }) if lane == LaneId::new(0)
     ));
+}
+
+/// The Kura and checkpoint replay of DA indexes applies a committed pin intent without
+/// verifying its witnesses again: block validation completed that verdict, which no State
+/// changes, so a node lacking the verifier keeps the same index as every other node
+/// (`specs/account_id_commitment.md` section 9.4). The probe stands in for that node. Both
+/// witness signatures are corrupted, so any verification here, through the probe or around it,
+/// would drop the intent. Replay authenticates the bundles against the certified header first
+/// (`hydrate_da_indexes_refuses_a_kura_body_whose_da_bundles_differ_from_its_header`).
+#[test]
+fn kura_replay_applies_a_committed_pin_without_verifying_its_witnesses_again() {
+    let state = blank_test_state();
+    let nexus = state.nexus_snapshot();
+    let mut intent = test_da_pin_intent(
+        *state.network_id_ref(),
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0xE7; 32]),
+        ManifestDigest::new([0xE8; 32]),
+    );
+    let forged =
+        iroha_crypto::Signature::try_new(ALICE_KEYPAIR.private_key(), b"another message").unwrap();
+    intent.authorization.signatures[0].signature = forged.clone();
+    intent.pin_scope_authorization.signatures[0].signature = forged;
+    for missing in [
+        None,
+        Some(iroha_crypto::UnsupportedImplementation {
+            algorithm: iroha_crypto::Algorithm::Ed25519,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        }),
+    ] {
+        let watch = crate::da::witness_probe::Watch::new(missing);
+        let mut store = DaPinStore::default();
+        let cursors = DaShardCursorIndex::new(&nexus.lane_config);
+        let inserted = State::ingest_committed_pin_intents_from_kura_into(
+            &nexus,
+            &mut store,
+            &cursors,
+            2,
+            vec![intent.clone()],
+        );
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].intent, intent);
+        assert_eq!(store.len(), 1);
+        assert_eq!(watch.verified(), 0);
+    }
+}
+
+/// A local refusal while binding either DA tree to a certified Kura header
+/// must remain retryable. The very same body authenticates after relief.
+#[test]
+fn hydrate_da_indexes_defers_when_a_header_or_da_leaf_cannot_encode() {
+    let state = blank_test_state();
+    let keypair = crate::state::checked_keypair();
+    let pin = test_da_pin_intent(
+        *state.network_id_ref(),
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0x18; 32]),
+        ManifestDigest::new([0x19; 32]),
+    );
+    let record =
+        crate::da::test_pin_commitment(&pin.authorization, pin.storage_ticket, pin.manifest_hash);
+    let block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()])
+        .chain(0, None)
+        .with_da_commitments(Some(DaCommitmentBundle::new(vec![record])))
+        .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![pin])))
+        .sign(keypair.private_key())
+        .unpack(|_| {})
+        .into();
+    let expected_hash = block.hash();
+    let authenticate = || {
+        da_hydration::authenticate_native_da_body(&block, block.header().height(), expected_hash)
+    };
+    crate::da::sweep_da_commitment_encode_work(|| {
+        authenticate().map_err(|error| match error {
+            DaIndexHydrationError::Deferred(original) => original.reason(),
+            verdict => panic!("a local refusal cannot establish Kura corruption: {verdict:?}"),
+        })
+    });
+    authenticate().expect("same body after relief");
+}
+
+/// Replay of DA indexes from Kura projects only the DA bundles the certified header commits
+/// to: a local body that keeps the header but carries another commitment record, or a pin
+/// intent with a substituted witness, is refused before its bundles are projected, as the
+/// portable replay refuses it. The pin filter applies committed intents without verifying their
+/// witnesses again, which holds only for certified bytes (`specs/account_id_commitment.md`
+/// section 9.4).
+#[test]
+fn hydrate_da_indexes_refuses_a_kura_body_whose_da_bundles_differ_from_its_header() {
+    let keypair = crate::state::checked_keypair();
+    let record = DaCommitmentRecord::new(
+        LaneId::new(9),
+        0,
+        0,
+        BlobDigest::new([0x11; 32]),
+        iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x12; 32]),
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([0x13; 32]),
+        None,
+        RetentionClass::default(),
+        StorageTicketId::new([0x15; 32]),
+        checked_da_ack_signature(0x16),
+    );
+    let mut substituted_record = record.clone();
+    substituted_record.chunk_root = BlobDigest::new([0x17; 32]);
+    let pin = |state: &State| {
+        test_da_pin_intent(
+            *state.network_id_ref(),
+            LaneId::SINGLE,
+            1,
+            1,
+            StorageTicketId::new([0x18; 32]),
+            ManifestDigest::new([0x19; 32]),
+        )
+    };
+    for substitute_pin in [false, true] {
+        let (state, kura) = blank_test_state_with_kura();
+        let committed_pin = pin(&state);
+        let block = BlockBuilder::new(vec![dummy_accepted_transaction()])
+            .chain(0, None)
+            .with_da_commitments(Some(DaCommitmentBundle::new(vec![record.clone()])))
+            .with_da_pin_intents(Some(
+                iroha_data_model::da::pin_intent::DaPinIntentBundle::new(vec![
+                    committed_pin.clone(),
+                ]),
+            ))
+            .sign(keypair.private_key())
+            .unpack(|_| {});
+        let mut signed_block: SignedBlock = block.into();
+        let certified = signed_block.hash();
+        let (commitments, pins) = if substitute_pin {
+            let mut forged = committed_pin;
+            forged.authorization.signatures[0].signature =
+                iroha_crypto::Signature::try_new(ALICE_KEYPAIR.private_key(), b"another message")
+                    .unwrap();
+            (record.clone(), forged)
+        } else {
+            (substituted_record.clone(), committed_pin)
+        };
+        signed_block.replace_da_sidecars_for_testing(
+            Some(DaCommitmentBundle::new(vec![commitments])),
+            Some(iroha_data_model::da::pin_intent::DaPinIntentBundle::new(
+                vec![pins],
+            )),
+        );
+        assert_eq!(
+            signed_block.hash(),
+            certified,
+            "the certified header is kept"
+        );
+        kura.store_block(crate::block::reserve_block_for_tests().initialize(signed_block.clone()))
+            .expect("store block");
+        {
+            let mut hashes = state.block_hashes.block();
+            hashes.push(signed_block.hash());
+            hashes.commit_for_tests();
+        }
+        let error = state
+            .ensure_da_indexes_hydrated()
+            .expect_err("a body whose DA bundles differ from its header is not projected");
+        assert!(
+            error
+                .to_string()
+                .contains("the DA bundles of the Kura body differ from its committed header"),
+            "{substitute_pin}: {error}"
+        );
+    }
 }
 
 state_test! { sync hydrate_da_indexes_retains_unknown_lane_bundle_without_active_indexes
@@ -19410,8 +19765,8 @@ fn axt_envelope_with_unverified_spend(
         )),
         quorum_certificate_digest: Hash::new(b"state-test-axt-qc"),
         committee_digest: Hash::new(b"state-test-axt-committee"),
-        pre_state_root: Hash::new(b"state-test-axt-prestate"),
-        post_state_root: Hash::new(b"state-test-axt-poststate"),
+        pre_state_root: Hash::new(b"state-test-axt-prestate").into(),
+        post_state_root: Hash::new(b"state-test-axt-poststate").into(),
         transaction_set_digest: Hash::new(b"state-test-axt-transactions"),
         da_manifest_digest: Hash::new(b"state-test-axt-da"),
     };
@@ -19586,7 +19941,7 @@ state_test! { sync space_directory_manifest_expiry_rebuilds_bindings_and_emits_e
         stx.world.uaid_dataspaces().get(&uaid).is_some(),
         "bindings should be populated while manifest is active"
     );
-    let_row! { expired_count = stx.world.expire_due_space_directory_manifests( 7, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { expired_count = stx.world.expire_due_space_directory_manifests( 7, stx.axt_current_slot(), ) };
     assert_eq!(expired_count, 1, "expected one manifest to expire");
     assert!(
         stx.world.uaid_dataspaces().get(&uaid).is_none(),
@@ -19613,7 +19968,7 @@ state_test! { sync space_directory_manifest_expiry_rebuilds_bindings_and_emits_e
     assert!(!stored.is_active());
     // Subsequent epochs should not emit duplicate events.
     stx.world.take_external_events();
-    let_row! { repeat_expired = stx.world.expire_due_space_directory_manifests( 10, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { repeat_expired = stx.world.expire_due_space_directory_manifests( 10, stx.axt_current_slot(), ) };
     assert_eq!(repeat_expired, 0);
     assert!(stx.world.take_external_events().is_empty());
 }
@@ -19829,7 +20184,7 @@ state_test! { sync axt_policy_map_rebuilds_from_space_directory_manifests
     assert_eq!(stx.axt_current_slot(), creation_time_ms);
     let_row! { stored = stx .world .axt_policies() .get(&dataspace) .expect("persisted policy") };
     assert_eq!(stored.manifest_root, expected_root);
-    let_row! { expired = stx.world.expire_due_space_directory_manifests( 1, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { expired = stx.world.expire_due_space_directory_manifests( 1, stx.axt_current_slot(), ) };
     assert_eq!(expired, 1);
     assert!(stx.world.axt_policies().get(&dataspace).is_none());
 }
@@ -21545,6 +21900,8 @@ fn sample_snapshot_inrou_replica_runtime(service_name: Name) -> SoraInrouReplica
         health_status: SoraServiceHealthStatusV1::Healthy,
         load_factor_bps: 250,
         materialized_bundle_hash: Hash::new(b"snapshot-inrou-replica-bundle"),
+        process_generation: 1,
+        config_generation: 0,
         reporting_epoch: 1,
         accounted_egress_bytes: 0,
         updated_at_ms: 1_000,
@@ -21687,7 +22044,7 @@ fn sample_snapshot_inrou_published_artifact()
         content_cid: "bafyr6ibrgeytcmjrgeytcmjrgeytcmjrgeytcmjrgeytcmjrgeytcmjrge".to_owned(),
     }
 }
-fn sample_snapshot_hosted_service_bundle() -> SoraDeploymentBundleV1 {
+pub(super) fn sample_snapshot_hosted_service_bundle() -> SoraDeploymentBundleV1 {
     let mut bundle = sample_snapshot_service_bundle();
     bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
     bundle.container.entrypoint = "/app/main".to_owned();
@@ -21917,18 +22274,35 @@ fn seed_snapshot_auto_replication_capacity(
         ),
     );
 }
+impl World {
+    /// Complete an approved pin fixture with the replication evidence required at restore.
+    pub(crate) fn seed_snapshot_pin_replication(
+        &mut self,
+        digest: ManifestDigest,
+    ) -> ReplicationOrderId {
+        let pin = self
+            .pin_manifests
+            .view()
+            .get(&digest)
+            .cloned()
+            .expect("approved fixture pin");
+        let order = crate::smartcontracts::isi::sorafs::completed_auto_replication_order_for_test(
+            &pin, &ALICE_ID,
+        )
+        .expect("canonical completed automatic replication order");
+        let id = order.order_id;
+        seed_snapshot_auto_replication_capacity(self, &pin, &order);
+        self.replication_orders.insert(id, order);
+        id
+    }
+}
 fn sample_snapshot_approved_pin_world() -> (World, ManifestDigest, ReplicationOrderId) {
     let digest = ManifestDigest::new([0xD5; 32]);
-    let pin = sample_snapshot_private_pin(digest, 128);
-    let order = crate::smartcontracts::isi::sorafs::completed_auto_replication_order_for_test(
-        &pin, &ALICE_ID,
-    )
-    .expect("canonical completed automatic replication order");
-    let order_id = order.order_id;
     let mut world = World::default();
-    seed_snapshot_auto_replication_capacity(&mut world, &pin, &order);
-    world.pin_manifests.insert(digest, pin);
-    world.replication_orders.insert(order_id, order);
+    world
+        .pin_manifests
+        .insert(digest, sample_snapshot_private_pin(digest, 128));
+    let order_id = world.seed_snapshot_pin_replication(digest);
     (world, digest, order_id)
 }
 fn sample_snapshot_capacity_declaration_world() -> (World, ProviderId, CapacityDeclarationRecord) {
@@ -22294,7 +22668,7 @@ state_test! { sync inrou_reachable_restore_rejects_invalid_and_miskeyed_runtime_
         );
     }
 }
-state_test! { sync service_restore_rejects_fhe_bindings_secrets_and_rows
+state_test! { sync taira_fhe_restore_checks_chain_and_validates_bindings_secrets_and_rows
     use iroha_data_model::soracloud::{
         SECRET_ENVELOPE_VERSION_V1, SORA_SERVICE_SECRET_ENTRY_VERSION_V1,
         SORA_SERVICE_STATE_ENTRY_VERSION_V1, SecretEnvelopeEncryptionV1,
@@ -22351,8 +22725,20 @@ state_test! { sync service_restore_rejects_fhe_bindings_secrets_and_rows
         if variant == 0 {
             deserialize_state_snapshot_value(value).expect("supported storage restores");
         } else {
-            let error = deserialize_state_snapshot_value(value).err().expect("FHE restore must fail closed");
+            let error = deserialize_state_snapshot_value(value.clone()).err().expect("other chains refuse FHE");
             assert!(error.to_string().contains("soracloud_fhe_unavailable"), "variant {variant}: {error}");
+            let mut taira = value;
+            taira.as_object_mut().expect("state envelope").insert(
+                "chain_id".into(),
+                norito::json::to_value(&ChainId::from(iroha_primitives::chain_id::TAIRA_CHAIN_ID)).unwrap(),
+            );
+            let restored = deserialize_state_snapshot_value(taira);
+            if variant == 1 {
+                restored.expect("Taira restores a valid FHE deployment");
+            } else {
+                let error = restored.err().expect("unrecorded secret changes and malformed rows must still fail");
+                assert!(!error.to_string().contains("soracloud_fhe_unavailable"), "{error}");
+            }
         }
     }
 }
@@ -23443,20 +23829,19 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
     deserialize_state_snapshot_value(canonical)
         .expect("hosted service with its exact lease must restore");
 
-    // Updating volume material advances its generation while retaining the lease.
-    let mut updated_volume = deployment.clone();
-    updated_volume.lease_volume_states[0].authoritative_generation = 2;
-    updated_volume.validate().expect("updated volume generation is valid");
-    let updated = norito::json::to_value(&snapshot_state_from_world(world_with(
-        updated_volume.clone(), vec![deploy_event.clone()],
-    ))).expect("serialize updated volume generation");
-    deserialize_state_snapshot_value(updated).expect("live volume generations restore");
-    updated_volume.lease_volume_states[0].authoritative_generation = 0;
-    let invalid = norito::json::to_value(&snapshot_state_from_world(world_with(
-        updated_volume, vec![deploy_event.clone()],
-    ))).expect("serialize invalid zero volume generation");
-    let error = deserialize_state_snapshot_value(invalid).err().expect("zero volume generation must fail closed");
-    assert!(error.to_string().contains("authoritative_generation"), "unexpected volume generation error: {error}");
+    // Every revision declares the same volumes, so one lease has one generation of each disk.
+    for authoritative_generation in [0, 2] {
+        let mut other_generation = deployment.clone();
+        other_generation.lease_volume_states[0].authoritative_generation =
+            authoritative_generation;
+        let invalid = norito::json::to_value(&snapshot_state_from_world(world_with(
+            other_generation, vec![deploy_event.clone()],
+        ))).expect("serialize unreachable volume generation");
+        let error = deserialize_state_snapshot_value(invalid)
+            .err()
+            .expect("an unreachable volume generation must fail closed");
+        assert!(error.to_string().contains("authoritative_generation"), "unexpected volume generation error: {error}");
+    }
 
     let mut missing_lease = deployment.clone();
     missing_lease.service_lease = None;
@@ -23495,167 +23880,137 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
                 .expect("hosted-service reporter placement"),
             placement_reconciled_at_ms: reporter_placement.reconciled_at_ms,
         };
-    let mut pre_rollover_lease = deployment
+    // A stateful Inrou slot keeps its exact placement for the whole lease, and
+    // the manifest admits only Alice, so every reporting row belongs to its own
+    // retained revision of that one slot. Revision `index` opens and finalizes
+    // its reporter; the revision after the last full row opens the next epoch.
+    let checkpoint_limit =
+        iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+    let revisions = (0..=checkpoint_limit)
+        .map(|index| {
+            let mut revision = bundle.clone();
+            if index > 0 {
+                revision.service.service_version =
+                    format!("{}-r{index:04}", bundle.service.service_version);
+            }
+            revision
+        })
+        .collect::<Vec<_>>();
+    let assignment_for = |revision: &SoraDeploymentBundleV1| {
+        let mut assignment = reporter_assignment.clone();
+        assignment
+            .service_version
+            .clone_from(&revision.service.service_version);
+        assignment
+    };
+    let mut lease = deployment
         .service_lease
         .clone()
         .expect("hosted-service fixture lease");
     let mut rollover_history = vec![deploy_event.clone()];
-    let mut historical_assignments =
-        (0..iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1)
-            .map(|index| {
-                let seed = Hash::new(
-                    u64::try_from(index)
-                        .expect("checkpoint index fits u64")
-                        .to_le_bytes(),
-                );
-                let reporter_keypair = KeyPair::try_from_seed(
-                    seed.as_ref().to_vec(),
-                    iroha_crypto::Algorithm::Ed25519,
-                )
-                .expect("deterministic historical reporter key");
-                let mut assignment = reporter_assignment.clone();
-                assignment.placement.validator_account_id =
-                    AccountId::new(reporter_keypair.public_key().clone());
-                assignment.placement.peer_id =
-                    PeerId::from(reporter_keypair.public_key().clone()).to_string();
-                (assignment, reporter_keypair.public_key().clone())
-            })
-            .collect::<Vec<_>>();
-    historical_assignments.sort_by(|left, right| {
-        left.0
-            .placement
-            .validator_account_id
-            .cmp(&right.0.placement.validator_account_id)
-    });
-    for (index, (assignment, signer)) in historical_assignments.into_iter().enumerate() {
-        let index = u64::try_from(index).expect("checkpoint index fits u64");
-        let block_height = 2_u64
-            .checked_add(index)
-            .expect("fixture block height");
-        let open_sequence = 2_u64
-            .checked_add(index.checked_mul(2).expect("fixture audit sequence"))
-            .expect("fixture audit sequence");
-        pre_rollover_lease.egress_reporter_checkpoints.push(
-            iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
-                reporting_epoch: 1,
-                assignment: assignment.clone(),
-                accounted_egress_bytes: 0,
-                last_updated_height: block_height,
-                finalize_reporter: false,
-            },
-        );
-        pre_rollover_lease
-            .egress_reporter_checkpoints
-            .sort_by(|left, right| {
-                (
-                    left.reporting_epoch,
-                    left.assignment.service_version.as_str(),
-                    left.assignment.placement.replica_slot,
-                    &left.assignment.placement.validator_account_id,
-                )
-                    .cmp(&(
-                        right.reporting_epoch,
-                        right.assignment.service_version.as_str(),
-                        right.assignment.placement.replica_slot,
-                        &right.assignment.placement.validator_account_id,
-                    ))
+    let mut sequence = 1_u64;
+    let mut last_rollout = None;
+    for (index, revision) in revisions.iter().enumerate() {
+        let version = &revision.service.service_version;
+        let generation = u64::try_from(index + 1).expect("fixture process generation");
+        if index > 0 {
+            sequence += 1;
+            let baseline_version = &revisions[index - 1].service.service_version;
+            let mut upgrade = sample_snapshot_service_audit_event(revision, sequence);
+            upgrade.action = iroha_data_model::soracloud::SoraServiceLifecycleActionV1::Upgrade;
+            upgrade.from_version = Some(baseline_version.clone());
+            upgrade.process_generation = generation;
+            upgrade.service_lease_commitment = Some(
+                iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(&lease),
+            );
+            upgrade.rollout_state = Some(iroha_data_model::soracloud::SoraServiceRolloutStateV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
+                rollout_handle: format!("{}:rollout:{sequence}", revision.service.service_name),
+                baseline_version: baseline_version.clone(),
+                candidate_version: version.clone(),
+                canary_percent: 0,
+                traffic_percent: 100,
+                stage: iroha_data_model::soracloud::SoraRolloutStageV1::Promoted,
+                health_failures: 0,
+                max_health_failures: revision.service.rollout.automatic_rollback_failures.get(),
+                health_window_secs: revision.service.rollout.health_window_secs.get(),
+                created_sequence: sequence,
+                updated_sequence: sequence,
             });
-        pre_rollover_lease
-            .refresh_accounted_egress_bytes()
-            .expect("historical reporter aggregate");
-        let mut open_event = deploy_event.clone();
-        open_event.sequence = open_sequence;
-        open_event.block_height = block_height;
-        open_event.block_timestamp_ms = block_height.saturating_mul(1_000);
-        open_event.action =
-            iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
-        open_event.from_version = Some(bundle.service.service_version.clone());
-        open_event.lease_usage = Some(
-            iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
-                schema_version:
-                    iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+            upgrade.validate().expect("promoted revision upgrade audit fixture");
+            last_rollout.clone_from(&upgrade.rollout_state);
+            rollover_history.push(upgrade);
+        }
+        if index == checkpoint_limit {
+            break;
+        }
+        let assignment = assignment_for(revision);
+        let terminal_bytes = u64::from(index == 0);
+        for terminal in [false, true] {
+            sequence += 1;
+            if terminal {
+                let checkpoint = lease
+                    .egress_reporter_checkpoints
+                    .last_mut()
+                    .expect("this revision's open reporter checkpoint");
+                checkpoint.accounted_egress_bytes = terminal_bytes;
+                checkpoint.finalize_reporter = true;
+                checkpoint.last_updated_height = sequence;
+            } else {
+                lease.egress_reporter_checkpoints.push(
+                    iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
+                        reporting_epoch: 1,
+                        assignment: assignment.clone(),
+                        accounted_egress_bytes: 0,
+                        last_updated_height: sequence,
+                        finalize_reporter: false,
+                    },
+                );
+            }
+            lease
+                .refresh_accounted_egress_bytes()
+                .expect("historical reporter aggregate");
+            let mut usage = sample_snapshot_service_audit_event(revision, sequence);
+            usage.action = iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
+            usage.from_version = Some(version.clone());
+            usage.process_generation = generation;
+            usage.lease_usage = Some(iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
                 reporting_epoch: 1,
                 assignment: assignment.clone(),
-                replica_accounted_egress_bytes: 0,
-                finalize_reporter: false,
-            },
-        );
-        open_event.service_lease_commitment = Some(
-            iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(
-                &pre_rollover_lease,
-            ),
-        );
-        open_event.signer = signer.clone();
-        open_event
-            .validate()
-            .expect("historical reporter opener audit fixture");
-        rollover_history.push(open_event);
-
-        let checkpoint = pre_rollover_lease
-            .egress_reporter_checkpoints
-            .iter_mut()
-            .find(|checkpoint| checkpoint.assignment == assignment)
-            .expect("newly opened historical reporter checkpoint");
-        let terminal_bytes = u64::from(index == 0);
-        let terminal_block_height = block_height
-            .checked_add(1)
-            .expect("fixture terminal block height");
-        checkpoint.accounted_egress_bytes = terminal_bytes;
-        checkpoint.finalize_reporter = true;
-        checkpoint.last_updated_height = terminal_block_height;
-        pre_rollover_lease
-            .refresh_accounted_egress_bytes()
-            .expect("historical terminal reporter aggregate");
-        let mut terminal_event = deploy_event.clone();
-        terminal_event.sequence = open_sequence
-            .checked_add(1)
-            .expect("fixture terminal audit sequence");
-        terminal_event.block_height = terminal_block_height;
-        terminal_event.block_timestamp_ms = terminal_block_height.saturating_mul(1_000);
-        terminal_event.action =
-            iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
-        terminal_event.from_version = Some(bundle.service.service_version.clone());
-        terminal_event.lease_usage = Some(
-            iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
-                schema_version:
-                    iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
-                reporting_epoch: 1,
-                assignment,
-                replica_accounted_egress_bytes: terminal_bytes,
-                finalize_reporter: true,
-            },
-        );
-        terminal_event.service_lease_commitment = Some(
-            iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(
-                &pre_rollover_lease,
-            ),
-        );
-        terminal_event.signer = signer;
-        terminal_event
-            .validate()
-            .expect("historical reporter terminal audit fixture");
-        rollover_history.push(terminal_event);
+                replica_accounted_egress_bytes: if terminal { terminal_bytes } else { 0 },
+                finalize_reporter: terminal,
+            });
+            usage.service_lease_commitment = Some(
+                iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(&lease),
+            );
+            usage.validate().expect("historical reporter usage audit fixture");
+            rollover_history.push(usage);
+        }
     }
-    let rollover_height = 2_u64
-        .checked_add(
-            u64::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u64"),
-        )
-        .expect("rollover fixture block height");
-    let mut rolled_deployment = deployment;
-    let lease = rolled_deployment
+    assert_eq!(lease.egress_reporter_checkpoints.len(), checkpoint_limit);
+    let active = revisions.last().expect("the successor revision");
+    let active_generation =
+        u64::try_from(revisions.len()).expect("fixture process generation");
+    sequence += 1;
+    let rollover_height = sequence;
+    let mut rolled_deployment = sample_snapshot_hosted_service_deployment(active);
+    rolled_deployment.revision_count =
+        u32::try_from(revisions.len()).expect("fixture revision count");
+    rolled_deployment.process_generation = active_generation;
+    rolled_deployment.process_started_sequence = rollover_height - 1;
+    rolled_deployment.last_rollout = last_rollout;
+    let rolled_lease = rolled_deployment
         .service_lease
         .as_mut()
         .expect("hosted-service fixture lease");
-    lease.reporting_epoch = 2;
-    lease.settled_egress_bytes = settled_egress_bytes;
-    lease.accounted_egress_bytes = settled_egress_bytes;
-    lease.egress_reporter_checkpoints = vec![
+    rolled_lease.reporting_epoch = 2;
+    rolled_lease.settled_egress_bytes = settled_egress_bytes;
+    rolled_lease.accounted_egress_bytes = settled_egress_bytes;
+    rolled_lease.egress_reporter_checkpoints = vec![
         iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
             reporting_epoch: 2,
-            assignment: reporter_assignment.clone(),
+            assignment: assignment_for(active),
             accounted_egress_bytes: 0,
             last_updated_height: rollover_height,
             finalize_reporter: false,
@@ -23664,28 +24019,17 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
     rolled_deployment
         .validate()
         .expect("post-rollover deployment fixture remains valid");
-    let mut rollover_event = deploy_event.clone();
-    rollover_event.sequence = 2_u64
-        .checked_add(
-            u64::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u64")
-            .checked_mul(2)
-            .expect("rollover fixture audit sequence"),
-        )
-        .expect("rollover audit sequence");
-    rollover_event.block_height = rollover_height;
-    rollover_event.block_timestamp_ms = rollover_height.saturating_mul(1_000);
+    let mut rollover_event = sample_snapshot_service_audit_event(active, rollover_height);
     rollover_event.action =
         iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseReportingEpochRollover;
-    rollover_event.from_version = Some(bundle.service.service_version.clone());
+    rollover_event.from_version = Some(active.service.service_version.clone());
+    rollover_event.process_generation = active_generation;
     rollover_event.lease_usage = Some(
         iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
             schema_version:
                 iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
             reporting_epoch: 2,
-            assignment: reporter_assignment,
+            assignment: assignment_for(active),
             replica_accounted_egress_bytes: 0,
             finalize_reporter: false,
         },
@@ -23706,13 +24050,11 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
             previous_reporting_epoch: 1,
             new_reporting_epoch: 2,
             reporter_account_id: ALICE_ID.clone(),
-            active_service_version: bundle.service.service_version.clone(),
+            active_service_version: active.service.service_version.clone(),
             replica_slot: 1,
             placement_incarnation: Hash::new(b"placement-1"),
-            finalized_checkpoint_count: u32::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u32"),
+            finalized_checkpoint_count: u32::try_from(checkpoint_limit)
+                .expect("checkpoint limit fits u32"),
             settled_egress_bytes_delta: settled_egress_bytes,
             settled_egress_bytes,
         },
@@ -23720,8 +24062,22 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
     rollover_event
         .validate()
         .expect("canonical rollover audit fixture remains valid");
+    let world_with_revisions = |deployment: SoraServiceDeploymentStateV1,
+                                events: Vec<iroha_data_model::soracloud::SoraServiceAuditEventV1>| {
+        let mut world = world_with(deployment, events);
+        for revision in &revisions {
+            world.soracloud_service_revisions.insert(
+                (
+                    revision.service.service_name.as_ref().to_owned(),
+                    revision.service.service_version.clone(),
+                ),
+                revision.clone(),
+            );
+        }
+        world
+    };
     rollover_history.push(rollover_event.clone());
-    let canonical_rollover = norito::json::to_value(&snapshot_state_from_world(world_with(
+    let canonical_rollover = norito::json::to_value(&snapshot_state_from_world(world_with_revisions(
         rolled_deployment.clone(),
         rollover_history.clone(),
     )))
@@ -23735,7 +24091,7 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
         .expect("hosted-service fixture lease")
         .egress_reporter_checkpoints
         .clear();
-    let missing_opener = norito::json::to_value(&snapshot_state_from_world(world_with(
+    let missing_opener = norito::json::to_value(&snapshot_state_from_world(world_with_revisions(
         rolled_deployment,
         rollover_history,
     )))
@@ -23750,6 +24106,114 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
             && error.to_string().contains("lifecycle history must exactly reconstruct"),
         "unexpected rollover-opener restore error: {error}"
     );
+}
+state_test! { sync inrou_runtime_restore_requires_an_open_reporter_for_serving_health
+    use iroha_data_model::soracloud::{
+        SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1, SORA_INROU_HOSTED_REPLICA_CAPACITY_V1,
+        SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+        SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1, SoraInrouHostCapabilityRecordV1,
+        SoraServiceLeaseEgressCheckpointV1, SoraServiceLeaseReporterAssignmentV1,
+        SoraServiceLeaseUsageAuditV1, SoraServiceLifecycleActionV1,
+        derive_soracloud_service_lease_commitment_v1,
+    };
+    let bundle = sample_snapshot_hosted_service_bundle();
+    let name = &bundle.service.service_name;
+    let version = &bundle.service.service_version;
+    let snapshot = |terminal: bool, observed_bytes: u64, health| {
+        let mut world = World::default();
+        let mut deployment = sample_snapshot_hosted_service_deployment(&bundle);
+        let lease = deployment.service_lease.as_mut().unwrap();
+        let placements =
+            sample_snapshot_inrou_placement(name.clone(), version.clone(), ALICE_ID.clone());
+        let assignment = SoraServiceLeaseReporterAssignmentV1 {
+            schema_version: SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+            service_version: version.clone(),
+            placement: placements.placements[0].clone(),
+            placement_reconciled_at_ms: placements.reconciled_at_ms,
+        };
+        let key = (name.to_string(), version.clone());
+        world
+            .soracloud_service_revisions
+            .insert(key.clone(), bundle.clone());
+        world
+            .soracloud_inrou_service_placements
+            .insert(key.clone(), placements);
+        world.soracloud_inrou_host_capabilities.insert(
+            ALICE_ID.clone(),
+            SoraInrouHostCapabilityRecordV1 {
+                schema_version: SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1,
+                validator_account_id: ALICE_ID.clone(),
+                peer_id: assignment.placement.peer_id.clone(),
+                supported_guest_isas: BTreeSet::from([assignment.placement.selected_guest_isa]),
+                trusted_guest_artifact: sample_snapshot_inrou_published_artifact(),
+                max_hosted_replica_capacity: SORA_INROU_HOSTED_REPLICA_CAPACITY_V1,
+                max_cpu_millis: u32::MAX,
+                max_memory_bytes: u64::MAX,
+                max_storage_bytes: u64::MAX,
+                advertised_at_ms: 1,
+                heartbeat_expires_at_ms:
+                    iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
+            },
+        );
+        let deploy = sample_snapshot_service_audit_event(&bundle, 1);
+        world
+            .soracloud_service_audit_events
+            .insert(1, deploy.clone());
+        for (height, bytes, finalize) in [(2, 0, false), (3, 1, terminal)] {
+            lease.egress_reporter_checkpoints = vec![SoraServiceLeaseEgressCheckpointV1 {
+                reporting_epoch: lease.reporting_epoch,
+                assignment: assignment.clone(),
+                accounted_egress_bytes: bytes,
+                last_updated_height: height,
+                finalize_reporter: finalize,
+            }];
+            lease.refresh_accounted_egress_bytes().unwrap();
+            let mut event = deploy.clone();
+            event.sequence = height;
+            event.block_height = height;
+            event.block_timestamp_ms = height * 1_000;
+            event.action = SoraServiceLifecycleActionV1::LeaseUsage;
+            event.from_version = Some(version.clone());
+            event.lease_usage = Some(SoraServiceLeaseUsageAuditV1 {
+                schema_version: SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+                reporting_epoch: lease.reporting_epoch,
+                assignment: assignment.clone(),
+                replica_accounted_egress_bytes: bytes,
+                finalize_reporter: finalize,
+            });
+            event.service_lease_commitment =
+                Some(derive_soracloud_service_lease_commitment_v1(lease));
+            event.validate().expect("accounted usage audit");
+            world.soracloud_service_audit_events.insert(height, event);
+        }
+        world
+            .soracloud_service_deployments
+            .insert(name.clone(), deployment);
+        let mut runtime = sample_snapshot_inrou_replica_runtime(name.clone());
+        runtime.service_version = version.clone();
+        runtime.materialized_bundle_hash = bundle.container.bundle_hash;
+        runtime.accounted_egress_bytes = observed_bytes;
+        runtime.health_status = health;
+        world
+            .soracloud_inrou_replica_runtime
+            .insert((key.0, key.1, "1".to_owned()), runtime);
+        norito::json::to_value(&snapshot_state_from_world(world)).expect("serialize runtime")
+    };
+    deserialize_state_snapshot_value(snapshot(false, 0, SoraServiceHealthStatusV1::Healthy))
+        .expect("a usage increase may follow a valid health observation");
+    for (terminal, bytes, health) in [
+        (true, 1, SoraServiceHealthStatusV1::Healthy),
+        (true, 1, SoraServiceHealthStatusV1::Degraded),
+        (false, 2, SoraServiceHealthStatusV1::Healthy),
+    ] {
+        let error = deserialize_state_snapshot_value(snapshot(terminal, bytes, health))
+            .err()
+            .expect("serving health cannot outlive its reporter or exceed its accepted bytes");
+        assert!(
+            error.to_string().contains("exact open lease reporter"),
+            "{error}"
+        );
+    }
 }
 state_test! { sync inrou_sticky_unavailable_placement_survives_pruned_capability_restore
     let bundle = sample_snapshot_hosted_service_bundle();
@@ -23828,7 +24292,8 @@ state_test! { sync inrou_sticky_unavailable_placement_survives_pruned_capability
                 max_storage_bytes:
                     iroha_data_model::soracloud::SORA_INROU_EPHEMERAL_STORAGE_ALIGNMENT_BYTES_V1,
                 advertised_at_ms: 1,
-                heartbeat_expires_at_ms: u64::MAX,
+                heartbeat_expires_at_ms:
+                    iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
             },
         );
     let undersized_capability_snapshot = norito::json::to_value(&snapshot_state_from_world(
@@ -23851,6 +24316,199 @@ state_test! { sync inrou_sticky_unavailable_placement_survives_pruned_capability
             .to_string()
             .contains("available Inrou assignment is missing its exact authoritative host capability"),
         "unexpected missing available-capability restore error: {error}"
+    );
+}
+state_test! { sync inrou_restore_binds_all_reporters_to_retained_slots_across_upgrades
+    use iroha_data_model::soracloud::{
+        SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+        SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1, SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
+        SoraRolloutStageV1, SoraServiceLeaseEgressCheckpointV1,
+        SoraServiceLeaseReporterAssignmentV1, SoraServiceLeaseUsageAuditV1,
+        SoraServiceLifecycleActionV1, SoraServiceRolloutStateV1,
+        derive_soracloud_service_lease_commitment_v1,
+    };
+    let baseline = sample_snapshot_hosted_service_bundle();
+    let mut candidate = baseline.clone();
+    candidate.service.service_version = "2026.03.0".to_owned();
+    let name = &candidate.service.service_name;
+    let version = &candidate.service.service_version;
+    let snapshot = |terminal: bool, change: fn(&mut SoraInrouServicePlacementRecordV1)| {
+        let mut world = World::default();
+        for bundle in [&baseline, &candidate] {
+            world.soracloud_service_revisions.insert(
+                (name.to_string(), bundle.service.service_version.clone()),
+                bundle.clone(),
+            );
+        }
+        world
+            .soracloud_service_audit_events
+            .insert(1, sample_snapshot_service_audit_event(&baseline, 1));
+        let mut placement =
+            sample_snapshot_inrou_placement(name.clone(), version.clone(), ALICE_ID.clone());
+        let assignment = SoraServiceLeaseReporterAssignmentV1 {
+            schema_version: SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+            service_version: baseline.service.service_version.clone(),
+            placement: placement.placements[0].clone(),
+            placement_reconciled_at_ms: placement.reconciled_at_ms,
+        };
+        let mut deployment = sample_snapshot_hosted_service_deployment(&candidate);
+        deployment.process_started_sequence = 3;
+        deployment.revision_count = 2;
+        deployment.process_generation = 2;
+        let lease = deployment.service_lease.as_mut().unwrap();
+        lease
+            .egress_reporter_checkpoints
+            .push(SoraServiceLeaseEgressCheckpointV1 {
+                reporting_epoch: lease.reporting_epoch,
+                assignment: assignment.clone(),
+                accounted_egress_bytes: 0,
+                last_updated_height: 2,
+                finalize_reporter: false,
+            });
+        let mut open = sample_snapshot_service_audit_event(&baseline, 2);
+        open.action = SoraServiceLifecycleActionV1::LeaseUsage;
+        open.from_version = Some(assignment.service_version.clone());
+        open.lease_usage = Some(SoraServiceLeaseUsageAuditV1 {
+            schema_version: SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+            reporting_epoch: lease.reporting_epoch,
+            assignment: assignment.clone(),
+            replica_accounted_egress_bytes: 0,
+            finalize_reporter: false,
+        });
+        open.service_lease_commitment = Some(derive_soracloud_service_lease_commitment_v1(lease));
+        let mut upgrade = sample_snapshot_service_audit_event(&candidate, 3);
+        upgrade.action = SoraServiceLifecycleActionV1::Upgrade;
+        upgrade.from_version = Some(assignment.service_version);
+        upgrade.process_generation = deployment.process_generation;
+        upgrade.service_lease_commitment = open.service_lease_commitment;
+        upgrade.rollout_state = Some(SoraServiceRolloutStateV1 {
+            schema_version: SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
+            rollout_handle: format!("{name}:rollout:3"),
+            baseline_version: baseline.service.service_version.clone(),
+            candidate_version: version.clone(),
+            canary_percent: 0,
+            traffic_percent: 100,
+            stage: SoraRolloutStageV1::Promoted,
+            health_failures: 0,
+            max_health_failures: candidate.service.rollout.automatic_rollback_failures.get(),
+            health_window_secs: candidate.service.rollout.health_window_secs.get(),
+            created_sequence: 3,
+            updated_sequence: 3,
+        });
+        deployment.last_rollout = upgrade.rollout_state.clone();
+        if terminal {
+            let checkpoint = &mut lease.egress_reporter_checkpoints[0];
+            checkpoint.finalize_reporter = true;
+            checkpoint.last_updated_height = 4;
+            let mut closed = sample_snapshot_service_audit_event(&candidate, 4);
+            closed.action = SoraServiceLifecycleActionV1::LeaseUsage;
+            closed.from_version = Some(version.clone());
+            closed.process_generation = deployment.process_generation;
+            closed.lease_usage = open.lease_usage.clone();
+            closed.lease_usage.as_mut().unwrap().finalize_reporter = true;
+            closed.service_lease_commitment =
+                Some(derive_soracloud_service_lease_commitment_v1(lease));
+            world.soracloud_service_audit_events.insert(4, closed);
+        }
+        world.soracloud_service_audit_events.insert(2, open);
+        world.soracloud_service_audit_events.insert(3, upgrade);
+        world
+            .soracloud_service_deployments
+            .insert(name.clone(), deployment);
+
+        // The host subsequently withdrew. No capability or health row remains.
+        placement.reconciled_at_ms = 5_000;
+        placement.eligible_validator_count = 0;
+        placement.last_error = Some("host unavailable".to_owned());
+        placement.placements[0].host_availability = SoraInrouReplicaHostAvailabilityV1::Unavailable;
+        change(&mut placement);
+        world
+            .soracloud_inrou_service_placements
+            .insert((name.to_string(), version.clone()), placement);
+        norito::json::to_value(&snapshot_state_from_world(world)).expect("serialize upgraded lease")
+    };
+    let replace = |record: &mut SoraInrouServicePlacementRecordV1| {
+        record.placements[0].placement_incarnation = Hash::new(b"another placement");
+    };
+    deserialize_state_snapshot_value(snapshot(false, |_| {}))
+        .expect("an earlier revision can owe its terminal report after host withdrawal");
+    deserialize_state_snapshot_value(snapshot(true, |_| {}))
+        .expect("a terminal report closes the counter while the lease keeps the disk");
+    for value in [
+        snapshot(false, replace),
+        snapshot(true, replace),
+        snapshot(false, |record| record.placements.clear()),
+        snapshot(true, |record| record.placements.clear()),
+        snapshot(false, |record| {
+            record.placements[0].selected_guest_isa = SoraInrouGuestIsaV1::X8664
+        }),
+    ] {
+        let error = deserialize_state_snapshot_value(value)
+            .err()
+            .expect("the lease must retain each reporter's exact disk assignment");
+        assert!(
+            error.to_string().contains("Inrou reporter must match"),
+            "{error}"
+        );
+    }
+}
+state_test! { sync inrou_restore_rejects_overlapping_unavailable_reservations_across_services
+    let snapshot = |shared_host: bool| {
+        let mut world = World::default();
+        for (sequence, name) in [(1_u64, "reserved_one"), (2, "reserved_two")] {
+            let (validator, keypair) = if sequence == 1 || shared_host {
+                (ALICE_ID.clone(), &*ALICE_KEYPAIR)
+            } else {
+                (BOB_ID.clone(), &*BOB_KEYPAIR)
+            };
+            let peer_id = PeerId::from(keypair.public_key().clone()).to_string();
+            let mut bundle = sample_snapshot_hosted_service_bundle();
+            bundle.service.service_name = name.parse().unwrap();
+            bundle.service.placement_targets = BTreeSet::from([SoraInrouPlacementTargetV1 {
+                validator_account_id: validator.clone(),
+                peer_id: peer_id.clone(),
+            }]);
+            let key = (name.to_owned(), bundle.service.service_version.clone());
+            let mut placement = sample_snapshot_inrou_placement(
+                bundle.service.service_name.clone(),
+                key.1.clone(),
+                validator,
+            );
+            placement.eligible_validator_count = 0;
+            placement.last_error = Some("host unavailable".to_owned());
+            let slot = &mut placement.placements[0];
+            slot.peer_id = peer_id;
+            slot.placement_incarnation = Hash::new(name.as_bytes());
+            slot.host_availability = SoraInrouReplicaHostAvailabilityV1::Unavailable;
+
+            // Both leases start in the same block with distinct audit sequences.
+            let mut deployment = sample_snapshot_hosted_service_deployment(&bundle);
+            deployment.process_started_sequence = sequence;
+            let mut event = sample_snapshot_service_audit_event(&bundle, 1);
+            event.sequence = sequence;
+            world.soracloud_service_audit_events.insert(sequence, event);
+            world
+                .soracloud_service_deployments
+                .insert(deployment.service_name.clone(), deployment);
+            world
+                .soracloud_service_revisions
+                .insert(key.clone(), bundle);
+            world
+                .soracloud_inrou_service_placements
+                .insert(key, placement);
+        }
+        norito::json::to_value(&snapshot_state_from_world(world)).expect("serialize reservations")
+    };
+    deserialize_state_snapshot_value(snapshot(false))
+        .expect("distinct validators may retain unavailable disks after both adverts are pruned");
+    let error = deserialize_state_snapshot_value(snapshot(true))
+        .err()
+        .expect("two unavailable disks cannot reserve the same V1 validator");
+    assert!(
+        error
+            .to_string()
+            .contains("aggregate Inrou reservations exceed the V1 per-validator replica limit"),
+        "unexpected reservation restore error: {error}"
     );
 }
 state_test! { sync runtime_and_inrou_restore_require_authoritative_references
@@ -24642,6 +25300,7 @@ state_test! { large_stack mailbox_and_receipt_restore_validates_consensus_execut
                 lane_id: LaneId::SINGLE,
                 validator: ALICE_ID.clone(),
                 staker: ALICE_ID.clone(),
+                lots: [(1, Quantity::from(1_u64))].into(),
                 bonded: Quantity::from(1_u64),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
@@ -24698,7 +25357,7 @@ state_test! { large_stack mailbox_and_receipt_restore_validates_consensus_execut
         .get(&validator_key)
         .cloned()
         .expect("receipt host validator record");
-    rebound_record.peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone());
+    rebound_record.peer_id = PeerId::from(BOB_KEYPAIR.public_key().clone());
     rebound_host_world
         .public_lane_validators
         .insert(validator_key, rebound_record);
@@ -24773,7 +25432,7 @@ state_test! { large_stack mailbox_and_receipt_restore_validates_consensus_execut
         unreachable!("snapshot mailbox receipt has deterministic attribution")
     };
     host.validator_account_id = BOB_ID.clone();
-    host.peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+    host.peer_id = PeerId::from(BOB_KEYPAIR.public_key().clone()).to_string();
     let tampered_host = norito::json::to_value(&snapshot_state_from_world(world_with_receipt(
         tampered_host_receipt,
     )))
@@ -25475,7 +26134,7 @@ fn indexed_settled_vpn_lease(
     let_row! { voucher_body = VpnUsageVoucherBodyV1 { session_id, quote_id, relay_id: policy.relay_id, sequence: u64::from(ordinal) + 1, ingress_bytes: u64::from(ordinal), egress_bytes: u64::from(ordinal), active_ms, issued_at_ms: settled_at_ms, } };
     let_row! { voucher = VpnUsageVoucherV1::try_sign(voucher_body, operator_key.private_key()) .expect("sign fixture client voucher") };
     let_row! { earned_fee = tariff .fee_for_usage(voucher_body.ingress_bytes, voucher_body.egress_bytes, active_ms) .expect("fixture VPN tariff arithmetic") };
-    let_row! { receipt_body = VpnSessionReceiptV1 { session_id, quote_id, payment_tx_hash: open_tx_hash, account_hash: iroha_data_model::soranet::vpn::vpn_account_hash_v1(client), relay_id: policy.relay_id, ingress_bytes: voucher_body.ingress_bytes, egress_bytes: voucher_body.egress_bytes, cover_bytes: 0, uptime_secs: u32::try_from(active_ms.div_ceil(1_000)).expect("fixture VPN uptime"), started_at_ms: 2_000, ended_at_ms: settled_at_ms, exit_class: policy.exit_class, meter_hash: vpn_tariff_meter_hash_v1(&tariff), earned_fee: earned_fee.clone(), highest_voucher_sequence: voucher_body.sequence, client_voucher_hash: voucher.hash(), } };
+    let_row! { receipt_body = VpnSessionReceiptV1 { session_id, quote_id, payment_tx_hash: open_tx_hash, account_hash: iroha_data_model::soranet::vpn::vpn_account_hash_v1(client, &session_id), relay_id: policy.relay_id, ingress_bytes: voucher_body.ingress_bytes, egress_bytes: voucher_body.egress_bytes, cover_bytes: 0, uptime_secs: u32::try_from(active_ms.div_ceil(1_000)).expect("fixture VPN uptime"), started_at_ms: 2_000, ended_at_ms: settled_at_ms, exit_class: policy.exit_class, meter_hash: vpn_tariff_meter_hash_v1(&tariff), earned_fee: earned_fee.clone(), highest_voucher_sequence: voucher_body.sequence, client_voucher_hash: voucher.hash(), } };
     let_row! { receipt = VpnSignedSessionReceiptV1::try_sign(receipt_body, relay_key.private_key()) .expect("sign fixture relay receipt") };
     let_row! { refunded_fee = tariff .lease_fee .checked_sub(&earned_fee) .expect("fixture VPN fee conservation") };
     let relay_receipt_hash = receipt.hash();
@@ -25577,6 +26236,10 @@ state_test! { sync strict_snapshot_index_finalization_rejects_mis_homed_kaigi_re
         kaigi_relay_metadata_key(&relay_id).expect("relay metadata key"),
         Json::try_new(registration).expect("serialize relay registration"),
     );
+    wrong_domain.metadata_mut().insert(
+        iroha_data_model::kaigi::kaigi_relay_lease_key(&relay_id).unwrap(),
+        iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1,
+    );
     state.world.domains.insert(wrong.clone(), wrong_domain);
     let (account_id, account_value) = Account::new(relay_id.clone())
         .with_label(Some(alias.clone()))
@@ -25603,6 +26266,50 @@ state_test! { sync strict_snapshot_index_finalization_rejects_mis_homed_kaigi_re
         .finalize_snapshot_derived_state_indexes(true)
         .expect("emergency Fast snapshot restore must defer the Kaigi semantic scan");
 }
+state_test! { sync kaigi_snapshot_finalization_uses_the_authenticated_tip_even_in_emergency_mode
+    use iroha_data_model::kaigi::{
+        KaigiId, KaigiRecord, KaigiRelayHop, KaigiRelayManifest, NewKaigi, kaigi_metadata_key,
+    };
+    let home = DomainId::try_new("kaigi-route", "universal").unwrap();
+    let call = KaigiId::new(home.clone(), "retired".parse().unwrap());
+    let mut template = NewKaigi::with_defaults(call.clone(), ALICE_ID.clone());
+    template.relay_manifest = Some(KaigiRelayManifest {
+        hops: (1..=3).map(|index| KaigiRelayHop {
+            relay_id: gen_account_in("kaigi-route").0,
+            hpke_public_key: crate::smartcontracts::isi::kaigi::test_relay_hpke_key(index),
+            weight: 1,
+        }).collect(),
+        expiry_ms: 100,
+    });
+    for now in [99, 100] {
+        let mut state = blank_test_state();
+        let mut domain = Domain::new(home.clone()).build(&ALICE_ID);
+        domain.metadata_mut().insert(
+            kaigi_metadata_key(&call.call_name).unwrap(),
+            Json::try_new(KaigiRecord::from_new(&template, 0)).unwrap(),
+        );
+        let mut domains = state.world.domains.block();
+        domains.insert(home.clone(), domain);
+        domains.commit();
+        crate::smartcontracts::isi::kaigi::stage_kaigi_snapshot_dependencies(&mut state.world)
+            .expect("snapshot decode defers only the time-dependent check");
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, now, 0);
+        let mut hashes = state.block_hashes.block();
+        hashes.push_for_tests(header.hash());
+        hashes.commit_for_tests();
+        state.update_latest_block_header_cache_for_tests(header);
+        for emergency in [false, true] {
+            let result = state.finalize_snapshot_derived_state_indexes(emergency)
+                .map_err(crate::execution_attempt::expect_completed_rejection);
+            if now == 100 {
+                result.expect("a historical route no longer pins its retired keys");
+            } else {
+                let error = result.expect_err("an unexpired route still requires registered keys");
+                assert!(error.contains("no registered descriptor"), "{error}");
+            }
+        }
+    }
+}
 state_test! { sync derived_state_rebuild_rejects_future_kaigi_relay_feedback
     use iroha_data_model::kaigi::{
         KaigiId, KaigiRelayFeedback, KaigiRelayHealthStatus, KaigiRelayRegistration,
@@ -25625,6 +26332,10 @@ state_test! { sync derived_state_rebuild_rejects_future_kaigi_relay_feedback
             bandwidth_class: 1,
         })
         .expect("serialize relay registration"),
+    );
+    domain.metadata_mut().insert(
+        iroha_data_model::kaigi::kaigi_relay_lease_key(&relay_id).unwrap(),
+        iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1,
     );
     domain.metadata_mut().insert(
         kaigi_relay_feedback_key(&relay_id).expect("relay feedback key"),
@@ -27257,9 +27968,7 @@ state_test! { sync authenticated_generic_ivm_trigger_executes_without_contract_i
     };
     let state = authenticate_trigger_fixture(blank_state());
     let trigger_id: TriggerId = "generic_ivm_callback".parse().expect("trigger id");
-    let program = crate::ivm_test_support::baseline_program(
-        100,
-        &[ivm_abi::baseline::encoding::wide::encode_halt()],
+    let program = crate::ivm_test_support::program(&[ivm_abi::encoding::wide::encode_halt()],
     );
     let generic_code_hash = ivm::contract_code_hash(&program);
     let_row! { block1 = ValidBlock::new_unverified_for_tests(state.view().latest_block().expect("completed original State read").expect("original trigger parent").as_ref().clone()) };
@@ -27418,13 +28127,6 @@ state_test! { sync raw_ivm_trigger_enforces_entrypoint_authorization_before_argu
         Register::account(new_sample_account(&ALICE_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register raw trigger contract subject");
-        stx.world.bind_inactive_contract_subject_for_testing(
-            contract_address.clone(),
-            ALICE_ID.clone(),
-        );
         let_row! { deployment_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode .into() };
         Grant::account_permission(deployment_permission, ALICE_ID.clone())
             .execute(&ALICE_ID, &mut stx)
@@ -27437,6 +28139,11 @@ state_test! { sync raw_ivm_trigger_enforces_entrypoint_authorization_before_argu
         stx.world.bind_inactive_contract_subject_for_testing(
             contract_address.clone(),
             ALICE_ID.clone(),
+        );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
         );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate raw trigger contract");
@@ -27911,13 +28618,6 @@ state_test! { sync contract_call_trigger_enforces_entrypoint_and_hold_before_arg
         Register::account(new_sample_account(&ALICE_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register ContractCall trigger contract subject");
-        stx.world.bind_inactive_contract_subject_for_testing(
-            contract_address.clone(),
-            ALICE_ID.clone(),
-        );
         let_row! { deployment_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode .into() };
         Grant::account_permission(deployment_permission, ALICE_ID.clone())
             .execute(&ALICE_ID, &mut stx)
@@ -27929,6 +28629,11 @@ state_test! { sync contract_call_trigger_enforces_entrypoint_and_hold_before_arg
         stx.world.bind_inactive_contract_subject_for_testing(
             contract_address.clone(),
             ALICE_ID.clone(),
+        );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
         );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate contract instance");
@@ -28228,13 +28933,6 @@ state_test! { sync execute_data_trigger_supports_alias_resolve_and_json_amount_t
         Register::account(new_sample_account(&BOB_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register alias-transfer callback contract subject");
-        stx.world.bind_inactive_contract_subject_for_testing(
-            contract_address.clone(),
-            ALICE_ID.clone(),
-        );
         let_row! { deployment_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode .into() };
         Grant::account_permission(deployment_permission, ALICE_ID.clone())
             .execute(&ALICE_ID, &mut stx)
@@ -28247,6 +28945,11 @@ state_test! { sync execute_data_trigger_supports_alias_resolve_and_json_amount_t
         stx.world.bind_inactive_contract_subject_for_testing(
             contract_address.clone(),
             ALICE_ID.clone(),
+        );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
         );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate alias-transfer callback contract");
@@ -31273,7 +31976,7 @@ fn frozen_plain_minimum_bond_is_enforced_by_validator_tally_and_restore() {
 #[path = "lifecycle_index_release_tests.rs"]
 mod lifecycle_index_release_tests;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "geometry_completion_tests.rs"]
 mod geometry_completion_tests;
 
@@ -31385,7 +32088,7 @@ fn sccp_derived_indexes_bind_inserted_keys_and_deletions_in_merge_write_sets() {
 fn pair_index_members_write_only_when_membership_changes() {
     let storage: Storage<(u32, u32), ()> = [((1, 10), ())].into_iter().collect();
     let mut block = storage.block();
-    let mut transaction = block.transaction();
+    let mut transaction = block.deferred_transaction();
     assert!(!insert_index_member(&mut transaction, &1, &10));
     assert!(!remove_index_member(&mut transaction, &1, &11));
     assert!(!remove_index_member(&mut transaction, &2, &10));
@@ -31531,4 +32234,166 @@ fn governance_restore_uses_exact_retained_parameter_predecessor_without_touching
     cell.commit();
     world.rebuild_governance_read_indexes().unwrap();
     world.validate_retained_mandatory_sources().unwrap();
+}
+
+state_test! { sync account_controller_lookup_reads_the_controller_record
+    let state = blank_test_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
+    let mut block = state.block(header);
+    let mut transaction = block.transaction();
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+            MultisigMember::new(KeyPair::random().public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(policy.clone());
+    // Neither account is registered: the lookup does not check existence.
+    assert!(transaction.world().account(&ALICE_ID).is_err());
+    assert!(transaction.world().account(&multisig).is_err());
+    // An unrecorded ID has no controller, whatever its class.
+    for id in [&*ALICE_ID, &multisig] {
+        assert_eq!(transaction.world().account_controller(id), None);
+        assert_eq!(transaction.authority_controller(id), None);
+    }
+    let alice = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let multisig_controller = AccountController::multisig(policy);
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(true)
+    );
+    assert_eq!(
+        transaction
+            .world
+            .record_account_controller(&multisig, &multisig_controller),
+        Ok(true)
+    );
+    for (id, controller) in [(&*ALICE_ID, &alice), (&multisig, &multisig_controller)] {
+        assert_eq!(transaction.world().account_controller(id), Some(controller));
+        assert_eq!(transaction.authority_controller(id), Some(controller));
+    }
+}
+
+state_test! { sync controller_records_bind_and_are_never_overwritten
+    let state = blank_test_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
+    let mut block = state.block(header);
+    let mut transaction = block.transaction();
+    let alice = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let other = AccountController::single(KeyPair::random().public_key().clone());
+    // A controller that does not bind to the ID is refused before any read.
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &other),
+        Err(iroha_data_model::isi::error::AccountAdmissionError::AccountControllerMismatch)
+    );
+    assert_eq!(transaction.world().account_controller(&ALICE_ID), None);
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(true)
+    );
+    // Writing the same record again keeps it.
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(false)
+    );
+    // A different record for a recorded ID is refused and the record kept
+    // (reached only by a record that a test inserts without binding).
+    let bob_key = KeyPair::random().public_key().clone();
+    let bob = AccountId::new(bob_key.clone());
+    transaction
+        .world
+        .account_controllers
+        .insert(bob.clone(), other.clone());
+    let bob_controller = AccountController::single(bob_key);
+    assert_eq!(
+        transaction.world.record_account_controller(&bob, &bob_controller),
+        Err(iroha_data_model::isi::error::AccountAdmissionError::AccountControllerConflict)
+    );
+    assert_eq!(transaction.world().account_controller(&bob), Some(&other));
+}
+
+#[test]
+fn registered_account_lookup_exposes_only_an_explicit_controller_record() {
+    let alice = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
+    let mut world = World::with([], [alice], []);
+    {
+        let view = world.view();
+        assert!(view.account(&ALICE_ID).is_ok());
+        assert_eq!(view.account_controller(&ALICE_ID), None);
+    }
+    assert!(world.validate_account_controller_records().is_ok());
+
+    let controller = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    world.record_account_controllers_for_tests([controller.clone()]);
+    assert_eq!(
+        world.view().account_controller(&ALICE_ID),
+        Some(&controller)
+    );
+    assert!(world.validate_account_controller_records().is_ok());
+}
+
+state_test! { sync manifest_validator_accounts_resolve_to_the_present_peer_their_key_binds
+    let state = blank_test_state();
+    let keypairs: Vec<_> = (0..2)
+        .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal))
+        .collect();
+    seed_consensus_keys_with_pops(&state, &keypairs[..1]);
+    let present = AccountId::new(keypairs[0].public_key().clone());
+    let absent = AccountId::new(keypairs[1].public_key().clone());
+    // A multisig account over the present key is not that key's account.
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(keypairs[0].public_key().clone(), 1).unwrap()],
+        )
+        .unwrap(),
+    );
+    let view = state.view();
+    let live = bounded_authority::live_manifest_validator_account_peers(
+        view.world(),
+        LaneId::SINGLE,
+        &[present.clone(), absent, multisig],
+        1,
+    );
+    assert_eq!(
+        live,
+        vec![(present, PeerId::new(keypairs[0].public_key().clone()))]
+    );
+}
+
+/// A fixture World edit under keyed State leaves the World-only accumulator alone, as block
+/// publication does: the keyed storage owners are not World tables.
+#[test]
+fn fixture_world_commit_under_keyed_state_skips_the_world_accumulator() {
+    use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+    let mut chain =
+        CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).expect("test chain");
+    chain.commit(Vec::new());
+    let keyed_storage = crate::runtime::release_catalog()
+        .expect("release catalog")
+        .keyed_storage
+        .clone();
+    assert!(!keyed_storage.is_empty());
+    let accumulator = chain.state().view().world.state_accumulator.get().clone();
+    // The committed overlay itself selects keyed State and installs its storage owners.
+    chain.setup_world_at(1_500, |tx| {
+        let selection = tx.world.runtime_selection.get_mut();
+        selection.commitment_profile = iroha_data_model::runtime::keyed_state::profile_id();
+        selection
+            .installed_storage
+            .extend(keyed_storage.iter().copied());
+        selection.installed_storage.sort_unstable();
+        selection.installed_storage.dedup();
+    });
+    let view = chain.state().view();
+    assert!(crate::runtime::keyed_state::selected(
+        view.world.runtime_selection.get()
+    ));
+    assert_eq!(
+        view.world.state_accumulator.get(),
+        &accumulator,
+        "keyed State has no World-only accumulator to advance"
+    );
 }

@@ -20,7 +20,7 @@ class KagemushaWalletLoadOriginalV1Test {
         val network = org.hyperledger.iroha.sdk.core.model.NetworkId.parse(
             "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0")
         for ((receipt, finality) in listOf(byteArrayOf() to byteArrayOf(1),
-            byteArrayOf(1) to ByteArray(256 * 1024 + 1))) {
+            byteArrayOf(1) to ByteArray(1_064_961))) {
             assertThrows(IllegalArgumentException::class.java) {
                 KagemushaWalletLoadOriginalV1.decodeRetained(selection(), "payer", network, receipt, finality)
             }
@@ -29,12 +29,12 @@ class KagemushaWalletLoadOriginalV1Test {
     @Test fun oversizedOrAbsentFinancialOriginalIsNeverSentToNative() {
         for (bad in listOf(byteArrayOf(), ByteArray(513)))
             assertThrows(IllegalArgumentException::class.java) { KagemushaWalletLoadOriginalInputV1(selection(), "x", bad, byteArrayOf(1)) }
-        for (bad in listOf(byteArrayOf(), ByteArray(256 * 1024 + 1)))
+        for (bad in listOf(byteArrayOf(), ByteArray(1_064_961)))
             assertThrows(IllegalArgumentException::class.java) { KagemushaWalletLoadOriginalInputV1(selection(), "x", byteArrayOf(1), bad) }
     }
     @Test fun maintainedKanaI105PayerRetainsExactUtf8AndDefensiveCopies() {
         // Maintained CanonicalRequestSignerTest I105 literal, not a new account or proof fixture.
-        val payer = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        val payer = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         val expected = payer.toByteArray(Charsets.UTF_8)
         val input = KagemushaWalletLoadOriginalInputV1(selection(), payer, byteArrayOf(1), byteArrayOf(1))
         assertArrayEquals(expected, input.payer())
@@ -71,7 +71,7 @@ class KagemushaWalletLoadOriginalV1Test {
         }
     }
     @Test fun independentRouteSelectorsStayExactAndDiagnosticOutputIsRedacted() {
-        val input = KagemushaWalletLoadOriginalInputV1(selection(), "secret-account", ByteArray(512), ByteArray(256 * 1024))
+        val input = KagemushaWalletLoadOriginalInputV1(selection(), "secret-account", ByteArray(512), ByteArray(1_064_960))
         assertArrayEquals(ByteArray(32) { 1 }, input.schemeId()); assertArrayEquals(ByteArray(32) { 2 }, input.walletId())
         input.schemeId().fill(0); input.walletId().fill(0); input.payer().fill(0)
         assertArrayEquals(ByteArray(32) { 1 }, input.schemeId()); assertArrayEquals(ByteArray(32) { 2 }, input.walletId())

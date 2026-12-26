@@ -8,6 +8,7 @@
 //! belongs in this crate. Filesystem/media honesty remains an operating-system assumption.
 //! A separate read-only build-input owner retains Cargo's legitimate initial hardlink count;
 //! it supplies no private-file or installed-program authority and refuses later source changes.
+//! Windows snapshot readers likewise retain an initial link count for caller-verified aliases.
 
 use std::{
     ffi::OsStr,
@@ -25,6 +26,10 @@ mod private_durability;
 #[cfg(windows)]
 pub use private_durability::PrivateDurabilityFile;
 mod build_output;
+#[cfg(windows)]
+mod snapshot_input;
+#[cfg(windows)]
+pub use snapshot_input::RetainedSnapshotInput;
 mod snapshot_removal;
 use snapshot_removal::Removal;
 
@@ -109,9 +114,46 @@ pub fn sync_file_ordered(file: &File) -> io::Result<()> {
     platform::sync_file_ordered(file)
 }
 
-/// Order the contents of a staged file before its rename in the same directory.
-/// The caller must sync that directory durably after renaming and before acknowledging publication.
-/// On Apple a device write barrier followed by that full directory sync needs only one cache flush.
+/// Make one open file's data and metadata durable.
+///
+/// Inside a [`durable_commit`] the sync only has to be ordered: the end of the commit makes it
+/// durable.
+///
+/// # Errors
+/// Returns the native sync error; the durability of this file's writes is then unknown.
+pub fn sync_file(file: &File) -> io::Result<()> {
+    platform::sync_file(file)
+}
+
+/// Run `work`, a sequence of publications that must reach storage in order but that nothing
+/// outside may rely on before the last one, as one durable commit.
+///
+/// Every sync that `work` makes on this thread through this crate, by [`sync_file`] or a directory
+/// owner, keeps its place in the sequence. A power failure during `work` therefore leaves a prefix
+/// of the sequence, the same states that separately durable steps leave. A successful final
+/// flush makes everything synced by `work` durable even if `work` failed. On Apple the steps are
+/// ordered with write barriers and one `F_FULLFSYNC` per device ends the commit, where each step
+/// would otherwise flush the device's whole cache. Elsewhere every step is durable by itself.
+///
+/// `work` must not sign, send or acknowledge anything that requires its earlier steps to be
+/// durable. A nested commit joins the outermost one of its thread.
+///
+/// # Errors
+/// If the final flush fails, durability is unknown and `flush_error` always receives the
+/// native error. The error from `work` takes precedence over the mapped flush error.
+pub fn durable_commit<T, E>(
+    work: impl FnOnce() -> Result<T, E>,
+    flush_error: impl FnOnce(io::Error) -> E,
+) -> Result<T, E> {
+    platform::durable_commit(work, flush_error)
+}
+
+/// Order an open file before the durable sync of a directory on the same device.
+///
+/// This serves the contents of a staged file before its rename, and every directory but the last
+/// of a publication that spans several. The caller must durably sync that last directory before
+/// acknowledging the publication. On Apple a device write barrier followed by that full directory
+/// sync needs only one cache flush.
 ///
 /// # Errors
 /// Returns the I/O failure if the file contents cannot be ordered before publication.
@@ -1100,6 +1142,21 @@ impl PrivateDirectory {
         })
     }
 
+    /// Retain a regular child for reading under this directory's private ancestry.
+    ///
+    /// The child may be readable or executable by others. Only the file uses regular
+    /// source permissions. Every shared directory handle keeps its original policy.
+    ///
+    /// # Errors
+    /// Refuses invalid names, links, unsafe ownership or writes, changed custody and I/O errors.
+    pub fn open_retained_regular(&self, name: impl AsRef<OsStr>) -> io::Result<RetainedFile> {
+        Ok(RetainedFile {
+            inner: self
+                .inner
+                .open_retained(checked_name(name.as_ref())?, false, false)?,
+        })
+    }
+
     /// Publish this exact completed directory under an absent sibling name.
     ///
     /// Callers must validate and sync the complete tree first and drop all retained descendants.
@@ -1491,14 +1548,57 @@ impl OwnerDirectory {
 
     /// Remove one safe single-link regular file through this retained owner directory.
     ///
-    /// Existing read permissions are preserved; private files still use [`Self::remove_private`].
+    /// Returns the native identity from the validated removal itself, or `None` if
+    /// absent at admission. A later file at the same name is a separate object.
+    /// Existing read permissions are preserved. Private files use [`Self::remove_private`].
     ///
     /// # Errors
     /// Refuses unsafe or changed files/ancestors and native removal/durability errors.
-    pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
-        let name = checked_name(name.as_ref())?;
+    pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<Option<FileIdentity>> {
+        self.remove_regular_observed(name, |_| Ok(()))
+    }
+
+    /// Remove a regular file as in [`Self::remove_regular`] and observe its exact identity
+    /// once the native removal is validated, before the directory durability barrier.
+    ///
+    /// An absent name produces no observation. The observer can invalidate readers of
+    /// the old file, but cannot infer durable removal. On failure after observation,
+    /// retry the directory sync even if the name is already absent.
+    ///
+    /// # Errors
+    /// Returns validation, removal, observer and durability errors. An observer error
+    /// stops the operation before the barrier without rolling back the removal.
+    pub fn remove_regular_observed(
+        &self,
+        name: impl AsRef<OsStr>,
+        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+    ) -> io::Result<Option<FileIdentity>> {
+        self.remove_regular_checked(name.as_ref(), None, removed)
+    }
+
+    /// Remove a regular file only when it still matches the retained snapshot.
+    /// An absent name returns `false`.
+    ///
+    /// # Errors
+    /// Returns an error if the name, snapshot, custody or durability check fails.
+    pub fn remove_regular_if_snapshot(
+        &self,
+        name: impl AsRef<OsStr>,
+        expected: &FileSnapshot,
+    ) -> io::Result<bool> {
+        self.remove_regular_checked(name.as_ref(), Some(&expected.inner), |_| Ok(()))
+            .map(|identity| identity.is_some())
+    }
+
+    fn remove_regular_checked(
+        &self,
+        name: &OsStr,
+        expected: Option<&platform::FileSnapshot>,
+        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+    ) -> io::Result<Option<FileIdentity>> {
+        let name = checked_name(name)?;
         self.revalidate()?;
-        let result = self.inner.remove_regular_native(name);
+        let result = self.inner.remove_regular_native(name, expected, removed);
         self.revalidate()?;
         result
     }
@@ -1550,6 +1650,35 @@ impl OwnerDirectory {
         });
         self.revalidate()?;
         result
+    }
+
+    /// Bytes that this process can still write to the filesystem holding this directory.
+    /// Other writers can take them at any time.
+    ///
+    /// # Errors
+    /// Returns an error if custody changed or the native query fails.
+    pub fn available_bytes(&self) -> io::Result<u64> {
+        self.inner.available_bytes()
+    }
+
+    /// Remove the staging files that interrupted atomic writes left in this directory.
+    ///
+    /// The caller must exclude every other writer of this directory, normally by holding
+    /// its exclusive operation lock before opening it for new work. Only this crate's exact
+    /// staging names are removed. Returns how many there were.
+    ///
+    /// # Errors
+    /// Refuses unsafe custody or a staging name that is not a single-link regular file, and
+    /// returns native removal and durability errors. Earlier removals stay in effect.
+    pub fn reclaim_atomic_staging(&self) -> io::Result<usize> {
+        let mut removed = 0;
+        self.visit_entries(|name| {
+            if is_atomic_staging_name(name) && self.remove_regular(name)?.is_some() {
+                removed += 1;
+            }
+            Ok(())
+        })?;
+        Ok(removed)
     }
 
     /// Read this directory's retained kernel identity.

@@ -120,12 +120,18 @@ mod tests {
             AuthenticationPolicy::CanonicalAccountSignature
         );
         assert!(route.requires_private_no_store());
-        assert_eq!(route.feature_gate(), FeatureGate::Feature("app_api"));
+        assert_eq!(route.feature_gate(), FeatureGate::Always);
         assert_eq!(route.projections(), RouteProjections::OPENAPI_AND_SDK);
         assert!(!route.projections().mcp());
         assert!(route.cors_options());
         assert!(contracts_and_verification_keys::ROUTES.contains(&route));
         assert!(CATALOGED_ROUTES.contains(&route));
+        let catalog = RouteCatalog::new(CATALOGED_ROUTES);
+        for projection in [CatalogProjection::Mounted, CatalogProjection::OpenApi] {
+            let minimal = catalog.project(projection, EnabledFeatures::none());
+            assert!(minimal.contains(&&route));
+            assert!(!minimal.contains(&&contracts_and_verification_keys::MULTISIG_SPEC_POST));
+        }
     }
     #[test]
     fn reserve_policy_proof_is_an_account_authenticated_private_read() {
@@ -1192,13 +1198,27 @@ mod tests {
         );
     }
     #[test]
+    fn only_a_gateway_for_every_method_owns_a_path_with_a_trailing_slash() {
+        assert_eq!(validate_path(&soracloud_gateway::LOCAL_ROOT_SLASH), Ok(()));
+        let mut one_method = soracloud_gateway::LOCAL_ROOT_SLASH;
+        one_method.method = HttpMethod::Get;
+        let mut canonical = soracloud_gateway::LOCAL_ROOT_SLASH;
+        canonical.path_policy = PathPolicy::CanonicalV1;
+        for refused in [one_method, canonical] {
+            assert_eq!(
+                validate_path(&refused),
+                Err("path must not have a trailing slash")
+            );
+        }
+    }
+    #[test]
     fn public_runtime_gateway_authentication_is_exactly_scoped() {
         let catalog_routes = CATALOGED_ROUTES
             .iter()
             .filter(|route| route.stable_route_id().starts_with("protocol.soracloud."))
             .collect::<Vec<_>>();
         assert_eq!(catalog_routes.len(), soracloud_gateway::ROUTES.len());
-        assert_eq!(soracloud_gateway::ROUTES.len(), 2);
+        assert_eq!(soracloud_gateway::ROUTES.len(), 3);
         for route in soracloud_gateway::ROUTES {
             assert!(catalog_routes.iter().any(|catalog| **catalog == *route));
             assert_eq!(route.surface(), ApiSurface::Protocol);

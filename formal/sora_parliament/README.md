@@ -1,4 +1,45 @@
-# SORA Parliament V1 lifecycle model
+# SORA Parliament V1 lifecycle models
+
+## Anonymous ballot family
+
+[`AnonymousParliamentV1.tla`](AnonymousParliamentV1.tla) checks the anonymous
+family of [the design](../../specs/parliament_private_ballot_design.md)
+§§8.1, 11 and 13. Section 12.3 keeps the baseline definitions immutable while
+selected. Each family therefore has its own model and configuration.
+
+The anonymous model explores five finite projections independently.
+
+| Cut | Checked behavior and limits |
+| --- | --- |
+| Jury | Three primaries and one alternate register by assignment. Only seated credentials seal. Opening includes its own block, and the successor fixes the deadline after a stale opening. Every valid order of scope-local nullifiers and public Aye, Nay and Abstain choices is available at these two ticks. At the deadline the corpus freezes even if closure is delayed. A verified 20-entry prefix on 21 seats exercises an actual 11–10 narrow result. The handoff requires three disjoint citizens, snapshot room and redraw budget together. A testing certificate has no enactment. The hypothetical production branch compares heads and discards a failed write. |
+| Generation | A representative failed batch waits for its exact native slot or records insufficient capacity. Late consumption, one sortition retry, one successor attempt, and a shared ceiling of two redraws test inherited budget and slot ordering. An unsuccessful ballot ends the attempt. |
+| Public finding | Three seats endorse two competing roots or record an absence. The first decisive fact freezes the result against later responses and expiry. The jury cut assumes a checked finding witness. |
+| Pass | A fixed ordered list of eight G1–G3 items runs at 43, 58, 60 and 68 units. These cuts exercise deferral, same-pass slot reuse and the actual opening block. |
+| Pause | A panel can rotate independently of Parliament. A missing boundary pulse retains it. A lift requires the current hold to precede the Policy opening by height and position, including when Confirmation opens later. |
+
+The finite nullifier labels have no assignment mapping. The registration
+relation, verified proof, eligibility, pulse authenticity and unique tag per
+member within a scope are inputs. The projections omit interleavings between
+cuts, multi-body allocation, intermediate phases, full roster sizes, real
+storage and network timing. TLC checks bounded safety. An indefinite wait is
+allowed. These runs establish neither cryptographic anonymity nor Rust
+refinement, service latency or release qualification.
+
+Run the pinned TLA2Tools 1.7.4 (TLC 2.19) search and its mutation controls
+from the checkout root. Set `JAVA_BIN` if Java is outside the command path.
+
+```sh
+TLA2TOOLS_JAR=/absolute/path/to/tla2tools.jar bash scripts/formal/run_anonymous_parliament_tlc.sh
+```
+
+The runner prints a private directory under `TMPDIR`. It retains the source
+commit, input copies, tool checksum and each TLC log and exit status. A
+successful run requires a complete search with an empty queue, then the
+specified invariant or action-property violation for each mutated model.
+These controls cover the model only. Core mutations and the source contract
+for the baseline run separately.
+
+## Frozen baseline
 
 `SoraParliamentV1.tla` is a finite safety model of the attempt reducer in
 `crates/iroha_core/src/governance/parliament.rs` and its native execution
@@ -252,15 +293,9 @@ state machine and the check is not a refinement proof.
 For this formal-model corridor, release qualification still requires a settled
 source revision, an exhaustive same-source pinned TLC 2.19 run and archive, and
 qualification of finalized-pulse production and consensus-enforced
-global-beacon key rotation. The
-[ballot decision](../../specs/parliament_private_ballot_design.md) retires the
-timed-OVN and TLE phases modeled above. The governance-local exact-pulse wait
-already replaces the consensus-mandatory pulse and the unavailable-pulse
-branch. The model must still be revised to cover
-credential sealing, casting open, verified unique-nullifier append,
-deterministic closure and the terminal outcome, while preserving immutable quorum, bounded
-sortition and governance-attempt retries (ballot retries are removed), public
-findings, disjoint Confirmation and atomic capacity failure. The repository-wide gate inventory in the
+global-beacon key rotation. Governed retirement of the baseline and the
+checkpoint startup floor govern deletion of its timed-OVN and TLE phases.
+The repository-wide gate inventory in the
 [SORA Parliament hardening roadmap](../../roadmap.md#services-and-deployment)
 additionally requires focused and four-peer execution evidence and independent
 review of the anonymous-ballot relation.

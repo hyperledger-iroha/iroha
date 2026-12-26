@@ -201,6 +201,175 @@ fn time_row<'a>(block: &'a StateBlock<'_>) -> &'a TimeExecutionOutputV1 {
     row
 }
 
+/// The absent subscription deliberately rejects at execution, leaving the
+/// original one-shot registered. Retention alone must never repeat a payment.
+fn billing_trigger(id: &str, start_ms: u64) -> Trigger {
+    use iroha_data_model::{events::time::Schedule, transaction::IvmBytecode};
+    use iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM;
+
+    Trigger::new(
+        id.parse().unwrap(),
+        Action::new(
+            Executable::Ivm(IvmBytecode::from_compiled(
+                SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+            )),
+            Repeats::Exactly(1),
+            ALICE_ID.clone(),
+            TimeEventFilter::new(ExecutionTime::Schedule(Schedule {
+                start_ms,
+                period_ms: None,
+            })),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn billing_overflow_preserves_priority_and_never_retries_rejection_on_replay() {
+    use crate::{
+        smartcontracts::isi::triggers::BILLING_DEFERRED_AT_MS,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    use iroha_data_model::{events::time::Schedule, trigger::action::TimeTriggerRetryPolicy};
+
+    let config = || {
+        let mut config = TestChainConfig::new(World::new(), 1_000);
+        config.genesis_key = ALICE_KEYPAIR.clone();
+        config.genesis_parameters.push(Parameter::Block(
+            BlockParameter::MaxTimeTriggerInvocations(NonZeroU32::MIN),
+        ));
+        let retry = Action::new(
+            vec![InstructionBox::from(Unregister::trigger(
+                "absent".parse().unwrap(),
+            ))],
+            Repeats::Exactly(1),
+            ALICE_ID.clone(),
+            TimeEventFilter::new(ExecutionTime::Schedule(Schedule {
+                start_ms: 1_500,
+                period_ms: None,
+            })),
+        )
+        .unwrap()
+        .with_retry_policy(TimeTriggerRetryPolicy {
+            max_retries: NonZeroU32::MIN,
+            retry_after_ms: NonZeroU64::MIN,
+        })
+        .unwrap();
+        for trigger in [
+            Trigger::new("a_retry".parse().unwrap(), retry),
+            time_trigger("b_ordinary", plain_network(), 2),
+            billing_trigger("x_later", 1_900),
+            billing_trigger("y_later", 1_900),
+            billing_trigger("z_earlier", 1_800),
+        ] {
+            config
+                .genesis_instructions
+                .push(Register::trigger(trigger).into());
+        }
+        config
+    };
+    let mut chain = CertifiedTestChain::start(config()).unwrap();
+    for (time, expected) in [
+        (2_000, "a_retry"),
+        (3_000, "a_retry"),
+        (4_000, "z_earlier"),
+        (5_000, "x_later"),
+        (6_000, "y_later"),
+        (7_000, "b_ordinary"),
+    ] {
+        chain.commit_at(time, Vec::new());
+        let tip = chain.committed(chain.height());
+        let outputs = tip.block().execution_outputs();
+        assert_eq!(outputs.len(), 2, "one clock transaction and one Time slot");
+        let ExecutionOutputV1::Time(row) = &outputs[1] else {
+            panic!("expected a Time invocation");
+        };
+        assert_eq!(
+            row.invocation.trigger.trigger_id,
+            expected.parse::<TriggerId>().unwrap()
+        );
+        assert_eq!(row.invocation.schedule_index, 0);
+        assert_eq!(row.result.is_ok(), expected == "b_ordinary");
+
+        let view = chain.state().view();
+        let actions = view.world().triggers().time_triggers();
+        let first = actions.get(&"z_earlier".parse().unwrap()).unwrap();
+        assert_eq!(
+            first.filter,
+            TimeEventFilter::new(ExecutionTime::Schedule(Schedule {
+                start_ms: 1_800,
+                period_ms: None,
+            }))
+        );
+        assert_eq!(first.retry_state, None);
+        // Rejection leaves the last boundary behind. It cannot grant a new attempt.
+        assert_eq!(
+            first.metadata.get(BILLING_DEFERRED_AT_MS),
+            Some(&Json::from(time.min(3_000)))
+        );
+    }
+    let mut replay = CertifiedTestChain::start(config()).unwrap();
+    replay
+        .replay_from(&chain)
+        .expect("authenticate the original committed suffix");
+    assert_eq!(
+        replay.state().latest_block_hash_fast(),
+        chain.state().latest_block_hash_fast()
+    );
+}
+
+#[test]
+fn billing_overflow_cancellation_and_replacement_drop_the_original_boundary() {
+    use crate::smartcontracts::isi::triggers::BILLING_DEFERRED_AT_MS;
+
+    let id: TriggerId = "z_bill".parse().unwrap();
+    for replace in [false, true] {
+        let mut body = vec![InstructionBox::from(Unregister::trigger(id.clone()))];
+        if replace {
+            body.push(Register::trigger(billing_trigger("z_bill", 60_000)).into());
+        }
+        let (state, source) = fixture(
+            65_536,
+            1,
+            vec![
+                time_trigger("a_cancel", body, 1),
+                billing_trigger("z_bill", 0),
+            ],
+            plain_network(),
+        );
+        let (mut block, _recording) = recorded_component_block(&state, source.header());
+        block.reserve_ordinary_execution_outputs(&source).unwrap();
+        block
+            .produce_ordinary_execution_outputs(&source, |producer| {
+                execute_network(producer)?;
+                producer.execute_scheduled_time_outputs()
+            })
+            .unwrap();
+        assert_eq!(retained(&block).rows.len(), 2);
+        assert!(time_row(&block).result.is_ok());
+        let current = block.world.triggers.time_triggers().get(&id);
+        assert_eq!(current.is_some(), replace);
+        if let Some(new) = current {
+            assert!(new.metadata.get(BILLING_DEFERRED_AT_MS).is_none());
+        }
+        drop(_recording);
+        drop(block);
+        // Neither the deferral nor callback body may leak from a discarded block.
+        assert!(
+            state
+                .world
+                .triggers
+                .view()
+                .time_triggers()
+                .get(&id)
+                .unwrap()
+                .metadata
+                .get(BILLING_DEFERRED_AT_MS)
+                .is_none()
+        );
+    }
+}
+
 #[test]
 fn scheduled_time_owns_actual_root_nested_trace_and_completion_call() {
     let (state, source) = nested_fixture(65_536);
@@ -1209,11 +1378,12 @@ fn scheduled_vm_refusal_does_not_advance_retry_policy_or_emit_a_failure() {
     use iroha_data_model::transaction::IvmBytecode;
     use ivm::error::ExecutionDeferral;
     let id: TriggerId = "time_local_refusal".parse().unwrap();
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let action = Action::new(
         Executable::Ivm(IvmBytecode::from_compiled(program)),
         Repeats::Exactly(2),

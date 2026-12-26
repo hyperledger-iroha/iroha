@@ -19,6 +19,7 @@ import argparse
 import fnmatch
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,7 @@ sys.modules[_DOCS_SPEC.name] = KOTODAMA_DOCS
 _DOCS_SPEC.loader.exec_module(KOTODAMA_DOCS)
 DEFAULT_MANIFEST = ROOT / "ci" / "rust_lanes.toml"
 CHECK_NAMES = ("clippy", "build", "test", "doc")
+LANE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 # Keep execution ownership intact while fitting its four checks into hosted jobs.
 EXECUTION_JOB_GROUPS = {
     "execution-model": {"iroha_data_model", "iroha_data_model_derive",
@@ -52,6 +54,8 @@ EXECUTION_JOB_GROUPS = {
     "execution-vm": {"ivm", "ivm_abi", "ivm_artifact_admission", "kotodama_lang",
                      "kotodama_surface", "kotodama_toolchain", "kotodama_verify"},
     "execution-kagemusha": {"iroha_kagemusha_proof"},
+    # Also tested with `accel`, which no package of the lane enables.
+    "execution-ballot": {"iroha_parliament_ballot", "iroha_parliament_ballot_proof", "iroha_zkp_vole"},
 }
 
 
@@ -354,6 +358,11 @@ def load_lane_manifest(path: Path = DEFAULT_MANIFEST) -> LaneManifest:
         raise ClassificationError("lane manifest must define at least one lane")
     lanes: dict[str, tuple[str, ...]] = {}
     for lane, settings in raw_lanes.items():
+        # Workflow matrices use these keys in cache and artifact names.
+        if not LANE_NAME.fullmatch(lane):
+            raise ClassificationError(
+                f"lane name must match {LANE_NAME.pattern}: {lane!r}"
+            )
         if not isinstance(settings, dict):
             raise ClassificationError(f"lane {lane!r} must be a table")
         packages = settings.get("packages")
@@ -528,37 +537,43 @@ def validate_manifest(
         raise ClassificationError("; ".join(errors))
 
 
-def reverse_dependencies(
-    metadata: dict[str, Any], packages: dict[str, WorkspacePackage]
-) -> dict[str, set[str]]:
-    """Project Cargo's reverse graph onto workspace owners, keeping external paths."""
+def impacted_packages(
+    seeds: set[str], metadata: dict[str, Any], packages: dict[str, WorkspacePackage]
+) -> set[str]:
+    """Follow library and build edges through every package, including external crates.
+
+    A dev-only dependency can affect its owner's tests, but it does not become
+    part of the library consumed by downstream packages. A separate normal
+    path to that same owner must still propagate.
+    """
 
     by_id = {package.package_id: package.name for package in packages.values()}
-    reverse: dict[str, set[str]] = {name: set() for name in packages}
     resolve = metadata.get("resolve")
     if not isinstance(resolve, dict) or not isinstance(resolve.get("nodes"), list):
         raise ClassificationError(
             "full Cargo metadata with a dependency resolve graph is required"
         )
-    resolved_reverse: dict[str, set[str]] = defaultdict(set)
+    reverse: dict[str, set[str]] = defaultdict(set)
+    tests: dict[str, set[str]] = defaultdict(set)
     for node in resolve["nodes"]:
         for dependency in node.get("deps", ()):
-            resolved_reverse[dependency["pkg"]].add(node["id"])
-    for package_id, name in by_id.items():
-        visited = {package_id}
-        queue = deque(sorted(resolved_reverse.get(package_id, ())))
-        while queue:
-            dependent_id = queue.popleft()
-            if dependent_id in visited:
-                continue
-            visited.add(dependent_id)
-            dependent_name = by_id.get(dependent_id)
-            if dependent_name is not None:
-                reverse[name].add(dependent_name)
-                # The classifier's workspace closure continues from this owner.
-                continue
-            queue.extend(sorted(resolved_reverse.get(dependent_id, ())))
-    return reverse
+            kinds = dependency.get("dep_kinds", ())
+            dev_only = kinds and all(kind.get("kind") == "dev" for kind in kinds)
+            edges = tests if dev_only else reverse
+            edges[dependency["pkg"]].add(node["id"])
+
+    visited = {packages[name].package_id for name in seeds}
+    queue = deque(visited)
+    affected = set(visited)
+    while queue:
+        package = queue.popleft()
+        affected.update(tests.get(package, ()))
+        for owner in reverse.get(package, ()):
+            if owner not in visited:
+                visited.add(owner)
+                affected.add(owner)
+                queue.append(owner)
+    return {by_id[package] for package in affected if package in by_id}
 
 
 def _normalize_changed_path(raw_path: str) -> str:
@@ -593,20 +608,6 @@ def _owning_package(
     return max(candidates)[1]
 
 
-def _closure(seeds: set[str], reverse: dict[str, set[str]]) -> set[str]:
-    """Return seeds plus every transitive workspace reverse dependency."""
-
-    impacted = set(seeds)
-    queue = deque(sorted(seeds))
-    while queue:
-        package = queue.popleft()
-        for dependent in sorted(reverse.get(package, ())):
-            if dependent not in impacted:
-                impacted.add(dependent)
-                queue.append(dependent)
-    return impacted
-
-
 def classify_paths(
     changed_paths: Iterable[str],
     *,
@@ -619,7 +620,6 @@ def classify_paths(
 
     packages = workspace_packages(metadata, root=root)
     validate_manifest(manifest, packages)
-    reverse = reverse_dependencies(metadata, packages)
     normalized_paths = tuple(
         sorted({_normalize_changed_path(path) for path in changed_paths})
     )
@@ -670,7 +670,7 @@ def classify_paths(
 
     if full:
         seed_packages = set(packages)
-    impacted = _closure(seed_packages, reverse)
+    impacted = impacted_packages(seed_packages, metadata, packages)
     package_lane = manifest.package_lane
     # Ordinary foundation-only changes retain every binary-free reverse
     # dependant, while node-launching checks belong to the explicit full tier.
@@ -850,10 +850,10 @@ def default_base(root: Path = ROOT) -> str | None:
 
 
 # These owning features select spec §13.4 mutations and are deliberately rejected
-# by ordinary non-test Model/Core/daemon/SDK/Deploy/Torii compilation (Sumeragi isolates its cfg
+# by ordinary non-test Model/Core/daemon/SDK/payment/Deploy/Torii compilation (Sumeragi isolates its cfg
 # through build.rs). Dedicated nightly mutation jobs own their valid libtests.
 MUTATION_FEATURE_OWNERS = frozenset(
-    {"iroha_data_model", "iroha_core", "irohad_lib", "iroha_sumeragi", "iroha", "iroha_deploy", "iroha_torii", "norito", "iroha_p2p"}
+    {"iroha_data_model", "iroha_core", "irohad_lib", "iroha_sumeragi", "iroha", "iroha_payment", "iroha_deploy", "iroha_torii", "norito", "iroha_p2p"}
 )
 
 
@@ -964,6 +964,7 @@ TEST_FEATURES = (
     ("iroha_release_bundle", "iroha_release_bundle/dev-tools"),
     ("iroha_native_source_delivery", "iroha_native_source_delivery/dev-tools"),
     ("iroha_core", "iroha_core/dev-tools"),
+    ("iroha_adoption_import", "iroha_adoption_import/adoption-tools"),
 )
 
 
@@ -1009,9 +1010,8 @@ def commands_for_checks(
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])
         elif check == "test":
-            # Test routes opt into the features their own targets need: Torii integration
-            # targets use fixture entry points, and the release publisher and Python
-            # delivery helper keep their unit tests in `dev-tools` executables. A self
+            # Test routes opt into Torii fixtures and optional binaries with unit tests,
+            # including the offline adoption tools. A self
             # dev-dependency would also compile its owning mutation feature as a library.
             selected_test_features = [
                 feature for package, feature in TEST_FEATURES if package in packages

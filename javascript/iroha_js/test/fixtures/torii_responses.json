@@ -13,13 +13,13 @@
     "proposalDeployContract": {
       "found": true,
       "proposal": {
-        "proposer": "sorauﾛ1P738ｷﾈｹｵﾙﾍﾉﾂUｿﾚｹﾑbﾄ1xYﾆｷvWzﾒkﾒ5ﾛﾘuE1ﾌsﾛXB6V1Y",
+        "proposer": "soraQｹﾆﾁﾏﾔｺgnｺﾗZ76Jfcrﾗdｱｳｻﾜﾜiﾏfﾄﾃuﾓﾌヰf9ｶuEK4ﾖﾍUyrgﾉヰcLﾎﾒﾏTﾐﾌｸｷLN5X9Q",
         "created_height": 42,
         "status": "Enacted",
         "kind": {
           "kind": "DeployContract",
           "payload": {
-            "proposal_operator": "sorauﾛ1P738ｷﾈｹｵﾙﾍﾉﾂUｿﾚｹﾑbﾄ1xYﾆｷvWzﾒkﾒ5ﾛﾘuE1ﾌsﾛXB6V1Y",
+            "proposal_operator": "soraQｹﾆﾁﾏﾔｺgnｺﾗZ76Jfcrﾗdｱｳｻﾜﾜiﾏfﾄﾃuﾓﾌヰf9ｶuEK4ﾖﾍUyrgﾉヰcLﾎﾒﾏTﾐﾌｸｷLN5X9Q",
             "contract_address": "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
             "code_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "abi_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -40,8 +40,8 @@
       "referendum_id": "ref-1",
       "locks": {
         "locks": {
-          "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D": {
-            "owner": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+          "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8": {
+            "owner": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
             "amount": "18446744073709551616.25",
             "slashed": "0.25",
             "expiry_height": 55,
@@ -50,8 +50,8 @@
             "custody": {
               "escrowed": true,
               "asset_definition_id": "4xmB7KmeLcoWBY9fXWrqoNoG8sD6",
-              "bond_escrow_account": "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
-              "slash_receiver_account": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+              "bond_escrow_account": "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
+              "slash_receiver_account": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
             }
           }
         }
@@ -107,10 +107,6 @@
           "payload_hex": "00"
         }
       ]
-    },
-    "protectedNamespacesApply": {
-      "ok": true,
-      "applied": 2
     },
     "protectedNamespacesGet": {
       "found": true,

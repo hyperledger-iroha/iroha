@@ -17,10 +17,10 @@ interface Signer {
     fun sign(message: ByteArray): ByteArray
 
     /**
-     * Returns the encoded public key corresponding to this signer.
-     *
-     * The encoding matches the underlying provider; for Ed25519 this is the X.509 SubjectPublicKeyInfo
-     * representation. Future revisions will offer Norito-friendly wrappers.
+     * Returns the public key corresponding to this signer in the algorithm's canonical key
+     * encoding, without an algorithm tag or provider envelope: 32 raw bytes for Ed25519 and the
+     * `RAW` key bytes of the ML-DSA and native signers. These are the bytes an account ID is
+     * computed from.
      */
     fun publicKey(): ByteArray
 

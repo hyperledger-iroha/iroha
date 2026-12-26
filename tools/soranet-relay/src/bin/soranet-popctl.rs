@@ -4,15 +4,17 @@ use norito::{DecodeLimits, json};
 use soranet_relay::{
     config::read_bounded_direct_regular_file,
     popctl::{
-        AttestationError, HealthError, HealthReport, HealthState, PopConfig, PopValidationError,
-        PxeEvent, PxeLogError, SigstoreBundle, TemplateOptions, build_template, evaluate_health,
-        validate_config, verify_attestation, verify_pxe_log,
+        AttestationError, HealthError, HealthReport, PopConfig, PopValidationError, PxeEvent,
+        PxeLogError, SigstoreBundle, TemplateOptions, build_template, check_attestation_claims,
+        check_report_age, evaluate_health, validate_config, verify_pxe_log,
     },
 };
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 // First-release local-input corridors. Raw bytes are bounded before allocation,
 // lexical profiles are collected without allocation, and typed decoding runs
@@ -147,7 +149,7 @@ enum Command {
     Validate(ValidateArgs),
     /// Evaluate a health report against the PoP configuration.
     Health(HealthArgs),
-    /// Verify sigstore attestations and PXE execution logs before promotion.
+    /// Compare attestation claims and PXE logs with the configuration. Checks no signature.
     Attest(AttestArgs),
 }
 #[derive(Args, Debug)]
@@ -184,6 +186,9 @@ struct HealthArgs {
     config: PathBuf,
     #[arg(long)]
     report: PathBuf,
+    /// Refuse a report that is older than this many seconds.
+    #[arg(long, default_value_t = 600)]
+    max_age_secs: u64,
     #[arg(long)]
     allow_degraded: bool,
 }
@@ -258,6 +263,9 @@ fn command_validate(args: &ValidateArgs) -> Result<(), String> {
 fn command_health(args: &HealthArgs) -> Result<(), String> {
     let config = read_config(&args.config)?;
     let report = read_health_report(&args.report)?;
+    let max_age = Duration::from_secs(args.max_age_secs);
+    check_report_age(&report, SystemTime::now(), max_age)
+        .map_err(|err| format_health_error(&err))?;
     let summary = evaluate_health(&config, &report).map_err(|err| format_health_error(&err))?;
     println!("Health report timestamp: {}", report.generated_at);
     println!("Overall status: {}", summary.overall_status.as_str());
@@ -286,29 +294,20 @@ fn command_health(args: &HealthArgs) -> Result<(), String> {
             println!("  - {}::{}", missing.service, missing.check);
         }
     }
-    let should_fail = match summary.overall_status {
-        HealthState::Healthy => false,
-        HealthState::Degraded => !args.allow_degraded,
-        HealthState::Unhealthy => true,
-    };
-    if should_fail {
-        Err(format!(
-            "health status is {}, refusing promotion",
-            summary.overall_status.as_str()
-        ))
-    } else {
-        Ok(())
-    }
+    summary.refusal(args.allow_degraded).map_or(Ok(()), Err)
 }
 fn command_attest(args: &AttestArgs) -> Result<(), String> {
     let config = read_config(&args.config)?;
     let bundle = read_attestation_bundle(&args.bundle)?;
     let events = read_pxe_log(&args.pxe_log)?;
-    verify_attestation(&config.sigstore, &bundle).map_err(|err| format_attestation_error(&err))?;
+    check_attestation_claims(&config.sigstore, &bundle)
+        .map_err(|err| format_attestation_error(&err))?;
     verify_pxe_log(&config, &events).map_err(|err| format_pxe_log_error(&err))?;
-    println!("Attestation issuer: {}", bundle.issuer);
-    println!("Image digest: {}", bundle.image_digest);
-    println!("PXE log validated for {} hosts", events.len());
+    println!("Claimed attestation issuer: {}", bundle.issuer);
+    println!("Claimed image digest: {}", bundle.image_digest);
+    println!("No signature was checked. Verify the image with `cosign verify`.");
+    let hosts: BTreeSet<&str> = events.iter().map(|event| event.hostname.as_str()).collect();
+    println!("PXE log validated for {} hosts", hosts.len());
     Ok(())
 }
 fn read_config(path: &Path) -> Result<PopConfig, String> {
@@ -470,6 +469,23 @@ mod tests {
         std::fs::write(&path, exact).expect("write oversized config");
         let error = read_config(&path).expect_err("config limit + 1 must fail before decode");
         assert!(error.contains("first-release limit"), "{error}");
+    }
+    #[test]
+    fn a_misspelled_setting_is_refused() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("pop.json");
+        let encoded = json::to_vec(&build_template(&TemplateOptions::default()))
+            .expect("encode valid config");
+        let encoded = String::from_utf8(encoded).expect("text");
+        for (key, typo) in [
+            ("latency_threshold_ms", "latency_treshold_ms"),
+            ("required_annotations", "required_annotation"),
+        ] {
+            assert!(encoded.contains(key));
+            std::fs::write(&path, encoded.replace(key, typo)).expect("write config");
+            let error = read_config(&path).expect_err("unknown setting");
+            assert!(error.contains(typo), "{error}");
+        }
     }
     #[test]
     fn health_reader_accepts_exact_raw_limit_and_rejects_plus_one() {

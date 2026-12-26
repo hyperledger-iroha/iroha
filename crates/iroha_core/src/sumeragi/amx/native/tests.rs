@@ -279,6 +279,7 @@ impl Roots {
                             AssetBalanceScope::Dataspace(id),
                         ),
                         destination: account(&receiver()),
+                        retail_assessment: None,
                         amount: amount.into(),
                     })
                     .unwrap(),
@@ -368,16 +369,17 @@ impl Roots {
         transaction: &AmxTransactionV1,
     ) -> iroha_data_model::sumeragi_amx::AllocatedAmxRecordProofV1 {
         self.approve_all(transaction);
+        let time = 3_000.max(self.global.committed(self.global.height()).block_time_ms() + 1);
         let signed_payload = self.global.sign(
             &global_config().genesis_key,
             [BeginAmxV1 {
                 transaction: transaction.clone(),
             }
             .into()],
-            2_999,
+            time - 1,
         );
         assert_eq!(
-            self.global.commit_at(3_000, vec![signed_payload]),
+            self.global.commit_at(time, vec![signed_payload]),
             vec![true]
         );
         super::super::amx_record_proof(
@@ -750,6 +752,289 @@ fn native_amx_paid_commit_survives_certified_restart_and_rejects_bypass() {
     }
 }
 
+fn roots_with_holding_limits() -> Roots {
+    use iroha_data_model::isi::SetAssetHoldingLimit;
+
+    Roots::new_with_start(|mut config| {
+        if let SumeragiRootScope::Dataspace { dataspace_id, .. } = config.root_scope {
+            let destination = AssetId::with_scope(
+                principal(),
+                account(&receiver()),
+                AssetBalanceScope::Dataspace(dataspace_id),
+            );
+            // Both banks begin with exactly enough room for the proposed delivery.
+            config
+                .genesis_instructions
+                .push(Mint::asset_quantity(200_u32, destination).into());
+            for (owner, limit) in [(payer(), 1_000_u32), (receiver(), 300)] {
+                config.genesis_instructions.push(
+                    SetAssetHoldingLimit::new(account(&owner), principal(), Some(limit.into()))
+                        .into(),
+                );
+            }
+        }
+        CertifiedTestChain::start(config).unwrap()
+    })
+}
+
+fn assert_principal_balances(world: &impl WorldReadOnly, id: DataSpaceId, expected: [u32; 3]) {
+    let custody = world
+        .sumeragi_amx_participant()
+        .canonical()
+        .unwrap()
+        .custody
+        .clone();
+    let owners = [account(&payer()), account(&receiver()), custody];
+    assert_eq!(
+        owners.map(|owner| {
+            let asset = AssetId::with_scope(principal(), owner, AssetBalanceScope::Dataspace(id));
+            world
+                .assets()
+                .get(&asset)
+                .map_or_else(Quantity::zero, |value| value.as_ref().clone())
+        }),
+        expected.map(Quantity::from),
+        "payer, receiver and custody balances on {id:?}"
+    );
+    assert_eq!(expected.into_iter().sum::<u32>(), 1_200);
+}
+
+fn assert_reserved_capacity(chain: &mut CertifiedTestChain) {
+    let asset = |key: &KeyPair| {
+        AssetId::with_scope(
+            principal(),
+            account(key),
+            AssetBalanceScope::Dataspace(FIRST),
+        )
+    };
+    let mut time = 4_100;
+    for (from, to) in [(payer(), receiver()), (receiver(), payer())] {
+        for (signer, instruction) in [
+            (
+                &from,
+                Transfer::asset_quantity(asset(&from), 1_u32, account(&to)).into(),
+            ),
+            (
+                &global_config().genesis_key,
+                Mint::asset_quantity(1_u32, asset(&to)).into(),
+            ),
+        ] {
+            let signed = chain.sign(signer, [instruction], time - 1);
+            assert_eq!(
+                chain.commit_at(time, vec![signed]),
+                vec![false],
+                "pending Yes must reserve delivery and refund capacity"
+            );
+            assert_principal_balances(chain.state().view().world(), FIRST, [900, 200, 100]);
+            assert!(native(chain).escrows[0].settled.is_none());
+            time += 100;
+        }
+    }
+}
+
+fn check_tighter_limit(
+    chain: &CertifiedTestChain,
+    settle: &InstructionBox,
+    outcome: AmxOutcomeV1,
+    balances: [u32; 3],
+) {
+    use iroha_data_model::{
+        ValidationFail,
+        block::BlockHeader,
+        isi::{
+            SetAssetHoldingLimit,
+            error::{AssetTransferAdmissionError, InstructionExecutionError},
+        },
+    };
+
+    // The private root does not route ordinary control edits. Exercise the definition
+    // owner's actual handler in a disposable overlay on the original certified Yes.
+    let mut block = chain.state().block(BlockHeader::new(
+        std::num::NonZeroU64::new(chain.height() + 1).unwrap(),
+        Some(chain.committed(chain.height()).block().hash()),
+        None,
+        6_000,
+        0,
+    ));
+    let mut tx =
+        block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"amx-tighter-limit"));
+    tx.current_dataspace_id = Some(FIRST);
+    tx.world.current_dataspace_id = Some(FIRST);
+    let (payee, limit) = match outcome {
+        AmxOutcomeV1::Commit => (receiver(), 200_u32),
+        AmxOutcomeV1::Abort => (payer(), 900_u32),
+    };
+    let owner = tx
+        .world
+        .asset_definition(&principal())
+        .unwrap()
+        .owned_by()
+        .clone();
+    SetAssetHoldingLimit::new(account(&payee), principal(), Some(limit.into()))
+        .execute(&owner, &mut tx)
+        .unwrap();
+    assert_principal_balances(tx.world(), FIRST, [900, 200, 100]);
+    let delivery =
+        tx.world
+            .executor
+            .clone()
+            .execute_instruction(&mut tx, &account(&payer()), settle);
+    assert!(
+        !matches!(
+            &delivery,
+            Err(ValidationFail::InstructionFailed(
+                InstructionExecutionError::AssetTransferAdmission(
+                    AssetTransferAdmissionError::HoldingLimitExceeded(_)
+                )
+            ))
+        ),
+        "a tighter holding limit cannot veto an original certified settlement"
+    );
+    delivery.expect("the independently certified settlement must execute");
+    assert_principal_balances(tx.world(), FIRST, balances);
+    assert_eq!(
+        tx.world
+            .sumeragi_amx_participant()
+            .canonical()
+            .unwrap()
+            .escrows[0]
+            .settled,
+        Some(outcome)
+    );
+}
+
+fn settle_once_and_retry(
+    chain: &mut CertifiedTestChain,
+    id: DataSpaceId,
+    global: &CertifiedTestChain,
+    decision: &iroha_data_model::sumeragi_amx::AllocatedAmxRecordProofV1,
+    balances: [u32; 3],
+) {
+    let AmxRecordV1::Decision(record) = &decision.canonical().record else {
+        panic!("expected a certified decision");
+    };
+    let budget = global.state().ivm_execution_budget();
+    for (time, admitted) in [(6_000, true), (6_100, false)] {
+        let settle = decision
+            .try_copy(&budget)
+            .unwrap()
+            .into_settle(id)
+            .complete(&budget)
+            .unwrap();
+        if id == FIRST && admitted {
+            check_tighter_limit(chain, &settle, record.outcome, balances);
+            assert_principal_balances(chain.state().view().world(), id, [900, 200, 100]);
+        }
+        let signed = chain.sign(&payer(), [settle], time - 1);
+        assert_eq!(chain.commit_at(time, vec![signed]), vec![admitted]);
+        let state = native(chain);
+        assert_eq!(state.escrows.len(), 1);
+        assert_eq!(state.escrows[0].tx, record.tx);
+        assert_eq!(state.escrows[0].settled, Some(record.outcome));
+        assert_principal_balances(chain.state().view().world(), id, balances);
+    }
+}
+
+#[test]
+fn native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit() {
+    let mut roots = roots_with_holding_limits();
+    let transaction = roots.transaction(100, 0x78);
+    let begin = roots.begin(&transaction);
+    let first = roots.prepare(0, &transaction, &begin);
+    let second = roots.prepare(1, &transaction, &begin);
+    for (id, chain) in [FIRST, SECOND].into_iter().zip(&roots.participants) {
+        assert_principal_balances(chain.state().view().world(), id, [900, 200, 100]);
+    }
+    assert_reserved_capacity(&mut roots.participants[0]);
+    let competing = roots.transaction(1, 0x7A);
+    let competing_begin = roots.begin(&competing);
+    let refused = roots.prepare_at(0, &competing, &competing_begin, 4_600);
+    assert!(matches!(
+        refused.canonical().record,
+        AmxRecordV1::Prepared(record) if record.vote == AmxVoteV1::No
+    ));
+    assert_eq!(native(&roots.participants[0]).escrows.len(), 1);
+    assert_principal_balances(
+        roots.participants[0].state().view().world(),
+        FIRST,
+        [900, 200, 100],
+    );
+    let decision = roots.decide([first, second], transaction.id().unwrap());
+    assert!(matches!(
+        decision.canonical().record,
+        AmxRecordV1::Decision(record) if record.outcome == AmxOutcomeV1::Commit
+    ));
+    // Probe the tighter limit before the other leg can fail on a double-counted
+    // reservation. A refusal at the other bank cannot establish this control.
+    settle_once_and_retry(
+        &mut roots.participants[0],
+        FIRST,
+        &roots.global,
+        &decision,
+        [900, 300, 0],
+    );
+    settle_once_and_retry(
+        &mut roots.participants[1],
+        SECOND,
+        &roots.global,
+        &decision,
+        [900, 300, 0],
+    );
+}
+
+#[test]
+fn native_amx_full_receiver_votes_no_and_certified_abort_reserves_refund_capacity() {
+    let mut roots = roots_with_holding_limits();
+    let transaction = roots.transaction(100, 0x79);
+    let begin = roots.begin(&transaction);
+    let chain = &mut roots.participants[1];
+    let source = AssetId::with_scope(
+        principal(),
+        account(&payer()),
+        AssetBalanceScope::Dataspace(SECOND),
+    );
+    let transfer = chain.sign(
+        &payer(),
+        [Transfer::asset_quantity(source, 100_u32, account(&receiver())).into()],
+        3_499,
+    );
+    assert_eq!(chain.commit_at(3_500, vec![transfer]), vec![true]);
+    assert_principal_balances(chain.state().view().world(), SECOND, [900, 300, 0]);
+    let first = roots.prepare(0, &transaction, &begin);
+    let second = roots.prepare(1, &transaction, &begin);
+    assert!(
+        matches!(
+            second.canonical().record,
+            AmxRecordV1::Prepared(record) if record.vote == AmxVoteV1::No
+        ),
+        "a full receiver must refuse the leg before escrow"
+    );
+    assert!(native(&roots.participants[1]).escrows.is_empty());
+    assert_principal_balances(
+        roots.participants[1].state().view().world(),
+        SECOND,
+        [900, 300, 0],
+    );
+    assert_reserved_capacity(&mut roots.participants[0]);
+    let decision = roots.decide([first, second], transaction.id().unwrap());
+    assert!(matches!(
+        decision.canonical().record,
+        AmxRecordV1::Decision(record) if record.outcome == AmxOutcomeV1::Abort
+    ));
+    settle_once_and_retry(
+        &mut roots.participants[0],
+        FIRST,
+        &roots.global,
+        &decision,
+        [1_000, 200, 0],
+    );
+    assert_principal_balances(
+        roots.participants[1].state().view().world(),
+        SECOND,
+        [900, 300, 0],
+    );
+}
+
 #[test]
 fn native_amx_certified_abort_returns_yes_escrow_and_held_decision_never_debits() {
     let mut roots = Roots::new();
@@ -864,6 +1149,138 @@ fn native_amx_certified_abort_returns_yes_escrow_and_held_decision_never_debits(
         balance(&fresh, FIRST, principal(), account(&payer())),
         1_000_u32.into()
     );
+}
+
+#[test]
+fn native_amx_pruning_retires_only_closed_records_and_preserves_late_delivery() {
+    let mut roots = Roots::new();
+    let mut first = roots.transaction(100, 0x71);
+    first.deadline = roots.global.height() + 2;
+    let tx = first.id().unwrap();
+    let begin = roots.begin(&first);
+    let votes = [0, 1].map(|index| roots.prepare(index, &first, &begin));
+    let decision = roots.decide(votes, tx);
+    assert_eq!(roots.global.height(), first.deadline);
+    let budget = roots.global.state().ivm_execution_budget();
+    let delivery = |id| {
+        decision
+            .try_copy(&budget)
+            .unwrap()
+            .into_settle(id)
+            .complete(&budget)
+            .unwrap()
+    };
+    // Both banks hold the same decision. Only FIRST sees it before the
+    // next certified Begin advances their authenticated Global heights.
+    let bank = &mut roots.participants[0];
+    let signed = bank.sign(&payer(), [delivery(FIRST)], 5_099);
+    assert_eq!(bank.commit_at(5_100, vec![signed]), vec![true]);
+    let closed = native(bank);
+    assert_eq!(closed.escrows[0].settled, Some(AmxOutcomeV1::Commit));
+    let mut orphan = closed.clone();
+    orphan.participant.prepared.clear();
+    assert!(orphan.validate().is_err());
+    assert!(RetainedNativeAmx::admit(&orphan, &bank.state().ivm_execution_budget()).is_err());
+    let next = roots.transaction(25, 0x72);
+    let second_tx = next.id().unwrap();
+    let later = roots.begin(&next);
+    assert!(roots.global.height() > first.deadline);
+    for index in 0..2 {
+        let id = [FIRST, SECOND][index];
+        let instruction = later
+            .try_copy(&budget)
+            .unwrap()
+            .into_prepare(id, &next)
+            .complete(&budget)
+            .unwrap();
+        let bank = &mut roots.participants[index];
+        let signed = bank.sign(&payer(), [instruction], 5_999);
+        assert_eq!(
+            bank.commit_at(6_000, vec![signed]),
+            vec![true],
+            "authenticated pruning must reclaim a closed monetary record with its vote"
+        );
+        let current = native(bank);
+        assert_eq!(current.escrows.len(), 1 + index);
+        assert_eq!(current.participant.entry(&tx).is_some(), index == 1);
+        assert!(current.escrows.iter().all(|entry| entry.settled.is_none()));
+        let mut restored = CertifiedTestChain::start(private_config(&roots.global, id)).unwrap();
+        restored.replay_from(bank).unwrap();
+        assert_eq!(native(&restored), current);
+        if index == 1 {
+            assert_eq!(
+                balance(&restored, id, principal(), current.custody),
+                125_u32.into()
+            );
+            let signed = restored.sign(&payer(), [delivery(id)], 6_099);
+            assert_eq!(restored.commit_at(6_100, vec![signed]), vec![true]);
+        }
+        let final_state = native(&restored);
+        assert_eq!(final_state.escrows.len(), 1);
+        assert_eq!(final_state.escrows[0].tx, second_tx);
+        assert!(final_state.participant.entry(&tx).is_none());
+        assert_eq!(
+            balance(&restored, id, principal(), final_state.custody),
+            25_u32.into()
+        );
+        assert_eq!(
+            balance(&restored, id, principal(), account(&receiver())),
+            100_u32.into()
+        );
+        assert_eq!(
+            balance(&restored, id, principal(), account(&payer())),
+            875_u32.into()
+        );
+    }
+}
+
+#[test]
+fn native_amx_full_tables_reuse_the_exact_original_graph_budget() {
+    use iroha_data_model::sumeragi_amx::{
+        AmxDecisionV1, AmxHeldDecisionV1, AmxPreparedEntryV1, MAX_AMX_PENDING,
+    };
+
+    let _retirement_pin = crossbeam_epoch::pin();
+    let roots = Roots::new();
+    let mut source = native(&roots.participants[0]);
+    let budget = roots.participants[0].state().ivm_execution_budget();
+    let limit = budget.limit_bytes();
+    let retained = budget.reserved_bytes();
+    source.participant.global_height = 3;
+    for index in 0..MAX_AMX_PENDING {
+        let mut tx = [0; 32];
+        tx[1..5].copy_from_slice(&u32::try_from(index).unwrap().to_be_bytes());
+        source.participant.prepared.push(AmxPreparedEntryV1 {
+            tx,
+            begun_at: 2,
+            begun_time_ms: 1,
+            deadline: 3,
+            expires_at_ms: 2,
+            vote: AmxVoteV1::No,
+            settled: None,
+        });
+        tx[0] = 1;
+        source.participant.held.push(AmxHeldDecisionV1 {
+            decision: AmxDecisionV1 {
+                tx,
+                outcome: AmxOutcomeV1::Abort,
+            },
+            height: 3,
+        });
+    }
+    let original = Candidate::copy(&source, &budget, 0, 0, None, None).unwrap();
+    let full = budget.reserved_bytes();
+    drop(original);
+    assert_eq!(budget.reserved_bytes(), retained);
+    budget.set_limit_bytes(full);
+    for (prepare, hold) in [(1, 0), (0, 1)] {
+        let next = Candidate::copy(&source, &budget, prepare, hold, None, None).unwrap();
+        assert_eq!(next.value.as_ref(), Some(&source));
+        assert_eq!(budget.reserved_bytes(), full);
+        drop(next);
+        assert_eq!(budget.reserved_bytes(), retained);
+    }
+    budget.set_limit_bytes(limit);
 }
 
 #[test]
@@ -1025,6 +1442,32 @@ fn native_amx_decision_context_archive_keeps_original_pool_custody_through_copy_
         norito::encode_canonical(&owner).unwrap()
     );
     drop(copy);
+    // Emulate observation after the sole delayed decision for the memory
+    // accounting check. Only execution of the actual proof can authenticate it.
+    let mut completed = Candidate::copy(archived, &budget, 0, 0, None, None).unwrap();
+    let value = completed.value.as_mut().unwrap();
+    value.escrows[0].settled = Some(AmxOutcomeV1::Commit);
+    value.participant.prepared.clear();
+    value.participant.prune_decision_contexts();
+    let full = budget.reserved_bytes();
+    let compacted = completed.finish().unwrap();
+    assert!(!compacted.is_authenticated());
+    assert!(compacted.canonical().unwrap().escrows.is_empty());
+    assert!(
+        compacted
+            .canonical()
+            .unwrap()
+            .participant
+            .decision_contexts
+            .is_empty()
+    );
+    assert!(budget.reserved_bytes() < full);
+    assert_eq!(
+        budget.reserved_bytes() - with_archive_bytes,
+        compacted.allocation_bytes().unwrap()
+    );
+    drop(compacted);
+    assert_eq!(budget.reserved_bytes(), with_archive_bytes);
     drop(owner);
     assert_eq!(budget.reserved_bytes(), retained);
     assert_eq!(native(&roots.participants[0]), original);
@@ -1365,6 +1808,249 @@ fn roots_foreign_network() -> iroha_data_model::NetworkId {
 }
 
 #[test]
+fn native_amx_funds_reviewed_retail_payment_and_certified_abort_refunds_entire_debit() {
+    use crate::{retail_fee as fees, retail_fee_tests::START, validation_fee::tests as pricing};
+    use iroha_data_model::{
+        IntoKeyValue, Registrable,
+        block::BlockHeader,
+        isi::SetAssetHoldingLimit,
+        parameter::{Parameter, system::SumeragiNposParameters},
+        smart_contract::ContractAddress,
+        validation_fee::*,
+    };
+    use iroha_primitives::numeric::NumericSpec;
+
+    let mut roots = Roots::new();
+    let owner = account(&payer());
+    let merchant = account(&receiver());
+    let network = roots.participants[0].network_id();
+    let now = START + 1_000;
+    let contract = ContractAddress::derive(&network, &owner, 73, FIRST).unwrap();
+    let mut binding = pricing::treasury_payout_binding(contract, b"retail-approval-fixture");
+    binding.ds_asset_id = principal();
+    // This component has a separate bank gas asset. Give the payout policy
+    // its own exact scale-nine Global XOR definition in the disposable overlay.
+    let mut npos = SumeragiNposParameters::default();
+    npos.xor_asset_definition_id = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("amx", "private-amx").unwrap(),
+        "rewards".parse().unwrap(),
+    );
+    binding.xor_asset_id = npos.xor_asset_definition_id.clone();
+    let policy = ValidationFeePolicyV1 {
+        schema_version: VALIDATION_FEE_POLICY_SCHEMA_VERSION,
+        network_id: network,
+        policy_version: 1,
+        previous_policy_hash: None,
+        ds_asset_id: principal(),
+        ds_scale: 2,
+        fee: "0.10".parse().unwrap(),
+        treasury_account_id: binding.treasury_account_id.clone(),
+        charging_mode: ValidationFeeChargingMode::RetailMonthlyAllowance,
+        retail_schedule: RetailFeeScheduleV1::default(),
+        effective_from_ms: START,
+        notice_published_at_ms: START - RETAIL_FEE_NOTICE_MS,
+        exemption_classes: vec![VALIDATION_FEE_TREASURY_PAYOUT_EXEMPTION_CLASS.into()],
+        reward_custody: binding.custody(),
+    };
+    let registry = pricing::policy_registry(std::slice::from_ref(&policy), &[binding]);
+    registry.validate().unwrap();
+    let mut wallet = RetailFeeAccountStateV1::enroll(owner.clone(), START, 100_000).unwrap();
+    wallet.payments_used = 50;
+    let request = RetailFeeQuoteRequestV1 {
+        account_id: owner.clone(),
+        asset_definition_id: principal(),
+        transfers: vec![RetailFeePaymentLegV1 {
+            destination_account_id: merchant.clone(),
+            amount_minor_units: 100,
+        }],
+    };
+    let assessment = RetailFeeAssessmentV1 {
+        account_id: owner.clone(),
+        retail_enrolled: true,
+        billing_month_start_ms: START,
+        policy_revision: 1,
+        payments_used_before: 50,
+        qualifying_payments: 1,
+        fee_minor: 10,
+        state_commitment: wallet
+            .state_commitment(policy.policy_hash().unwrap(), true)
+            .unwrap(),
+        intent_hash: request.intent_hash().unwrap(),
+        expires_at_ms: now + RETAIL_FEE_QUOTE_TTL_MS,
+    };
+
+    // An actual owner grant and certified Begin bind this exact reviewed quote.
+    // The second participant cannot fund its leg and supplies a certified No.
+    let mut transaction = roots.transaction(2_000, 0x72);
+    let mut leg: AmxTransferLegV1 = norito::decode_canonical(&transaction.legs[0].payload).unwrap();
+    leg.amount = 1_u32.into();
+    leg.retail_assessment = Some(assessment.clone());
+    transaction.legs[0].payload = norito::encode_canonical(&leg).unwrap();
+    let begin = roots.begin(&transaction);
+    roots.approve(0, &transaction, merchant.clone(), 2_600);
+    let second = roots.prepare(1, &transaction, &begin);
+    assert!(
+        matches!(second.canonical().record, AmxRecordV1::Prepared(value) if value.vote == AmxVoteV1::No)
+    );
+    let decision = roots.decide([second], transaction.id().unwrap());
+    assert!(
+        matches!(decision.canonical().record, AmxRecordV1::Decision(value) if value.outcome == AmxOutcomeV1::Abort)
+    );
+    let budget = roots.global.state().ivm_execution_budget();
+    let prepare = begin
+        .into_prepare(FIRST, &transaction)
+        .complete(&budget)
+        .unwrap();
+    let settle = decision.into_settle(FIRST).complete(&budget).unwrap();
+
+    // Exercise the actual participant handlers on the authenticated bank and
+    // its original allocation pool. Only the customer policy and enrollment
+    // fixture are local to this component, after the test enactments at H20.
+    let chain = &roots.participants[0];
+    let mut block = chain.state().block(BlockHeader::new(
+        std::num::NonZeroU64::new(21).unwrap(),
+        Some(chain.committed(chain.height()).block().hash()),
+        None,
+        now,
+        0,
+    ));
+    let mut stx =
+        block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"retail-amx-funding"));
+    stx.current_dataspace_id = Some(FIRST);
+    stx.world.current_dataspace_id = Some(FIRST);
+    stx.world.asset_definitions.insert(
+        npos.xor_asset_definition_id.clone(),
+        AssetDefinition::new(
+            npos.xor_asset_definition_id.clone(),
+            "rewards",
+            NumericSpec::fractional(9),
+            AssetBalancePolicy::Global,
+            None,
+        )
+        .build(&owner),
+    );
+    stx.world
+        .set_parameter_for_testing(Parameter::Custom(npos.into_custom_parameter()))
+        .unwrap();
+    let (id, value) = Account::new(policy.treasury_account_id.clone())
+        .build(&owner)
+        .into_key_value();
+    stx.world.accounts.insert(id, value);
+    pricing::install_policy_registry_fixture(&registry, &mut stx);
+    fees::write_account(&mut stx.world, &wallet).unwrap();
+    assert_eq!(
+        fees::quote(&stx.world, stx.block_height(), now, &request).unwrap(),
+        assessment
+    );
+    let treasury = fees::payment_asset(&stx.world, &principal(), &policy.treasury_account_id);
+    let bank = stx.world.sumeragi_amx_participant().canonical().unwrap();
+    let custody = fees::payment_asset(&stx.world, &principal(), &bank.custody);
+    let source = leg.source.clone();
+    assert_eq!(source.scope(), treasury.scope());
+    assert_eq!(source.scope(), custody.scope());
+    let issuer = stx
+        .world
+        .asset_definition(&principal())
+        .unwrap()
+        .owned_by()
+        .clone();
+    for (limit, permitted) in [("0.09", false), ("0.10", true)] {
+        SetAssetHoldingLimit::new(
+            policy.treasury_account_id.clone(),
+            principal(),
+            Some(limit.parse().unwrap()),
+        )
+        .execute(&issuer, &mut stx)
+        .unwrap();
+        assert_eq!(
+            fees::admit_native_amx_fee(&stx.world, &leg).unwrap(),
+            permitted
+        );
+    }
+
+    let executor = stx.world.executor.clone();
+    executor
+        .execute_instruction(&mut stx, &merchant, &prepare)
+        .expect("authorized third-party carrier");
+    let participant = stx.world.sumeragi_amx_participant().canonical().unwrap();
+    assert_eq!(participant.escrows.len(), 1);
+    assert_eq!(participant.escrows[0].leg, leg);
+    assert_eq!(participant.escrows[0].settled, None);
+    assert_eq!(
+        stx.world.assets.get(&source).unwrap().as_ref(),
+        &"998.90".parse::<Quantity>().unwrap()
+    );
+    assert_eq!(
+        stx.world.assets.get(&custody).unwrap().as_ref(),
+        &"1.10".parse::<Quantity>().unwrap()
+    );
+    assert!(fees::quote(&stx.world, stx.block_height(), now, &request).is_err());
+    assert!(fees::close_account(&mut stx, &owner).is_err());
+    assert!(fees::prepare_rekey(&mut stx, &owner, &merchant).is_err());
+    assert!(
+        stx.world
+            .precheck_numeric_asset_credit_exact(&treasury, &"0.01".parse().unwrap())
+            .is_err()
+    );
+    assert_eq!(
+        fees::pending_native_amx_fees(&stx.world, &source).unwrap(),
+        Some("0.10".parse().unwrap())
+    );
+    assert_eq!(
+        fees::pending_native_amx_fees(&stx.world, &treasury).unwrap(),
+        Some("0.10".parse().unwrap())
+    );
+    assert_eq!(
+        fees::pending_native_amx_fees(
+            &stx.world,
+            &AssetId::new(principal(), policy.treasury_account_id)
+        )
+        .unwrap(),
+        None
+    );
+    let next = honiara_month_bounds(START).unwrap().1;
+    assert_eq!(
+        fees::oldest_unsettled_policy_month(&stx.world, next).unwrap(),
+        START
+    );
+
+    executor
+        .execute_instruction(&mut stx, &owner, &settle)
+        .expect("certified Abort returns principal and fee");
+    assert_eq!(
+        stx.world
+            .sumeragi_amx_participant()
+            .canonical()
+            .unwrap()
+            .escrows[0]
+            .settled,
+        Some(AmxOutcomeV1::Abort)
+    );
+    assert_eq!(
+        stx.world.assets.get(&source).unwrap().as_ref(),
+        &Quantity::from(1_000_u32)
+    );
+    assert!(stx.world.assets.get(&custody).is_none());
+    assert!(stx.world.assets.get(&treasury).is_none());
+    assert_eq!(
+        fees::quote(&stx.world, stx.block_height(), now, &request).unwrap(),
+        assessment
+    );
+    assert!(
+        fees::receipts(&stx.world, &owner, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(stx.world.retail_fee_pending_credits.is_empty());
+    assert!(stx.world.retail_fee_observed_payments.is_empty());
+    assert!(
+        fees::pending_native_amx_fees(&stx.world, &treasury)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn native_amx_edited_snapshot_admission_cannot_settle_without_original_replay() {
     let mut roots = Roots::new();
     let transaction = roots.transaction(100, 0x76);
@@ -1498,7 +2184,7 @@ fn native_amx_global_handoff_requires_real_boundary_and_preserves_original_sourc
         &payer(),
         [RelayGlobalAmxHandoffV1 {
             dataspace: FIRST,
-            proof: early,
+            proof: early.clone(),
         }
         .into()],
         1_999,
@@ -1564,24 +2250,26 @@ fn native_amx_global_handoff_requires_real_boundary_and_preserves_original_sourc
     assert_eq!(next.global_genesis, original.global_genesis);
     assert_eq!(next.global_successor, original.global_successor);
     assert_eq!(next.global_chain_label, original.global_chain_label);
-    let signed_payload = participant.sign(
-        &payer(),
-        [RelayGlobalAmxHandoffV1 {
-            dataspace: FIRST,
-            proof: boundary,
-        }
-        .into()],
-        3_099,
-    );
-    assert_eq!(
-        participant.commit_at(3_100, vec![signed_payload]),
-        vec![true]
-    );
-    assert_eq!(
-        native(&participant),
-        next,
-        "a valid old-epoch handoff is stale"
-    );
+    // Both blocks still verify under the previous committee. Only H10
+    // certified the installed successor. Sign fresh carriers to exercise
+    // handoff verification even for the previously rejected H9 proof.
+    for (time, proof, accepted) in [(3_100, early, false), (3_200, boundary, true)] {
+        let signed_payload = participant.sign(
+            &payer(),
+            [RelayGlobalAmxHandoffV1 {
+                dataspace: FIRST,
+                proof,
+            }
+            .into()],
+            time - 1,
+        );
+        assert_eq!(
+            participant.commit_at(time, vec![signed_payload]),
+            vec![accepted],
+            "only the certified boundary may succeed as a stale handoff"
+        );
+        assert_eq!(native(&participant), next);
+    }
     let mut restored = CertifiedTestChain::start(private_config(&global, FIRST)).unwrap();
     restored.replay_from(&participant).unwrap();
     assert_eq!(native(&restored), next);
@@ -1816,37 +2504,38 @@ fn original_authenticated_native_amx_mv_cell_refusal_keeps_original_cut_graph_an
     assert_eq!(budget.reserved_bytes(), retained_bytes);
 }
 
+#[path = "tests/delayed_decisions.rs"]
+mod delayed_decisions;
 #[path = "tests/paid_borrowed_custody.rs"]
 mod paid_borrowed_custody;
 
 #[test]
 fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_exact_source() {
-    let first = payer();
-    let second = receiver();
+    use iroha_allocation::{AllocationRefusal, ChargedBufferError};
+
     let transfer = AmxTransferLegV1 {
         source: AssetId::with_scope(
             principal(),
-            account(&first),
+            account(&payer()),
             AssetBalanceScope::Dataspace(FIRST),
         ),
-        destination: account(&second),
+        destination: account(&receiver()),
+        retail_assessment: None,
         amount: Quantity::from(17_u32),
     };
     let bytes = norito::encode_canonical(&transfer).unwrap();
     let source = (bytes.as_ptr(), bytes.len());
-    let first_layout = first.public_key().retained_allocation_layout();
     let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts();
     let control_bytes = controls.iter().map(std::alloc::Layout::size).sum::<usize>();
-    let destination_layout = second.public_key().retained_allocation_layout();
-    let amount_layout = transfer.amount.admission_clone_layout().unwrap();
-    let exact_retained = first_layout.size() + destination_layout.size() + amount_layout.size();
+    // Both account commitments are inline. Only the nonzero Quantity digits
+    // outlive this one-shot decoder's canonical workspace.
+    let exact_retained = transfer.amount.admission_clone_layout().unwrap().size();
+    assert!(exact_retained > 0);
+    let peak = control_bytes + exact_retained;
     let budget = AllocationBudget::new(control_bytes);
     let blocker = iroha_allocation::ChargedBuffer::<u8>::new(control_bytes, &budget).unwrap();
     let expected = budget.try_reserve_layouts(controls).unwrap_err();
-    assert!(matches!(
-        expected,
-        iroha_allocation::AllocationRefusal::Capacity { .. }
-    ));
+    assert!(matches!(expected, AllocationRefusal::Capacity { .. }));
     let mut result = None;
     let allocations = crate::test_allocations::allocations_during(|| {
         result = Some(decode_leg(&bytes, &budget));
@@ -1855,26 +2544,51 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
     let refusal =
         result.expect_err("occupied original pool must refuse before copying a canonical leg");
     assert_eq!(refusal.to_string(), expected.to_string());
-    let AmxLegDecodeErrorV1::Allocation(iroha_allocation::ChargedBufferError::Admission(actual)) =
-        refusal
-    else {
+    let AmxLegDecodeErrorV1::Allocation(ChargedBufferError::Admission(actual)) = refusal else {
         panic!("original pool refusal was erased");
     };
     assert_eq!(actual, expected, "includes the original release generation");
     assert_eq!(
         allocations, 0,
-        "no key, alignment, quantity or graph copy may precede original pool refusal"
+        "no alignment, quantity or graph copy may precede original pool refusal"
     );
     assert_eq!(budget.reserved_bytes(), control_bytes);
     assert_eq!((bytes.as_ptr(), bytes.len()), source);
     drop(blocker);
     assert_eq!(budget.reserved_bytes(), 0);
-    budget.set_limit_bytes(exact_retained + control_bytes);
+
+    budget.set_limit_bytes(peak - 1);
+    let shortage = decode_leg(&bytes, &budget).expect_err("the last digit allocation must refuse");
+    let AmxLegDecodeErrorV1::Allocation(ChargedBufferError::Admission(
+        AllocationRefusal::Capacity {
+            requested_bytes,
+            reserved_bytes,
+            limit_bytes,
+            ..
+        },
+    )) = shortage
+    else {
+        panic!("expected capacity refusal for the original Quantity digits");
+    };
+    assert_eq!(requested_bytes, exact_retained);
+    assert_eq!(reserved_bytes, control_bytes);
+    assert_eq!(limit_bytes, peak - 1);
+    assert_eq!(
+        budget.reserved_bytes(),
+        0,
+        "one-shot controls retire on refusal"
+    );
+    assert_eq!((bytes.as_ptr(), bytes.len()), source);
+
+    budget.set_limit_bytes(peak);
     let retry = decode_leg(&bytes, &budget).unwrap_or_else(|error| panic!("{error}"));
+    assert!(retry.belongs_to(&budget));
+    assert_eq!(retry.canonical(), &transfer);
+    assert_eq!(retry.allocation_bytes(), Some(exact_retained));
     assert_eq!(
         budget.reserved_bytes(),
         exact_retained,
-        "both real compact keys and native digits stay physically funded"
+        "the native digits remain funded by the original pool"
     );
     assert_eq!((bytes.as_ptr(), bytes.len()), source);
     budget.set_limit_bytes(0);
@@ -1927,12 +2641,6 @@ pub(super) fn with_paid_prepare_retry_fixture(
     paid_borrowed_custody::with_paid_prepare_retry_fixture(test);
 }
 
-pub(super) fn with_paid_multisig_prepare_retry_fixture(
-    test: impl FnOnce(&CertifiedTestChain, InstructionBox, KeyPair),
-) {
-    paid_borrowed_custody::with_paid_multisig_prepare_retry_fixture(test);
-}
-
 pub(super) fn with_paid_prepare_pruning_fixture(
     test: impl FnOnce(&CertifiedTestChain, [InstructionBox; 3], KeyPair, [[u8; 32]; 2]),
 ) {
@@ -1940,8 +2648,6 @@ pub(super) fn with_paid_prepare_pruning_fixture(
 }
 
 mod returned_context;
-
-mod multisig_semantic;
 
 mod fixture_clock;
 

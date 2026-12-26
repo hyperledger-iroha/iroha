@@ -38,7 +38,7 @@ fn invalid_json_literal_reports_error() {
     let src = r#"
         seiyaku InvalidJson { permission SetAccountDetail;
           kotoage fn main() authorize(SetAccountDetail) {
-            ledger::account::set_metadata(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), key: Name::parse("cursor"), value: Json::parse("{\"unterminated\":}"));
+            ledger::account::set_metadata(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), key: Name::parse("cursor"), value: Json::parse("{\"unterminated\":}"));
           }
         }
     "#;

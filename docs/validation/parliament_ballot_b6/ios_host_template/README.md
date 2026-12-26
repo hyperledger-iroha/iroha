@@ -2,8 +2,11 @@
 
 This is the source-only template of the temporary UIKit host used for B6 device
 observations. It is outside the workspace and introduces no wallet, SDK, node or
-production proof integration. Qualification remains false. The repository/team
-substitutions below are the only differences from the tested host sources. The
+production proof integration. Qualification remains false. The recorded runs used
+these sources with the repository/team substitutions below and an older bridge
+manifest and lock. The qualification module now needs the `diagnostics` feature of
+the ballot crate for the comparator row and `libc` for the process counters. No
+device run has been recorded since those changes. The
 fixed experimental bundle identifier is retained; use an available identifier if
 your signing account requires one and record that local substitution.
 

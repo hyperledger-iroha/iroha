@@ -1,73 +1,51 @@
 ---
 title: SoraNet Relay Incentive Parliament Packet
-summary: Artefact bundle and verification flow required for Sora Parliament to approve automatic relay payouts.
+summary: Contents and verification of the packet for automatic relay payouts.
 ---
 
 # Overview
 
-Automatic relay payouts (SNNet-7) must be explicitly authorised by Sora
-Parliament. This document inventories the artefacts attached to the approval
-packet, explains how to verify their integrity, and records the rollback steps
-agreed with Treasury and Operations. The packet ships alongside the 60-day
-shadow simulation so Parliament can reason about fairness, latency impact, and
-abuse resistance before enabling automation.
+Sora Parliament must approve automatic relay payouts explicitly. This document lists
+what the approval packet contains and how to verify it.
 
-## Artefact Inventory
+**No packet has been approved.** The files under
+`fixtures/documentation/soranet_incentive_parliament_packet/` are illustrative. They
+hold no valid approval, and the current tools reject the configuration because it has no
+treasury, payout routes or epoch policy.
 
-- `fixtures/documentation/soranet_incentive_parliament_packet/reward_config.json` -
-  canonical Norito configuration for the reward engine. The current approval
-  hash is `4f1a7b86d6c16245d9b5c0e9bd4732a6d01356f3172bbfa5ef5d9cde8790f221`
-  (populate `RewardConfig::budget_approval_id` with this digest).
-- `fixtures/documentation/soranet_incentive_parliament_packet/shadow_daemon.json` -
-  beneficiary + bond mapping consumed by both the replay harness and the
-  production payout daemon.
-- `fixtures/documentation/soranet_incentive_parliament_packet/economic_analysis.md` -
-  fair-distribution analysis for the 2025-10 -> 2025-11 shadow simulation.
-- `fixtures/documentation/soranet_incentive_parliament_packet/rollback_plan.md` -
-  operational rollback playbook for suspending automatic payouts.
-- `fixtures/documentation/soranet_incentive_parliament_packet/README.md` -
-  quick-start guide for auditors, including checksum instructions.
-- Signed shadow-run report:
-  `fixtures/documentation/soranet_incentive_shadow_run.{json,pub,sig}` (detailed in
-  `specs/soranet/reports/incentive_shadow_run.md`).
-- Observability assets:
-  `dashboards/grafana/soranet_incentives.json` and
-  `dashboards/alerts/soranet_incentives_rules.yml`.
+## Contents of a packet
 
-## Verification Workflow
+| Item | Source |
+|---|---|
+| Reward configuration | Complete `reward_config.json` with treasury, payout routes, bonds and [epoch policy](../relay_incentive_plan.md#closed-epoch-acceptance) |
+| Budget digest and parameter | Output of `iroha app sorafs incentives budget-digest --config reward_config.json` |
+| Bond evidence | Proof that the funds of every bond in the routes are locked, obtained outside this pipeline |
+| Shadow run | Clean [60-day report](incentive_shadow_run.md), its signature and the signer's public key |
+| Reconciliation | Clean `service reconcile` report of the staging ledger with its signature |
+| Economic analysis | Assessment of the distribution in the shadow run |
+| Rollback plan | [Rollback playbook](../../../fixtures/documentation/soranet_incentive_parliament_packet/rollback_plan.md), reviewed by Treasury and Operations |
+| Observability | Published dashboard and the record of an alert drill with `dashboards/alerts/soranet_incentives_rules.yml` |
 
-1. **Integrity hashes** - run `shasum -a 256` on every artefact listed above and
-   compare with the checks recorded in the Parliament minutes.
-2. **Signature validation** - verify the detached signature of the shadow-run
-   JSON as described in the shadow-run report. Confirm the embedded
-   `report_metadata.git_revision` matches the commit under review.
-3. **Config sanity** - run
-   `iroha app sorafs incentives service init --state /tmp/incentives-test.json --config fixtures/documentation/soranet_incentive_parliament_packet/reward_config.json --treasury-account <i105-account-id> --force`
-   (then delete the temporary file) to ensure the reward configuration parses
-   and passes calculator invariants.
-4. **Replay confirmation** - execute
-   `iroha app sorafs incentives service shadow-run --state <state.json> --config shadow_daemon.json --metrics-dir <telemetry> --report-out /tmp/run.json`
-   and confirm the generated summary equals the signed artefact. Any divergence
-   invalidates the packet.
+## Verification
 
-## Submission Checklist
+1. Compare the SHA-256 digest of every item with the Parliament minutes.
+2. Run `budget-digest` on the configuration and compare the result with the digest under
+   review.
+3. Repeat the shadow run with `--verify-report`, `--signature` and `--public-key` as
+   described in the [shadow-run report](incentive_shadow_run.md#signing-and-verification).
+   Obtain the public key outside the packet.
+4. Repeat `service reconcile` with the same three options, an independently retained
+   checkpoint and the `last_height` of the report as `--through-height`. Check that
+   `first_height` is not after the first payment.
+5. Check the bond evidence and the economic analysis.
 
-- Treasury reconciliation shows no missing or duplicate payouts for the shadow
-  window.
-- Alert suites (`soranet_incentives_rules.yml`) are deployed to Observatory and
-  screenshots are attached to the governance minutes.
-- Parliament minutes include:
-  - the approval hash listed above,
-  - SHA-256 sums of the artefact bundle,
-  - confirmation that the rollback playbook was reviewed.
-- The rollout owner has acknowledged the rollback plan and the criteria for
-  re-enabling automation.
+Any difference invalidates the packet.
 
-## Change Management
+## After approval
 
-- Update this packet whenever the reward configuration, approval hash, or fleet
-  composition changes materially.
-- Ship a fresh 60-day replay and update the economic analysis before requesting
-  renewed approval.
-- Archive superseded packets under `fixtures/documentation/soranet_incentive_parliament_packet/`
-  with commit hashes to maintain a full governance trail.
+- Publish the approved digest as `soranet_reward_budget_v1` and archive the packet with the
+  minutes.
+- Record the digest as `budget_approval_id` in the configuration. Then run `service init` for
+  a new ledger or `service adopt-budget` for an existing one.
+- A change to the configuration, routes or bonds changes the digest and needs a new
+  approval.

@@ -29,6 +29,12 @@ function ed25519PublicKeyBytes() {
   return new Uint8Array(der.subarray(der.length - 32));
 }
 
+/** The single-key witness a fee quote names, in its JSON form (spec section 11 item 10). */
+const AUTHORITY_WITNESS = Object.freeze({
+  kind: "Single",
+  payload: `ed0120${Buffer.from(ed25519PublicKeyBytes()).toString("hex").toUpperCase()}`,
+});
+
 function demoAccountId() {
   const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ed25519PublicKeyBytes() });
   return address.toI105();
@@ -117,7 +123,7 @@ test("resolveAlias normalises IBAN input and requires canonical alias responses"
 
 test("resolveAlias attaches canonical auth when provided", async () => {
   const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 12) });
-  const signerAccountAlias = "operator-1@mibank.paynet";
+  const signerAccountAlias = "operator-1@banka.paynet";
   let lastRequest = null;
   const fetchImpl = async (input, init) => {
     lastRequest = { input, init };
@@ -756,11 +762,47 @@ test("quoteFees account-signs an exact non-default-network draft and returns typ
     },
   });
   const result = await client.quoteFees({ payload }, {
+    authorityWitness: AUTHORITY_WITNESS,
     canonicalAuth: { accountId: authority, privateKey: Buffer.alloc(32, 14) },
   });
   assert.deepEqual(result, quote);
-  assert.deepEqual(JSON.parse(lastRequest.init.body), { payload });
+  assert.deepEqual(ToriiClient.validateFeeQuoteForDraft(payload, quote), result);
+  assert.throws(() =>
+    ToriiClient.validateFeeQuoteForDraft(payload, { ...quote, components: [] }),
+  );
+  assert.deepEqual(JSON.parse(lastRequest.init.body), { payload, authority_witness: AUTHORITY_WITNESS });
   assert.equal(new URL(lastRequest.input).pathname, "/v1/fees/quote");
+});
+
+test("quoteFees requires the signed transaction's witness in its canonical JSON form", async () => {
+  const authority = AccountAddress.parseEncoded(VALID_ACCOUNT_ID).address.toI105(369);
+  const payload = {
+    authority,
+    fee_payment: { payer: "authority", value: { charge_limits: [], gas_limit: null } },
+  };
+  let fetchCalls = 0;
+  const client = new ToriiClient("https://example.test", {
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return jsonResponse(200, {});
+    },
+  });
+  const canonicalAuth = { accountId: authority, privateKey: Buffer.alloc(32, 14) };
+  const key = AUTHORITY_WITNESS.payload;
+  for (const authorityWitness of [
+    undefined, null, key, { kind: "single", payload: key }, { kind: "Single", payload: key.toLowerCase() },
+    { kind: "Single", payload: `${key}00` }, { kind: "Single", payload: `ed011f${"AB".repeat(31)}` },
+    { kind: "Single", payload: key, extra: true },
+    { kind: "Multisig", payload: { version: 1, threshold: 2, members: [{ public_key: key, weight: 1 }] } },
+    { kind: "Multisig", payload: { version: 1, threshold: 1, members: [{ public_key: key, weight: 1, extra: 1 }] } },
+  ]) {
+    await assert.rejects(
+      () => client.quoteFees({ payload }, { canonicalAuth, authorityWitness }),
+      /authorityWitness/u,
+      JSON.stringify(authorityWitness),
+    );
+  }
+  assert.equal(fetchCalls, 0);
 });
 
 test("quoteFees compares I105 displays by controller identity and permits exact alias auth", async () => {
@@ -803,6 +845,7 @@ test("quoteFees compares I105 displays by controller identity and permits exact 
 
   assert.deepEqual(
     await client.quoteFees({ payload }, {
+      authorityWitness: AUTHORITY_WITNESS,
       canonicalAuth: {
         accountId: alternateDisplay,
         privateKey: Buffer.alloc(32, 19),
@@ -812,6 +855,7 @@ test("quoteFees compares I105 displays by controller identity and permits exact 
   );
   assert.deepEqual(
     await client.quoteFees({ payload }, {
+      authorityWitness: AUTHORITY_WITNESS,
       canonicalAuth: {
         accountId: "payer@taira",
         privateKey: Buffer.alloc(32, 20),
@@ -861,6 +905,7 @@ test("quoteFees rejects duplicate response keys before semantic decoding", async
 
   await assert.rejects(
     () => client.quoteFees({ payload }, {
+      authorityWitness: AUTHORITY_WITNESS,
       canonicalAuth: {
         accountId: authority,
         privateKey: Buffer.alloc(32, 21),
@@ -888,6 +933,7 @@ test("quoteFees hard-rejects a 65,537-byte non-success body", async () => {
 
   await assert.rejects(
     () => client.quoteFees({ payload }, {
+      authorityWitness: AUTHORITY_WITNESS,
       canonicalAuth: {
         accountId: authority,
         privateKey: Buffer.alloc(32, 22),
@@ -976,7 +1022,7 @@ test("quoteFees binds sponsored decisions and exact aggregate capacities", async
     const client = new ToriiClient("https://example.test", {
       fetchImpl: async () => jsonResponse(200, response),
     });
-    return client.quoteFees({ payload }, { canonicalAuth });
+    return client.quoteFees({ payload }, { canonicalAuth, authorityWitness: AUTHORITY_WITNESS });
   };
   const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -1085,7 +1131,7 @@ test("quoteFees uses exact decimal arithmetic for shared assets and accepts fee-
     const client = new ToriiClient("https://example.test", {
       fetchImpl: async () => jsonResponse(200, response),
     });
-    return client.quoteFees({ payload }, { canonicalAuth });
+    return client.quoteFees({ payload }, { canonicalAuth, authorityWitness: AUTHORITY_WITNESS });
   };
 
   assert.deepEqual(await requestQuote(quote), quote);
@@ -1196,7 +1242,7 @@ test("quoteFees binds authority decisions and forbids authority capacities", asy
     const client = new ToriiClient("https://example.test", {
       fetchImpl: async () => jsonResponse(200, response),
     });
-    return client.quoteFees({ payload }, { canonicalAuth });
+    return client.quoteFees({ payload }, { canonicalAuth, authorityWitness: AUTHORITY_WITNESS });
   };
 
   assert.deepEqual(await requestQuote(quote), quote);
@@ -1241,6 +1287,7 @@ test("quoteFees requires canonical account authentication before sending", async
         },
       },
       {
+        authorityWitness: AUTHORITY_WITNESS,
         canonicalAuth: {
           accountId: ALT_ACCOUNT_ID,
           privateKey: Buffer.alloc(32, 15),
@@ -1261,6 +1308,7 @@ test("quoteFees requires canonical account authentication before sending", async
         },
       },
       {
+        authorityWitness: AUTHORITY_WITNESS,
         canonicalAuth: {
           accountId: VALID_ACCOUNT_ID,
           privateKey: Buffer.alloc(32, 16),

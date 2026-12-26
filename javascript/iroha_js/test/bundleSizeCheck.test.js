@@ -418,6 +418,7 @@ test("browser graph audit derives every explicit browser-conditioned package exp
     { target: "./dist/classedRace.js", subpaths: ["./classed-race"] },
     { target: "./dist/gameProofWorker.js", subpaths: ["./game-proof-worker"] },
     { target: "./dist/game.js", subpaths: ["./game"] },
+    { target: "./dist/stockSettlement.js", subpaths: ["./stock-settlement"] },
     { target: "./dist/petal.js", subpaths: ["./petal"] },
   ]);
 });
@@ -571,12 +572,16 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   const inputs = Object.keys(result.metafile.inputs);
   for (const owner of [
     "dist/anonymousBallot.js",
+    "dist/kaigiStaleStateV1.js",
     "dist/sccpRead.js",
+    "dist/toriiCompatibility.js",
     "dist/toriiErrorEnvelope.js",
+    "dist/transactionSubmissionReceipt.js",
+    "dist/transportGuards.js",
   ]) {
     assert.ok(inputs.includes(owner), owner);
   }
-  assert.equal(inputs.length, 166);
+  assert.equal(inputs.length, 177);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",
@@ -620,10 +625,16 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 194 }],
-    ["transactionCodec.js (browser)", { modules: 107 }],
-    ["nexusApp.js (browser)", { modules: 118 }],
-    ["canonicalRequest.js (browser)", { modules: 50 }],
+    // These three targets use noritoContractCodecs.js without noritoContractMetadata.js.
+    // Torii also includes Kaigi session calls and the deferred governance reads.
+    ["toriiClient.js", { modules: 207 }],
+    // Game payouts also validate the destination's native account and controller.
+    ["transactionCodec.js (browser)", { modules: 111 }],
+    ["nexusApp.js (browser)", { modules: 125 }],
+    // The 50-byte account ID codec (accountIdCommitment.js and Noble's BLAKE2)
+    // replaces accountId.js and blake2b.js in the canonical-request graph, and
+    // kaigiStaleStateV1.js recognises a stale signed Kaigi call.
+    ["canonicalRequest.js (browser)", { modules: 56 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
@@ -648,6 +659,17 @@ test("bundle targets retain canonical module ownership and accurate byte invento
     const actual = {
       modules: Object.keys(result.metafile.inputs).length,
     };
+    if (target.label === "toriiClient.js" || target.label === "canonicalRequest.js (browser)") {
+      const root = target.label === "toriiClient.js" ? "src" : "dist";
+      assert.ok(Object.hasOwn(result.metafile.inputs, `${root}/transportGuards.js`),
+        `${target.label} must share the cancellation and timeout helpers`);
+    }
+    if (target.label === "toriiClient.js" || target.label === "nexusApp.js (browser)") {
+      const root = target.label === "toriiClient.js" ? "src" : "dist";
+      for (const name of ["transactionSubmissionReceipt.js", "toriiBoundedResponse.js"]) {
+        assert.ok(Object.hasOwn(result.metafile.inputs, `${root}/${name}`), `${target.label} needs ${name}`);
+      }
+    }
     if ([
       "toriiClient.js",
       "transactionCodec.js (browser)",
@@ -668,7 +690,27 @@ test("bundle targets retain canonical module ownership and accurate byte invento
         `${target.label} must retain exactly one retail fee assessment validator`,
       );
     }
+    const draftValidator = "src/subscriptionInstructions.js";
+    assert.deepEqual(
+      Object.keys(result.metafile.inputs).filter((input) =>
+        /(?:^|[/\\])subscriptionInstructions\.js$/u.test(input),
+      ),
+      target.label === "toriiClient.js" ? [draftValidator] : [],
+      `${target.label} must preserve the subscription draft validator boundary`,
+    );
     if (target.label === "toriiClient.js") {
+      assert.ok(
+        result.metafile.inputs["src/subscriptionResponses.js"]?.imports.some(
+          ({ path, kind }) => path === draftValidator && kind === "import-statement",
+        ),
+        "subscription responses must validate the unsigned instruction draft",
+      );
+      assert.ok(
+        splitMetrics.eagerOutputs.some(
+          (output) => result.metafile.outputs[output].inputs[draftValidator]?.bytesInOutput > 0,
+        ),
+        "the Torii client must include subscription draft validation in its eager bundle",
+      );
       for (const owner of [
         "src/kagemushaWalletRead.js",
         "src/sccpRead.js",
@@ -676,20 +718,20 @@ test("bundle targets retain canonical module ownership and accurate byte invento
       ]) {
         assert.ok(Object.hasOwn(result.metafile.inputs, owner), owner);
       }
-      const replicationInput = Object.keys(result.metafile.inputs).filter((input) =>
-        /(?:^|[/\\])sorafsReplicationResponses\.js$/u.test(input),
-      );
-      assert.equal(replicationInput.length, 1, "replication responses retain one owner");
-      const includesReplication = (outputs) => outputs.some((output) =>
-        Object.hasOwn(result.metafile.outputs[output].inputs, replicationInput[0]),
-      );
-      assert.equal(includesReplication(splitMetrics.eagerOutputs), false,
-        "replication response validation must remain outside the eager Torii graph");
       const optional = splitMetrics.lazyChunks.find(({ specifier }) =>
         specifier === "./toriiOptional.js");
       assert.ok(optional, "the existing optional closure must remain audited");
-      assert.equal(includesReplication(optional.outputs), true,
-        "replication responses belong to the existing audited optional closure");
+      for (const name of ["sorafsReplicationResponses.js", "governanceReadsV1.js"]) {
+        const owners = Object.keys(result.metafile.inputs).filter((input) =>
+          input.split(/[/\\]/u).at(-1) === name);
+        assert.equal(owners.length, 1, `${name} retains one owner`);
+        const includes = (outputs) => outputs.some((output) =>
+          Object.hasOwn(result.metafile.outputs[output].inputs, owners[0]));
+        assert.equal(includes(splitMetrics.eagerOutputs), false,
+          `${name} must remain outside the eager Torii graph`);
+        assert.equal(includes(optional.outputs), true,
+          `${name} belongs to the existing audited optional closure`);
+      }
       const emitsFullBls = Object.values(result.metafile.outputs).some(({ inputs }) =>
         Object.entries(inputs).some(([input, { bytesInOutput }]) =>
           input.includes("@noble/curves") && input.includes("bls12-381") && bytesInOutput > 0,
@@ -701,6 +743,17 @@ test("bundle targets retain canonical module ownership and accurate byte invento
         splitMetrics.lazyChunks.map(({ specifier }) => specifier),
         ["./toriiOptional.js", "./sumeragiTyped.js"],
       );
+    }
+    if (target.label === "transactionCodec.js (browser)") {
+      for (const [owner, dependency] of [
+        ["dist/transactionCodec.js", "dist/nativeAccountInspection.js"],
+        ["dist/nativeAccountInspection.js", "dist/accountControllerRead.js"],
+      ]) {
+        assert.ok(
+          result.metafile.inputs[owner]?.imports.some(({ path }) => path === dependency),
+          `${owner} must use ${dependency} to validate native identities`,
+        );
+      }
     }
     if (target.label === "nexusApp.js (browser)") {
       assert.ok(
@@ -741,7 +794,8 @@ test("Kotodama compiler browser export excludes Node and Buffer shims", async ()
   // Exact CNTR comparison includes trigger AccountIds, JSON metadata, and frame
   // validation. Those canonical value codecs are shared with manifest encoding.
   // Noble 2's Ed25519 helpers add one net dependency after hash consolidation.
-  assert.equal(inputs.length, 56);
+  // Trigger AccountIds are 50-byte IDs parsed by accountIdCommitment.js.
+  assert.equal(inputs.length, 58);
   for (const owner of [
     "noritoContractMetadata.js", "noritoValueCodecs.js", "noritoContractCodecs.js",
     "entrypointSchema.js", "contractDeclarations.js", "embeddedStateSchema.js",

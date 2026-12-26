@@ -4,11 +4,20 @@ use super::*;
 
 #[test]
 fn original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry() {
+    check_paid_amx_retry(true);
+}
+
+#[test]
+fn original_paid_amx_delivery_precheck_refusal_retains_leg_without_a_no_vote() {
+    check_paid_amx_retry(false);
+}
+
+fn check_paid_amx_retry(before_candidate: bool) {
     // Keep constructor-retired State generations outside this operation's
     // original-pool refusal and synchronous refund observations.
     let _state_retirement = crossbeam_epoch::pin();
     crate::sumeragi::threads::sumeragi_thread_builder("amx-worker-retry-test")
-        .spawn(|| crate::sumeragi::amx::with_paid_prepare_retry_fixture(|chain, instruction, customer| {
+        .spawn(move || crate::sumeragi::amx::with_paid_prepare_retry_fixture(|chain, instruction, customer| {
             publication_tests::with_worker_chain(chain, ConsensusMode::Permissioned,
                 Arc::new(crate::sumeragi::lanes::merge::NoLanes),
                 |chain, worker, _blocks, events| {
@@ -23,7 +32,11 @@ fn original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry() {
                         let view = worker.state.view();
                         view.world().sumeragi_amx_participant().clone()
                     };
-                    let observer = crate::sumeragi::amx::NativeLegRetryObservation::occupy_after_first_completion();
+                    let observer = if before_candidate {
+                        crate::sumeragi::amx::NativeLegRetryObservation::occupy_before_candidate()
+                    } else {
+                        crate::sumeragi::amx::NativeLegRetryObservation::occupy_after_first_completion()
+                    };
                     assert!(worker.parent_applied(&block), "the actual execution parent is applied");
                     // Borrow the production Worker's typed result before the public
                     // Execute transport projects local failures into a diagnostic string.
@@ -34,14 +47,19 @@ fn original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry() {
                     assert_eq!(first.0, 1, "actual canonical leg completed before Candidate refusal");
                     assert_eq!(first.1, 1);
                     assert!(first.2.unwrap().retained_bytes > 0);
-                    assert!(matches!(&refusal, PublicationDeferral::StateStorage(
-                        crate::state::StateStorageAdmissionError::NativeAmx(_))));
                     assert!(matches!(refusal.allocation_refusal(),
                         Some(iroha_allocation::AllocationRefusal::Capacity { .. })));
-                    let original_candidate = observer.original_candidate_refusal()
-                        .expect("the real Candidate refused after actual canonical completion");
-                    assert_eq!(refusal.allocation_refusal(), Some(&original_candidate),
-                        "Worker returns the exact original Candidate pool/release generation");
+                    if before_candidate {
+                        assert!(matches!(&refusal, PublicationDeferral::StateStorage(
+                            crate::state::StateStorageAdmissionError::NativeAmx(_))));
+                        let original_candidate = observer.original_candidate_refusal()
+                            .expect("the real Candidate refused after actual canonical completion");
+                        assert_eq!(refusal.allocation_refusal(), Some(&original_candidate),
+                            "Worker returns the exact original Candidate pool/release generation");
+                    } else {
+                        assert!(observer.original_candidate_refusal().is_none(),
+                            "delivery precheck must defer before building the candidate or voting No");
+                    }
                     assert_eq!(worker.state.view().height(), height);
                     assert!(worker.results.is_empty());
                     assert!(worker.live.is_none()); assert!(worker.finishing.is_none());
@@ -179,6 +197,14 @@ fn completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool() {
         );
         let bank = bank.unwrap();
         assert!(bank.matches_original(original, source, source, pool));
+        assert!(std::ptr::eq(
+            bank.proposal_wire().unwrap(),
+            source.payload().as_slice()
+        ));
+        let pin = bank.proposal_wire_owner().unwrap();
+        assert!(std::ptr::eq(pin.as_slice(), bank.proposal_wire().unwrap()));
+        assert_eq!(pool.reserved_bytes(), baseline);
+        drop(pin);
         let replacement = original.clone();
         assert!(
             replacement
@@ -390,7 +416,14 @@ fn original_paid_amx_worker_retry_reauthenticates_changed_native_parent() {
                     let parent = worker.applied;
                     let height = worker.state.view().height();
                     let original = worker.state.view().world().sumeragi_amx_participant().clone();
-                    let observer = crate::sumeragi::amx::NativeLegRetryObservation::occupy_after_first_completion();
+                    // Fund the competing signed proposal before the original attempt
+                    // reserves the pool. Only that attempt can spend its refunds.
+                    let mut header = block.header().clone();
+                    header.parent_result = Hash32([201; 32]);
+                    let changed = chain.author_payload_under_test_context(
+                        header, block.payload().as_slice().to_vec(), block.source().config(),
+                    ).unwrap_or_else(|(_, error)| panic!("genuinely signed changed native parent result: {error:?}"));
+                    let observer = crate::sumeragi::amx::NativeLegRetryObservation::occupy_before_candidate();
                     assert!(worker.parent_applied(&block));
                     let Err(PublicationError::Deferred(refusal)) = worker.run_execution(&block, hash, false) else {
                         panic!("the original Candidate must defer after completing the paid leg");
@@ -399,14 +432,10 @@ fn original_paid_amx_worker_retry_reauthenticates_changed_native_parent() {
                     assert_eq!(observer.snapshot().1, 1);
                     assert_eq!(refusal.allocation_refusal(), observer.original_candidate_refusal().as_ref());
                     observer.release_original_blocker();
-                    let mut header = block.header().clone();
-                    header.parent_result = Hash32([201; 32]);
-                    let changed = chain.author_payload_under_test_context(
-                        header, block.payload().as_slice().to_vec(), block.source().config(),
-                    ).unwrap_or_else(|(_, error)| panic!("genuinely signed changed native parent result: {error:?}"));
                     assert!(worker.parent_applied(&changed), "the height/hash gate alone cannot authorize a changed parent result");
                     assert_ne!(changed.header().parent_result, block.header().parent_result);
                     let changed_hash = changed.hash(&**worker.context.crypto.as_ref().unwrap());
+                    assert_ne!(changed_hash, hash);
                     assert!(matches!(worker.execute(&changed, changed_hash, false), Ok(Some(ExecOutcome::Invalid))),
                         "fresh native successor authentication must reject a changed committed parent result");
                     assert_eq!(observer.snapshot().0, 1, "changed parent never reuses or decodes a monetary leg");
@@ -561,92 +590,26 @@ fn partial_amx_worker_leg_refusal_retains_original_controls_and_release_wait() {
     });
 }
 
-fn with_original_paid_multisig_bank(
-    test: impl FnOnce(
-        &SignedBlock,
-        &AvailableBody,
-        &iroha_allocation::AllocationBudget,
-        &dyn iroha_sumeragi::crypto::Crypto,
-    ) + Send
-    + 'static,
-) {
-    crate::sumeragi::threads::sumeragi_thread_builder("amx-worker-bank-test")
-        .spawn(move || {
-            crate::sumeragi::amx::with_paid_multisig_prepare_retry_fixture(
-                |chain, instruction, customer| {
-                    publication_tests::with_worker_chain(
-                        chain,
-                        ConsensusMode::Permissioned,
-                        Arc::new(crate::sumeragi::lanes::merge::NoLanes),
-                        |chain, worker, _blocks, _events| {
-                            let block = publication_tests::proposal_with_transaction(
-                                chain,
-                                worker,
-                                |chain, time| {
-                                    let instructions = vec![instruction];
-                                    chain.sign(&customer, instructions, time)
-                                },
-                            );
-                            let pool = worker.state.ivm_execution_budget();
-                            let mut attempt = SignatureDecodeAttempt {
-                            block_hash: block.hash(&**worker.context.crypto.as_ref().unwrap()),
-                            source: block.clone(),
-                            decoder:
-                                iroha_data_model::block::PreparedSignedBlockSignaturesDecode::new(
-                                    &pool,
-                                )
-                                .unwrap(),
-                            decoded: None,
-                            returned_refusal: None,
-                            amx_legs: None, uid_bindings: None, rollback_credits: None, successor_context: crate::sumeragi::certified_chain::SuccessorContextPreparation::default(), policy_decode_controls: None,
-        parent_service: crate::sumeragi::certified_chain::ParentServicePreparation::default(),
-                        };
-                            let original = attempt.original_decoded(&pool).unwrap();
-                            test(
-                                original,
-                                &block,
-                                &pool,
-                                &**worker.context.crypto.as_ref().unwrap(),
-                            );
-                        },
-                    );
-                },
-            )
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 #[test]
 fn partial_amx_worker_leg_refusal_retains_completed_source_prefix_without_reallocation() {
     // Keep constructor-retired State generations outside this operation's
     // original-pool refusal and synchronous refund observations.
     let _state_retirement = crossbeam_epoch::pin();
     with_original_paid_bank(false, |original, source, pool, _crypto| {
-        assert_original_partial_leg_prefix(original, source, pool, false);
+        assert_original_partial_leg_prefix(original, source, pool);
     });
 }
 
-#[test]
-fn partial_amx_worker_leg_refusal_retains_original_multisig_member_prefix_without_reallocation() {
-    // Keep constructor-retired State generations outside this operation's
-    // original-pool refusal and synchronous refund observations.
-    let _state_retirement = crossbeam_epoch::pin();
-    with_original_paid_multisig_bank(|original, source, pool, _crypto| {
-        assert_original_partial_leg_prefix(original, source, pool, true);
-    });
-}
-
+/// The leg's accounts are 50-byte IDs that retain no allocation, so the
+/// completed prefix a refusal retains is the decoder controls, and the
+/// Quantity digits are the allocation that refuses.
 fn assert_original_partial_leg_prefix(
     original: &SignedBlock,
     source: &AvailableBody,
     pool: &iroha_allocation::AllocationBudget,
-    multisig: bool,
 ) {
-    use iroha_allocation::{AllocationCharge, AllocationRefusal, ChargedBufferError};
+    use iroha_allocation::{AllocationRefusal, ChargedBufferError};
     use iroha_data_model::{
-        account::{AccountController, MultisigMember},
         isi::sumeragi_amx::PrepareAmxV1,
         sumeragi_amx::{AmxLegDecodeErrorV1, AmxTransferLegV1},
         transaction::{Executable, TransactionEntrypoint},
@@ -670,47 +633,11 @@ fn assert_original_partial_leg_prefix(
     let frame = instruction.transaction.leg(instruction.dataspace).unwrap();
     let canonical = norito::decode_canonical::<AmxTransferLegV1>(&frame.payload).unwrap();
     let identity = (frame.payload.as_ptr(), frame.payload.len());
-    let AccountController::Single(source_key) = canonical.source.account().controller() else {
-        panic!("original single source");
-    };
     let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts()
         .iter()
         .map(Layout::size)
         .sum::<usize>();
-    let source_bytes = source_key.retained_allocation_layout().size();
-    let (prefix, next_key) = if multisig {
-        let AccountController::Multisig(policy) = canonical.destination.controller() else {
-            panic!("original certified multisig receiver");
-        };
-        assert_eq!(policy.members().len(), 2);
-        let first = policy.members()[0]
-            .public_key()
-            .retained_allocation_layout()
-            .size();
-        let next = policy.members()[1]
-            .public_key()
-            .retained_allocation_layout()
-            .size();
-        (
-            controls
-                + source_bytes
-                + Layout::array::<norito::core::SequenceSpan>(2)
-                    .unwrap()
-                    .size()
-                + Layout::array::<MultisigMember>(2).unwrap().size()
-                + Layout::array::<AllocationCharge>(2).unwrap().size()
-                + first,
-            next,
-        )
-    } else {
-        let AccountController::Single(destination) = canonical.destination.controller() else {
-            panic!("original single receiver");
-        };
-        (
-            controls + source_bytes,
-            destination.retained_allocation_layout().size(),
-        )
-    };
+    let (prefix, digits) = (controls, original_quantity_layout(&frame.payload));
     let mut registration = crate::unit_test_support::release_registration(pool);
     let baseline = pool.reserved_bytes();
     let limit = pool.limit_bytes();
@@ -722,12 +649,12 @@ fn assert_original_partial_leg_prefix(
         .with_leg(instruction, 0, pool, |_| -> Result<(), ()> {
             panic!("partial graph grants no execution result");
         })
-        .expect_err("the next original key cannot fit beside retained prefix and actual blocker");
+        .expect_err("the Quantity digits cannot fit beside the controls and blocker");
     let crate::sumeragi::amx::NativeLegExecutionError::Decode(AmxLegDecodeErrorV1::Allocation(
         ChargedBufferError::Admission(original_refusal),
     )) = failure
     else {
-        panic!("actual original key admission refusal");
+        panic!("original Quantity digit admission refusal");
     };
     let AllocationRefusal::Capacity {
         requested_bytes,
@@ -738,14 +665,14 @@ fn assert_original_partial_leg_prefix(
     else {
         panic!("temporary original occupancy");
     };
-    assert_eq!(*requested_bytes, next_key);
+    assert_eq!(*requested_bytes, digits);
     assert_eq!(*reserved_bytes, limit);
     assert_eq!(*limit_bytes, limit);
     let mut context = Context::from_waker(Waker::noop());
     assert_eq!(
         registration.poll_wait(release, &mut context),
         Poll::Pending,
-        "partial AMX Worker decoder must retain every original completed source/member allocation without waking its own refusal"
+        "partial AMX Worker decoder must retain its original controls without waking its own refusal"
     );
     assert_eq!(
         pool.reserved_bytes(),
@@ -767,7 +694,9 @@ fn assert_original_partial_leg_prefix(
     });
     let crate::sumeragi::amx::NativeLegExecutionError::Decode(AmxLegDecodeErrorV1::Allocation(
         ChargedBufferError::Admission(repeated),
-    )) = retry.unwrap().expect_err("same original failed key")
+    )) = retry
+        .unwrap()
+        .expect_err("same original Quantity digit refusal")
     else {
         panic!("original retry admission cause");
     };
@@ -777,7 +706,7 @@ fn assert_original_partial_leg_prefix(
     );
     assert_eq!(
         allocations, 0,
-        "completed source/member backing must not be reconstructed on unchanged retry"
+        "completed controls must not be reconstructed on unchanged retry"
     );
     assert_eq!(registration.poll_wait(release, &mut context), Poll::Pending);
     assert!(bank.matches_original(original, source, source, pool));
@@ -831,11 +760,10 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
             let norito::Error::Message(ordinary) = ordinary else { panic!("ordinary canonical late Quantity rejection"); };
             assert_eq!(ordinary, format!("invalid numeric: {}", iroha_primitives::numeric::NumericError::ScaleTooLarge));
             let expected = norito::decode_canonical::<AmxTransferLegV1>(&valid.transaction.leg(valid.dataspace).unwrap().payload).unwrap();
-            let source_bytes = expected.source.account().try_signatory().unwrap().retained_allocation_layout().size();
-            let receiver_bytes = expected.destination.try_signatory().unwrap().retained_allocation_layout().size();
+            // The source and receiver accounts are 50-byte IDs that retain no allocation.
             let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts().iter().map(Layout::size).sum::<usize>();
             let digits = original_quantity_layout(&valid.transaction.leg(valid.dataspace).unwrap().payload);
-            let original_prefix = controls + source_bytes + receiver_bytes + digits;
+            let original_prefix = controls + digits;
             publication_tests::with_worker_chain(chain, ConsensusMode::Permissioned,
                 Arc::new(crate::sumeragi::lanes::merge::NoLanes),
                 |chain, worker, _blocks, _events| {
@@ -852,7 +780,7 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
                     let (visits, cause, bytes) = observation.partial_snapshot();
                     assert_eq!(visits, 1);
                     assert_eq!(cause.as_deref(), Some(ordinary.as_str()));
-                    assert_eq!(bytes, Some(original_prefix), "the real decoder admitted both original keys and mantissa before late scale rejection");
+                    assert_eq!(bytes, Some(original_prefix), "the decoder retained its controls and mantissa before late scale rejection");
                     assert_eq!(observation.snapshot().0, 1, "only genuine B completes its canonical leg");
                     let PublicationPhase::Executed { valid, .. } = &worker.live.as_ref().unwrap().phase else { panic!("actual executed original inputs"); };
                     assert_eq!(valid.as_ref().external_entrypoint_count(), 2);
@@ -898,13 +826,15 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
                     reject_a(&mut bank);
                     assert_eq!(pool.reserved_bytes() - baseline, original_prefix);
                     let metadata = bank.partial_metadata_bytes().unwrap();
-                    let prefix_b = controls + source_bytes;
+                    // B's accounts retain nothing, so its prefix is its controls and its
+                    // Quantity digits refuse.
+                    let prefix_b = controls;
                     let remainder = pool.limit_bytes().checked_sub(pool.reserved_bytes()).unwrap();
                     assert!(remainder > metadata + prefix_b);
                     let blocker = pool.try_reserve_bytes(remainder - metadata - prefix_b).unwrap();
                     let refuse_b = |bank: &mut crate::sumeragi::amx::NativeAmxLegPreparations| {
                         let failure = crate::sumeragi::amx::NativeAmxLegExecution::new(bank, &inputs[1], 1)
-                            .with_leg(valid, 0, &pool, |_| -> Result<(), ()> { panic!("real receiver Capacity refuses before business execution"); }).unwrap_err();
+                            .with_leg(valid, 0, &pool, |_| -> Result<(), ()> { panic!("real Quantity Capacity refuses before business execution"); }).unwrap_err();
                         let crate::sumeragi::amx::NativeLegExecutionError::Decode(AmxLegDecodeErrorV1::Allocation(ChargedBufferError::Admission(refusal))) = failure else { panic!("original B partial Capacity refusal"); };
                         refusal
                     };
@@ -957,7 +887,10 @@ fn original_quantity_layout(frame: &[u8]) -> usize {
 }
 
 fn late_invalid_amx_leg_frame(frame: &[u8]) -> Vec<u8> {
-    use iroha_data_model::{account::AccountId, asset::AssetId, sumeragi_amx::AmxTransferLegV1};
+    use iroha_data_model::{
+        account::AccountId, asset::AssetId, sumeragi_amx::AmxTransferLegV1,
+        validation_fee::RetailFeeAssessmentV1,
+    };
     use iroha_primitives::{bigint::BigInt, numeric::Quantity};
     use norito::core as codec;
     let view = codec::from_bytes_view(frame).unwrap();
@@ -966,6 +899,9 @@ fn late_invalid_amx_leg_frame(frame: &[u8]) -> Vec<u8> {
         let mut offset = 0;
         let _source = codec::framed_field::<AssetId>(view.as_bytes(), &mut offset).unwrap();
         let _receiver = codec::framed_field::<AccountId>(view.as_bytes(), &mut offset).unwrap();
+        let _assessment =
+            codec::framed_field::<Option<RetailFeeAssessmentV1>>(view.as_bytes(), &mut offset)
+                .unwrap();
         let amount_start = offset;
         let amount = codec::framed_field::<Quantity>(view.as_bytes(), &mut offset).unwrap();
         let mut numeric_offset = 0;

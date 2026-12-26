@@ -72,11 +72,13 @@ impl ProviderRateWindow {
         self.bytes = self.bytes.saturating_add(bytes);
         self.requests = self.requests.saturating_add(1);
     }
+    /// Start no request for `delay`. A longer pause that is already running stays in force.
     pub(super) fn throttle(&mut self, delay: Duration) {
         // A malicious retry delay cannot overflow an Instant; session admission has its own
         // absolute deadline and never sleeps beyond it.
-        self.cooldown = Instant::now()
+        let until = Instant::now()
             .checked_add(delay.clamp(Duration::from_millis(1), Duration::from_secs(86_400)));
+        self.cooldown = self.cooldown.max(until);
     }
 }
 

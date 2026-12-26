@@ -170,6 +170,40 @@ fn root_signing_trust_does_not_insert_an_ordinary_ed25519_exemption() -> Result<
 }
 
 #[test]
+fn verifier_key_must_be_the_single_key_of_the_genesis_authority() -> Result<()> {
+    let original = manifest(authored_policy()).with_consensus_meta()?;
+    let key = KeyPair::from_seed(vec![0x82; 32], Algorithm::Ed25519);
+    let other = KeyPair::from_seed(vec![0x83; 32], Algorithm::Ed25519);
+    let block = original
+        .clone()
+        .build_and_sign_with_da_proof_policies_and_confidential_policy_hash_at(
+            &key, None, None, 1_000,
+        )?
+        .0;
+    let wire = block.encode_wire()?;
+    let authority = block
+        .external_transactions()
+        .next()
+        .expect("signed genesis has an external transaction")
+        .authority()
+        .clone();
+    assert_eq!(authority, AccountId::new(key.public_key().clone()));
+    validate_prepared_genesis_bundle(&wire, &original, key.public_key(), block.hash())?;
+    let error =
+        validate_prepared_genesis_bundle(&wire, &original, other.public_key(), block.hash())
+            .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "signed genesis signer {} differs from verifier key {}",
+            key.public_key(),
+            other.public_key()
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn known_policy_members_do_not_depend_on_this_producers_crypto_backend() -> Result<()> {
     let policy = CryptoAdmissionPolicyV1::new(Algorithm::ALL.to_vec())?;
     let source = manifest(policy.clone());

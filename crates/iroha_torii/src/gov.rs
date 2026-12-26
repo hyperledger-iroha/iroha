@@ -10,6 +10,7 @@
 //! Notes
 //! - JSON parsing uses Norito's serde wrappers via the `NoritoJson` extractor.
 //! - Keep responses stable and explicit; map input errors to 400.
+pub(crate) mod account_reads;
 pub(crate) mod anonymous_drafts;
 pub(crate) mod sorafs_authority;
 
@@ -19,6 +20,7 @@ use crate::{
     routing::{MaybeTelemetry, parse_account_literal_with_state},
 };
 use base64::Engine as _;
+use iroha_core::execution_attempt::ExecutionAttemptError;
 use iroha_core::governance::parliament::ParliamentDecisionModeV1;
 use iroha_core::state::StateReadOnly;
 use iroha_core::state::WorldReadOnly;
@@ -759,6 +761,12 @@ pub async fn handle_gov_capabilities(
             "/v1/validation-fee/proposals".to_owned(),
             "/v1/validation-fee/proposals/{proposal_id}".to_owned(),
             "/v1/validation-fee/proposals/draft".to_owned(),
+            "/v1/gov/referenda".to_owned(),
+            "/v1/gov/parliament/attempts".to_owned(),
+            "/v1/gov/citizenship/release".to_owned(),
+            "/v1/gov/escrows".to_owned(),
+            "/v1/gov/escrows/{escrow_id}".to_owned(),
+            "/v1/gov/court/disputes".to_owned(),
         ],
     }))
 }
@@ -895,6 +903,10 @@ pub async fn handle_gov_parliament_attempt_plan(
 pub const MAX_ANONYMOUS_BALLOT_BOARD_READ_BYTES_V1: usize = 1024 * 1024;
 /// Largest anonymous-attempt projection: every election, assignment and body of the attempt.
 pub const MAX_ANONYMOUS_PARLIAMENT_ATTEMPT_READ_BYTES_V1: usize = 16 * 1024 * 1024;
+// The reviewed serving bound must cover every frame the anonymous reducer admits.
+const _: () = assert!(
+    MAX_ANONYMOUS_PARLIAMENT_ATTEMPT_READ_BYTES_V1 == MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1
+);
 
 /// GET `/v1/gov/anonymous-ballots/boards/{scope}` — the public board of one ballot scope.
 ///
@@ -969,6 +981,8 @@ pub fn handle_gov_anonymous_parliament_attempt_read(
             code: "anonymous_parliament_attempt_not_found",
             message: "no anonymous Parliament attempt has this identifier".to_owned(),
         })?;
+    // Count and emit under the same canonical layout the reducer reserves at admission.
+    let _canonical = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
     norito::core::to_bytes_bounded(attempt, MAX_ANONYMOUS_PARLIAMENT_ATTEMPT_READ_BYTES_V1).map_err(
         |_| {
             crate::Error::Query(iroha_data_model::ValidationFail::InternalError(
@@ -1541,29 +1555,8 @@ fn governance_tally_from_view(
         .validate_context()
         .map_err(crate::routing::conversion_error)?;
     // Project the current standalone referendum tally without mutating state.
-    let mut approve: u128 = 0;
-    let mut reject: u128 = 0;
-    let mut abstain: u128 = 0;
-    match referendum.mode {
-        iroha_core::state::GovernanceReferendumMode::Plain => {
-            [approve, reject, abstain] = iroha_core::state::plain_governance_tally(
-                &referendum,
-                world.governance_locks().get(&rid),
-                evaluated_block_height,
-            )
-            .map_err(crate::routing::conversion_error)?;
-        }
-        iroha_core::state::GovernanceReferendumMode::Zk => {
-            if let Some(e) = world.elections().get(&rid)
-                && e.finalized
-                && e.tally.len() >= 2
-            {
-                approve = e.tally[0];
-                reject = e.tally[1];
-                abstain = e.tally.get(2).copied().unwrap_or(0);
-            }
-        }
-    }
+    let [approve, reject, abstain] =
+        account_reads::referendum_weights(world, &rid, &referendum, evaluated_block_height)?;
     Ok(TallyGetResponse {
         referendum_id: rid,
         evaluated_block_height,
@@ -1578,7 +1571,7 @@ fn governance_tally_from_view(
 #[norito_schema(name = "iroha_torii::gov::ProtectedNamespacesDto")]
 #[derive(Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
 #[norito(deny_unknown_fields)]
-/// Request body for applying protected namespaces parameter.
+/// Request body for drafting a protected namespaces parameter transaction.
 pub struct ProtectedNamespacesDto {
     /// Namespaces to protect (e.g., `["apps", "system"]`).
     pub namespaces: Vec<String>,
@@ -1663,18 +1656,24 @@ pub struct ProtectedNamespacesGetResponse {
 /// GET /v1/gov/protected-namespaces — read current setting from custom parameters.
 ///
 /// # Errors
-/// Returns an internal query error when a present on-chain policy is malformed. Absent parameters
-/// yield `found = false`.
+/// Returns an internal query error when a present on-chain policy is malformed, and a retryable
+/// capacity error when this node could not finish reading it. Absent parameters yield
+/// `found = false`.
 pub async fn handle_gov_protected_get(
     state: Arc<iroha_core::state::State>,
 ) -> Result<JsonBody<ProtectedNamespacesGetResponse>, crate::Error> {
     let world = state.world_view();
     let params = world.parameters();
     let policy = iroha_core::smartcontracts::code::protected_contract_namespaces(params).map_err(
-        |error| {
-            crate::Error::Query(iroha_data_model::ValidationFail::InternalError(
-                error.to_string(),
-            ))
+        |error| match error {
+            ExecutionAttemptError::Rejected(error) => crate::Error::Query(
+                iroha_data_model::ValidationFail::InternalError(error.to_string()),
+            ),
+            ExecutionAttemptError::Deferred(original) => {
+                crate::canonical_history::query_attempt_error(ExecutionAttemptError::Deferred(
+                    original,
+                ))
+            }
         },
     )?;
     let found = policy.is_some();
@@ -1838,7 +1837,7 @@ fn governed_contract_invariant(message: impl Into<String>) -> crate::Error {
         message.into(),
     ))
 }
-/// Verify retained provenance with scratch funded by the original State execution pool.
+/// Verify retained provenance with scratch funded by the Torii endpoint pool.
 fn verify_governed_contract_manifest_signature(
     manifest: &iroha_data_model::smart_contract::manifest::ContractManifest,
     budget: &iroha_allocation::AllocationBudget,
@@ -1944,8 +1943,9 @@ fn is_canonical_public_entrypoint_name(name: &str) -> bool {
 /// # Errors
 /// Returns `crate::Error::Query` when the contract address is malformed or the dataspace alias
 /// encoded in the address is unknown to the current node. Manifest-frame resource refusals
-/// preserve the query budget failure under the caller's original physical allocation owner.
+/// preserve the query budget failure under the original Torii execution and decode owners.
 pub async fn handle_gov_contract_get(
+    endpoint: &crate::EndpointExecution,
     state: Arc<iroha_core::state::State>,
     contract_address: axum::extract::Path<String>,
     allocation_context: &norito::core::DecodeBudgetContext,
@@ -2077,7 +2077,7 @@ pub async fn handle_gov_contract_get(
         .with(|| {
             verify_governed_contract_manifest_signature(
                 &record.manifest,
-                &state.ivm_execution_budget(),
+                endpoint.budget(),
                 max_frame_bytes,
             )
         })

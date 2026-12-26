@@ -15,6 +15,12 @@ CANONICAL_REQUEST_MAX_PATH_BYTES_V1 = 64 * 1024
 CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1 = 36 * 1024
 CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 = 4627
 CANONICAL_REQUEST_MAX_WITNESS_BYTES_V1 = 768 * 1024
+# The longest canonical public-key payload: an SM2 key with the longest distinguishing
+# identifier (`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`), 11,012 base64 characters.
+CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1 = 2 + 0xFFFF // 8 + 65
+CANONICAL_REQUEST_MAX_PUBLIC_KEY_HEADER_CHARS_V1 = 4 * (
+    (CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1 + 2) // 3
+)
 
 _HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _RAW_PATH = re.compile(r"/[!$&'()*+,\-./0-9:;=@A-Z_a-z~%]*")
@@ -161,6 +167,34 @@ def require_signature_bytes(value: Any, context: str) -> bytes:
     if not any(payload):
         raise ValueError(f"{context} must not return an all-zero signature")
     return payload
+
+
+def require_public_key_bytes(value: Any, context: str) -> bytes:
+    """Copy a signer's canonical public-key bytes without an algorithm tag.
+
+    These are the bytes the account-ID commitment hashes: raw for Ed25519 and ML-DSA,
+    the compressed point for secp256k1, and the distinguishing-identifier payload for
+    SM2 (`specs/account_id_commitment.md` section 3.2).
+    """
+
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        raise TypeError(f"{context} must be bytes")
+    payload = bytes(value)
+    if not 1 <= len(payload) <= CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1:
+        raise ValueError(
+            f"{context} must contain 1..{CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1} bytes"
+        )
+    return payload
+
+
+def public_key_header_value(value: Any, context: str = "public_key") -> str:
+    """Return the `X-Iroha-Public-Key` value for a signer's canonical key bytes.
+
+    Strict padded base64 (RFC 4648 section 4, no line breaks), as Rust's
+    `canonical_request_public_key_header_value` encodes it.
+    """
+
+    return base64.b64encode(require_public_key_bytes(value, context)).decode("ascii")
 
 
 def require_witness_header(value: Any, context: str) -> str:

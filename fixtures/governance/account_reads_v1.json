@@ -1,0 +1,497 @@
+{
+  "schema": "iroha.governance.account_reads.v1",
+  "cases": [
+    {
+      "name": "creation_open",
+      "target": "/v1/gov/referenda",
+      "client_method": "listGovernanceReferendaV1",
+      "response": {
+        "clock": {
+          "current_block_timestamp_ms": "4007",
+          "current_height": "4",
+          "target_block_time_ms": "1"
+        },
+        "creation": {
+          "active_referendum_id": null,
+          "available": true,
+          "earliest_start_height": "7",
+          "latest_start_height": "25",
+          "maximum_window_blocks": "20",
+          "minimum_window_blocks": "2",
+          "question_max_bytes": 2000,
+          "refusal": null,
+          "title_max_bytes": 160
+        },
+        "next_cursor": null,
+        "referenda": [],
+        "version": 1
+      }
+    },
+    {
+      "name": "own_ballot",
+      "target": "/v1/gov/referenda",
+      "client_method": "listGovernanceReferendaV1",
+      "response": {
+        "clock": {
+          "current_block_timestamp_ms": "9012",
+          "current_height": "9",
+          "target_block_time_ms": "1"
+        },
+        "creation": {
+          "active_referendum_id": null,
+          "available": true,
+          "earliest_start_height": "12",
+          "latest_start_height": "30",
+          "maximum_window_blocks": "20",
+          "minimum_window_blocks": "2",
+          "question_max_bytes": 2000,
+          "refusal": null,
+          "title_max_bytes": 160
+        },
+        "next_cursor": null,
+        "referenda": [
+          {
+            "ballot": {
+              "action": "UPDATE_PLAIN_CONVICTION",
+              "minimum_amount": "40",
+              "minimum_duration_blocks": "5",
+              "refusal": null
+            },
+            "decision": null,
+            "end_height": "10",
+            "mode": "PLAIN",
+            "origin": "CITIZEN",
+            "own_ballot": {
+              "amount": "40",
+              "direction": "AYE",
+              "duration_blocks": "5",
+              "expiry_height": "12",
+              "slashed": "0",
+              "weight": "12"
+            },
+            "policy": {
+              "approval_threshold_denominator": "2",
+              "approval_threshold_numerator": "1",
+              "asset_definition_id": "5FpbvtDPpxcyeqSkyTm4exzAT6bi",
+              "asset_scale": 0,
+              "bond_escrow_account": "soraQｹｲ2ﾒk6HLｷｾｵﾒﾐAﾖｾ7ckTNgｺxｻahAzｳｷNﾂB7yﾕｷﾎﾗﾘｳEGSﾄｹ1mﾄ3kﾊePﾃヱYFXR5QH",
+              "conviction_step_blocks": "5",
+              "max_conviction": "3",
+              "minimum_bond": "10",
+              "minimum_turnout": "1",
+              "slash_receiver_account": "soraQｹｲ2ﾒk6HLｷｾｵﾒﾐAﾖｾ7ckTNgｺxｻahAzｳｷNﾂB7yﾕｷﾎﾗﾘｳEGSﾄｹ1mﾄ3kﾊePﾃヱYFXR5QH"
+            },
+            "proposal": {
+              "created_at_height": "5",
+              "details_digest": "hash:F13C9F4711F27E4EB884B7159BF8C2F9281917F49C7260701DC906415EF4C62D#7AFE",
+              "proposer": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+              "question": "Should the park lights stay on until midnight?",
+              "title": "Keep the park lights on"
+            },
+            "referendum_id": "park-lights-2026",
+            "start_height": "7",
+            "status": "OPEN",
+            "tally": {
+              "abstain": "0",
+              "approve": "12",
+              "ballots": "2",
+              "reject": "6"
+            }
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "name": "bond_held_by_ballot",
+      "target": "/v1/gov/citizenship/release",
+      "client_method": "getCitizenshipReleaseV1",
+      "response": {
+        "account_id": "soraQﾏｽｱﾗfM3ｿh2ｻﾆｳfｽヱヱﾍjskHﾈhﾗ8gｦﾐﾃgx3ﾘJﾖﾓﾘ5uﾙﾔLpwXｵwﾍｴﾑBﾅﾅ6mCﾀ16HVHW",
+        "blockers": [
+          {
+            "code": "OPEN_REFERENDUM_BALLOT",
+            "governance_attempt_id": null,
+            "referendum_id": "park-lights-2026"
+          }
+        ],
+        "blockers_truncated": false,
+        "bonded_amount": "100",
+        "clock": {
+          "current_block_timestamp_ms": "7010",
+          "current_height": "7",
+          "target_block_time_ms": "1"
+        },
+        "is_citizen": true,
+        "releasable": false,
+        "version": 1
+      }
+    },
+    {
+      "name": "bond_held_by_proposal",
+      "target": "/v1/gov/citizenship/release",
+      "client_method": "getCitizenshipReleaseV1",
+      "response": {
+        "account_id": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+        "blockers": [
+          {
+            "code": "OPEN_REFERENDUM_PROPOSAL",
+            "governance_attempt_id": null,
+            "referendum_id": "park-lights-2026"
+          },
+          {
+            "code": "OPEN_REFERENDUM_BALLOT",
+            "governance_attempt_id": null,
+            "referendum_id": "park-lights-2026"
+          }
+        ],
+        "blockers_truncated": false,
+        "bonded_amount": "100",
+        "clock": {
+          "current_block_timestamp_ms": "9012",
+          "current_height": "9",
+          "target_block_time_ms": "1"
+        },
+        "is_citizen": true,
+        "releasable": false,
+        "version": 1
+      }
+    },
+    {
+      "name": "decided",
+      "target": "/v1/gov/referenda",
+      "client_method": "listGovernanceReferendaV1",
+      "response": {
+        "clock": {
+          "current_block_timestamp_ms": "12013",
+          "current_height": "12",
+          "target_block_time_ms": "1"
+        },
+        "creation": {
+          "active_referendum_id": null,
+          "available": true,
+          "earliest_start_height": "15",
+          "latest_start_height": "33",
+          "maximum_window_blocks": "20",
+          "minimum_window_blocks": "2",
+          "question_max_bytes": 2000,
+          "refusal": null,
+          "title_max_bytes": 160
+        },
+        "next_cursor": null,
+        "referenda": [
+          {
+            "ballot": {
+              "action": null,
+              "minimum_amount": "10",
+              "minimum_duration_blocks": "5",
+              "refusal": "CLOSED"
+            },
+            "decision": {
+              "abstain": "0",
+              "approve": "12",
+              "approved": true,
+              "reject": "6"
+            },
+            "end_height": "10",
+            "mode": "PLAIN",
+            "origin": "CITIZEN",
+            "own_ballot": {
+              "amount": "10",
+              "direction": "NAY",
+              "duration_blocks": "5",
+              "expiry_height": "14",
+              "slashed": "0",
+              "weight": "6"
+            },
+            "policy": {
+              "approval_threshold_denominator": "2",
+              "approval_threshold_numerator": "1",
+              "asset_definition_id": "5FpbvtDPpxcyeqSkyTm4exzAT6bi",
+              "asset_scale": 0,
+              "bond_escrow_account": "soraQｹｲ2ﾒk6HLｷｾｵﾒﾐAﾖｾ7ckTNgｺxｻahAzｳｷNﾂB7yﾕｷﾎﾗﾘｳEGSﾄｹ1mﾄ3kﾊePﾃヱYFXR5QH",
+              "conviction_step_blocks": "5",
+              "max_conviction": "3",
+              "minimum_bond": "10",
+              "minimum_turnout": "1",
+              "slash_receiver_account": "soraQｹｲ2ﾒk6HLｷｾｵﾒﾐAﾖｾ7ckTNgｺxｻahAzｳｷNﾂB7yﾕｷﾎﾗﾘｳEGSﾄｹ1mﾄ3kﾊePﾃヱYFXR5QH"
+            },
+            "proposal": {
+              "created_at_height": "5",
+              "details_digest": "hash:F13C9F4711F27E4EB884B7159BF8C2F9281917F49C7260701DC906415EF4C62D#7AFE",
+              "proposer": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+              "question": "Should the park lights stay on until midnight?",
+              "title": "Keep the park lights on"
+            },
+            "referendum_id": "park-lights-2026",
+            "start_height": "7",
+            "status": "CLOSED",
+            "tally": {
+              "abstain": "0",
+              "approve": "12",
+              "ballots": "2",
+              "reject": "6"
+            }
+          }
+        ],
+        "version": 1
+      }
+    },
+    {
+      "name": "invited",
+      "target": "/v1/gov/parliament/attempts",
+      "client_method": "listParliamentAttemptsV1",
+      "response": {
+        "attempts": [
+          {
+            "actions": [
+              {
+                "assignment_id": null,
+                "ballot_attempt_id": null,
+                "body": "rules-committee",
+                "body_instance_id": null,
+                "deadline_height": "21",
+                "election_attempt_id": "6a3328fa73556ef67c76d2650edf517d0a1b5ee71f20635a6a8ea3348784c763",
+                "kind": "RECORD_INVITATION_RESPONSE"
+              }
+            ],
+            "bodies": [
+              {
+                "body": "rules-committee",
+                "body_status": null,
+                "decision_mode": "PUBLIC_FINDING",
+                "deliberation_phase": null
+              },
+              {
+                "body": "agenda-council",
+                "body_status": null,
+                "decision_mode": "PUBLIC_FINDING",
+                "deliberation_phase": null
+              },
+              {
+                "body": "interest-panel",
+                "body_status": null,
+                "decision_mode": "PUBLIC_FINDING",
+                "deliberation_phase": null
+              },
+              {
+                "body": "review-panel",
+                "body_status": null,
+                "decision_mode": "PUBLIC_FINDING",
+                "deliberation_phase": null
+              },
+              {
+                "body": "oversight-committee",
+                "body_status": null,
+                "decision_mode": "PUBLIC_FINDING",
+                "deliberation_phase": null
+              },
+              {
+                "body": "policy-jury",
+                "body_status": null,
+                "decision_mode": "HIDDEN_BINDING_BALLOT",
+                "deliberation_phase": null
+              }
+            ],
+            "governance_attempt_id": "effdc6bc8c8da3059b64d3a42ad2c20907e85e14eb083d2320f090d071861569",
+            "own_invitations": [
+              {
+                "body": "rules-committee",
+                "close_height": "21",
+                "election_attempt_id": "6a3328fa73556ef67c76d2650edf517d0a1b5ee71f20635a6a8ea3348784c763",
+                "rank": "PRIMARY",
+                "response": null
+              },
+              {
+                "body": "agenda-council",
+                "close_height": null,
+                "election_attempt_id": "aa8853962fec84c287f4df8a80311c7766642b2cc94522ccb57edd871c6d8246",
+                "rank": "PRIMARY",
+                "response": null
+              },
+              {
+                "body": "interest-panel",
+                "close_height": null,
+                "election_attempt_id": "2f8157cdd34cf8de17e301c385107fe6cb28fa0fb12ca9868d45399baf334df6",
+                "rank": "PRIMARY",
+                "response": null
+              },
+              {
+                "body": "review-panel",
+                "close_height": null,
+                "election_attempt_id": "47f50a5d0f777f85f3c15a77116b9f2f36cec6b285b1cbd3d477f149a1a072ba",
+                "rank": "PRIMARY",
+                "response": null
+              },
+              {
+                "body": "oversight-committee",
+                "close_height": null,
+                "election_attempt_id": "54f59a1580c5476408ce53d1fe5497be1fc415edabb7dbfa6dd23c2c9634ee4c",
+                "rank": "PRIMARY",
+                "response": null
+              },
+              {
+                "body": "policy-jury",
+                "close_height": null,
+                "election_attempt_id": "4be427b6e07c386d5994f202a2ae3adfa870fa9465705cc11fd443495d96c914",
+                "rank": "PRIMARY",
+                "response": null
+              }
+            ],
+            "own_seats": [],
+            "proposal_content_id": "02d83c65e998550cd72304af4e57e27a6145925088c30a059efab03c619a5e24",
+            "proposal_kind": "DEPLOY_CONTRACT",
+            "proposer": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+            "risk_tier": "STANDARD",
+            "sequence": 0,
+            "stage": "RULES",
+            "status": "ACTIVE",
+            "terminal_height": null
+          }
+        ],
+        "clock": {
+          "current_block_timestamp_ms": "2004",
+          "current_height": "2",
+          "target_block_time_ms": "1"
+        },
+        "next_cursor": null,
+        "version": 1
+      }
+    },
+    {
+      "name": "open_offer",
+      "target": "/v1/gov/escrows/ba297c2c72d368db3aaaf2e0eee37854bc5612572dbe97e574309a7a34718611",
+      "client_method": "getAssetEscrowV1",
+      "response": {
+        "clock": {
+          "current_block_timestamp_ms": "2005",
+          "current_height": "2",
+          "target_block_time_ms": "1"
+        },
+        "escrow": {
+          "accepted_at_ms": null,
+          "actions": [
+            "ACCEPT_ASSET_ESCROW"
+          ],
+          "amount": "100",
+          "asset_definition_id": "5FpbvtDPpxcyeqSkyTm4exzAT6bi",
+          "buyer": null,
+          "caller_role": null,
+          "closed_at_ms": null,
+          "condition_count": 0,
+          "created_at_ms": "2005",
+          "custody": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+          "disputed_at_ms": null,
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+          "evidence_hashes": [
+            "hash:F7EA34420A9C34FC922076F6F6084778D1C115E054F58E51958580981AE56135#4C5E"
+          ],
+          "expires_at_ms": null,
+          "kind": "MARKETPLACE",
+          "payment_sent_at_ms": null,
+          "release_authority": null,
+          "remaining_amount": "100",
+          "resolution": null,
+          "seller": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+          "status": "OPEN"
+        },
+        "version": 1
+      }
+    },
+    {
+      "name": "docket",
+      "target": "/v1/gov/court/disputes",
+      "client_method": "listCourtDisputesV1",
+      "response": {
+        "clock": {
+          "current_block_timestamp_ms": "5008",
+          "current_height": "5",
+          "target_block_time_ms": "1"
+        },
+        "disputes": [
+          {
+            "accepted_at_ms": "3006",
+            "actions": [
+              "RESOLVE_ESCROW_DISPUTE"
+            ],
+            "amount": "100",
+            "asset_definition_id": "5FpbvtDPpxcyeqSkyTm4exzAT6bi",
+            "buyer": "soraQﾏｽｱﾗfM3ｿh2ｻﾆｳfｽヱヱﾍjskHﾈhﾗ8gｦﾐﾃgx3ﾘJﾖﾓﾘ5uﾙﾔLpwXｵwﾍｴﾑBﾅﾅ6mCﾀ16HVHW",
+            "caller_role": null,
+            "closed_at_ms": null,
+            "condition_count": 0,
+            "created_at_ms": "2005",
+            "custody": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+            "disputed_at_ms": "5008",
+            "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+            "evidence_hashes": [
+              "hash:F7EA34420A9C34FC922076F6F6084778D1C115E054F58E51958580981AE56135#4C5E",
+              "hash:6277BCD6E963309869C415E63E3F02B1F1E7FB85E334E1BB8B7C09F67DF4FED5#C86C"
+            ],
+            "expires_at_ms": null,
+            "kind": "MARKETPLACE",
+            "payment_sent_at_ms": "4007",
+            "release_authority": null,
+            "remaining_amount": "100",
+            "resolution": null,
+            "seller": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+            "status": "DISPUTED"
+          }
+        ],
+        "next_cursor": null,
+        "status": "DISPUTED",
+        "version": 1
+      }
+    },
+    {
+      "name": "own_resolved_escrow",
+      "target": "/v1/gov/escrows",
+      "client_method": "listAssetEscrowsV1",
+      "response": {
+        "clock": {
+          "current_block_timestamp_ms": "8011",
+          "current_height": "8",
+          "target_block_time_ms": "1"
+        },
+        "escrows": [
+          {
+            "accepted_at_ms": "3006",
+            "actions": [],
+            "amount": "100",
+            "asset_definition_id": "5FpbvtDPpxcyeqSkyTm4exzAT6bi",
+            "buyer": "soraQﾏｽｱﾗfM3ｿh2ｻﾆｳfｽヱヱﾍjskHﾈhﾗ8gｦﾐﾃgx3ﾘJﾖﾓﾘ5uﾙﾔLpwXｵwﾍｴﾑBﾅﾅ6mCﾀ16HVHW",
+            "caller_role": "BUYER",
+            "closed_at_ms": "8011",
+            "condition_count": 0,
+            "created_at_ms": "2005",
+            "custody": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+            "disputed_at_ms": "5008",
+            "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+            "evidence_hashes": [
+              "hash:F7EA34420A9C34FC922076F6F6084778D1C115E054F58E51958580981AE56135#4C5E",
+              "hash:6277BCD6E963309869C415E63E3F02B1F1E7FB85E334E1BB8B7C09F67DF4FED5#C86C"
+            ],
+            "expires_at_ms": null,
+            "kind": "MARKETPLACE",
+            "payment_sent_at_ms": "4007",
+            "release_authority": null,
+            "remaining_amount": "0",
+            "resolution": {
+              "buyer_amount": "60",
+              "evidence_hashes": [
+                "hash:E28B849455F768D9F0649B99740B3CABB198A57587C2B83BA498474BECA7C537#C21F"
+              ],
+              "resolved_at_ms": "8011",
+              "resolver": "soraQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
+              "seller_amount": "40"
+            },
+            "seller": "soraQｹｲﾗｼｻqヱｳLPbﾑｦREﾙgｲﾓxfwｿc4Qﾊeｷkﾒ8ﾀVM9VｸLｳﾅfﾘWEﾔﾑ3VsdｵYﾋﾋmﾑﾈ7U5FP9",
+            "status": "RESOLVED"
+          }
+        ],
+        "next_cursor": null,
+        "version": 1
+      }
+    }
+  ]
+}

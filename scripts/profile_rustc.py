@@ -91,7 +91,9 @@ def compiler_profile(arguments: Sequence[str]) -> dict[str, Any]:
         "opt_level": opt_level, "debuginfo": debuginfo,
         "debug_assertions": debug_assertions,
         "overflow_checks": boolean("overflow-checks", debug_assertions),
-        "test": "--test" in arguments,
+        # Cargo sets profile.test even for harness = false targets, which
+        # enable cfg(test) without asking rustc to generate a test harness.
+        "test": "--test" in arguments or "test" in option_values(arguments, "--cfg"),
     }
 
 
@@ -292,16 +294,30 @@ def compiler_input(identity: dict[str, Any]):
             yield captured
 
 
+def compiler_environment(compiler: str) -> dict[str, str] | None:
+    """Restore the selected macOS toolchain's library path only for rustc."""
+    # A system shell or interpreter clears Cargo's DYLD variables. rustc can
+    # still exit successfully when its rust-objcopy child cannot load LLVM.
+    if sys.platform == "darwin" and not os.environ.get("DYLD_FALLBACK_LIBRARY_PATH"):
+        path = Path(compiler)
+        if path.is_absolute() and path.parent.name == "bin":
+            library = path.parent.parent / "lib"
+            if (library / "libLLVM.dylib").is_file():
+                return dict(os.environ, DYLD_FALLBACK_LIBRARY_PATH=str(library))
+    return None
+
+
 def measure_compiler(compiler: str, arguments: Sequence[str]) -> dict[str, Any]:
     """Forward compiler IO and wait for this process alone, including failures."""
     identity = invocation_identity(arguments, Path.cwd())
     execution = artifact_diagnostics(arguments, identity["probe"])
     with compiler_input(identity) as compiler_stdin:
         artifacts = []
+        environment = compiler_environment(compiler)
         started = time.monotonic_ns()
         process = subprocess.Popen(
             [compiler, *execution], stdin=compiler_stdin, stderr=subprocess.PIPE,
-            pass_fds=jobserver_descriptors(os.environ),
+            pass_fds=jobserver_descriptors(os.environ), env=environment,
         )
         assert process.stderr is not None
         diagnostic_error = None

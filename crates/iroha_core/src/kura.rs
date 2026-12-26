@@ -16,10 +16,12 @@ mod membership_storage;
 mod native_sidecar_transaction;
 mod runtime_boundary;
 mod sidecar_index_extents;
+mod taira_history;
 use crate::telemetry::StateTelemetry;
 use crate::{
     block::CommittedBlock,
     secure_file_metadata::{self, SecureMetadata},
+    sumeragi::block_store::PreparedIndexWitness,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use block_hash_range::checked_block_hash_read_range;
@@ -48,6 +50,7 @@ use iroha_data_model::{
     },
     kaigi::KaigiId,
     nexus::{LaneCatalog, LaneLifecycleParameterV1},
+    sumeragi_finality::ComparedProposal,
     transaction::signed::TransactionEntrypoint,
 };
 use iroha_file_mmap::ReadOnlyMmap;
@@ -89,6 +92,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+pub use taira_history::TairaArchiveV1;
 impl From<CommittedBlock> for iroha_data_model::block::SharedSignedBlock {
     fn from(value: CommittedBlock) -> Self {
         value.into_shared()
@@ -140,6 +144,9 @@ include!("kura/bound_progress_and_retained_support.rs");
 include!("kura/windows_evidence.rs");
 #[cfg(test)]
 std::thread_local! {
+    pub(crate) static INDEX_TREE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static INDEX_STRUCTURE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static APPEND_FRAME_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AUTONOMOUS_ATTEMPT_FRAME_DECODES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SIDECAR_DIRECTORY_CANONICALIZATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static AUTONOMOUS_ARTIFACT_VALIDATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -189,9 +196,12 @@ fn recovery_control_decode_limits_v1(wire_limit: u64) -> Result<norito::DecodeLi
             .min(RECOVERY_CONTROL_DECODE_DEPTH_V1),
     ))
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 #[cfg(test)]
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("kura fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("kura fixture key generation should succeed")
 }
 #[cfg(test)]
 fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
@@ -240,11 +250,10 @@ pub(crate) use publication_lease::{
     KuraPublicationSlot, ScopedKuraPublicationLease,
 };
 
-/// The interface of Kura subsystem.
+/// Kura block storage and its publication and recovery state.
 ///
-/// Native persistence requirements are tracked in
-/// `specs/sumeragi_liveness_redesign_goals.md`; follow that plan when wiring
-/// global state checkpoints into storage.
+/// See `specs/sumeragi_goals.md` (S3) for the execution and storage contract
+/// and `specs/sumeragi.md` §12 for the node driver's persistence requirements.
 #[derive(Debug)]
 pub struct Kura {
     /// Configured finite maximum for an original native context archive record.
@@ -293,6 +302,8 @@ pub struct Kura {
     block_height_index: ResidentMutex<BlockHeightIndex>,
     /// Reverse lookup for committed transaction entrypoint hash to containing block heights.
     transaction_entrypoint_index: ResidentMutex<TransactionEntrypointIndex>,
+    /// Strict decoder inputs for recurring parent reads. This never authenticates a slot.
+    pub(crate) parent_frames: iroha_data_model::sumeragi_finality::ParentWireCache,
     /// Authenticated native identities of checkpoint heights for off-chain
     /// history reads; node-local and never consensus authority.
     history_checkpoints: history_checkpoints::HistoryCheckpoints,
@@ -429,6 +440,8 @@ pub struct Kura {
     /// Last block of this chain that its predecessor release executed, when the chain adopted the
     /// live-upgrade foundation there (`state::upgrade_checkpoint`).
     upgrade_checkpoint: std::sync::OnceLock<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>,
+    // Immutable original Taira authority and staged proofs for strict adoption.
+    taira_history: Option<Arc<TairaArchiveV1>>,
     /// Highest history boundary this store has learned, loaded before snapshot selection.
     runtime_history_boundary: Mutex<Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>>,
 }
@@ -465,6 +478,14 @@ impl Kura {
     /// Retain the original configured pool through membership restore, replay, and edits.
     pub(crate) fn transaction_history_budget(&self) -> iroha_allocation::AllocationBudget {
         self.transaction_history_budget.clone()
+    }
+    /// Snapshot a resident candidate without loading or trusting it. The parent
+    /// reader still acquires the current frame independently and checks every byte.
+    pub(crate) fn resident_parent(
+        &self,
+        height: std::num::NonZeroUsize,
+    ) -> Option<iroha_data_model::block::SharedSignedBlock> {
+        self.block_data.lock().cached_body(height.get() - 1)
     }
     /// Node-local checkpoints that let off-chain history reads start below the tip.
     pub(crate) fn history_checkpoints(&self) -> &history_checkpoints::HistoryCheckpoints {
@@ -545,12 +566,43 @@ impl Kura {
         height: NonZeroUsize,
         block: &SignedBlock,
     ) {
+        Self::index_transaction_entrypoints(index, height, block, None);
+    }
+
+    fn index_outputs_valid(block: &SignedBlock, witness: Option<PreparedIndexWitness<'_>>) -> bool {
+        if witness
+            .as_ref()
+            .is_some_and(|witness| witness.covers_structure(block))
+        {
+            // This exact store call already checked the proposal, result rows
+            // (including fee lengths), transcripts and policy before I/O.
+            #[cfg(test)]
+            INDEX_STRUCTURE_REUSES.set(INDEX_STRUCTURE_REUSES.get() + 1);
+            true
+        } else if witness.is_some_and(|witness| witness.covers(block)) {
+            // The original execution witness verified every leaf and internal
+            // node before the certificate-only move. Recheck all fallible
+            // proposal, output, fee and policy structure in this invocation.
+            #[cfg(test)]
+            INDEX_TREE_REUSES.set(INDEX_TREE_REUSES.get() + 1);
+            block.validate_execution_result_structure().is_ok()
+        } else {
+            block.validate_output_merkle_cache().is_ok()
+        }
+    }
+
+    fn index_transaction_entrypoints(
+        index: &mut TransactionEntrypointIndex,
+        height: NonZeroUsize,
+        block: &SignedBlock,
+        witness: Option<PreparedIndexWitness<'_>>,
+    ) {
         Self::remove_transaction_entrypoint_height(index, height);
         if u64::try_from(height.get()).ok() != Some(block.header().height().get())
             || block
                 .execution_context()
                 .is_some_and(|context| !context.has_current_version())
-            || block.validate_output_merkle_cache().is_err()
+            || !Self::index_outputs_valid(block, witness)
             || u32::try_from(block.network_entrypoint_count()).is_err()
         {
             index.incomplete_heights.insert(height);
@@ -560,33 +612,28 @@ impl Kura {
         // Validate the entire carrier before any membership is exposed, including
         // internal outputs, source joins and every retained Merkle cache node.
         index.inventories_by_height.entry(height).or_default();
+        let mut carrier_hash = None;
+        let unmetered = norito::core::unmetered_encode_root();
         for (input_index, entrypoint) in block.network_entrypoints().enumerate() {
             let input_index = u32::try_from(input_index).expect("validated Network index range");
             let (_, output) = block
                 .network_execution_output_at(input_index)
                 .expect("validated complete Network output join");
             let hash = entrypoint.hash();
-            let inserted = index
-                .inventories_by_height
-                .entry(height)
-                .or_default()
-                .entrypoint_hashes
-                .insert(hash);
-            index.nested_associations.inserted(inserted);
-            let inserted = index
-                .heights_by_entrypoint
-                .entry(hash)
-                .or_default()
-                .insert(height);
-            index.nested_associations.inserted(inserted);
-            if let Some(authority) = entrypoint.authority_opt() {
-                let inserted = index
-                    .inventories_by_height
-                    .entry(height)
-                    .or_default()
-                    .authorities
-                    .insert(authority.clone());
+            // Each per-height inventory is built from empty. Only the first
+            // occurrence needs to update the reverse height membership. Signal
+            // positions below remain per input, including repeated senders.
+            let inventory = index.inventories_by_height.entry(height).or_default();
+            if inventory.entrypoint_hashes.insert(hash) {
+                index.nested_associations.inserted(true);
+                let inserted =
+                    EntrypointHeights::insert(&mut index.heights_by_entrypoint, hash, height);
                 index.nested_associations.inserted(inserted);
+            }
+            if let Some(authority) = entrypoint.authority_opt()
+                && inventory.authorities.insert(authority.clone())
+            {
+                index.nested_associations.inserted(true);
                 let inserted = index
                     .heights_by_authority
                     .entry(authority.clone())
@@ -594,14 +641,10 @@ impl Kura {
                     .insert(height);
                 index.nested_associations.inserted(inserted);
             }
-            if let Some(timestamp_ms) = entrypoint.creation_time_ms() {
-                let inserted = index
-                    .inventories_by_height
-                    .entry(height)
-                    .or_default()
-                    .timestamps_ms
-                    .insert(timestamp_ms);
-                index.nested_associations.inserted(inserted);
+            if let Some(timestamp_ms) = entrypoint.creation_time_ms()
+                && inventory.timestamps_ms.insert(timestamp_ms)
+            {
+                index.nested_associations.inserted(true);
                 let inserted = index
                     .heights_by_timestamp_ms
                     .entry(timestamp_ms)
@@ -610,23 +653,26 @@ impl Kura {
                 index.nested_associations.inserted(inserted);
             }
             let status = output.result().is_ok();
-            let inserted = index
-                .inventories_by_height
-                .entry(height)
-                .or_default()
-                .result_statuses
-                .insert(status);
-            index.nested_associations.inserted(inserted);
-            let inserted = index
-                .heights_by_result_status
-                .entry(status)
-                .or_default()
-                .insert(height);
-            index.nested_associations.inserted(inserted);
+            if inventory.result_statuses.insert(status) {
+                index.nested_associations.inserted(true);
+                let inserted = index
+                    .heights_by_result_status
+                    .entry(status)
+                    .or_default()
+                    .insert(height);
+                index.nested_associations.inserted(inserted);
+            }
+            // Only the immutable carrier is common to all positions. A codec
+            // scope still observes the header traversal for every input.
+            let block_hash = if unmetered {
+                *carrier_hash.get_or_insert_with(|| block.hash())
+            } else {
+                block.hash()
+            };
             if !Self::insert_kaigi_signal_candidate(
                 index,
                 height,
-                block.hash(),
+                block_hash,
                 input_index,
                 entrypoint,
                 output.result(),
@@ -655,10 +701,9 @@ impl Kura {
                 return None;
             }
         };
-        let key = "kaigi_signal".parse::<Name>().ok()?;
         let signal = transaction
             .metadata()
-            .get(&key)?
+            .get("kaigi_signal")?
             .try_into_any_norito::<JsonValue>()
             .ok()?;
         let object = signal.as_object()?;
@@ -756,11 +801,12 @@ impl Kura {
             ])
             .ok(),
         );
-        let removed = Self::remove_transaction_height_for_keys(
-            &mut index.heights_by_entrypoint,
-            inventory.entrypoint_hashes,
-            height,
-        );
+        let mut removed = Some(0_u64);
+        for hash in inventory.entrypoint_hashes {
+            if EntrypointHeights::remove(&mut index.heights_by_entrypoint, hash, height) {
+                removed = removed.and_then(|count| count.checked_add(1));
+            }
+        }
         index.nested_associations.removed(removed);
         let removed = Self::remove_transaction_height_for_keys(
             &mut index.heights_by_authority,
@@ -825,12 +871,13 @@ impl Kura {
         height: usize,
         block: &SignedBlock,
         chain_len: usize,
+        witness: Option<PreparedIndexWitness<'_>>,
     ) {
         let Some(height) = NonZeroUsize::new(height) else {
             return;
         };
         let mut index = self.transaction_entrypoint_index.lock();
-        Self::insert_transaction_entrypoint_heights(&mut index, height, block);
+        Self::index_transaction_entrypoints(&mut index, height, block, witness);
         index.complete =
             index.incomplete_heights.is_empty() && index.indexed_heights.len() == chain_len;
     }
@@ -920,7 +967,7 @@ impl Kura {
         lane_config: &LaneConfig,
     ) -> Result<(Arc<Self>, BlockCount)> {
         Self::validate_fresh_single_lane_store(config, lane_config)?;
-        Self::new_inner(config, lane_config, None)
+        Self::new_inner(config, lane_config, None, None)
     }
     fn validate_fresh_single_lane_store(config: &Config, lane_config: &LaneConfig) -> Result<()> {
         let store_root = config.store_dir.resolve_relative_path();
@@ -1053,12 +1100,18 @@ impl Kura {
         lane_config: &LaneConfig,
         configured_lane_catalog: &LaneCatalog,
     ) -> Result<(Arc<Self>, BlockCount)> {
-        Self::new_with_configured_lane_catalog_inner(config, lane_config, configured_lane_catalog)
+        Self::new_with_configured_lane_catalog_inner(
+            config,
+            lane_config,
+            configured_lane_catalog,
+            None,
+        )
     }
     fn new_with_configured_lane_catalog_inner(
         config: &Config,
         lane_config: &LaneConfig,
         configured_lane_catalog: &LaneCatalog,
+        taira_history: Option<Arc<TairaArchiveV1>>,
     ) -> Result<(Arc<Self>, BlockCount)> {
         let authenticated_lane_config = LaneConfig::from_catalog(configured_lane_catalog);
         let Some(configured_primary) = authenticated_lane_config.entries().first() else {
@@ -1094,6 +1147,7 @@ impl Kura {
             Some(LaneLifecycleParameterV1::catalog_hash(
                 configured_lane_catalog,
             )),
+            taira_history,
         )
     }
     /// Whether this exact Kura owns its isolated disposable staging directory.
@@ -1153,13 +1207,39 @@ impl Kura {
         configured_lane_catalog: &LaneCatalog,
         temp_store_dir: tempfile::TempDir,
     ) -> Result<Arc<Self>> {
-        let mut temporary_config = config.clone();
-        temporary_config.store_dir = WithOrigin::inline(temp_store_dir.path().to_path_buf());
-        let (mut kura, _) = Self::new_with_configured_lane_catalog(
-            &temporary_config,
+        Self::adopt_temporary_with_history(
+            config,
             lane_config,
             configured_lane_catalog,
-        )?;
+            temp_store_dir,
+            None,
+        )
+    }
+
+    /// Install archive verification before opening a temporary journal. The
+    /// strict opening must audit the predecessor prefix, just as at startup.
+    pub(crate) fn adopt_temporary_with_history(
+        config: &Config,
+        lane_config: &LaneConfig,
+        configured_lane_catalog: &LaneCatalog,
+        temp_store_dir: tempfile::TempDir,
+        history: Option<TairaArchiveV1>,
+    ) -> Result<Arc<Self>> {
+        let mut temporary_config = config.clone();
+        temporary_config.store_dir = WithOrigin::inline(temp_store_dir.path().to_path_buf());
+        let (mut kura, _) = match history {
+            Some(archive) => Self::new_with_taira_history(
+                &temporary_config,
+                lane_config,
+                configured_lane_catalog,
+                archive,
+            ),
+            None => Self::new_with_configured_lane_catalog(
+                &temporary_config,
+                lane_config,
+                configured_lane_catalog,
+            ),
+        }?;
         let store_root = temporary_config.store_dir.resolve_relative_path();
         let kura_inner = Arc::get_mut(&mut kura).ok_or_else(|| {
             Error::IO(
@@ -1170,6 +1250,16 @@ impl Kura {
             )
         })?;
         kura_inner.temp_store_dir = Some(temp_store_dir);
+        if let Some(archive) = &kura_inner.taira_history {
+            kura_inner
+                .set_upgrade_checkpoint(&archive.checkpoint)
+                .map_err(|reason| {
+                    Error::IO(
+                        std::io::Error::new(ErrorKind::InvalidData, reason),
+                        kura_inner.store_root(),
+                    )
+                })?;
+        }
         Ok(kura)
     }
     pub(crate) fn acquire_store_root_lock(
@@ -1292,6 +1382,7 @@ impl Kura {
         config: &Config,
         _lane_config: &LaneConfig,
         configured_catalog_hash: Option<Hash>,
+        taira_history: Option<Arc<TairaArchiveV1>>,
     ) -> Result<(Arc<Self>, BlockCount)> {
         let init_started_at = Instant::now();
         let configured_store_dir = config.store_dir.resolve_relative_path();
@@ -1457,6 +1548,7 @@ impl Kura {
         }
         let mut block_store =
             BlockStore::with_fsync(&blocks_root, config.fsync_mode, config.fsync_interval);
+        block_store.taira_history.clone_from(&taira_history);
         let mut fast_preflight_height = None;
         match config.init_mode {
             InitMode::Fast => {
@@ -1555,6 +1647,7 @@ impl Kura {
                 transaction_entrypoint_index,
                 &resource_inventory,
             ),
+            parent_frames: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::new(
                 config.history_checkpoint_cache_capacity.get(),
             ),
@@ -1645,6 +1738,7 @@ impl Kura {
             total_disk_usage_scan_paused: AtomicBool::new(false),
             temp_store_dir: None,
             upgrade_checkpoint: std::sync::OnceLock::new(),
+            taira_history,
             runtime_history_boundary: Mutex::new(None),
         });
 
@@ -1786,6 +1880,7 @@ impl Kura {
                 TransactionEntrypointIndex::complete_empty(),
                 &resource_inventory,
             ),
+            parent_frames: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::default(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
@@ -1869,6 +1964,7 @@ impl Kura {
             total_disk_usage_scan_paused: AtomicBool::new(false),
             temp_store_dir: Some(temp_store_dir),
             upgrade_checkpoint: std::sync::OnceLock::new(),
+            taira_history: None,
             runtime_history_boundary: Mutex::new(None),
         })
     }
@@ -5003,9 +5099,20 @@ impl Kura {
         }
         let hashes = block_store.read_block_hashes(0, block_index_count)?;
         let mut index = TransactionEntrypointIndex::complete_empty();
-        Self::validate_committed_block_prefix(block_store, &hashes, Some(&mut index))?;
+        let audited =
+            Self::validate_committed_block_prefix(block_store, &hashes, Some(&mut index))?;
         if block_store.read_hashes_count()? != u64::try_from(block_index_count)? {
             return Err(Error::HashesFileHeightMismatch);
+        }
+        // Only the complete Strict scan may expose A. Recovery preflights
+        // validate the same source but discard their provisional evidence.
+        if let Some(archive) = &block_store.taira_history {
+            let height = archive.boundary.last_archived;
+            let parent = audited.ok_or(Error::CanonicalBlockWireMismatch { height })?;
+            archive
+                .audited
+                .set(parent)
+                .map_err(|_| Error::CanonicalBlockWireMismatch { height })?;
         }
         Ok(ChainValidation {
             hashes,
@@ -5017,14 +5124,33 @@ impl Kura {
         block_store: &mut BlockStore,
         expected: &[HashOf<BlockHeader>],
         mut transaction_entrypoint_index: Option<&mut TransactionEntrypointIndex>,
-    ) -> Result<()> {
+    ) -> Result<Option<taira_history::AuditedParent>> {
         if block_store.read_hashes_count()? < u64::try_from(expected.len())? {
             return Err(Error::HashesFileHeightMismatch);
         }
         let data_len = block_store.data_file_len()?;
         block_store.verify_checkpoint_prefix(expected)?;
+        let archive = block_store.taira_history.clone();
+        let mut history = if let Some(source) = &archive {
+            if block_store.checkpoint_prefix.is_some() {
+                return Err(Error::CanonicalBlockWireMismatch { height: 1 });
+            }
+            Some(source.start_walk(expected).map_err(|reason| {
+                Error::IO(
+                    std::io::Error::new(ErrorKind::InvalidData, reason),
+                    block_store.path_to_blockchain.clone(),
+                )
+            })?)
+        } else {
+            None
+        };
         let mut buffer = Vec::new();
         let mut previous = None;
+        let mut genesis_wire = None;
+        let mut archived_parent = None;
+        let first_current = archive
+            .as_ref()
+            .and_then(|source| source.boundary.last_archived.checked_add(1));
         block_store.scan_index_prefix(
             u64::try_from(expected.len())?,
             |block_store, height, slot| {
@@ -5032,9 +5158,34 @@ impl Kura {
                     .ok_or(Error::HashesFileHeightMismatch)?;
                 let hash = expected[index_height.get() - 1];
                 let index = transaction_entrypoint_index.as_deref_mut();
-                if let Some(bytes) =
-                    block_store.read_committed_slot(height, slot, data_len, &mut buffer)?
+                let bytes = block_store.read_committed_slot(height, slot, data_len, &mut buffer)?;
+                if let (Some(source), Some(walk)) = (&archive, &mut history)
+                    && height <= source.boundary.last_archived
                 {
+                    let bytes = bytes.ok_or(Error::CanonicalBlockWireMismatch { height })?;
+                    let proof = source.match_slot(height, hash, bytes)?;
+                    if proof.block_header.prev_block_hash() != previous {
+                        return Err(Error::CanonicalBlockWireMismatch { height });
+                    }
+                    if height == 1 {
+                        genesis_wire = Some(Hash::new(bytes));
+                    } else if height == source.boundary.last_archived {
+                        let genesis =
+                            genesis_wire.ok_or(Error::CanonicalBlockWireMismatch { height: 1 })?;
+                        archived_parent = Some(source.capture_parent(
+                            walk,
+                            &proof,
+                            [genesis, Hash::new(bytes)],
+                        )?);
+                    } else {
+                        walk.advance(&proof)
+                            .map_err(|error| taira_history::proof_failure(height, error))?;
+                    }
+                    // Historical proofs grant no current transaction locators.
+                    if let Some(index) = index {
+                        index.incomplete_heights.insert(index_height);
+                    }
+                } else if let Some(bytes) = bytes {
                     // The decoder compares the complete canonical encoding to these bytes as it
                     // streams. Re-encoding here would allocate a second full frame per block.
                     let block = decode_framed_signed_block(bytes).map_err(Error::CodecAttempt)?;
@@ -5044,11 +5195,21 @@ impl Kura {
                     {
                         return Err(Error::CanonicalBlockWireMismatch { height });
                     }
+                    if let (Some(source), Some(walk)) = (&archive, &mut history)
+                        && first_current == Some(height)
+                    {
+                        let parent = archived_parent
+                            .as_ref()
+                            .ok_or(Error::CanonicalBlockWireMismatch { height })?;
+                        source.check_first_current(walk, parent, block.header(), &mut buffer)?;
+                    }
                     // These locators are structural. Queries authenticate the original carrier
                     // against its committed State cut before granting execution authority.
                     if let Some(index) = index {
                         Self::insert_transaction_entrypoint_heights(index, index_height, &block);
                     }
+                } else if first_current == Some(height) {
+                    return Err(Error::CanonicalBlockWireMismatch { height });
                 } else if let Some(index) = index {
                     index.incomplete_heights.insert(index_height);
                 }
@@ -5060,7 +5221,7 @@ impl Kura {
             index.complete = index.incomplete_heights.is_empty()
                 && index.indexed_heights.len() == expected.len();
         }
-        Ok(())
+        Ok(archived_parent)
     }
     #[iroha_logger::log(skip_all)]
     fn receive_blocks_loop(&self, shutdown_signal: &ShutdownSignal) {
@@ -5250,7 +5411,7 @@ impl Kura {
             index
                 .heights_by_entrypoint
                 .get(&hash)
-                .cloned()
+                .map(EntrypointHeights::to_set)
                 .unwrap_or_default()
         });
         if self.prune_recovery_is_required() {
@@ -5533,6 +5694,18 @@ impl Kura {
             ExecutionAttemptError as Attempt, canonical_decode_attempt_error,
         };
         use iroha_data_model::block::SharedSignedBlock;
+        if self.taira_history.as_ref().is_some_and(|archive| {
+            u64::try_from(block_height.get()).is_ok_and(|h| h <= archive.boundary.last_archived)
+        }) {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::Unsupported,
+                    "Taira predecessor bodies require the authenticated archive reader",
+                ),
+                self.active_blocks_dir.lock().clone(),
+            )
+            .into());
+        }
         let reserve =
             || SharedSignedBlock::reserve(budget).map_err(|error| Attempt::Deferred(error.into()));
         if self.prune_recovery_is_required()
@@ -5705,16 +5878,15 @@ impl Kura {
                     Err(error) => {
                         error!(?error, block_index, "Failed to decode block from disk");
                         drop(block_store);
-                        // A caller's nested Norito budget may refuse a valid stored
-                        // frame. That refusal cannot establish persistent corruption
-                        // or revoke native admission for the entire node.
-                        if error.kind() == norito::core::DecodeAttemptErrorKind::Invalid {
+                        // Only a completed byte rejection establishes corruption. A valid
+                        // body can exceed this caller's budget or need an absent key parser.
+                        return Err(canonical_decode_attempt_error(error, |invalid| {
                             self.poison_corrupt_canonical_read(
                                 block_index,
                                 "committed inline block body is not decodable",
                             );
-                        }
-                        return Err(canonical_decode_attempt_error(error, Error::CodecAttempt));
+                            Error::CodecAttempt(invalid)
+                        }));
                     }
                 }
             }
@@ -6012,10 +6184,17 @@ impl Kura {
             .saturating_add(Self::file_len_or_zero(&data_tmp)?)
             .saturating_add(Self::file_len_or_zero(&index_tmp)?))
     }
-    fn block_required_bytes(block: &SignedBlock) -> Result<u64> {
-        let wire = block.canonical_wire()?;
-        let frame = wire.into_vec();
-        let frame_len = u64::try_from(frame.len())?;
+    fn block_required_bytes(
+        block: &SignedBlock,
+        proposal: Option<&mut AppendProposal<'_>>,
+    ) -> Result<u64> {
+        let compared = proposal.as_ref().map(|p| p.compared);
+        let reusable = compared.is_some_and(|p| p.covers_stored_wire(block));
+        let wire = block.canonical_wire_with_proposal(compared)?;
+        let frame_len = u64::try_from(wire.as_framed().len())?;
+        if let Some(proposal) = proposal {
+            proposal.budgeted = reusable.then_some(wire);
+        }
         Ok(frame_len
             .saturating_add(BlockIndex::SIZE)
             .saturating_add(SIZE_OF_BLOCK_HASH))
@@ -6426,7 +6605,7 @@ impl Kura {
         let mut pending_bytes = 0u64;
         for block in pending_blocks {
             pending_bytes = pending_bytes
-                .checked_add(Self::block_required_bytes(&block)?)
+                .checked_add(Self::block_required_bytes(&block, None)?)
                 .ok_or_else(|| {
                     Self::invalid_lane_artifact_error(
                         self.store_root.clone(),
@@ -6482,10 +6661,19 @@ impl Kura {
         self.publish_durable_budget_snapshot(persisted_count, unindexed_bytes);
         Ok((persisted_count, unindexed_bytes))
     }
-    fn check_storage_budget(&self, block: &SignedBlock) -> Result<()> {
+    fn check_storage_budget(
+        &self,
+        block: &SignedBlock,
+        proposal: Option<&mut AppendProposal<'_>>,
+    ) -> Result<()> {
         if self.max_disk_usage_bytes == 0 || self.store_root.as_os_str().is_empty() {
             return Ok(());
         }
+        // Keep the optional handoff local until all quota checks succeed.
+        let mut measured = proposal.as_ref().map(|p| AppendProposal {
+            compared: p.compared,
+            budgeted: None,
+        });
         self.ensure_disk_usage_initialized()?;
         let (persisted_count, unindexed_bytes) = self.persisted_count_and_unindexed_bytes()?;
         let pending = self.pending_block_bytes(persisted_count, unindexed_bytes)?;
@@ -6493,7 +6681,7 @@ impl Kura {
         let required = [
             pending,
             self.membership_storage.pending_bytes(),
-            Self::block_required_bytes(block)?,
+            Self::block_required_bytes(block, measured.as_mut())?,
         ]
         .into_iter()
         .try_fold(used, u64::checked_add)
@@ -6517,6 +6705,9 @@ impl Kura {
                 required,
             });
         }
+        if let (Some(proposal), Some(measured)) = (proposal, measured) {
+            proposal.budgeted = measured.budgeted;
+        }
         Ok(())
     }
     /// Persist the canonical block after checking append capacity and durable ordering.
@@ -6526,7 +6717,16 @@ impl Kura {
     /// conflict with the durable chain, append capacity is unavailable, or canonical
     /// encoding, storage accounting, or durable I/O fails.
     pub fn store_block(&self, block: iroha_data_model::block::SharedSignedBlock) -> Result<()> {
-        let result = self.store_block_durable(&block);
+        self.store_block_with_index_witness(block, None)
+    }
+    /// The global executor may lend its exact output-tree witness to the
+    /// reverse index. Persistence and all capacity checks are unconditional.
+    pub(crate) fn store_block_with_index_witness(
+        &self,
+        block: iroha_data_model::block::SharedSignedBlock,
+        witness: Option<PreparedIndexWitness<'_>>,
+    ) -> Result<()> {
+        let result = self.store_block_durable(&block, witness);
         // This consuming entry point retires its shared handle after the persistence attempt.
         drop(block);
         result
@@ -6615,6 +6815,7 @@ impl Kura {
         path: &Path,
         expected_bytes: &[u8],
         max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<(std::fs::File, StableSidecarMetadata)> {
         let directory = path.parent().ok_or_else(|| {
@@ -6644,10 +6845,32 @@ impl Kura {
             &mut file,
             &metadata,
             expected_bytes,
-            max_bytes,
+            readback,
             kind,
         )?;
         Ok((file, metadata))
+    }
+    /// Reuse the first readback's backing, never its contents. The caller
+    /// already checked the expected length against the object cap. Require
+    /// EOF separately so an oversized suffix cannot grow the readback.
+    #[cfg(not(windows))]
+    fn evidence_bytes_match(
+        reader: &mut impl Read,
+        expected: &[u8],
+        readback: &mut Vec<u8>,
+    ) -> std::io::Result<bool> {
+        readback.clear();
+        reader.take(expected.len() as u64).read_to_end(readback)?;
+        if readback.as_slice() != expected {
+            return Ok(false);
+        }
+        let mut suffix = [0];
+        loop {
+            match reader.read(&mut suffix) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => return result.map(|count| count == 0),
+            }
+        }
     }
     #[allow(clippy::too_many_arguments)]
     #[cfg(not(windows))]
@@ -6658,7 +6881,7 @@ impl Kura {
         file: &mut std::fs::File,
         metadata: &StableSidecarMetadata,
         expected_bytes: &[u8],
-        max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<()> {
         #[cfg(windows)]
@@ -6671,10 +6894,7 @@ impl Kura {
         })?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let mut readback = Vec::with_capacity(expected_bytes.len());
-        std::io::Read::by_ref(&mut *file)
-            .take(u64::try_from(max_bytes)?.saturating_add(1))
-            .read_to_end(&mut readback)
+        let exact = Self::evidence_bytes_match(file, expected_bytes, readback)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
         let opened = secure_file_metadata::from_file(file)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
@@ -6685,7 +6905,7 @@ impl Kura {
                     format!("{kind} disappeared during exact-object binding"),
                 )
             })?;
-        if readback != expected_bytes
+        if !exact
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened)
             || !Self::stable_sidecar_metadata_unchanged(metadata, &current)
             || !Self::progress_mutation_namespace_unchanged(namespace)
@@ -6715,7 +6935,7 @@ impl Kura {
         file: &mut std::fs::File,
         metadata: &StableSidecarMetadata,
         expected_bytes: &[u8],
-        max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<()> {
         #[cfg(windows)]
@@ -6728,10 +6948,7 @@ impl Kura {
         })?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let mut readback = Vec::with_capacity(expected_bytes.len());
-        std::io::Read::by_ref(&mut *file)
-            .take(u64::try_from(max_bytes)?.saturating_add(1))
-            .read_to_end(&mut readback)
+        let exact = Self::evidence_bytes_match(file, expected_bytes, readback)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
         let opened = secure_file_metadata::from_file(file)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
@@ -6742,7 +6959,7 @@ impl Kura {
                     format!("{kind} disappeared after namespace mutation"),
                 )
             })?;
-        if readback != expected_bytes
+        if !exact
             || metadata.canonical_path != current.canonical_path
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened)
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &current.file)
@@ -6765,8 +6982,11 @@ impl Kura {
         }
         Ok(())
     }
+    /// Sync the new temporary file and move it into place without replacement.
+    /// A successful promotion still requires the caller's exact-object check,
+    /// file and namespace barriers, and post-sync readback under the same locks.
     #[cfg(not(windows))]
-    fn publish_bound_noclobber_file_locked(
+    fn promote_bound_noclobber_file_locked(
         &self,
         namespace: &BoundProgressNamespace,
         path: &Path,
@@ -6824,7 +7044,7 @@ impl Kura {
         if let Err(error) = temporary
             .write_all(bytes)
             .and_then(|()| temporary.flush())
-            .and_then(|()| temporary.sync_all())
+            .and_then(|()| iroha_fs::sync_file(&temporary))
         {
             drop(temporary);
             let _ = Self::remove_bound_progress_temp_if_present(namespace, temp_path);
@@ -6851,21 +7071,6 @@ impl Kura {
                 let _ = Self::sync_bound_progress_intent_directories(namespace);
             }
             return Err(Error::IO(error.source, path.to_path_buf()));
-        }
-        Self::sync_bound_evidence_namespace(namespace, kind)?;
-        let persisted = self
-            .read_bound_regular_file_bytes_locked(namespace, path, bytes.len().max(1), kind)?
-            .ok_or_else(|| {
-                Self::invalid_lane_artifact_error(
-                    path.to_path_buf(),
-                    format!("{kind} disappeared after publication"),
-                )
-            })?;
-        if persisted != bytes {
-            return Err(Self::invalid_lane_artifact_error(
-                path.to_path_buf(),
-                format!("{kind} changed during publication"),
-            ));
         }
         Ok(true)
     }
@@ -6961,6 +7166,13 @@ impl Kura {
         &self,
         checkpoint: &crate::state::upgrade_checkpoint::UpgradeCheckpointV1,
     ) -> Result<(), String> {
+        if self
+            .taira_history
+            .as_ref()
+            .is_some_and(|source| source.checkpoint != *checkpoint)
+        {
+            return Err("Taira upgrade checkpoint differs from the audited archive".into());
+        }
         let stored = usize::try_from(checkpoint.height)
             .ok()
             .and_then(NonZeroUsize::new)
@@ -7659,6 +7871,7 @@ impl BlockStore {
             #[cfg(any(test, feature = "iroha-core-tests"))]
             body_read_calls: AtomicUsize::new(0),
             fast_prevalidated_count: None,
+            taira_history: None,
             checkpoint_prefix: None,
             commit_marker_count: 0,
             commit_marker_pending: None,
@@ -7698,20 +7911,25 @@ impl BlockStore {
     fn da_block_path(&self, height: u64) -> PathBuf {
         self.da_blocks_dir.join(format!("{height:020}.norito"))
     }
+    fn da_block_root_metadata(&self) -> Result<SecureMetadata> {
+        let root = &self.path_to_blockchain;
+        let (_, metadata) =
+            Kura::canonical_sidecar_directory_for(root, root)?.ok_or_else(|| {
+                Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "canonical block directory is missing",
+                    ),
+                    root.clone(),
+                )
+            })?;
+        Ok(metadata)
+    }
     fn ensure_da_blocks_dir(&self) -> Result<()> {
         if self.da_blocks_dir.as_os_str().is_empty() {
             return Ok(());
         }
-        let (_, root_before) = Kura::canonical_sidecar_directory_for(
-            &self.path_to_blockchain,
-            &self.path_to_blockchain,
-        )?
-        .ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "canonical block directory is missing"),
-                self.path_to_blockchain.clone(),
-            )
-        })?;
+        let root_before = self.da_block_root_metadata()?;
         match std::fs::create_dir(&self.da_blocks_dir) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -7979,6 +8197,8 @@ impl BlockStore {
         }
         let file = std::fs::OpenOptions::new()
             .read(true)
+            // FlushFileBuffers needs write access even when the stage is unchanged.
+            .write(cfg!(windows))
             .open(&path)
             .map_err(|error| Error::IO(error, path.clone()))?;
         let opened = secure_file_metadata::from_file(&file)
@@ -8481,8 +8701,29 @@ impl BlockStore {
         Ok(())
     }
     fn remove_da_block_file(&self, height: u64) -> Result<()> {
-        self.ensure_da_blocks_dir()?;
         let path = self.da_block_path(height);
+        // Most inline appends have no stale sidecar. Prove absence under the
+        // same canonical root without creating a cache directory or syncing
+        // an unchanged parent. A missing cache must not hide a missing root.
+        let root_before = self.da_block_root_metadata()?;
+        if Kura::regular_sidecar_metadata_for(&self.path_to_blockchain, &path, &self.da_blocks_dir)?
+            .is_none()
+        {
+            let root_after = self.da_block_root_metadata()?;
+            if !Kura::sidecar_metadata_same_object(&root_before, &root_after) {
+                return Err(Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "canonical block directory changed during DA cache lookup",
+                    ),
+                    self.path_to_blockchain.clone(),
+                ));
+            }
+            return Ok(());
+        }
+        // For a real removal preserve the parent barrier and bind the target
+        // again after it, before unlinking and syncing the cache directory.
+        self.ensure_da_blocks_dir()?;
         let Some(before) = Kura::regular_sidecar_metadata_for(
             &self.path_to_blockchain,
             &path,
@@ -9223,7 +9464,8 @@ impl BlockStore {
     /// Make the published marker and its directory entry durable. `fresh` is the temporary
     /// this writer created and synced, with its post-sync metadata, when the rename just
     /// published it. The file barrier repeats only when the published object is not
-    /// provably that already-durable descriptor; the directory barrier always runs.
+    /// provably that already-synced descriptor; the directory barrier always runs, and makes
+    /// every file ordered before it on this device durable.
     fn sync_commit_marker_file_after(
         path: &Path,
         parent: &Path,
@@ -9389,7 +9631,7 @@ impl BlockStore {
                 temporary
                     .write_all(&bytes)
                     .and_then(|()| temporary.flush())
-                    .and_then(|()| temporary.sync_all())
+                    .and_then(|()| iroha_fs::sync_file_before_rename(&temporary))
                     .map_err(|error| Error::IO(error, temporary_path.clone()))?;
                 // Only Unix compares the retained descriptor; elsewhere it closes here.
                 secure_file_metadata::from_file(&temporary)
@@ -9879,7 +10121,8 @@ impl BlockStore {
         if !self.fsync.is_due(now, force) {
             return Ok(());
         }
-        // Sync index last so the commit marker only advances after data/hashes/index are durable.
+        // Sync index last so the commit marker only advances after data/hashes/index. A pending
+        // marker makes them durable with its own final sync; without one they sync by themselves.
         self.sync_target(FsyncTarget::Data, Self::ensure_data_file)?;
         self.sync_target(FsyncTarget::Hashes, Self::ensure_hashes_file)?;
         self.sync_target(FsyncTarget::Index, Self::ensure_index_file)?;
@@ -9977,7 +10220,14 @@ impl BlockStore {
         open: impl Fn(&mut Self) -> Result<&mut FileWrap>,
     ) -> Result<()> {
         let start = Instant::now();
-        let result = open(self)?.try_io(|inner| inner.sync_data());
+        let marker_follows = self.commit_marker_pending.is_some();
+        let result = open(self)?.try_io(|inner| {
+            if marker_follows {
+                order_before_marker(inner)
+            } else {
+                inner.sync_data()
+            }
+        });
         match result {
             Ok(()) => {
                 self.fsync_telemetry.record_success(target, start.elapsed());
@@ -10813,7 +11063,7 @@ impl BlockStore {
         // Borrow the original body through the same writer; offline persistence
         // needs neither a cloned execution graph nor a new shared control.
         let start_height = self.read_index_count()?;
-        self.append_block_batch_at(start_height, &[block], 0)
+        self.append_block_batch_at(start_height, &[block], 0, None)
     }
     /// Append multiple blocks to the chain in a single I/O batch.
     ///
@@ -10828,14 +11078,62 @@ impl BlockStore {
         blocks: &[iroha_data_model::block::SharedSignedBlock],
     ) -> Result<()> {
         let start_height = self.read_index_count()?;
-        self.append_block_batch_at(start_height, blocks, 0)
+        self.append_block_batch_at(start_height, blocks, 0, None)
     }
+    // With the exclusive writer still held, a successful inline append
+    // normally establishes the exact data and index lengths itself. Only
+    // trust the same open regular file after write and flush. A stale tail,
+    // failed observation or staged rewrite keeps the original resize and
+    // its error. This is never a substitute for a journal or marker sync.
+    fn finish_append_extent(file: &std::fs::File, end: u64, staged: bool) -> std::io::Result<()> {
+        if !staged
+            && file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == end)
+        {
+            return Ok(());
+        }
+        file.set_len(end)
+    }
+
+    // A single hash at the exact end of an unstaged journal can extend the
+    // regular file with its write. Under this same exclusive writer, every
+    // other shape still needs the resize before any bytes are overwritten.
+    fn write_hash_extent(
+        file: &mut std::fs::File,
+        start: u64,
+        end: u64,
+        staged: bool,
+        write_hashes: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let extend = !staged
+            && end.checked_sub(start) == Some(SIZE_OF_BLOCK_HASH)
+            && file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == start);
+        if !extend {
+            file.set_len(end)?;
+        }
+        let result = file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| write_hashes(file))
+            .and_then(|()| file.flush());
+        if extend && result.is_err() {
+            // Restore the pre-sized extent on a failed or short write. No
+            // index or marker can advance on either error. A crash before
+            // this point leaves only an unpublished suffix for strict init.
+            file.set_len(end)?;
+        }
+        result
+    }
+
     #[allow(clippy::too_many_lines)]
     fn append_block_batch_at<B: core::ops::Deref<Target = SignedBlock>>(
         &mut self,
         start_height: u64,
         blocks: &[B],
         max_disk_usage_bytes: u64,
+        mut proposal: Option<AppendProposal<'_>>,
     ) -> Result<()> {
         if blocks.is_empty() {
             return Ok(());
@@ -10882,7 +11180,22 @@ impl BlockStore {
                 block_idx = idx,
                 "append_block_batch encoding block"
             );
-            let wire = block.canonical_wire()?;
+            // Only a single immutable carrier can consume the exact frame
+            // counted by this same store. Discard a miss before re-encoding.
+            let budgeted = proposal.as_mut().and_then(|p| {
+                p.budgeted.take().filter(|wire| {
+                    blocks.len() == 1
+                        && p.compared.covers_stored_wire(block)
+                        && wire.payload().len() as u64 <= norito::core::max_archive_len()
+                })
+            });
+            let wire = if let Some(wire) = budgeted {
+                #[cfg(test)]
+                APPEND_FRAME_REUSES.set(APPEND_FRAME_REUSES.get() + 1);
+                wire
+            } else {
+                block.canonical_wire_with_proposal(proposal.as_ref().map(|p| p.compared))?
+            };
             let frame = wire.into_vec();
             let frame_len = u64::try_from(frame.len())?;
             frames.push(frame);
@@ -10972,19 +11285,24 @@ impl BlockStore {
             );
             data_file.try_io(|file| {
                 file.seek(SeekFrom::Start(end_pos))?;
-                file.set_len(end_pos)
+                Self::finish_append_extent(file, end_pos, rewrite_stage.is_some())
             })?;
             let hashes_file = self.ensure_hashes_file()?;
             let start_location = start_height * SIZE_OF_BLOCK_HASH;
             let new_hashes_len = start_location + SIZE_OF_BLOCK_HASH * u64::try_from(blocks.len())?;
-            hashes_file.try_io(|file| file.set_len(new_hashes_len))?;
             hashes_file.try_io(|file| {
-                file.seek(SeekFrom::Start(start_location))?;
-                for hash in &hashes {
-                    file.write_all(hash.as_ref())?;
-                }
-                file.flush()?;
-                Ok(())
+                Self::write_hash_extent(
+                    file,
+                    start_location,
+                    new_hashes_len,
+                    rewrite_stage.is_some(),
+                    |file| {
+                        for hash in &hashes {
+                            file.write_all(hash.as_ref())?;
+                        }
+                        Ok(())
+                    },
+                )
             })?;
             debug!(
                 start_height,
@@ -11004,8 +11322,7 @@ impl BlockStore {
                     file.write_all(&bytes)?;
                 }
                 file.flush()?;
-                file.set_len(new_index_len)?;
-                Ok(())
+                Self::finish_append_extent(file, new_index_len, rewrite_stage.is_some())
             })?;
             debug!(
                 start_height,

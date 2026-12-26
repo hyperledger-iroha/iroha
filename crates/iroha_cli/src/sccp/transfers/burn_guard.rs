@@ -2,10 +2,10 @@
 
 use super::*;
 use iroha::data_model::{
-    account::{AccountId, controller::AccountController},
+    account::{AccountClass, AccountController, AccountId},
     crypto_admission_policy::CryptoAdmissionPolicyV1,
     parameter::Parameters,
-    prelude::FindParameters,
+    prelude::{FindAccountController, FindParameters},
     sccp::{light_client::SccpLightClientV1, registry::SccpRouteRevisionV1},
 };
 use iroha_sccp::light_client::{
@@ -58,7 +58,15 @@ fn require_horizon(
 
 /// The recipient decodes to a canonical account whose every controller key the cut's ordinary
 /// crypto admission policy allows (§7.2 step 1).
-fn require_controller(recipient: &[u8], policy: &CryptoAdmissionPolicyV1) -> Result<AccountId> {
+///
+/// A multisig recipient's members are not in its ID: `controller_record` reads the recipient's
+/// controller record, and a recipient without one is refused because the chain would bounce it
+/// (`specs/account_id_commitment.md` section 6.8).
+fn require_controller(
+    recipient: &[u8],
+    policy: &CryptoAdmissionPolicyV1,
+    controller_record: impl FnOnce(&AccountId) -> Result<AccountController>,
+) -> Result<AccountId> {
     ensure!(
         recipient.len() <= 1024,
         "recipient exceeds the SCCP 1024-byte bound"
@@ -69,20 +77,29 @@ fn require_controller(recipient: &[u8], policy: &CryptoAdmissionPolicyV1) -> Res
         address.canonical_bytes()? == recipient,
         "recipient is not canonical"
     );
-    let check = |key: &iroha_crypto::PublicKey| -> Result<()> {
-        let algorithm = key.try_algorithm()?;
+    let check = |algorithm: iroha_crypto::Algorithm| -> Result<()> {
         ensure!(
             policy.allows(algorithm),
             "recipient signing algorithm is not admitted"
         );
         Ok(())
     };
-    match account.controller() {
-        AccountController::Single(key) => check(key)?,
-        AccountController::Multisig(policy) => {
-            for member in policy.members() {
-                check(member.public_key())?;
+    match account.class() {
+        AccountClass::Multisig => {
+            let record = controller_record(&account).map_err(|error| {
+                eyre!("multisig recipient has no controller record on this chain: {error}")
+            })?;
+            let members = account
+                .bind_signer_policy(record.multisig_policy())
+                .ok()
+                .flatten()
+                .ok_or_else(|| eyre!("recipient controller record does not bind the recipient"))?;
+            for member in members.members() {
+                check(member.public_key().try_algorithm()?)?;
             }
+        }
+        AccountClass::SingleKey | AccountClass::Protocol => {
+            check(account.single_key_algorithm()?)?;
         }
     }
     Ok(account)
@@ -108,10 +125,8 @@ fn weak_subjectivity_bound(
     let profile = profiles
         .ton_for(client.params.network)
         .ok_or_else(|| eyre!("missing TON profile"))?;
-    u64::from(epoch.stake_held_for)
-        .checked_mul(1000)
-        .and_then(|held| held.checked_sub(profile.freshness_margin_ms))
-        .filter(|bound| *bound > 0)
+    profile
+        .freshness_after_round_ms(epoch.stake_held_for)
         .ok_or_else(|| eyre!("TON retained stake does not cover its freshness margin"))
 }
 
@@ -139,8 +154,8 @@ pub(super) fn preflight(
         .ok_or_else(|| eyre!("burn revision is absent"))?;
     require_route(revision, original.forgery_max(&capabilities)?)?;
     let profiles = original.light_client_profiles(client)?;
-    let detail = client.sccp().light_client(network)?;
-    let sets = client.sccp().light_client_sets(network)?;
+    let detail = client.sccp().light_client(network.source_chain())?;
+    let sets = client.sccp().light_client_sets(network.source_chain())?;
     let mut newest = sets
         .iter()
         .filter(|set| set.set_id == detail.light_client.head.latest_set_id);
@@ -161,19 +176,27 @@ pub(super) fn preflight(
         vec![newest_set.clone()],
         vec![],
     );
-    let deadline = weak_subjectivity_deadline_ms_with_profiles(&profiles, replay.state(), network)?;
+    let deadline = weak_subjectivity_deadline_ms_with_profiles(
+        &profiles,
+        replay.state(),
+        network.source_chain(),
+    )?;
     let now = wall_clock_ms().max(original_time);
     require_horizon(
         &detail.light_client,
         now,
         deadline,
         bound,
-        profiles.supported_until_ms(network),
+        profiles.supported_until_ms(network.source_chain()),
     )?;
     // The admission policy is the cut's own `world.parameters` cell, never a node's report.
     let parameters: Parameters = client.client().query_single(FindParameters)?;
     let policy = original.crypto_admission_policy(&parameters)?;
-    require_controller(recipient, &policy)?;
+    require_controller(recipient, &policy, |account| {
+        Ok(client
+            .client()
+            .query_single(FindAccountController::new(account.clone()))?)
+    })?;
     Ok(vec![
         freshness,
         flows::evidence("taira.original_burn_route", revision)?,

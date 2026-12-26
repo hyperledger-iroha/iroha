@@ -70,8 +70,10 @@ const _: () = assert!(
     BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1
         == SERVICE_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1
 );
-const CANONICAL_AUTH_VARY_V1: &str =
-    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness";
+const CANONICAL_AUTH_VARY_V1: &str = concat!(
+    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, ",
+    "X-Iroha-Witness, X-Iroha-Public-Key"
+);
 static BILLING_MANAGER_ROLE_ID_V1: LazyLock<RoleId> = LazyLock::new(|| {
     SORAFS_BILLING_MANAGER_ROLE_V1
         .parse()
@@ -1239,6 +1241,7 @@ mod tests {
             "X-Iroha-Timestamp-Ms",
             "X-Iroha-Nonce",
             "X-Iroha-Witness",
+            "X-Iroha-Public-Key",
         ] {
             assert!(vary.contains(header), "missing {header}");
         }

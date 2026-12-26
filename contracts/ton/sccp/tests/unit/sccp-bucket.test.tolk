@@ -138,7 +138,10 @@ get fun `test unsolicited consume tails cannot reach recovery forwarding or mint
                         .endCell(),
                 }),
             );
-            expect(sent).toHaveTx({ to: dest, success: false });
+            // the bucket throws; the minter refuses this message, which cannot
+            // bounce, without aborting (§5.3.5)
+            val code = computeExitOf(sent.findTransaction({ to: dest })!);
+            expect((code != 0) & (code != 1)).toBeTrue();
             expect(
                 sent.findTransaction<SccpRecoveryAck>({ to: env.minter.address }) == null,
             ).toBeTrue();

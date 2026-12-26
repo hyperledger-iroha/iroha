@@ -55,7 +55,7 @@ def native_payload(result, request, ready, vector):
     participants = request['participants']
     control.require(type(participants) is int and participants in (2, 3, 4, 8, 16),
                     'native benchmark participant count is invalid')
-    for key in ('mandatory_signed_rs16_da', 'authenticated_private_settlement_route_control'):
+    for key in ('mandatory_signed_rs16_da_rbc', 'authenticated_private_settlement_route_control'):
         control.require(result[key] is True, 'native benchmark disabled required consensus evidence')
     control.unsigned(result['signed_rs16_da_observations'])
     control.require(result['signed_rs16_da_observations'] >= runner.minimum_signed_rs16_da_observations(participants)
@@ -77,11 +77,30 @@ def native_payload(result, request, ready, vector):
                        else ('global_finality', 'end_to_end'))
     control.exact(stages, set(expected_stages), 'native benchmark stages')
     for duration in stages.values():
-        control.require(type(duration) in (int, float) and math.isfinite(duration) and 0 <= duration <= 2**53-1,
-                        'native benchmark stage is not a finite nonnegative duration')
-    control.require(stages['end_to_end'] > 0
-                    and all(duration <= stages['end_to_end'] for duration in stages.values()),
+        control.require(type(duration) in (int, float) and 0 < duration <= 2**53-1 and math.isfinite(duration),
+                        'native benchmark stage must be a finite positive duration')
+    total = stages['end_to_end']
+    control.require(all(duration <= total for duration in stages.values()),
                     'native benchmark stage exceeds its end-to-end interval')
+    if profile == 'private':
+        # The one-call journal measures contiguous intervals from availability
+        # through the verified receipt. The upload timer runs from proof
+        # completion to the last promotion and can overlap Prepare. Auditors
+        # receive certificates at availability. Their observations can overlap
+        # across legs.
+        after_available = math.fsum(stages[key] for key in (
+            'prepare', 'prepare_registration', 'commit', 'global_finality'))
+        after_proof = total - stages['proof_generation']
+        gap = after_proof - after_available
+        # Each Rust stage_ms independently converts Duration to f64 seconds
+        # then multiplies by 1000. Allow roundoff at the scale of the total.
+        tolerance = 16 * math.ulp(total)
+        upload = stages['restricted_upload_availability']
+        control.require(-tolerance <= gap <= upload + tolerance and upload <= after_proof + tolerance,
+                        'native benchmark proof, availability and journal intervals disagree')
+        control.require(max(stages['auditor_response'], stages['committee_verification'])
+                        <= after_available + tolerance,
+                        'native benchmark observer exceeds the availability-to-receipt interval')
     for key in ('proof_bytes', 'receipt_bytes', 'storage_growth_bytes'):
         control.unsigned(payload[key])
     control.require(payload['receipt_bytes'] > 0 and (payload['proof_bytes'] > 0 if profile == 'private'
@@ -169,7 +188,7 @@ class SessionSemantics:
         control.require(measured['cpu_time_ns'] > 0 and measured['sampled_peak_rss_bytes'] > 0
                         and packet['window_ip_bytes'] > 0, 'benchmark has no measured CPU/RSS/network work')
         control.require(self.records.read(reference) == raw, 'measurement window changed during replay')
-        return measured, packet
+        return measured, packet, window['boundaries']
 
     def _derive(self, native_raw, request_raw, *, native_ref, measurement_window, ready, attempt, verification):
         request = control.decode(request_raw)
@@ -181,9 +200,25 @@ class SessionSemantics:
                         'native vector execution evidence changed')
         result = terminal['outcome']['result']
         payload = native_payload(result, request, ready, vector)
-        resource, packet = self._window(measurement_window, attempt, ready)
+        # Rust times the whole attempt around either profile and truncates
+        # elapsed_ms with Duration::as_millis(). Stage times retain fractions.
+        end_to_end_ms = payload['stages_ms']['end_to_end']
+        worker_limit_ms = terminal['elapsed_ms'] + 1
+        control.require(end_to_end_ms < worker_limit_ms,
+                        'native elapsed time cannot cover the measured worker duration')
+        resource, packet, clock = self._window(measurement_window, attempt, ready)
+        # The worker waits for both acknowledgements. The adapter publishes
+        # the baseline before sending measurement_begin. Its begin_written_ns
+        # is sampled after the write and may already be inside the timed call.
+        window_ns = clock['finished_received_ns'] - clock['baseline_published_ns']
+        window_ms = window_ns / 1_000_000
+        control.require(end_to_end_ms <= window_ms + 8 * math.ulp(window_ms),
+                        'end-to-end interval exceeds the adapter measurement interval')
+        handshake_ns = clock['resources_finished_ns'] - clock['ready_received_ns']
+        control.require(handshake_ns < worker_limit_ms * 1_000_000,
+                        'adapter handshake exceeds the enclosing worker duration')
         metrics = {'stages_ms': payload['stages_ms'],
-            'throughput_bundles_per_second': 1000/payload['stages_ms']['end_to_end'],
+            'throughput_bundles_per_second': 1000/end_to_end_ms,
             'cpu_seconds': resource['cpu_time_ns']/1e9, 'peak_rss_bytes': resource['sampled_peak_rss_bytes'],
             'network_bytes': packet['window_ip_bytes'],
             **{key: payload[key] for key in ('proof_bytes', 'receipt_bytes', 'storage_growth_bytes')}}
@@ -200,7 +235,7 @@ class SessionSemantics:
             'network_counting_unit': packet['counting_unit'],
             'rss_observation': 'sampled_aggregate_peak', **provenance}
         response = {**identity, **environment, **provenance, 'kind': 'benchmark', 'passed': True,
-            **{key: result[key] for key in ('mandatory_signed_rs16_da', 'signed_rs16_da_observations',
+            **{key: result[key] for key in ('mandatory_signed_rs16_da_rbc', 'signed_rs16_da_observations',
                                           'authenticated_private_settlement_route_control', 'process_inventory')},
             'payload': {**payload, **metrics}}
         return response, sample

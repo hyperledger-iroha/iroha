@@ -9,6 +9,8 @@ use iroha_data_model::sumeragi_finality::keyed_state::{
     KeyedStateBuilderV1, KeyedStateError, KeyedStateTreeV1, StateKeyV1,
 };
 
+use std::alloc::Layout;
+
 mod carrier;
 
 /// Keep resource refusal distinct from source or schema divergence.
@@ -27,9 +29,53 @@ pub(in crate::state) enum KeyedCaptureError {
     /// Original carrier codec refusal, retained until the execution boundary classifies it.
     #[error("keyed carrier codec: {0}")]
     Codec(#[source] norito::core::DecodeAttemptError),
-    /// Original local allocation owner for a carrier projection.
-    #[error("keyed carrier projection deferred: {0}")]
+    /// Original local allocation owner for a keyed projection.
+    #[error("keyed projection deferred: {0}")]
     Deferred(#[source] crate::execution_attempt::ExecutionDeferred),
+}
+
+/// The radix API borrows an owned key. Its table and bare-key scratch live on the
+/// same execution pool as the captured journal, including during a cold restore.
+struct FundedKey {
+    key: StateKeyV1,
+    _reservation: iroha_allocation::AllocationReservation,
+}
+
+impl FundedKey {
+    fn new(
+        table_id: &str,
+        bytes: &[u8],
+        budget: &AllocationBudget,
+    ) -> Result<FundedKey, KeyedCaptureError> {
+        let table_layout = Layout::array::<u8>(table_id.len())
+            .map_err(|_| KeyedCaptureError::SourceMismatch("unrepresentable State table".into()))?;
+        let key_layout = Layout::array::<u8>(bytes.len())
+            .map_err(|_| KeyedCaptureError::SourceMismatch("unrepresentable State key".into()))?;
+        let reservation = budget
+            .try_reserve_layouts([table_layout, key_layout])
+            .map_err(|original| KeyedCaptureError::Deferred(original.into()))?;
+        let mut table = String::new();
+        table
+            .try_reserve_exact(table_id.len())
+            .map_err(|original| {
+                KeyedCaptureError::Deferred(
+                    iroha_allocation::AllocatorRefusal::from_vec_reserve(original, table_layout)
+                        .into(),
+                )
+            })?;
+        table.push_str(table_id);
+        let mut key = Vec::new();
+        key.try_reserve_exact(bytes.len()).map_err(|original| {
+            KeyedCaptureError::Deferred(
+                iroha_allocation::AllocatorRefusal::from_vec_reserve(original, key_layout).into(),
+            )
+        })?;
+        key.extend_from_slice(bytes);
+        Ok(FundedKey {
+            key: StateKeyV1 { table, key },
+            _reservation: reservation,
+        })
+    }
 }
 
 impl Collector {
@@ -62,15 +108,12 @@ impl Collector {
                     .schema
                     .check_key(field.id, row.key.bytes())
                     .map_err(|_| KeyedCaptureError::SourceMismatch(field.id.into()))?;
-                let key = StateKeyV1 {
-                    table: field.id.into(),
-                    key: row.key.bytes().to_vec(),
-                };
+                let key = FundedKey::new(field.id, row.key.bytes(), self.budget())?;
                 let value = row
                     .value
                     .as_ref()
                     .ok_or_else(|| KeyedCaptureError::SourceMismatch(field.id.into()))?;
-                builder.push(&key, value.bytes())?;
+                builder.push(&key.key, value.bytes())?;
             }
         }
         if installed != schema.schema.tables().len() {
@@ -105,17 +148,14 @@ impl Collector {
                 if new.key.bytes() != bytes || schema.schema.check_key(field.id, bytes).is_err() {
                     return Err(KeyedCaptureError::SourceMismatch(field.id.into()));
                 }
-                let key = StateKeyV1 {
-                    table: field.id.into(),
-                    key: bytes.to_vec(),
-                };
+                let key = FundedKey::new(field.id, bytes, self.budget())?;
                 let before = old.value.as_ref().map(Frame::bytes);
                 let after = new.value.as_ref().map(Frame::bytes);
-                if predecessor.get(&key) != before {
+                if predecessor.get(&key.key) != before {
                     return Err(KeyedCaptureError::SourceMismatch(field.id.into()));
                 }
                 if before != after {
-                    next.replace(&key, after)?;
+                    next.replace(&key.key, after)?;
                 }
             }
         }
@@ -143,15 +183,12 @@ pub(in crate::state) fn verify_keyed_execution_policy(
     policies.executing = true;
     super::policies::append(fields, &mut policies)?;
     for field in policies.fields.as_slice() {
-        let key = StateKeyV1 {
-            table: field.id.into(),
-            key: Vec::new(),
-        };
+        let key = FundedKey::new(field.id, &[], policies.budget())?;
         let [row] = field.current.as_slice() else {
             return Err(KeyedCaptureError::SourceMismatch(field.id.into()));
         };
         if row.value.as_ref().map(Frame::bytes).is_none()
-            || predecessor.get(&key) != row.value.as_ref().map(Frame::bytes)
+            || predecessor.get(&key.key) != row.value.as_ref().map(Frame::bytes)
         {
             return Err(KeyedCaptureError::SourceMismatch(field.id.into()));
         }
@@ -239,5 +276,36 @@ fn capture_image(
         } else {
             output.build_keyed(schema, budget)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyed_scratch_refuses_before_copy_and_refunds_the_original_pool() {
+        let table = "state.transactions.current";
+        let bytes = [0x45; 32];
+        let demand = table.len() + bytes.len();
+        let budget = AllocationBudget::new(demand);
+        let occupied = budget.try_reserve_bytes(1).unwrap();
+        assert!(matches!(
+            FundedKey::new(table, &bytes, &budget),
+            Err(KeyedCaptureError::Deferred(original)) if original.allocation_refusal().is_some()
+        ));
+        assert_eq!(budget.reserved_bytes(), 1);
+        drop(occupied);
+        let exact = FundedKey::new(table, &bytes, &budget).unwrap();
+        assert_eq!(exact.key.key, bytes);
+        assert_eq!(exact.key.table, table);
+        assert_eq!(budget.reserved_bytes(), demand);
+        drop(exact);
+        assert_eq!(budget.reserved_bytes(), 0);
+        let cell = FundedKey::new("state.network_id", &[], &budget).unwrap();
+        assert_eq!(budget.reserved_bytes(), cell.key.table.len());
+        assert!(cell.key.key.is_empty());
+        drop(cell);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }

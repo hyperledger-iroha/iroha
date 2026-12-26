@@ -1,5 +1,5 @@
 /** Complete public game and application value catalog over the shared exact codec engine. */
-import { GAME_INSTRUCTION_SCHEMAS_V1, GAME_INSTRUCTION_VECTORS_V1 } from './noritoGameInstructionCodecs.js';
+import { GAME_INSTRUCTION_SCHEMAS_V1, GAME_INSTRUCTION_VECTORS_V1, validateGameInstructionRecordV1 } from './noritoGameInstructionCodecs.js';
 import { createNoritoGameEngine } from "./noritoGameEngine.js";
 import { CLASSED_RACE_SCHEMAS_V1, CLASSED_RACE_VECTORS_V1, CLASSED_RACE_CLASSES_V1,
   CLASSED_RACE_TRACKS_V1, validateClassedRaceScalarsV1, validateClassedRaceRecordV1 } from "./noritoClassedRaceSchemas.js";
@@ -45,11 +45,17 @@ const SCHEMAS = Object.freeze({
   GameAdmissionBodyV1: fields("version:u16 participants:admissionParticipants wagers:admissionWagers resources:admissionResources"),
   GameAdmissionCommitmentV1: fields("session_id:hash admission:GameAdmissionBodyV1"),
   GameSessionEventV1: fields("session_id:hash revision:u64 phase:u8 dispute_root:hash payout_claims:gameClaims item_stakes:gameItems resources:records terminal_at_height:optionalU64"),
+  // Application payloads have their own schemas. The registered game envelopes stay fixed.
+  ArenaTermsV1: fields("minimum_deposit:quantity parameters:opaque"),
+  ArenaParticipantV1: fields("deposit:quantity data:opaque"),
+  GamePayoutAllocationV1: fields("slot:u8 amount:quantity"),
+  ArenaResultV1: fields("allocations:arenaAllocations result:opaque"),
   GamePayoutClaimV1: fields("slot:u8 amount:quantity remaining:quantity")
 });
 const VECTORS = Object.freeze({
   ...GAME_INSTRUCTION_VECTORS_V1,
   ...CLASSED_RACE_VECTORS_V1,
+  arenaAllocations: ["GamePayoutAllocationV1", 32],
   gameClaims: ["GamePayoutClaimV1", 32],
   admissionParticipants: ["GameAdmissionParticipantV1", 32],
   admissionWagers: ["GameAdmissionWagerV1", 32],
@@ -98,6 +104,7 @@ function validateAdmission(value) {
   }
 }
 function validateRecord(name, value) {
+  if (Object.hasOwn(GAME_INSTRUCTION_SCHEMAS_V1, name)) return validateGameInstructionRecordV1(name, value);
   validateClassedRaceRecordV1(name, value);
   if (name === "GameVerificationRequestV1") {
     if (Number(value.version) !== 1) throw new RangeError("GameVerificationRequestV1.version must be 1");
@@ -106,10 +113,23 @@ function validateRecord(name, value) {
     }
   }
   if (name === "GameAdmissionBodyV1") validateAdmission(value);
+  if (name === "GamePayoutAllocationV1") {
+    if (Number(value.slot) >= 32) throw new RangeError("Arena allocation slot must be in 0..31");
+    // The Quantity codec has already rejected negatives and noncanonical decimals.
+    if (value.amount === "0" || value.amount === 0n || value.amount.mantissa === 0n) {
+      throw new RangeError("Arena allocation amount must be positive");
+    }
+  }
+  if (name === "ArenaResultV1") {
+    for (let i = 1; i < value.allocations.length; i++) {
+      if (Number(value.allocations[i].slot) <= Number(value.allocations[i - 1].slot)) {
+        throw new RangeError("Arena allocation slots must be strictly increasing");
+      }
+    }
+  }
 
-  if ((name === "RaceRulesV1" || name === "GameManifestV1" || name === "ExecutionProofEnvelopeV1") && Number(value.version) !== 1) throw new RangeError(`${name}.version must be 1`);
+  if (name === "RaceRulesV1" && Number(value.version) !== 1) throw new RangeError(`${name}.version must be 1`);
   if (name === "RaceRulesV1" && (Number(value.max_racers) < 2 || Number(value.max_racers) > 8)) throw new RangeError("RaceRulesV1.max_racers must be 2..8");
-  if (name === "GameManifestV1" && (Number(value.max_participants) === 0 || Number(value.batch_ticks) === 0 || Number(value.max_ticks) === 0 || Number(value.max_input_bytes) === 0)) throw new RangeError("Game manifest bounds must be positive");
   if (name.startsWith("Race") && Object.hasOwn(value, "slot") && Number(value.slot) > 7) throw new RangeError(`${name}.slot must be 0..7`);
   for (const field of ["tick", "ticks", "start_tick"]) if (name.startsWith("Race") && Object.hasOwn(value, field) && Number(value[field]) > 8100) throw new RangeError(`${name}.${field} exceeds the race tick limit`);
   if (name === "RaceInputRevealV1" && value.controls.length !== 6) throw new RangeError("Race input reveals require exactly six controls");

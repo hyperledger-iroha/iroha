@@ -240,9 +240,11 @@ fn artifact_signed_five_kind_manifest_requires_exact_genesis_programs_and_profil
             .external_transactions()
             .next()
             .unwrap()
-            .authority()
-            .try_signatory()
-            .unwrap()
+            .bound_authority_witness()
+            .expect("the fixture witness binds its genesis authority")
+            .view()
+            .single_public_key()
+            .expect("the genesis signing key decodes")
             .to_string();
         for (name, bytes) in [
             ("scheme.norito", scheme.to_canonical_bytes().unwrap()),

@@ -1,6 +1,7 @@
 //! One-owner-per-seat genesis DKG relay for the signed public-reset deployment.
 
 use super::*;
+use crate::owned_process_group::OwnedProcessGroup;
 use iroha_core::beacon::{
     GlobalThresholdBeaconDkgSnapshotV1, RetainedGlobalThresholdBeaconDkgFinalizationV1,
 };
@@ -14,7 +15,7 @@ use std::{
     os::{
         fd::{AsFd as _, AsRawFd as _, OwnedFd},
         unix::{
-            fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+            fs::{OpenOptionsExt as _, PermissionsExt as _},
             process::CommandExt as _,
         },
     },
@@ -24,7 +25,6 @@ use std::{
 const KEY_FD: i32 = 198;
 const PUBLIC_FD: i32 = 201;
 const FINALITY_FD: i32 = 202;
-const MAX_PROOF_FRAME: usize = 4 * 1024 * 1024;
 
 /// Prepare a descriptor-only config, unlinking before any private bytes are written.
 fn private_config_file(root: &Path, config: &[u8]) -> Result<File> {
@@ -42,20 +42,19 @@ fn private_config_file(root: &Path, config: &[u8]) -> Result<File> {
 }
 
 struct SeatChild {
-    child: Child,
+    /// The seat process until it has completed and is reaped.
+    process: Option<OwnedProcessGroup>,
     public_writer: File,
     finality_writer: File,
     config_file: File,
     _config_root: tempfile::TempDir,
     attempt_path: PathBuf,
-    complete: bool,
 }
 
 impl Drop for SeatChild {
     fn drop(&mut self) {
-        if !self.complete {
-            let _ = terminate_owned_child(&mut self.child);
-        }
+        // End the seat before its config is cleared.
+        drop(self.process.take());
         let _ = self.config_file.set_len(0);
         let _ = self.config_file.sync_all();
     }
@@ -145,8 +144,7 @@ impl SeatChild {
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log("stdout.log")?))
-            .stderr(Stdio::from(log("stderr.log")?))
-            .process_group(0);
+            .stderr(Stdio::from(log("stderr.log")?));
         unsafe {
             command.pre_exec(move || {
                 for fd in [KEY_FD, PUBLIC_FD, FINALITY_FD] {
@@ -159,14 +157,14 @@ impl SeatChild {
                 Ok(())
             });
         }
-        let child = command.spawn()?;
+        let process = OwnedProcessGroup::spawn(&mut command)?;
         drop(private);
         drop(public);
         drop(finality);
         drop(public_reader);
         drop(finality_reader);
         Ok(Self {
-            child,
+            process: Some(process),
             public_writer,
             finality_writer,
             config_file,
@@ -175,12 +173,14 @@ impl SeatChild {
                 "attempt-{}-seat-{signer_index}",
                 hex::encode(session.attempt_id)
             )),
-            complete: false,
         })
     }
 
     fn poll(&mut self) -> Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
+        let process = self.process.as_mut();
+        let status = process
+            .ok_or_else(|| eyre!("genesis DKG seat was already reaped"))?
+            .exit_status()?;
         if status.is_some_and(|value| !value.success()) {
             return Err(eyre!(
                 "one genesis DKG seat failed; its attempt remains consumed"
@@ -246,7 +246,8 @@ pub(super) struct GenesisRelay {
     state: GlobalThresholdBeaconDkgStateV1,
     children: Vec<SeatChild>,
     verifier: SumeragiFinalityVerifier,
-    proofs: Vec<SumeragiFinalityProof>,
+    journal: NativeFinalityJournal,
+    proofs: Vec<NativeFinalityJournal>,
     deadline: Instant,
 }
 
@@ -272,6 +273,11 @@ impl GenesisRelay {
             )?,
             children: Vec::with_capacity(4),
             verifier,
+            journal: NativeFinalityJournal {
+                blocks: vec![NativeFinalityArtifact {
+                    block_wire: first_finality.block_wire.clone(),
+                }],
+            },
             proofs: Vec::with_capacity(3),
             deadline,
         })
@@ -393,7 +399,12 @@ impl GenesisRelay {
         Ok(())
     }
 
-    pub(super) fn advance(&mut self, height: u64, proof: &SumeragiFinalityProof) -> Result<()> {
+    pub(super) fn advance(
+        &mut self,
+        height: u64,
+        proof: &SumeragiFinalityProof,
+        path: &Path,
+    ) -> Result<()> {
         if height != self.session.start_height + u64::try_from(self.proofs.len() + 1)?
             || proof.block_header.height().get() != height
             || height > self.session.acceptances_end_height
@@ -401,16 +412,29 @@ impl GenesisRelay {
             return Err(eyre!("genesis phase finality is replayed or discontinuous"));
         }
         self.verifier.verify(proof)?;
-        let bytes = norito::encode_canonical(proof)?;
+        // Each native child authenticates H1 through the new tip. Retain and
+        // broadcast the same original frames, including their execution results.
+        self.journal.blocks.push(NativeFinalityArtifact {
+            block_wire: proof.block_wire.clone(),
+        });
+        self.journal
+            .validate_source(PHASE_LIMITS)
+            .map_err(|error| eyre!(error))?;
+        let bytes = norito::encode_canonical(&self.journal)?;
+        reset::inputs::write_new_private_bounded(
+            path,
+            &bytes,
+            u64::try_from(PHASE_LIMITS.journal_bytes)?,
+        )?;
         for child in &mut self.children {
             write_frame(
                 &mut child.finality_writer,
                 &bytes,
-                MAX_PROOF_FRAME,
+                PHASE_LIMITS.journal_bytes,
                 self.deadline,
             )?;
         }
-        self.proofs.push(proof.clone());
+        self.proofs.push(self.journal.clone());
         Ok(())
     }
 
@@ -490,7 +514,7 @@ impl GenesisRelay {
     ) -> Result<(
         RetainedGlobalThresholdBeaconDkgFinalizationV1,
         Vec<PathBuf>,
-        Vec<SumeragiFinalityProof>,
+        Vec<NativeFinalityJournal>,
     )> {
         if self.proofs.len() != 3 {
             return Err(eyre!(
@@ -540,7 +564,9 @@ impl GenesisRelay {
                 return Err(eyre!("genesis seat private credential is not owner-ready"));
             }
             providers.push(child.attempt_path.join("provider.json"));
-            child.complete = true;
+            if let Some(process) = child.process.take() {
+                process.finish()?;
+            }
         }
         Ok((assembled, providers, self.proofs))
     }
@@ -549,6 +575,53 @@ impl GenesisRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_retains_cumulative_native_journals_from_authenticated_frames() {
+        let directory = reset::private_custody_test_dir("beacon-relay-journal-");
+        let inventory = reset::sample_inventory_fixture();
+        let (genesis, peers, evidence) = VerifiedCommittedHeightV1::convergence_evidence_fixture(3);
+        let verified = VerifiedCommittedHeightV1::validate_retained(
+            &genesis,
+            &inventory.chain_id,
+            peers,
+            evidence,
+        )
+        .unwrap();
+        let proof = |height| verified.proof_at(NonZeroU64::new(height).unwrap()).unwrap();
+        let budget = iroha_core::state::AllocationBudget::new(PHASE_LIMITS.allocated_bytes);
+        let mut relay = GenesisRelay::new(
+            inventory.beacon_bootstrap.request.dkg_session,
+            proof(1),
+            genesis_verifier(&genesis, &inventory.chain_id).unwrap(),
+            Instant::now() + Duration::from_secs(60),
+            &budget,
+        )
+        .unwrap();
+        let mut reader = iroha_core::sumeragi::native_journal::NativeJournalCursor::new(
+            inventory.chain_id.parse().unwrap(),
+            NetworkId::from_genesis_hash(genesis.expected_hash()),
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+            PHASE_LIMITS,
+            &budget,
+        )
+        .unwrap();
+        for height in 2..=3 {
+            let path = directory.path().join(format!("phase-{height}.norito"));
+            relay.advance(height, proof(height), &path).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let journal = NativeFinalityJournal::decode(&bytes, PHASE_LIMITS).unwrap();
+            assert_eq!(journal.blocks.len(), usize::try_from(height).unwrap());
+            for (slot, block) in journal.blocks.iter().enumerate() {
+                assert_eq!(
+                    block.block_wire,
+                    proof(u64::try_from(slot + 1).unwrap()).block_wire
+                );
+            }
+            assert_eq!(reader.advance((&journal).into()).unwrap().height(), height);
+            assert!(relay.advance(height, proof(height), &path).is_err());
+        }
+    }
 
     #[test]
     fn private_config_is_unlinked_owner_only_and_ready_for_child_read() {

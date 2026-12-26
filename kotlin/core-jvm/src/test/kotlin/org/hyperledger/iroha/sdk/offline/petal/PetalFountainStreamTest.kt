@@ -137,17 +137,84 @@ class PetalFountainStreamTest {
     }
 
     @Test
+    fun playbackUsesTheSystematicPassThenFreshCountersAtRecoveryRate() {
+        val automatic = PetalStreamEncoder(payload(12_182, 3), 2).playback
+        val small = PetalStreamEncoder(byteArrayOf(8), 0).playback
+        assertEquals(39, automatic.openingFrames)
+        assertEquals(12.0, PetalPlayback.OPENING_FPS)
+        assertEquals(10.0, PetalPlayback.RECOVERY_FPS)
+        assertEquals(15.0 / 60, automatic.secondsAt(3))
+        assertEquals(3L, automatic.frameAt(20.0 / 60))
+        assertEquals(21.0 / 60, automatic.secondsAt(4))
+        assertEquals(204.0 / 60, automatic.secondsAt(39))
+        assertEquals(38L, automatic.frameAt(203.0 / 60))
+        assertEquals(39L, automatic.frameAt(204.0 / 60))
+        assertEquals(39L, automatic.frameAt(210.0 / 60))
+        assertEquals(211.0 / 60, automatic.secondsAt(40))
+        assertEquals(229.0 / 60, automatic.secondsAt(43))
+        assertEquals(1504.0 / 60, automatic.secondsAt(247))
+        assertEquals(10.0, automatic.framesPerSecond(3))
+        assertEquals(12.0, automatic.framesPerSecond(38))
+        assertEquals(60.0 / 7, automatic.framesPerSecond(39))
+        assertEquals(10.0, automatic.framesPerSecond(40))
+        assertEquals(33, automatic.counterAt(39, 65_530))
+        assertEquals(0, automatic.counterAt(65_536))
+        assertEquals(10.0, automatic.framesPerSecond(65_536))
+        assertEquals(1, small.openingFrames)
+        assertEquals(5.0 / 60, small.secondsAt(1))
+        assertEquals(24.0 / 60, small.secondsAt(4))
+        val group = PetalStreamEncoder(payload(4_800, 2), 1).playback
+        assertEquals(16, group.openingFrames)
+        assertEquals(84.0 / 60, group.secondsAt(16))
+        assertEquals(16L, group.frameAt(89.0 / 60))
+        assertEquals(30.0, PetalPlayback.fixed(30.0).framesPerSecond(39))
+        assertEquals(36L, PetalPlayback.fixed(12.0).frameAt(3.0))
+        assertEquals(60L, PetalPlayback.fixed(20.0).frameAt(3.0))
+        assertEquals(16L, PetalPlayback.fixed(30.0).frameAt(32.0 / 60))
+        for (plan in listOf(automatic, small, group, PetalPlayback.fixed(30.0))) {
+            for (index in 1L..65_550L) {
+                val boundary = plan.secondsAt(index)
+                assertEquals(index, plan.frameAt(boundary))
+                assertEquals(index - 1, plan.frameAt(Math.nextDown(boundary)))
+            }
+        }
+    }
+
+    @Test
+    fun wholeAtomEncodingMatchesBytewiseMasksAcrossPartialWords() {
+        for (length in listOf(1, 7, 8, 9, 15, 16, 17, 511, 512, 513, 1_031)) {
+            val bytes = payload(length, 13)
+            val source = PetalFountain.splitPayload(bytes)
+            val encoder = PetalStreamEncoder(bytes, 2)
+            val field = encoder.laneData(0).field(0)
+            for (id in intArrayOf(0, source.size - 1, source.size, Int.MIN_VALUE, -1)) {
+                val mask = PetalFountain.maskWords(source.size, encoder.meta.crc, id)
+                val expected = ByteArray(PetalLanes.ATOM_LEN)
+                for ((i, atom) in source.withIndex()) {
+                    if (((mask[i / 32] ushr (i % 32)) and 1) == 0) continue
+                    for (byte in atom.indices) expected[byte] = (expected[byte].toInt() xor atom[byte].toInt()).toByte()
+                }
+                assertContentEquals(expected, PetalFountain.encodeAtom(source, encoder.meta.crc, id))
+                if (id in 0..4) {
+                    val first = PetalLanes.LANE_HEADER_LEN + id * PetalLanes.ATOM_LEN
+                    assertContentEquals(expected, field.copyOfRange(first, first + PetalLanes.ATOM_LEN))
+                }
+            }
+        }
+    }
+
+    @Test
     fun atomIdsAreContiguousAcrossFrames() {
         var expected = 0
         for (frame in 0..70) {
             assertEquals(expected, PetalStream.firstAtomId(frame), "frame $frame")
             expected += PetalStream.atomsInFrame(frame)
         }
-        assertEquals(20, PetalStream.atomsInFrame(0))
-        assertEquals(21, PetalStream.atomsInFrame(1))
+        assertEquals(19, PetalStream.atomsInFrame(0))
+        assertEquals(20, PetalStream.atomsInFrame(1))
         assertEquals(PetalStream.firstAtomId(4), PetalStream.laneFirstId(PetalLane.F0, 4))
         assertEquals(PetalStream.firstAtomId(5) + 15, PetalStream.laneFirstId(PetalLane.F3, 5))
-        assertEquals(PetalStream.firstAtomId(5) + 20, PetalStream.laneFirstId(PetalLane.D, 5))
+        assertEquals(PetalStream.firstAtomId(5) + 19, PetalStream.laneFirstId(PetalLane.D, 5))
         // the frame counter wraps on a beacon frame, so ids repeat cleanly
         assertTrue(PetalStream.isBeaconFrame(0) && 65_536 % PetalStream.BEACON_INTERVAL == 0)
         assertFailsWith<IllegalArgumentException> { PetalStream.firstAtomId(65_536) }
@@ -168,12 +235,11 @@ class PetalFountainStreamTest {
     }
 
     @Test
-    fun anySingleLaneIsEnoughGivenABeacon() {
+    fun anySingleLaneCanSynchronizeAndComplete() {
         val data = payload(400, 22)
         val encoder = PetalStreamEncoder(data, 1)
         for (lane in PetalLane.ALL) {
             val assembler = PetalStreamAssembler()
-            feedFrame(assembler, encoder, 0, listOf(PetalLane.D))
             for (frame in 0 until 400) {
                 feedFrame(assembler, encoder, frame, listOf(lane))
                 if (assembler.progress().complete) break
@@ -187,8 +253,11 @@ class PetalFountainStreamTest {
         val data = payload(300, 23)
         val encoder = PetalStreamEncoder(data, 1)
         val assembler = PetalStreamAssembler()
-        // frames 1..3: no beacon among them until frame 4
-        for (frame in 1 until 4) feedFrame(assembler, encoder, frame, allLanes)
+        // Lose the rotating sector until frame 4.
+        for (frame in 1 until 4) {
+            val lanes = allLanes.filter { it != PetalLane.field(PetalStream.fieldBeaconSector(frame)) }
+            feedFrame(assembler, encoder, frame, lanes)
+        }
         assertNull(assembler.progress().meta)
         for (frame in 4 until encoder.systematicFrames + 4) feedFrame(assembler, encoder, frame, allLanes)
         assertContentEquals(data, assertNotNull(assembler.takeCompleted()).payload)
@@ -219,7 +288,7 @@ class PetalFountainStreamTest {
         val assembler = PetalStreamAssembler()
         feedFrame(assembler, first, 0, listOf(PetalLane.D))
         assertEquals(first.meta, assembler.progress().meta)
-        feedFrame(assembler, second, 0, listOf(PetalLane.D))
+        feedFrame(assembler, second, 0, listOf(PetalLane.D, PetalLane.F3, PetalLane.D))
         assertEquals(first.meta, assembler.progress().meta)
         feedFrame(assembler, second, 4, listOf(PetalLane.D))
         assertEquals(second.meta, assembler.progress().meta)
@@ -250,7 +319,7 @@ class PetalFountainStreamTest {
         val data = payload(64, 31) // 4 source atoms
         val encoder = PetalStreamEncoder(data, 1)
         val assembler = PetalStreamAssembler(PetalAssemblerLimits(maxPendingAtoms = 2))
-        // field lane 0 of frame 1 carries repair atoms 20..24, seen before any beacon
+        // field lane 0 of frame 1 carries repair atoms 19..23, seen before any beacon
         feedFrame(assembler, encoder, 1, listOf(PetalLane.F0))
         assertNull(assembler.progress().meta)
         feedFrame(assembler, encoder, 0, listOf(PetalLane.D))
@@ -259,11 +328,42 @@ class PetalFountainStreamTest {
     }
 
     @Test
+    fun repeatedCaptureBeforeBeaconPreservesDistinctAtoms() {
+        val data = payload(160, 41)
+        val encoder = PetalStreamEncoder(data, 1)
+        val assembler = PetalStreamAssembler(PetalAssemblerLimits(maxPendingAtoms = 10))
+        feedFrame(assembler, encoder, 0, listOf(PetalLane.F0, PetalLane.F1, PetalLane.F1, PetalLane.D))
+        assertEquals(10L, assembler.progress().atomsReceived)
+        assertContentEquals(data, assertNotNull(assembler.takeCompleted()).payload)
+    }
+
+    @Test
+    fun pendingDeduplicationUsesTagIdAndBytesOnlyUntilBeacon() {
+        val encoder = PetalStreamEncoder(payload(160, 7), 1)
+        val assembler = PetalStreamAssembler()
+        val tag = encoder.meta.tag
+        fun packet(tag: Int, id: Int, byte: Byte) =
+            PetalAtomPacket(PetalLaneHeader(tag, 0), id, listOf(ByteArray(PetalLanes.ATOM_LEN) { byte }))
+        val first = packet(tag, 0, 1)
+        for (entry in listOf(packet(tag xor 1, 0, 1), first, first, packet(tag, 0, 2), packet(tag, 1, 1))) {
+            assembler.pushAtoms(entry)
+        }
+        feedFrame(assembler, encoder, 0, listOf(PetalLane.D))
+        assertEquals(3L, assembler.progress().atomsReceived)
+        assertEquals(2, assembler.progress().rank)
+        assembler.pushAtoms(first)
+        assertEquals(4L, assembler.progress().atomsReceived)
+    }
+
+    @Test
     fun aZeroPendingLimitBuffersNothing() {
         val encoder = PetalStreamEncoder(payload(300, 41), 1)
         val assembler = PetalStreamAssembler(PetalAssemblerLimits(maxPendingAtoms = 0))
         // atoms before any beacon are dropped, not buffered
-        for (frame in 1 until 4) feedFrame(assembler, encoder, frame, allLanes)
+        for (frame in 1 until 4) {
+            val lanes = allLanes.filter { it != PetalLane.field(PetalStream.fieldBeaconSector(frame)) }
+            feedFrame(assembler, encoder, frame, lanes)
+        }
         feedFrame(assembler, encoder, 4, listOf(PetalLane.D))
         assertEquals(0, assembler.progress().rank)
         assertEquals(0L, assembler.progress().atomsReceived)
@@ -349,11 +449,7 @@ class PetalFountainStreamTest {
             var shown = 0
             while (!assembler.progress().complete) {
                 if (next() % 100 >= lossPercent) {
-                    // only lane D carries the beacon, so a receiver must read it at least
-                    // once; offer it on beacon frames whatever else is readable
-                    val readable = lanes.toMutableList()
-                    if (PetalStream.isBeaconFrame(frame) && PetalLane.D !in readable) readable += PetalLane.D
-                    feedFrame(assembler, encoder, frame, readable)
+                    feedFrame(assembler, encoder, frame, lanes)
                 }
                 frame = (frame + 1) and PetalStream.MAX_FRAME
                 shown += 1
@@ -399,6 +495,35 @@ class PetalFountainStreamTest {
     }
 
     @Test
+    fun rotatingFieldBeaconChecksHeaderSectorMetadataAndPadding() {
+        val encoder = PetalStreamEncoder(payload(1_024, 9), 3)
+        val sectors = listOf(3, 2, 1, 0, 2, 3, 0, 1, 1, 0, 3, 2, 0, 1, 2, 3)
+        for ((frame, sector) in sectors.withIndex()) {
+            assertEquals(sector, PetalStream.fieldBeaconSector(frame))
+            val data = encoder.laneData(frame)
+            var nextId = PetalStream.firstAtomId(frame)
+            for (lane in PetalLane.FIELDS) {
+                val packet = assertNotNull(PetalStream.parseAtomLane(lane, data.lane(lane)))
+                assertEquals(nextId, packet.firstId)
+                assertEquals(if (lane.sector == sector) encoder.meta else null, packet.beacon?.meta)
+                assertEquals(if (lane.sector == sector) 4 else 5, packet.atomCount)
+                nextId += packet.atomCount
+            }
+            assertEquals(nextId, PetalStream.laneFirstId(PetalLane.D, frame))
+        }
+        val data = encoder.laneData(0)
+        val field = data.field(3)
+        val body = field.size - PetalLanes.ATOM_LEN
+        for (index in listOf(0, 1) + (body until field.size)) {
+            val damaged = field.copyOf()
+            damaged[index] = (damaged[index].toInt() xor 1).toByte()
+            assertNull(PetalStream.parseAtomLane(PetalLane.F3, damaged))
+        }
+        data.d().copyInto(field, body, PetalLanes.LANE_HEADER_LEN)
+        assertNull(PetalStream.parseAtomLane(PetalLane.F3, field))
+    }
+
+    @Test
     fun beaconRoundtripThroughLaneD() {
         val encoder = PetalStreamEncoder(payload(77, 9), 3)
         val d = encoder.laneData(512).d()
@@ -407,12 +532,16 @@ class PetalFountainStreamTest {
         assertEquals(encoder.meta, beacon.meta)
         assertEquals(512, beacon.header.frame)
         assertNull(PetalStream.parseDLane(d.copyOf(11)))
-        assertEquals(0x50, d[3].toInt())
-        // the retired formats 1 (katakana tiles), 2 (unturned petals) and 3 (no bands) are refused
-        for (retired in intArrayOf(0x10, 0x20, 0x30)) {
+        assertEquals(0x60, d[3].toInt())
+        for (retired in intArrayOf(0x10, 0x20, 0x30, 0x40, 0x50)) {
             val bad = d.copyOf()
             bad[3] = retired.toByte()
             assertNull(PetalStream.parseDLane(bad))
+        }
+        for (index in d.indices.filter { it != 2 }) {
+            val bad = d.copyOf()
+            bad[index] = (bad[index].toInt() xor 1).toByte()
+            assertNull(PetalStream.parseDLane(bad), "noncanonical beacon byte $index")
         }
         // non-beacon frames carry an atom instead
         val atoms = assertNotNull(PetalStream.parseDLane(encoder.laneData(513).d())).atoms
@@ -422,6 +551,7 @@ class PetalFountainStreamTest {
         assertNull(PetalStream.parseAtomLane(PetalLane.F0, ByteArray(82)))
         val field = assertNotNull(PetalStream.parseAtomLane(PetalLane.F2, encoder.laneData(513).field(2)))
         assertEquals(PetalStream.firstAtomId(513) + 10, field.firstId)
-        assertEquals(PetalLanes.FIELD_ATOMS, field.atomCount)
+        assertEquals(PetalLanes.FIELD_ATOMS - 1, field.atomCount)
+        assertEquals(encoder.meta, field.beacon?.meta)
     }
 }

@@ -315,10 +315,13 @@
    "fields": [
     {"field": "private_settlement_governance", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_pools", "protocols": ["atomic_settlement"]},
+    {"field": "private_settlement_padding", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_roots", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_nullifiers", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_outputs", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_recipient_index", "protocols": ["atomic_settlement"]},
+    {"field": "private_settlement_lock_counts", "protocols": ["atomic_settlement"]},
+    {"field": "private_settlement_lock_expiries", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_staged_locks", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_receipts", "protocols": ["atomic_settlement"]},
     {"field": "private_settlement_aborts", "protocols": ["atomic_settlement"]},
@@ -385,7 +388,7 @@
   },
   {
    "id": "race",
-   "title": "RaceV1 and classed RaceV1 execution proofs",
+   "title": "RaceV1 proofs and Stock replay",
    "value_bearing": true,
    "pool": {
     "boundary": "transparent_custody",
@@ -438,7 +441,9 @@
      "status": "defined",
      "statement": "A rejected transaction rolls back claims, balances, awards and events of the session.",
      "sites": [
-      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1 {"}
+      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1 {"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1 {"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("}
      ],
      "tests": [
       {
@@ -486,16 +491,42 @@
      },
      "correction": {
       "status": "defined",
-      "statement": "A staked session cannot open under an unqualified proof profile, so no stake is held under a relation that is known to need correction.",
+      "statement": "Ordinary funded or item admission requires a qualified proof profile. Stock requires open admission under the selected release, excludes item stakes and limits funded entry to the global fee asset.",
       "sites": [
-       {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"}
+       {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"},
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "symbol": "if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {",
+        "within": "impl Execute for JoinGameSessionV1 {"
+       },
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "symbol": "if !stock_admission_open(st) {",
+        "within": "impl Execute for JoinGameSessionV1 {"
+       },
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "symbol": "check_stock_asset(st, &session.manifest, &session.asset_definition)?;",
+        "within": "impl Execute for JoinGameSessionV1 {"
+       },
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "symbol": "check_stock_admission(&session, &participant)?;",
+        "within": "impl Execute for JoinGameSessionV1 {"
+       }
       ],
       "tests": [
        {
         "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
         "test": "unqualified_proof_profile_never_debits_a_wallet",
         "status": "existing",
-        "shows": "A session under an unqualified profile never debits a wallet."
+        "shows": "The unqualified RaceV1 profile cannot debit a wallet."
+       },
+       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+        "test": "stock_admission_checks_pool_and_separate_controller_before_debit",
+        "status": "existing",
+        "shows": "The Stock admission check rejects altered custody, pool liability, profile and reused keys."
        }
       ]
      }
@@ -1262,7 +1293,7 @@
    "pool": {
     "boundary": "closed_hidden_supply",
     "unit": "Notes of a settlement pool on one route, bound to an asset by an opaque commitment.",
-    "supply_source": "The hidden value of the initial commitments governance supplies at pool activation.",
+    "supply_source": "The hidden value of the initial commitments governance supplies at pool activation. An account-bridge leg adds none: its funded input is no pool note, and its whole value goes into an output bound to a retirement authority, so, assuming the soundness of the leg AIR and its STARK, funded value never enters spendable hidden supply.",
     "asset_binding": "An asset-binding commitment per pool; the asset identifier is not in replicated state."
    },
    "lifecycle": {
@@ -1334,7 +1365,7 @@
        {
         "path": "crates/iroha_core/src/state.rs",
         "symbol": "return Err(PrivateSettlementGlobalStateErrorV1::Conflict);",
-        "within": "pub(crate) fn rotate_private_settlement_pool_policy_v1("
+        "within": "pub(crate) fn rotate_padded_private_settlement_pool_policy_v1("
        }
       ],
       "tests": [
@@ -1349,6 +1380,12 @@
         "test": "active_prepare_registration_blocks_pool_policy_rotation",
         "status": "existing",
         "shows": "A registered bundle blocks a policy rotation of its pool."
+       },
+       {
+        "path": "crates/iroha_core/src/private_settlement/sidecar_store/admission_padding_mask_tests.rs",
+        "test": "private_settlement_padding_rotation_keeps_archive_and_refusals_are_atomic",
+        "status": "existing",
+        "shows": "Rotation retains the prior padding class and refuses a stale predecessor or excluded class without changing the pool root."
        }
       ]
      },
@@ -1364,7 +1401,16 @@
      }
     }
    },
-   "effects": ["atomic_settlement.abort", "atomic_settlement.finalize", "atomic_settlement.pool_activation", "atomic_settlement.prepare"],
+   "effects": [
+    "atomic_settlement.abort",
+    "atomic_settlement.account_redemption",
+    "atomic_settlement.finalize",
+    "atomic_settlement.pool_activation",
+    "atomic_settlement.prepare",
+    "atomic_settlement.priced_commit",
+    "atomic_settlement.priced_prepare",
+    "atomic_settlement.priced_release"
+   ],
    "defects": [
     "D-SETTLEMENT-GENESIS-COMMITMENTS-UNBOUNDED",
     "D-SETTLEMENT-CONSERVATION-NOT-ON-LEDGER",
@@ -4829,6 +4875,7 @@
    "id": "atomic_settlement.pool_activation",
    "protocol": "atomic_settlement",
    "operation": "private_settlement::ActivatePrivateSettlementPoolV1",
+   "also_operations": ["private_settlement::ActivatePaddedPrivateSettlementPoolV1"],
    "class": "private_issuance",
    "summary": "Governance activates a settlement pool on one route with an asset-binding commitment, an audit policy and initial commitments.",
    "effect_status": "gated",
@@ -4840,6 +4887,11 @@
      {
       "path": "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs",
       "symbol": "pub(super) fn ensure_privacy_governance("
+     },
+     {
+      "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+      "symbol": "super::privacy::ensure_privacy_governance(authority, state_transaction)?;",
+      "within": "impl Execute for ActivatePaddedPrivateSettlementPoolV1 {"
      }
     ]
    },
@@ -4854,6 +4906,11 @@
        "path": "crates/iroha_core/src/private_settlement/global_state.rs",
        "symbol": "Err(PrivateSettlementGlobalStateErrorV1::Substitution)",
        "within": "pub fn plan_private_settlement_pool_bootstrap_v1("
+      },
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "symbol": "self.check_private_settlement_padding_retry_v1(pool_key, incoming, class)?;",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1("
       }
      ],
      "does_not_establish": ["proof_soundness"]
@@ -4909,6 +4966,21 @@
        ]
       },
       {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
        "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
        "within": "impl Execute for FinalizeAtomicPrivateSettlementV1 {",
        "forbidden": [
@@ -4944,6 +5016,12 @@
      "test": "policy_rotation_rejects_stale_rollback_and_asset_substitution_without_mutation",
      "status": "existing",
      "shows": "A rotation that is stale, rolls back or substitutes the asset binding is refused without a write."
+    },
+    {
+     "path": "crates/iroha_core/src/private_settlement/sidecar_store/admission_padding_mask_tests.rs",
+     "test": "private_settlement_padding_activation_at_boundary_and_exact_retry",
+     "status": "existing",
+     "shows": "After the selection changes, the classified writer accepts an exact retry and rejects substitution of the padding class."
     }
    ],
    "defects": ["D-SETTLEMENT-GENESIS-COMMITMENTS-UNBOUNDED"]
@@ -4953,7 +5031,7 @@
    "protocol": "atomic_settlement",
    "operation": "private_settlement::RegisterAtomicPrivateSettlementPrepareV1",
    "class": "inter_pool_movement",
-   "summary": "The sponsor registers the complete all-Prepare barrier of a bundle: every leg's pool head, nullifiers and outputs become staged locks until finalization, abort or expiry.",
+   "summary": "The sponsor registers the complete all-Prepare barrier of a bundle. Each leg reserves its nullifiers, outputs, recipients and room to append its outputs until finalization, abort or expiry.",
    "effect_status": "gated",
    "handler": {
     "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
@@ -4968,7 +5046,7 @@
     {
      "kind": "spent_once",
      "status": "enforced",
-     "statement": "A pool head, nullifier, output or recipient already locked by another bundle, or already finalized, refuses the barrier whole.",
+     "statement": "A nullifier, output or recipient already locked by another bundle, or already finalized, refuses the barrier whole; no lock names a note-pool head.",
      "sites": [
       {"path": "crates/iroha_core/src/private_settlement/global_state.rs", "symbol": "pub fn plan_private_settlement_prepare_locks_v1("},
       {"path": "crates/iroha_core/src/state.rs", "symbol": "pub(crate) fn apply_private_settlement_prepare_locks_v1("}
@@ -4977,9 +5055,9 @@
      "tests": [
       {
        "path": "crates/iroha_core/src/private_settlement/global_state.rs",
-       "test": "competing_bundle_cannot_reserve_an_active_pool_head",
+       "test": "competing_bundle_cannot_reserve_an_active_nullifier_or_output",
        "status": "existing",
-       "shows": "A second bundle cannot reserve a pool head an active bundle holds."
+       "shows": "A second bundle cannot reserve a nullifier or output an active bundle holds."
       },
       {
        "path": "crates/iroha_core/src/private_settlement/global_state.rs",
@@ -5068,6 +5146,21 @@
        ]
       },
       {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
        "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
        "within": "impl Execute for FinalizeAtomicPrivateSettlementV1 {",
        "forbidden": [
@@ -5093,14 +5186,14 @@
     },
     "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
     "transparent_minting": {"possible": "no", "bound": "Registering a barrier touches no asset balance."},
-    "summary": "A barrier registered for a leg that a wrong committee check admitted locks pool heads until finalization, abort or expiry and creates nothing by itself. Nothing transparent is exposed."
+    "summary": "A barrier registered for a leg that a wrong committee check admitted locks its nullifiers, outputs and recipients until finalization, abort or expiry and creates nothing by itself. Nothing transparent is exposed."
    },
    "mutation_tests": [
     {
      "path": "crates/iroha_core/src/private_settlement/global_state.rs",
-     "test": "competing_bundle_cannot_reserve_an_active_pool_head",
+     "test": "competing_bundle_cannot_reserve_an_active_nullifier_or_output",
      "status": "existing",
-     "shows": "A second bundle cannot reserve a pool head an active bundle holds."
+     "shows": "A second bundle cannot reserve a nullifier or output an active bundle holds."
     },
     {
      "path": "crates/iroha_core/src/private_settlement/global_state.rs",
@@ -5124,14 +5217,17 @@
    "protocol": "atomic_settlement",
    "operation": "private_settlement::FinalizeAtomicPrivateSettlementV1",
    "class": "inter_pool_movement",
-   "summary": "The sponsor finalizes a bundle: every certified leg advances its pool, consumes its nullifiers and adds its encrypted outputs in one transaction, across routes.",
+   "summary": "The sponsor finalizes a bundle: every certified leg advances its pool, consumes its nullifiers and adds its encrypted outputs in one transaction, across routes. For an account-bridge bundle the same transaction then redeems its ordinary-account plan (effect `atomic_settlement.account_redemption`).",
    "effect_status": "gated",
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "impl Execute for FinalizeAtomicPrivateSettlementV1"},
    "apply_sites": [
     {"path": "crates/iroha_core/src/state.rs", "symbol": "pub(crate) fn apply_private_settlement_receipt_v1("},
     {"path": "crates/iroha_core/src/private_settlement/global_state.rs", "symbol": "pub fn plan_private_settlement_receipt_v1("}
    ],
-   "authorized_issuance_source": {"kind": "existing_pool_units", "statement": "No unit is issued: a leg spends and creates notes of its pool."},
+   "authorized_issuance_source": {
+    "kind": "existing_pool_units",
+    "statement": "No spendable unit is issued: a leg spends and creates notes of its pool. An account leg's funded input is no pool note and never becomes a leaf; the leg relation copies its whole value into the first output, which is bound to a verifier-derived retirement authority that only a preimage under the note spending-key domain could spend. This rests on the soundness of the leg AIR and its STARK: forged account traces are refused by the verifier in a release gate (`verifier_refuses_proofs_of_forged_account_principals`), which tests that soundness and does not prove it."
+   },
    "proof": {"authorizes": true},
    "invariants": [
     {
@@ -5182,14 +5278,17 @@
     {
      "kind": "ledger_derived_successor",
      "status": "enforced",
-     "statement": "Each leg must start from the committed head and epoch of its pool; the successor frontier is derived by the ledger, not taken from the certificate.",
+     "statement": "Each leg must name a retained anchor of its pool no later than the committed head; the successor frontier is derived by the ledger by appending the leg's outputs to the current head, not taken from the certificate.",
      "sites": [
       {
        "path": "crates/iroha_core/src/private_settlement/state.rs",
        "symbol": "fn apply_certified_delta(",
        "within": "impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {"
       },
-      {"path": "crates/iroha_core/src/private_settlement/state.rs", "symbol": "|| delta.old_root != self.root"}
+      {
+       "path": "crates/iroha_core/src/private_settlement/state.rs",
+       "symbol": "|| (delta.anchor_epoch == self.epoch && delta.anchor_root != self.root)"
+      }
      ],
      "does_not_establish": ["proof_soundness"],
      "tests": [
@@ -5245,7 +5344,7 @@
       },
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
-       "symbol": "if authority != &self.commit_bundle.manifest.sponsor {"
+       "symbol": "if authority != self.commit_bundle.manifest.sponsor() {"
       }
      ],
      "does_not_establish": ["proof_soundness"]
@@ -5259,7 +5358,7 @@
     {
      "kind": "no_transparent_boundary",
      "status": "enforced_by_absence",
-     "statement": "Settlement pools have no reserve and no asset balance: the functions that apply a pool bootstrap, a prepare barrier and a receipt name no asset movement.",
+     "statement": "Settlement pools have no reserve and no asset balance: the functions that apply a pool bootstrap, a prepare barrier and a receipt name no asset movement. The Finalize handler itself is not in this scope: for an account-bridge bundle it moves the payer's escrow after the receipt (effect `atomic_settlement.account_redemption`), never pool value.",
      "absence": [
       {
        "path": "crates/iroha_core/src/state.rs",
@@ -5307,8 +5406,8 @@
        ]
       },
       {
-       "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
-       "within": "impl Execute for FinalizeAtomicPrivateSettlementV1 {",
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
        "forbidden": [
         "execute_verified_",
         "withdraw_numeric_asset",
@@ -5330,8 +5429,14 @@
      "possible": "yes",
      "bound": "Inside the settlement pools of the bundle and without a ledger bound: the ledger receives certificates and commitments, never the proofs, so a leg that a wrong committee check admits may create hidden value or move it between assets."
     },
-    "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
-    "transparent_minting": {"possible": "no", "bound": "Applying a receipt touches no asset balance."},
+    "reserve_theft": {
+     "possible": "not_applicable",
+     "bound": "Settlement pools have no reserve and no transparent boundary; the escrow an account redemption pays from is bounded in effect `atomic_settlement.account_redemption`."
+    },
+    "transparent_minting": {
+     "possible": "no",
+     "bound": "Applying a receipt touches no asset balance; the account redemption that may follow moves existing escrow units only."
+    },
     "summary": "A wrongly accepted leg is hidden inflation or hidden cross-pool movement confined to settlement pools. Nothing transparent is exposed. The committee certificate stands where the ledger has no proof to check."
    },
    "mutation_tests": [
@@ -5363,6 +5468,229 @@
     }
    ],
    "defects": ["D-SETTLEMENT-CONSERVATION-NOT-ON-LEDGER", "D-SETTLEMENT-POOL-RETIREMENT-NO-EXIT"]
+  },
+  {
+   "id": "atomic_settlement.account_redemption",
+   "protocol": "atomic_settlement",
+   "operation": "private_settlement::FinalizeAtomicPrivateSettlementV1",
+   "class": "settlement",
+   "summary": "After a newly applied receipt, a bridge Finalize pays the ordinary-account plan its certified deltas bind: each payer-funded native lock pays its whole recorded amount from its custody account to the plan's credit of the same asset and is closed. Value changes owner from payer to recipient without entering a pool.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "impl Execute for FinalizeAtomicPrivateSettlementV1"},
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs", "symbol": "pub(in crate::smartcontracts::isi) fn redeem("},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/asset.rs",
+     "symbol": "\"private settlement custody capability mismatch\"",
+     "within": "pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement("
+    }
+   ],
+   "authorized_issuance_source": {
+    "kind": "existing_transparent_balance",
+    "statement": "No unit is issued: the payer's own `OpenAssetLock`, which must exist when Finalize runs, moved existing units into escrow custody, with evidence binding the plan digest on this network, and redemption pays exactly those units. That funding lock is the deposit side; it is an ordinary escrow instruction outside this inventory."
+   },
+   "proof": {"authorizes": true},
+   "invariants": [
+    {
+     "kind": "bounded_custody",
+     "status": "enforced",
+     "statement": "Each payout is exactly one payer-released lock's untouched recorded amount, drawn from that lock's own custody account, which must hold at least that amount. Register verifies the lock live and unexpired and pins it to the bundle; while pinned no escrow path draws it down, cancels, expires or rewrites it, and Finalize redeems exactly the pinned locks in debit order after the same check. The lock is then closed with nothing remaining, and a second redemption is refused.",
+     "sites": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "|| record.remaining_amount != record.amount",
+       "within": "fn funding_locks("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": ".is_some_and(|held| held.as_ref() >= &record.remaining_amount)",
+       "within": "fn funding_locks("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "record.status = AssetEscrowStatus::DrawnDown;",
+       "within": "pub(in crate::smartcontracts::isi) fn redeem("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "if !debits.iter().map(|record| &record.id).eq(released) {",
+       "within": "pub(in crate::smartcontracts::isi) fn redeem("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+       "symbol": "reject_pinned_lock( state_transaction.world(), &instruction.escrow_id, \"cancelled\", )?;",
+       "within": "fn execute_cancel_asset_lock("
+      },
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "symbol": "\"a pinned private-settlement funding lock moves only by its bundle's Finalize\"",
+       "within": "fn insert_asset_escrow_with_capture("
+      }
+     ],
+     "does_not_establish": ["proof_soundness", "hidden_conservation"],
+     "tests": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+       "test": "account_ticket_redemption_tolerates_dust_sent_to_public_custody",
+       "status": "added",
+       "exercises": ["redeem"],
+       "shows": "With dust sent to the public custody account, redemption pays exactly the recorded amount, the dust stays in custody, the lock is closed and a second redemption is refused."
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+       "test": "account_ticket_requires_a_live_native_debit_and_rejects_a_refund",
+       "status": "existing",
+       "exercises": ["redeem"],
+       "shows": "Redemption is refused without the funding locks, after the payer cancels one, and for another digest; a completed redemption pays every credit once."
+      },
+      {
+       "path": "crates/iroha_core/src/private_settlement/global_state/tests/account_pins.rs",
+       "test": "account_bridge_register_pins_the_funding_locks_until_finalize",
+       "status": "added",
+       "exercises": ["private_settlement_lock_pinned_v1"],
+       "shows": "Register pins both funding locks; the payer's cancel and drawdown, an outsider's expiry after the locks' own expiry and a direct escrow row write are refused and change nothing; Finalize then pays the plan and releases the pins."
+      },
+      {
+       "path": "crates/iroha_core/src/private_settlement/global_state/tests/account_pins.rs",
+       "test": "account_bridge_register_refuses_a_lock_it_cannot_pin",
+       "status": "added",
+       "shows": "Register is refused, with State unchanged, for a missing lock, a lock of another amount, a lock bound to other evidence, an expired lock and a lock another bundle already pins."
+      },
+      {
+       "path": "crates/iroha_core/src/private_settlement/global_state/tests/account_pins.rs",
+       "test": "account_bridge_abort_releases_the_pinned_locks",
+       "status": "added",
+       "shows": "Abort removes the pins with the bundle's rows, after which each payer cancels its lock and recovers its balance."
+      },
+      {
+       "path": "crates/iroha_core/src/private_settlement/global_state/tests/account_pins.rs",
+       "test": "account_bridge_expiry_sweep_releases_the_pinned_locks",
+       "status": "added",
+       "shows": "The block-start sweep past the manifest expiry height removes the pins, after which anyone expires the locks and the payers recover their balances."
+      }
+     ]
+    },
+    {
+     "kind": "existing_asset_movement",
+     "status": "enforced",
+     "statement": "Redemption moves existing units from the lock's custody account to an account of the lock's asset through the native escrow movement capability, which refuses another lock state, evidence, source or asset and an amount that is zero or above the remaining; it mints and burns nothing.",
+     "sites": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "transfer_numeric_asset_for_escrow(state, movement)?;",
+       "within": "pub(in crate::smartcontracts::isi) fn redeem("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/asset.rs",
+       "symbol": "|| record.evidence_hashes.as_slice() != [evidence]",
+       "within": "pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement("
+      }
+     ],
+     "does_not_establish": ["proof_soundness"],
+     "tests": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+       "test": "account_settlement_movement_requires_the_exact_live_lock_evidence_and_custody",
+       "status": "added",
+       "exercises": ["transfer_numeric_asset_for_escrow"],
+       "shows": "The movement capability refuses wrong evidence, an unknown lock, an amount above the remaining or zero, a source outside custody, another asset and a closed lock, and pays the exact movement."
+      }
+     ]
+    },
+    {
+     "kind": "authorized_source",
+     "status": "enforced",
+     "statement": "A plan is redeemed only by the sponsor-signed Finalize, only after a newly applied receipt, only when every certified delta binds the plan's digest over the bundle's pool cohort, and only from locks whose evidence is that digest on this network.",
+     "sites": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+       "symbol": "\"private-settlement account plan needs a newly applied receipt\"",
+       "within": "fn finalize_account_redemption_v1("
+      },
+      {
+       "path": "crates/iroha_data_model/src/isi/private_settlement.rs",
+       "symbol": ".any(|delta| delta.account_batch_digest != digest.map(iroha_crypto::Hash::new))",
+       "within": "fn private_settlement_account_authorization_v1<"
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "|| record.evidence_hashes.as_slice() != [evidence]",
+       "within": "fn funding_locks("
+      }
+     ],
+     "does_not_establish": ["proof_soundness"],
+     "tests": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+       "test": "finalize_pays_an_account_plan_only_with_a_newly_applied_receipt",
+       "status": "added",
+       "exercises": ["finalize_account_redemption_v1"],
+       "shows": "A newly applied receipt redeems the plan, an idempotent receipt with a plan is a typed error, no plan pays nothing, and a foreign-network plan is refused."
+      },
+      {
+       "path": "crates/iroha_data_model/src/nexus/private_settlement/tests/cleanup_envelope.rs",
+       "test": "account_bridge_finalize_requires_the_plan_its_certified_deltas_authorize",
+       "status": "added",
+       "exercises": ["for_accounts"],
+       "shows": "Finalize carries exactly the plan its certified deltas bind: no plan, a foreign network, another cohort, a substituted delta digest, a plan on a plain bundle and a short bundle are refused."
+      }
+     ]
+    },
+    {
+     "kind": "no_transparent_boundary",
+     "status": "enforced_by_absence",
+     "statement": "The pools stay closed: applying the receipt names no asset movement, and the units paid are the payer's escrow, never pool value.",
+     "absence": [
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn apply_private_settlement_receipt_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    }
+   ],
+   "exposure_after_erroneous_acceptance": {
+    "hidden_inflation": {
+     "possible": "yes",
+     "bound": "Inside the bundle's settlement pools: a wrongly accepted account leg could leave the funded principal spendable in its pool instead of retired while its transparent credit is also paid; the ledger never sees the leg proof."
+    },
+    "reserve_theft": {
+     "possible": "no",
+     "bound": "Redemption pays only from locks the payer opened with evidence binding this plan's digest, exactly each lock's recorded amount, to the plan's credits; a wrongly accepted leg can neither redirect nor enlarge it."
+    },
+    "transparent_minting": {"possible": "no", "bound": "Redemption moves existing escrow units; no asset total changes."},
+    "summary": "A wrongly accepted account leg exposes hidden value inside the bundle's pools, as for any settlement leg. The transparent payout is fixed by the payer's own locks and their evidence, whatever the leg proves."
+   },
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_ticket_redemption_tolerates_dust_sent_to_public_custody",
+     "status": "added",
+     "verifier_fault": true,
+     "exercises": ["redeem"],
+     "shows": "Redemption runs with no receipt or proof check at all and still pays exactly each lock's recorded amount to its credit, closes the lock and refuses a repeat."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_ticket_requires_a_live_native_debit_and_rejects_a_refund",
+     "status": "existing",
+     "verifier_fault": true,
+     "exercises": ["redeem"],
+     "shows": "Redemption without any proof check is refused when a lock is missing or cancelled or the digest differs."
+    }
+   ],
+   "defects": ["D-SETTLEMENT-CONSERVATION-NOT-ON-LEDGER"]
   },
   {
    "id": "atomic_settlement.abort",
@@ -5459,6 +5787,21 @@
        ]
       },
       {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
        "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
        "within": "impl Execute for FinalizeAtomicPrivateSettlementV1 {",
        "forbidden": [
@@ -5490,6 +5833,380 @@
      "shows": "An abort marker excludes a later finalization of the bundle."
     }
    ],
+   "defects": []
+  },
+  {
+   "id": "atomic_settlement.priced_prepare",
+   "protocol": "atomic_settlement",
+   "operation": "private_swap::RegisterPricedSettlementPrepareV1",
+   "class": "inter_pool_movement",
+   "summary": "The sponsor registers the complete priced Prepare barrier of a two-leg bundle. Each leg reserves two nullifiers, three outputs, three recipients and room to append to its note pool. The swap pool's head stays locked until completion or release after expiry. The ledger recomputes the APX1 public-input digest of the swap statement through the linked adapter and refuses a barrier whose certified digest differs. Inactive until the `iroha.private_swap.v1` addition is activated.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_prepare_registration_v1("}
+   ],
+   "authorized_issuance_source": {
+    "kind": "existing_pool_units",
+    "statement": "No unit is issued: a priced barrier only locks resources of the two note pools and the head of the swap pool."
+   },
+   "proof": {"authorizes": true},
+   "invariants": [
+    {
+     "kind": "spent_once",
+     "status": "enforced",
+     "statement": "Registration refuses the entire barrier if a bundle of either family holds or has finalized a nullifier, output or recipient. It also refuses a locked swap-pool head or a swap-pool head that differs from the one the barrier names.",
+     "sites": [
+      {
+       "path": "crates/iroha_core/src/private_swap/planner.rs",
+       "symbol": "pub fn plan_priced_prepare_registration_with_proof_system_v1<P: PrivateSwapProofSystemV1>("
+      },
+      {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_prepare_registration_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "authorized_source",
+     "status": "enforced",
+     "statement": "Only the sponsor of the intent registers, with exact-quorum certificates of the committed lane committees over the priced Prepare bodies, which bind the swap-statement digest the ledger recomputes.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("},
+      {
+       "path": "crates/iroha_core/src/private_swap/planner.rs",
+       "symbol": "if material.sponsor() != sponsor",
+       "within": "pub(crate) fn check_priced_manifest_gates_v1<'ledger, P: PrivateSwapProofSystemV1>("
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "bounded_lifetime",
+     "status": "enforced",
+     "statement": "The barrier carries the expiry height of its ordinary material. A registration above that height is refused, and above it any account releases exactly the registered locks.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_release_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "no_transparent_boundary",
+     "status": "enforced_by_absence",
+     "statement": "Settlement pools and swap pools have no reserve and no asset balance: the functions that apply a priced registration, a Commit record and a release name no asset movement.",
+     "absence": [
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_prepare_registration_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_commit_record_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_release_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    }
+   ],
+   "exposure_after_erroneous_acceptance": {
+    "hidden_inflation": {
+     "possible": "no",
+     "bound": "A barrier only locks pool resources. The hidden value a wrongly admitted leg or swap statement creates enters the note pools at the completion and is recorded for that row."
+    },
+    "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
+    "transparent_minting": {"possible": "no", "bound": "Registering a priced barrier touches no asset balance."},
+    "summary": "An erroneously admitted priced barrier reserves note resources and append capacity and locks the swap-pool head until completion or release after expiry. Registration creates no value and exposes no transparent balance."
+   },
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "registration_refuses_every_misbound_barrier",
+     "status": "existing",
+     "verifier_fault": true,
+     "exercises": ["plan_priced_prepare_registration_with_proof_system_v1"],
+     "shows": "Under the test-only probe proof system, which accepts the probe digest as a faulty verifier would, every misbound barrier is still refused by the ledger checks after the statement digest."
+    },
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "of_two_bundles_on_one_head_only_one_can_ever_register",
+     "status": "existing",
+     "shows": "A second bundle on a locked swap-pool head never registers."
+    },
+    {
+     "path": "crates/iroha_core/src/state/private_swap_execution/tests.rs",
+     "test": "a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head",
+     "status": "added",
+     "shows": "A genuine APX1 swap registers through the signed carrier and moves the pool head as its statement says; the same barrier with one changed public value, certified over the honest digest, is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/private_swap/committee_tests.rs",
+     "test": "a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_staging",
+     "status": "added",
+     "shows": "A committee member signs no priced Prepare body and stages nothing for a changed swap statement, a flipped APX1 byte, unbound evidence or a wrong leg proof; a verifier stop keeps its class; the honest leg is staged before its vote, and another valid leg proof for the same leg is refused."
+    }
+   ],
+   "required_before_enabling": "Connect and qualify the priced committee routes and peer repair (P.20) and activate `iroha.private_swap.v1` by a governed change set.",
+   "defects": []
+  },
+  {
+   "id": "atomic_settlement.priced_commit",
+   "protocol": "atomic_settlement",
+   "operation": "private_swap::RecordPricedSettlementCommitV1",
+   "class": "inter_pool_movement",
+   "summary": "Any account records one leg's Commit certificate of a registered priced bundle. The record that completes both legs applies both note deltas and the successor head of the swap pool in one overlay, writes the receipt and removes every lock; an earlier record changes only its certificate slot. Inactive until the `iroha.private_swap.v1` addition is activated.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RecordPricedSettlementCommitV1"},
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_commit_record_v1("}
+   ],
+   "authorized_issuance_source": {
+    "kind": "existing_pool_units",
+    "statement": "No unit is issued: notes of the two note pools change owner at the price the swap statement fixes."
+   },
+   "proof": {"authorizes": true},
+   "invariants": [
+    {
+     "kind": "spent_once",
+     "status": "enforced",
+     "statement": "A bundle completes once: a completed or released bundle refuses every later record, and the completion is planned whole against the nullifiers, outputs, recipients and receipts of both families before the first write.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_commit_record_v1("},
+      {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_commit_record_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "authorized_source",
+     "status": "enforced",
+     "statement": "A Commit certificate is an exact-quorum certificate of the committee the registration row pins, over the priced Commit body of the registered barrier.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "cross_pool_conservation",
+     "status": "not_enforced",
+     "statement": "Nothing on the ledger relates the value leaving one note pool to the value entering the other or to the price of the swap pool: the ledger recomputes the swap-statement digest and checks the committee certificates that bind it; the leg proofs and the swap proof stay with the committees.",
+     "defects": ["D-SETTLEMENT-CONSERVATION-NOT-ON-LEDGER"]
+    },
+    {
+     "kind": "no_transparent_boundary",
+     "status": "enforced_by_absence",
+     "statement": "Settlement pools and swap pools have no reserve and no asset balance: the functions that apply a priced registration, a Commit record and a release name no asset movement.",
+     "absence": [
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_prepare_registration_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_commit_record_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_release_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    }
+   ],
+   "exposure_after_erroneous_acceptance": {
+    "hidden_inflation": {
+     "possible": "yes",
+     "bound": "A completion for a leg or a swap statement that a wrong committee check admitted creates hidden value in the two note pools, bounded by the notes of that bundle; the pools have no transparent exit."
+    },
+    "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
+    "transparent_minting": {"possible": "no", "bound": "A completion touches no asset balance."},
+    "summary": "Hidden value from a wrongly admitted payment or swap stays inside the two closed note pools. Each committee verifies its APZ1 payment and the shared APX1 proof. The ledger checks their certificates."
+   },
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "both_recording_orders_complete_in_one_step_and_the_first_record_moves_nothing",
+     "status": "existing",
+     "verifier_fault": true,
+     "exercises": ["plan_priced_commit_record_v1"],
+     "shows": "On a barrier the test-only probe proof system admitted, either recording order completes in one step and the first record moves nothing."
+    },
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "commit_records_are_refused_unless_they_complete_the_live_registration",
+     "status": "existing",
+     "shows": "A record for no live registration, or for a completed or released one, is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/state/private_swap_execution/tests.rs",
+     "test": "priced_relayer_atomic_end_to_end",
+     "status": "added",
+     "shows": "Both committees verify a local APZ1 payment and the shared APX1 proof. The first relayed Commit leaves the note heads, book and receipts unchanged. A completion refusal keeps that record. The second record completes both legs and the book, publishes the receipt and releases every lock."
+    }
+   ],
+   "required_before_enabling": "Connect and qualify the priced committee routes and peer repair (P.20) and activate `iroha.private_swap.v1` by a governed change set.",
+   "defects": []
+  },
+  {
+   "id": "atomic_settlement.priced_release",
+   "protocol": "atomic_settlement",
+   "operation": "private_swap::ReleaseExpiredPricedSettlementV1",
+   "class": "inter_pool_movement",
+   "summary": "Above the expiry height of a registered priced bundle that did not complete, any account releases exactly the locks its registration row records, on both note pools and on the head of the swap pool, and marks the bundle released. Inactive until the `iroha.private_swap.v1` addition is activated.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for ReleaseExpiredPricedSettlementV1"},
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_release_v1("}
+   ],
+   "authorized_issuance_source": {"kind": "existing_pool_units", "statement": "No unit is issued or moved: a release only frees the locks of one bundle."},
+   "proof": {
+    "authorizes": false,
+    "why": "No proof and no certificate: the registration row and the block height authorize the release, and the request names the bundle and its prepared-bundle digest."
+   },
+   "invariants": [
+    {
+     "kind": "bounded_lifetime",
+     "status": "enforced",
+     "statement": "A release is refused at or below the expiry height and for a bundle that completed or was released; it removes the locks of that one bundle and no other row.",
+     "sites": [
+      {"path": "crates/iroha_core/src/private_swap/planner.rs", "symbol": "pub fn plan_priced_release_v1("},
+      {"path": "crates/iroha_core/src/state/private_swap_execution.rs", "symbol": "pub(crate) fn apply_priced_release_v1("}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "no_transparent_boundary",
+     "status": "enforced_by_absence",
+     "statement": "Settlement pools and swap pools have no reserve and no asset balance: the functions that apply a priced registration, a Commit record and a release name no asset movement.",
+     "absence": [
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_prepare_registration_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_commit_record_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      },
+      {
+       "path": "crates/iroha_core/src/state/private_swap_execution.rs",
+       "within": "pub(crate) fn apply_priced_release_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    }
+   ],
+   "exposure_after_erroneous_acceptance": {
+    "hidden_inflation": {"possible": "not_applicable", "bound": "No proof authorizes this effect."},
+    "reserve_theft": {"possible": "not_applicable", "bound": "No proof authorizes this effect."},
+    "transparent_minting": {"possible": "not_applicable", "bound": "No proof authorizes this effect."}
+   },
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/private_swap/tests.rs",
+     "test": "release_removes_exactly_one_owners_locks",
+     "status": "existing",
+     "shows": "A release removes the locks of its own bundle and no other row."
+    }
+   ],
+   "required_before_enabling": "Connect and qualify the priced committee routes and peer repair (P.20) and activate `iroha.private_swap.v1` by a governed change set.",
    "defects": []
   },
   {
@@ -5740,8 +6457,9 @@
    "id": "race.game_settlement",
    "protocol": "race",
    "operation": "game::SettleGameSessionV1",
+   "also_operations": ["game::SettleStockSessionV1"],
    "class": "settlement",
-   "summary": "A RaceV1 execution proof of a session's history selects the winners; the session's escrowed stakes are paid to them, or refunded to every participant when no winner is named.",
+   "summary": "The RaceV1 history proof and governed Stock replay have distinct settlement instructions. Each pays winners from session liability or refunds every participant when there is no winner. Stock admission binds the original fee asset and exact stake.",
    "effect_status": "gated",
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleGameSessionV1"},
    "authorized_issuance_source": {
@@ -5791,9 +6509,29 @@
     {
      "kind": "authorized_source",
      "status": "enforced",
-     "statement": "Staked sessions are refused at open while the compiled proof profile is unqualified.",
+     "statement": "Joining checks the wallet-approved terms and applies the ordinary profile qualification check or the selected Stock admission, asset and roster checks before debit.",
      "sites": [
-      {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"}
+      {"path": "crates/iroha_core_privacy/src/execution_proofs/proof.rs", "symbol": "pub const fn race_profile_is_qualified_v1() -> bool {"},
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "symbol": "if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {",
+       "within": "impl Execute for JoinGameSessionV1 {"
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "symbol": "if !stock_admission_open(st) {",
+       "within": "impl Execute for JoinGameSessionV1 {"
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "symbol": "check_stock_asset(st, &session.manifest, &session.asset_definition)?;",
+       "within": "impl Execute for JoinGameSessionV1 {"
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "symbol": "check_stock_admission(&session, &participant)?;",
+       "within": "impl Execute for JoinGameSessionV1 {"
+      }
      ],
      "does_not_establish": ["proof_soundness"],
      "tests": [
@@ -5801,7 +6539,13 @@
        "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
        "test": "unqualified_proof_profile_never_debits_a_wallet",
        "status": "existing",
-       "shows": "A session under an unqualified profile never debits a wallet."
+       "shows": "The unqualified RaceV1 profile cannot debit a wallet."
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+       "test": "stock_admission_checks_pool_and_separate_controller_before_debit",
+       "status": "existing",
+       "shows": "The Stock admission check rejects altered custody, pool liability, profile and reused keys."
       }
      ]
     }
@@ -5827,6 +6571,12 @@
      "test": "rejected_transaction_rolls_back_prior_game_claim_balances_awards_and_events",
      "status": "existing",
      "shows": "A rejected transaction rolls back claim balances, awards and events."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
+     "test": "stock_nonparticipant_settles_forced_dnf_from_genesis_or_signed_frontier",
+     "status": "existing",
+     "shows": "An unfunded Stock settlement rejects a changed source and a second settlement. This does not exercise the RaceV1 verifier or a funded payout."
     }
    ],
    "defects": ["D-GAME-SETTLEMENT-NO-PROOF-TEST"]
@@ -6879,6 +7629,7 @@
    "note": "Verification that records a result. It confers no authorization and moves no value."
   },
   "game::SettleGameSessionV1": {"value_bearing": true, "effects": ["race.game_settlement"]},
+  "game::SettleStockSessionV1": {"value_bearing": true, "effects": ["race.game_settlement"]},
   "soracloud::MutateSoracloudState": {
    "value_bearing": false,
    "reason": "record_without_units",
@@ -6899,8 +7650,16 @@
    "reason": "administrative",
    "note": "A governed record of a key, policy, profile, issuer, parameter set or lifecycle state. It creates, moves and locks no unit."
   },
-  "soracloud::RunSoracloudFheJob": {"value_bearing": false, "reason": "refused_no_value", "note": "Refused for every input before any effect."},
-  "soracloud::RecordSoracloudDecryptionRequest": {"value_bearing": false, "reason": "refused_no_value", "note": "Refused for every input before any effect."},
+  "soracloud::RunSoracloudFheJob": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "A Taira test job can update a ciphertext and its audit record without creating, moving or locking units."
+  },
+  "soracloud::RecordSoracloudDecryptionRequest": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "An authorized Taira request records an audit event without creating, moving or locking units."
+  },
   "verifying_keys::RegisterVerifyingKey": {
    "value_bearing": false,
    "reason": "administrative",
@@ -7084,14 +7843,20 @@
    ]
   },
   "private_settlement::ActivatePrivateSettlementPoolV1": {"value_bearing": true, "effects": ["atomic_settlement.pool_activation"]},
+  "private_settlement::ActivatePaddedPrivateSettlementPoolV1": {"value_bearing": true, "effects": ["atomic_settlement.pool_activation"]},
   "private_settlement::RotatePrivateSettlementPoolPolicyV1": {
    "value_bearing": false,
    "reason": "policy_only",
    "note": "Rotates the audit policy and key epoch of a pool without resetting its frontier or replay state; recorded under the exits of atomic_settlement."
   },
+  "private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1": {
+   "value_bearing": false,
+   "reason": "policy_only",
+   "note": "Rotates the audit policy and binds the padding class to the new revision without resetting the pool frontier or replay state."
+  },
   "private_settlement::RegisterAtomicPrivateSettlementPrepareV1": {"value_bearing": true, "effects": ["atomic_settlement.prepare"]},
   "private_settlement::AbortAtomicPrivateSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.abort"]},
-  "private_settlement::FinalizeAtomicPrivateSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.finalize"]},
+  "private_settlement::FinalizeAtomicPrivateSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.finalize", "atomic_settlement.account_redemption"]},
   "kaigi::CreateKaigi": {
    "value_bearing": false,
    "reason": "record_without_units",
@@ -7222,7 +7987,20 @@
    "reason": "administrative",
    "note": "A governed record of a key, policy, profile, issuer, parameter set or lifecycle state. It creates, moves and locks no unit."
   },
-  "privacy::SubmitPrivacyIronwoodProofV1": {"value_bearing": true, "effects": ["ironwood.shield", "ironwood.transfer", "ironwood.unshield"]}
+  "privacy::SubmitPrivacyIronwoodProofV1": {"value_bearing": true, "effects": ["ironwood.shield", "ironwood.transfer", "ironwood.unshield"]},
+  "private_swap::RegisterPrivateSwapPoolV1": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "Records a swap pool at epoch zero: its immutable configuration, the two note pools it prices and the liquidity provider's opaque book head. It creates, moves and locks no unit."
+  },
+  "private_swap::UpdatePrivateSwapPoolV1": {
+   "value_bearing": false,
+   "reason": "record_without_units",
+   "note": "The liquidity provider replaces the opaque book head (active rank and root) of its own pool by compare-and-set, which a registered priced bundle on that head excludes. It creates, moves and locks no unit: the liquidity is notes of the two note pools, which only a priced completion moves."
+  },
+  "private_swap::RegisterPricedSettlementPrepareV1": {"value_bearing": true, "effects": ["atomic_settlement.priced_prepare"]},
+  "private_swap::RecordPricedSettlementCommitV1": {"value_bearing": true, "effects": ["atomic_settlement.priced_commit"]},
+  "private_swap::ReleaseExpiredPricedSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.priced_release"]}
  },
  "tripwire": {
   "what": "Identifiers of ledger value. The handler of an operation recorded as moving no value, with the functions of its file it calls, must name none that its entry does not record.",
@@ -7329,7 +8107,7 @@
    "owner": ["P.20", "P.2"],
    "path": "crates/iroha_core/src/private_settlement/state.rs",
    "symbol": ".is_some_and(|retirement| expiry_height >= retirement)",
-   "line": 534,
+   "line": 721,
    "summary": "A settlement pool policy can carry a retirement height. A bundle that expires at or after it is refused, and settlement pools have no transparent boundary, so notes of a retired pool can neither move nor leave.",
    "required": "Define how notes leave a pool whose policy is retired or replaced: a successor pool reachable by a settlement leg, or an explicit withdrawal with its own ledger invariant."
   },
@@ -7339,7 +8117,7 @@
    "owner": ["P.2", "T.1"],
    "path": "crates/iroha_core_privacy/src/privacy_verifier.rs",
    "symbol": "validate_compiled_privacy_profile_v1(context.profile).map_err(|source| {",
-   "line": 615,
+   "line": 612,
    "summary": "A pool is bound to the exact compiled semantic parameter, verifier, statement schema and engine-manifest identities. Correcting a relation can change those identities. No instruction migrates the notes of an existing pool or releases its reserve under the replaced relation.",
    "required": "State the correction path per pool with T.1's cutover: either a fresh-genesis cutover that says what happens to pool reserves, or a governed exit instruction with an independent ledger invariant."
   },
@@ -7350,7 +8128,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/asset.rs",
    "symbol": "VerifiedPrivacyPublicBalancePurpose::PoolWithdrawal(owner),",
    "within": "pub(crate) fn execute_verified_privacy_pool_public_balance_transfer(",
-   "line": 3673,
+   "line": 3675,
    "summary": "The public turnstile is built: the custody row of an Orchard or private-IVM reserve carries a committed funded allowance that only verified pool deposits raise and verified withdrawals consume with the exact reserve balance. What stays open: no committed supply or issuance cap bound to the pool relation exists, so nothing bounds how much a pool takes in or the hidden value a deposit appends; hidden issuance is unbounded, including the genesis notes of a private-IVM bootstrap; the ledger checks neither hidden conservation nor per-depositor entitlement; and nothing reconciles value across pools. The allowance is one aggregate counter per reserve, so a wrongly accepted withdrawal can consume allowance that other depositors funded.",
    "required": "P.16 requires explicitly committed supply or issuance caps, and the private-IVM pools of P.18 need the same bound, including for the hidden value of their bootstrap notes (D-IVM-GENESIS-NOTES-UNBACKED); P.2 enforces them, with committed issuance allowances and cross-pool conservation where applicable, as ordinary committed transaction rules. Hidden conservation and per-depositor entitlement remain properties of the relations: the funded allowance bounds the public exit of a pool and does not establish them."
   },
@@ -7361,7 +8139,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "} else if let Some(commitments) = self.bootstrap.initial_note_commitments() {",
    "within": "impl Execute for BootstrapPrivacyProofManagedPoolV1 {",
-   "line": 1374,
+   "line": 1378,
    "summary": "A private-IVM pool is bootstrapped with a non-empty set of genesis note commitments chosen by governance. Their hidden value is matched by no reserve deposit and consumes no committed issuance allowance, although the pool has a transparent exit. Bootstrap starts the reserve's funded allowance at zero, so a genesis note can be withdrawn only from allowance that verified deposits funded: it is paid by other depositors.",
    "required": "Shielded value seeded at bootstrap is matched by an equal reserve deposit when the pool is admitted, or the genesis set carries a committed public amount (finding R6-22, item 2)."
   },
@@ -7372,7 +8150,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "if let Some(outputs) = self.bootstrap.initial_fcmp_outputs() {",
    "within": "impl Execute for BootstrapPrivacyProofManagedPoolV1 {",
-   "line": 1348,
+   "line": 1352,
    "summary": "The whole supply of an FCMP++ pool is the hidden value of the genesis outputs governance supplies at bootstrap. No public figure, committed allowance or backing asset movement bounds it.",
    "required": "State the issuance source of the pool: a committed public supply figure the bootstrap is checked against, or a funded bridge with its own invariant (plan: an added bridge requires explicit economics)."
   },
@@ -7393,7 +8171,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "bootstrap.total_supply,",
    "within": "pub(crate) fn execute_pgc_bootstrap(",
-   "line": 1812,
+   "line": 1825,
    "summary": "The total supply of an Anonymous PGC pool is a public number governance chooses at bootstrap. It is bound to no asset definition and consumes no committed issuance allowance; the bootstrap proof is the only check that the encrypted balances sum to it.",
    "required": "Name what a PGC unit is: bind the pool to an asset and a committed allowance, or state that the units are pool-local with no claim on any asset."
   },
@@ -7403,7 +8181,7 @@
    "owner": ["P.2", "P.20"],
    "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
    "symbol": ".bootstrap_private_settlement_pool_v1(projection, &self.initial_commitments)",
-   "line": 40,
+   "line": 45,
    "summary": "A settlement pool is activated with initial commitments chosen by governance. Their hidden value is bound only by an opaque asset-binding commitment; no public figure or committed allowance bounds it.",
    "required": "State the issuance source of a settlement pool and how its initial commitments are funded."
   },
@@ -7414,7 +8192,7 @@
    "path": "crates/iroha_core/src/private_settlement/global_state.rs",
    "symbol": "verify_private_settlement_receipt_v1(receipt)",
    "within": "pub fn plan_private_settlement_receipt_v1(",
-   "line": 790,
+   "line": 1020,
    "summary": "The ledger finalizes a settlement from committee certificates. The leg proofs, and with them conservation inside a leg and across the legs of a bundle, are checked only by the committee validators off the instruction path; the carrier omits the proofs. Nothing on the ledger relates the value leaving one pool to the value entering another.",
    "required": "P.20 puts spend authorization and conservation in a relation the ledger verifies, or P.2 names the public quantity that is conserved across legs."
   },
@@ -7425,7 +8203,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "match effects.into_ledger() {",
    "within": "fn execute_after_admission(",
-   "line": 4793,
+   "line": 4802,
    "summary": "The proof handler applies checks to a verified effect (Orchard, FCMP++, Anonymous PGC, ZK-ACE) inline after its verifier call. PGC bootstrap checks the native verifier outputs inside the original-invocation consumer and applies State changes in execute_pgc_bootstrap. No test-only entry point injects an erroneously accepted effect at either boundary to observe the remaining ledger checks. Only the public reserve bridge and the private-note apply function are reachable that way today.",
    "required": "Split the handler into verification and an apply function over the verified effect (the single state executor per role of P.1), and give every ledger effect a test-only constructor like the proof-managed one (P.3)."
   },
@@ -7445,7 +8223,7 @@
    "owner": ["P.9"],
    "path": "crates/iroha_core/src/state/zk_asset_state.rs",
    "symbol": "pub fn push_commitments(",
-   "line": 264,
+   "line": 306,
    "summary": "Confidential assets have committed pool state (commitments, nullifiers, root history, an unshield key binding) and policy modes, and no shield, transfer or unshield instruction: nothing in the tree appends a commitment or consumes a nullifier of this pool outside tests.",
    "required": "P.9 delivers the three instructions with amount, authority and conservation effects, and a per-asset public reserve or supply ledger so that cumulative unshields cannot exceed shields (finding R6-22, item 1)."
   },
@@ -7465,9 +8243,9 @@
    "owner": ["B.3"],
    "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
    "symbol": "crate::execution_proofs::verify_game_proof_for_history_v1(",
-   "within": "impl Execute for SettleGameSessionV1 {",
-   "line": 1222,
-   "summary": "No test settles a game session with a proof, real or forced. Staked sessions are refused at open while the compiled profile is unqualified, so only unfunded sessions settle today.",
+   "within": "fn settle_session(",
+   "line": 1505,
+   "summary": "No test settles a session through the history-bound RaceV1 verifier with a real or forced proof. The unqualified RaceV1 profile refuses funding at join. The separate Stock instruction uses public replay.",
    "required": "B.3 delivers the RaceV1 relation on the shared backend with settlement tests, including a forced-success verifier showing that a wrong outcome pays at most the session liability."
   },
   {
@@ -7476,7 +8254,7 @@
    "owner": ["P.8"],
    "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
    "symbol": "fn ensure_qualified_standalone_zk_relation_v1() -> Result<(), Error> {",
-   "line": 1263,
+   "line": 1351,
    "summary": "A ZK ballot is refused before any proof is dispatched, so its bond lock cannot run.",
    "required": "P.8 delivers the ballot relation; the bond lock stays the exact transfer into escrow the plain ballot uses."
   },
@@ -7487,7 +8265,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "\"native Orchard effect is inconsistent with trusted state or its statement\"",
    "within": "VerifiedPrivacyLedgerEffectsV1::OrchardActions(effect) => {",
-   "line": 4853,
+   "line": 4862,
    "summary": "No test in the ledger crate submits an Orchard bundle, valid or mutated: the nullifier, anchor, successor and expiry checks of the Orchard apply arm are exercised by no test there.",
    "required": "P.16 supplies genuine Orchard proofs and mutations; P.3 supplies the shared ledger-effect tests."
   }
@@ -7495,22 +8273,22 @@
  "summary": {
   "protocols": 26,
   "value_bearing_protocols": 12,
-  "operations": 95,
-  "value_bearing_operations": 20,
-  "effects": 33,
+  "operations": 103,
+  "value_bearing_operations": 25,
+  "effects": 37,
   "effects_by_class": {
-   "private_issuance": 5,
-   "transparent_supply_change": 1,
    "deposit": 6,
-   "withdrawal": 4,
+   "inter_pool_movement": 7,
+   "private_issuance": 5,
    "reserve_movement": 4,
-   "settlement": 9,
-   "inter_pool_movement": 4
+   "settlement": 10,
+   "transparent_supply_change": 1,
+   "withdrawal": 4
   },
-  "effects_by_status": {"implemented": 22, "gated": 5, "unreachable": 3, "absent": 3},
-  "invariants_by_status": {"enforced": 92, "enforced_by_absence": 6, "not_enforced": 12, "not_applicable": 2},
-  "cited_tests": 68,
-  "added_tests": 9,
+  "effects_by_status": {"absent": 3, "gated": 9, "implemented": 22, "unreachable": 3},
+  "invariants_by_status": {"enforced": 101, "enforced_by_absence": 10, "not_applicable": 2, "not_enforced": 13},
+  "cited_tests": 88,
+  "added_tests": 20,
   "defects": 16,
   "suspension_switches": 0
  }

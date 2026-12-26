@@ -1,6 +1,10 @@
 //! Cancellation interest for one original global proposal request, independent of historical authority.
 
-use crate::execution_attempt::ExecutionAttemptError as Attempt;
+use crate::{
+    execution_attempt::{ExecutionAttemptError as Attempt, ExecutionDeferred},
+    queue::Queue,
+    state::{StateView, WorldReadOnly},
+};
 use iroha_allocation::{AllocationBudget, ChargedShared};
 use std::{
     io,
@@ -17,6 +21,11 @@ pub(super) struct Control {
 #[derive(Default)]
 pub struct ProposalReadScope {
     control: Option<ChargedShared<Control>>,
+    /// Only fresh local selection uses this view. Incoming ranges are already fixed.
+    pub(super) build_view: u64,
+    /// Local direct input demand when a fresh proposal first samples its queue.
+    /// Retries of the same storage request preserve that exact merge budget.
+    pub(in crate::sumeragi) direct_inputs: Option<usize>,
 }
 
 impl ProposalReadScope {
@@ -24,6 +33,54 @@ impl ProposalReadScope {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(in crate::sumeragi) fn for_build(view: u64) -> Self {
+        Self {
+            control: None,
+            build_view: view,
+            direct_inputs: None,
+        }
+    }
+
+    pub(in crate::sumeragi) fn reserve_direct_inputs(
+        &mut self,
+        queue: &Queue,
+        view: &StateView<'_>,
+        height: u64,
+        now: std::time::Duration,
+    ) -> Result<(), ExecutionDeferred> {
+        if self.direct_inputs.is_some() {
+            return Ok(());
+        }
+        // A full mandatory prefix skips direct selection entirely. Retire
+        // expirations even when no ordinary selection will follow.
+        let _ = queue.cull_expired_entries_if_due();
+        let ordinary = if !view.world().sumeragi_lanes().lanes.is_empty()
+            && queue.active_len() != 0
+            && let Some(budget) = super::merge::MergeBudget::at(view.world(), height)
+            && let Some((pending, _)) =
+                queue.bounded_lane_inputs(view, budget.direct_scan_limit(), Default::default())
+        {
+            let routing = super::routing::RoutingSnapshot::of(view)?;
+            budget.direct_share(
+                &routing.inputs(view.world()),
+                height,
+                &pending,
+                now,
+                &mut Default::default(),
+            )?
+        } else {
+            0
+        };
+        let ballots = queue.reserved_ballot_slots(view.world().parameters());
+        let reserved = if ballots == 0 {
+            0
+        } else {
+            ballots.saturating_add(1)
+        };
+        self.direct_inputs = Some(reserved.max(ordinary));
+        Ok(())
     }
 
     pub(super) fn admit(&mut self, budget: &AllocationBudget) -> Result<(), Attempt<io::Error>> {

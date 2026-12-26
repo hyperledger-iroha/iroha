@@ -1,241 +1,27 @@
 //! Bounded orderbook current-memory helpers and their focused regressions.
 use super::*;
-use iroha_data_model::account::{AccountController, curve::CurveId};
 use sorafs_manifest::orderbook::ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1;
-/// Compare one signed-payload owner literal with its authoritative account
-/// without populating the process-wide I105 cache or retaining parse scratch.
-pub(super) fn owner_literal_matches_for_current(
-    owner: &AccountId,
-    literal: &[u8],
-    current: &mut OrderbookQueryCurrent,
-) -> Result<bool, InstructionExecutionError> {
-    let resident_bytes = current.resident_bytes();
-    let result = owner_literal_matches_inner(owner, literal, current);
-    *current =
-        OrderbookQueryCurrent::new(resident_bytes).map_err(InstructionExecutionError::Query)?;
-    result
-}
-fn owner_literal_matches_inner(
-    owner: &AccountId,
-    literal: &[u8],
-    current: &mut OrderbookQueryCurrent,
-) -> Result<bool, InstructionExecutionError> {
+/// Compare one signed-payload owner literal with its authoritative account.
+///
+/// The owner's canonical I105 literal is streamed from its fixed-size ID bytes
+/// (`AccountIdBytes::visit_i105`), so the comparison allocates nothing and
+/// populates no cache.
+pub(super) fn owner_literal_matches(owner: &AccountId, literal: &[u8]) -> bool {
     if literal.len() > ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 {
-        return Ok(false);
+        return false;
     }
-    let canonical_len = account_address_len(owner)?;
-    // The canonical payload is always encoded by at least one I105 symbol per
-    // byte; this cheap lower bound avoids allocating for impossible literals.
-    if canonical_len > literal.len() {
-        return Ok(false);
-    }
-    let maximum_digits = canonical_len
-        .checked_mul(2)
-        .and_then(|bytes| bytes.checked_add(1))
-        .ok_or_else(|| corrupt_state("orderbook owner I105 scratch length overflow"))?;
-    let scratch_bytes = canonical_len
-        .checked_mul(2)
-        .and_then(|bytes| bytes.checked_add(maximum_digits))
-        .ok_or_else(|| corrupt_state("orderbook owner I105 scratch allocation overflow"))?;
-    let mut scratch = current
-        .vec_with_capacity::<u8>(scratch_bytes)
-        .map_err(InstructionExecutionError::Query)?
-        .into_vec();
-    encode_account_address(owner, &mut scratch, canonical_len)?;
-    if scratch.len() != canonical_len {
-        return Err(corrupt_state(
-            "orderbook owner canonical address length changed during encoding",
-        ));
-    }
-    let checksum = iroha_data_model::account::address::i105_checksum_digits(&scratch);
-    let digits_start = encode_base105_in_scratch(&mut scratch, canonical_len, maximum_digits)?;
-    let mut numeric_sentinel = [0_u8; 6];
-    let sentinel = iroha_data_model::account::address::write_i105_sentinel(
-        iroha_data_model::account::address::chain_discriminant(),
-        &mut numeric_sentinel,
-    );
     let mut remaining = literal;
-    if !consume_exact(&mut remaining, sentinel) {
-        return Ok(false);
-    }
-    for digit in scratch[digits_start..].iter().chain(checksum.iter()) {
-        if !consume_exact(&mut remaining, i105_symbol(*digit)?.as_bytes()) {
-            return Ok(false);
-        }
-    }
-    Ok(remaining.is_empty())
-}
-fn account_address_len(owner: &AccountId) -> Result<usize, InstructionExecutionError> {
-    let controller_bytes = match owner.controller() {
-        AccountController::Single(key) => {
-            let (_, payload) = key.try_to_bytes().map_err(|error| {
-                corrupt_state(format!("invalid orderbook owner public key: {error}"))
-            })?;
-            if u8::try_from(payload.len()).is_ok() {
-                3_usize
+    let streamed = owner.id_bytes().visit_i105(
+        iroha_data_model::account::address::chain_discriminant(),
+        |piece| {
+            if consume_exact(&mut remaining, piece.as_bytes()) {
+                Ok(())
             } else {
-                u16::try_from(payload.len())
-                    .map_err(|_| corrupt_state("orderbook owner public key is too long"))?;
-                4_usize
+                Err(())
             }
-            .checked_add(payload.len())
-            .ok_or_else(|| corrupt_state("orderbook owner address length overflow"))?
-        }
-        AccountController::Multisig(policy) => {
-            u16::try_from(policy.members().len())
-                .map_err(|_| corrupt_state("orderbook owner has too many multisig members"))?;
-            policy.members().iter().try_fold(6_usize, |bytes, member| {
-                let (_, payload) = member.public_key().try_to_bytes().map_err(|error| {
-                    corrupt_state(format!(
-                        "invalid orderbook owner multisig public key: {error}"
-                    ))
-                })?;
-                u16::try_from(payload.len()).map_err(|_| {
-                    corrupt_state("orderbook owner multisig public key is too long")
-                })?;
-                bytes
-                    .checked_add(5)
-                    .and_then(|bytes| bytes.checked_add(payload.len()))
-                    .ok_or_else(|| corrupt_state("orderbook owner address length overflow"))
-            })?
-        }
-    };
-    controller_bytes
-        .checked_add(1)
-        .ok_or_else(|| corrupt_state("orderbook owner address length overflow"))
-}
-fn encode_account_address(
-    owner: &AccountId,
-    canonical: &mut Vec<u8>,
-    maximum: usize,
-) -> Result<(), InstructionExecutionError> {
-    match owner.controller() {
-        AccountController::Single(key) => {
-            push_bounded(canonical, maximum, 0b0000_0010)?;
-            let (algorithm, payload) = key.try_to_bytes().map_err(|error| {
-                corrupt_state(format!("invalid orderbook owner public key: {error}"))
-            })?;
-            if let Ok(length) = u8::try_from(payload.len()) {
-                for byte in [0, curve_id(algorithm), length] {
-                    push_bounded(canonical, maximum, byte)?;
-                }
-            } else {
-                let length = u16::try_from(payload.len())
-                    .map_err(|_| corrupt_state("orderbook owner public key is too long"))?;
-                push_bounded(canonical, maximum, 2)?;
-                push_bounded(canonical, maximum, curve_id(algorithm))?;
-                for byte in length.to_be_bytes() {
-                    push_bounded(canonical, maximum, byte)?;
-                }
-            }
-            for &byte in payload {
-                push_bounded(canonical, maximum, byte)?;
-            }
-        }
-        AccountController::Multisig(policy) => {
-            for byte in [0b0000_1010, 1, policy.version()] {
-                push_bounded(canonical, maximum, byte)?;
-            }
-            for byte in policy.threshold().to_be_bytes() {
-                push_bounded(canonical, maximum, byte)?;
-            }
-            let member_count = u16::try_from(policy.members().len())
-                .map_err(|_| corrupt_state("orderbook owner has too many multisig members"))?;
-            for byte in member_count.to_be_bytes() {
-                push_bounded(canonical, maximum, byte)?;
-            }
-            for member in policy.members() {
-                let (algorithm, payload) = member.public_key().try_to_bytes().map_err(|error| {
-                    corrupt_state(format!(
-                        "invalid orderbook owner multisig public key: {error}"
-                    ))
-                })?;
-                push_bounded(canonical, maximum, curve_id(algorithm))?;
-                for byte in member.weight().to_be_bytes() {
-                    push_bounded(canonical, maximum, byte)?;
-                }
-                let length = u16::try_from(payload.len()).map_err(|_| {
-                    corrupt_state("orderbook owner multisig public key is too long")
-                })?;
-                for byte in length.to_be_bytes() {
-                    push_bounded(canonical, maximum, byte)?;
-                }
-                for &byte in payload {
-                    push_bounded(canonical, maximum, byte)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-fn push_bounded(
-    bytes: &mut Vec<u8>,
-    maximum: usize,
-    byte: u8,
-) -> Result<(), InstructionExecutionError> {
-    if bytes.len() >= maximum {
-        return Err(InstructionExecutionError::Query(
-            QueryExecutionFail::CapacityLimit,
-        ));
-    }
-    bytes.push(byte);
-    Ok(())
-}
-fn curve_id(algorithm: Algorithm) -> u8 {
-    CurveId::from_algorithm(algorithm).as_u8()
-}
-fn encode_base105_in_scratch(
-    scratch: &mut Vec<u8>,
-    canonical_len: usize,
-    maximum_digits: usize,
-) -> Result<usize, InstructionExecutionError> {
-    if canonical_len == 0 || scratch.len() != canonical_len {
-        return Err(corrupt_state("orderbook owner canonical address is empty"));
-    }
-    let value_end = canonical_len
-        .checked_mul(2)
-        .ok_or_else(|| corrupt_state("orderbook owner I105 scratch length overflow"))?;
-    let maximum = value_end
-        .checked_add(maximum_digits)
-        .ok_or_else(|| corrupt_state("orderbook owner I105 scratch length overflow"))?;
-    if scratch.capacity() < maximum {
-        return Err(InstructionExecutionError::Query(
-            QueryExecutionFail::CapacityLimit,
-        ));
-    }
-    let leading_zeros = scratch.iter().take_while(|&&byte| byte == 0).count();
-    scratch.extend_from_within(..canonical_len);
-    let digits_start = value_end;
-    let mut start = leading_zeros;
-    while start < canonical_len {
-        let mut remainder = 0_u32;
-        for byte in &mut scratch[canonical_len + start..value_end] {
-            let accumulator = (remainder << 8) | u32::from(*byte);
-            *byte = u8::try_from(accumulator / 105)
-                .expect("base-105 division quotient fits in one byte");
-            remainder = accumulator % 105;
-        }
-        push_bounded(
-            scratch,
-            maximum,
-            u8::try_from(remainder).expect("base-105 remainder fits in one byte"),
-        )?;
-        while start < canonical_len && scratch[canonical_len + start] == 0 {
-            start += 1;
-        }
-    }
-    for _ in 0..leading_zeros {
-        push_bounded(scratch, maximum, 0)?;
-    }
-    if scratch.len() == digits_start {
-        push_bounded(scratch, maximum, 0)?;
-    }
-    scratch[digits_start..].reverse();
-    Ok(digits_start)
-}
-fn i105_symbol(digit: u8) -> Result<&'static str, InstructionExecutionError> {
-    iroha_data_model::account::address::i105_symbol(digit)
-        .ok_or_else(|| corrupt_state("orderbook owner has an invalid I105 digit"))
+        },
+    );
+    streamed.is_ok() && remaining.is_empty()
 }
 fn consume_exact(remaining: &mut &[u8], expected: &[u8]) -> bool {
     if !remaining.starts_with(expected) {
@@ -300,7 +86,7 @@ pub(super) mod tests {
         ));
     }
     #[test]
-    fn current_owner_literal_comparison_is_exact_and_releases_scratch() {
+    fn owner_literal_comparison_is_exact_and_allocates_nothing() {
         let owner = account(&keypair(0x42));
         for discriminant in [0x02f1, 0x0171, 0, 73] {
             let _discriminant =
@@ -308,19 +94,20 @@ pub(super) mod tests {
             let literal = owner
                 .canonical_i105()
                 .expect("fixture account has canonical I105");
-            let mut current = OrderbookQueryCurrent::new(0).expect("empty current fits");
-            assert!(
-                owner_literal_matches_for_current(&owner, literal.as_bytes(), &mut current)
-                    .expect("canonical literal compares")
+            let literal_bytes = literal.as_bytes();
+            assert_eq!(
+                crate::test_allocations::allocations_during(|| {
+                    assert!(owner_literal_matches(&owner, literal_bytes));
+                }),
+                0
             );
-            assert_eq!(current.resident_bytes(), 0);
-            let mut suffixed = literal.into_bytes();
+            let mut suffixed = literal.clone().into_bytes();
             suffixed.push(b'x');
-            assert!(
-                !owner_literal_matches_for_current(&owner, &suffixed, &mut current)
-                    .expect("noncanonical suffix compares")
-            );
-            assert_eq!(current.resident_bytes(), 0);
+            assert!(!owner_literal_matches(&owner, &suffixed));
+            assert!(!owner_literal_matches(
+                &owner,
+                &literal_bytes[..literal_bytes.len() - 1]
+            ));
         }
     }
     #[test]
@@ -407,7 +194,12 @@ pub(super) mod tests {
         let error = request
             .execute_ephemeral(view.query_handle(), &view, &authority)
             .expect_err("aggregate channel/trade current exceeds D");
-        assert_eq!(error, QueryExecutionFail::CapacityLimit);
+        assert!(matches!(
+            crate::smartcontracts::isi::query::query_transport_error(error),
+            crate::query::snapshot::SnapshotQueryError::Execution(
+                QueryExecutionFail::CapacityLimit
+            )
+        ));
     }
     #[test]
     fn typed_queries_reject_not_found_and_invalid_limits() {

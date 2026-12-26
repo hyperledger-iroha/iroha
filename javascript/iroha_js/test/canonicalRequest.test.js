@@ -24,9 +24,9 @@ import { AccountAddress } from "../src/address.js";
 
 const TEST_NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
 const SHARED_I105_ACCOUNT =
-  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const SHARED_CANONICAL_ACCOUNT_HEX =
-  "0x02000120ce7fa46c9dce7ea4b125e2e36bdb63ea33073e7590ac92816ae1e861b7048b03";
+  "0x0401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c3745";
 
 function deterministicKeyPair(seedByte) {
   const privateKey = Buffer.alloc(32, seedByte);
@@ -537,7 +537,7 @@ test("canonical request signing: rejects padded auth fields", async () => {
 
 test("canonical request signing: JSON helper signs the exact request body with callback signers", async () => {
   const { privateKey, publicKey } = deterministicKeyPair(8);
-  const accountId = "operator-1@mibank.paynet";
+  const accountId = "operator-1@banka.paynet";
   const path = "/v1/aliases/resolve?b=2&a=1";
   const timestampMs = 1_717_171_717_001;
   const nonce = "browser-keystore-nonce";
@@ -556,6 +556,7 @@ test("canonical request signing: JSON helper signs the exact request body with c
       signerInput = input;
       return signEd25519(input.message, privateKey).toString("base64");
     },
+    publicKey,
   });
 
   assert.equal(request.method, "POST");
@@ -594,6 +595,7 @@ test("canonical request signing: callback signatures are bounded canonical bytes
     body: {},
     timestampMs: 1_717_171_717_007,
     nonce: "callback-signature-bounds",
+    publicKey: deterministicKeyPair(14).publicKey,
   };
   const exact = Buffer.alloc(CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1, 1);
   const accepted = await buildCanonicalJsonRequest({ ...common, sign: () => exact });
@@ -619,7 +621,7 @@ test("canonical request signing: callback signatures are bounded canonical bytes
 
 test("canonical request signing: JSON helper includes reverse-proxy base paths", async () => {
   const { privateKey, publicKey } = deterministicKeyPair(9);
-  const accountId = "operator-1@mibank.paynet";
+  const accountId = "operator-1@banka.paynet";
   const timestampMs = 1_717_171_717_002;
   const nonce = "torii-prefix-nonce";
   let signerInput = null;
@@ -637,6 +639,7 @@ test("canonical request signing: JSON helper includes reverse-proxy base paths",
       signerInput = input;
       return signEd25519(input.message, privateKey);
     },
+    publicKey,
   });
 
   assert.ok(signerInput);
@@ -657,7 +660,7 @@ test("canonical request signing: JSON helper includes reverse-proxy base paths",
 });
 
 test("canonical request signing: explicit query overrides query strings in paths", async () => {
-  const { privateKey } = deterministicKeyPair(10);
+  const { privateKey, publicKey } = deterministicKeyPair(10);
   let signerInput = null;
 
   await buildCanonicalJsonRequest({
@@ -671,6 +674,7 @@ test("canonical request signing: explicit query overrides query strings in paths
       signerInput = input;
       return signEd25519(input.message, privateKey);
     },
+    publicKey,
   });
 
   assert.ok(signerInput);
@@ -678,11 +682,49 @@ test("canonical request signing: explicit query overrides query strings in paths
   assert.equal(signerInput.query, "alias_scope=paynet");
 });
 
+test("canonical request signing: a signing callback names its key before it is asked to sign", async () => {
+  // Torii never derives the key from the account (spec sections 6.3 and 6.7).
+  const { privateKey, publicKey } = deterministicKeyPair(15);
+  const common = {
+    accountId: "operator@paynet",
+    networkId: TEST_NETWORK_ID,
+    path: "/v1/test",
+    body: {},
+    timestampMs: 1_717_171_717_008,
+    nonce: "callback-public-key",
+  };
+  let signs = 0;
+  const sign = (input) => {
+    signs += 1;
+    return signEd25519(input.message, privateKey);
+  };
+  for (const [publicKeyValue, message] of [
+    [undefined, /publicKey is required with sign/u],
+    [null, /publicKey is required with sign/u],
+    [Buffer.alloc(0), /1\.\.\.8258 bytes/u],
+    [Buffer.alloc(8259, 1), /1\.\.\.8258 bytes/u],
+    ["ed0120" + "00".repeat(32), /must be bytes/u],
+  ]) {
+    await assert.rejects(buildCanonicalJsonRequest({ ...common, sign, publicKey: publicKeyValue }), message);
+  }
+  assert.equal(signs, 0);
+  await buildCanonicalJsonRequest({ ...common, sign, publicKey: Buffer.alloc(8258, 1) });
+  assert.equal(signs, 1);
+
+  // The private-key path derives the key; a key given with it must match.
+  await buildCanonicalJsonRequest({ ...common, privateKey });
+  await buildCanonicalJsonRequest({ ...common, privateKey, publicKey });
+  await assert.rejects(
+    buildCanonicalJsonRequest({ ...common, privateKey, publicKey: deterministicKeyPair(16).publicKey }),
+    /publicKey does not match privateKey/u,
+  );
+});
+
 test("canonical request signing: retained JSON originals keep their exact bytes", async () => {
   const { privateKey, publicKey } = deterministicKeyPair(9);
   const bodyText = '{ "amount": 9007199254740993, "memo": "Kina ₭" }\n';
   const request = await buildCanonicalJsonRequest({
-    accountId: "admin1@mibank.bpng", networkId: TEST_NETWORK_ID,
+    accountId: "admin1@banka.paynet", networkId: TEST_NETWORK_ID,
     path: "/v1/multisig/propose", baseUrl: "https://torii.example/gateway",
     bodyText, privateKey, timestampMs: 1717171717002, nonce: "retained-original",
   });
@@ -698,7 +740,7 @@ test("canonical request signing: retained JSON originals keep their exact bytes"
 
 test("canonical request signing: retained JSON original cannot be replaced by another body", async () => {
   const { privateKey } = deterministicKeyPair(9);
-  const common = {accountId: "admin1@mibank.bpng", networkId: TEST_NETWORK_ID,
+  const common = {accountId: "admin1@banka.paynet", networkId: TEST_NETWORK_ID,
     path: "/v1/multisig/propose", privateKey};
   await assert.rejects(buildCanonicalJsonRequest({...common, bodyText: "{}", body: {amount: 1}}), /cannot be combined/);
   await assert.rejects(buildCanonicalJsonRequest({...common, bodyText: new Uint8Array([123, 125])}), /pre-serialized JSON string/);

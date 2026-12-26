@@ -115,6 +115,14 @@ class PngTest(unittest.TestCase):
         self.assertEqual(decode_png(indexed), (3, 1, 3, bytes([255, 0, 0, 255, 255, 255, 0, 0, 0])))
         self.assertEqual(png_to_luma(indexed).data, bytes([76, 255, 0]))
 
+    def test_rgb_sources_round_half_up_and_ignore_alpha(self) -> None:
+        rgb = bytes([0, 0, 249, 0, 0, 250, 0, 0, 251, 250, 250, 0])
+        rgba = bytes([0, 0, 249, 255, 0, 0, 250, 0, 0, 0, 251, 1, 250, 250, 0, 0])
+        expected = bytes([28, 29, 29, 222])
+        self.assertEqual(Rgb(4, 1, rgb).to_luma().data, expected)
+        self.assertEqual(png_to_luma(make_png(4, 1, 6, b"\x00" + rgba)).data, expected)
+        self.assertEqual(pnm_to_luma(b"P6\n4 1\n255\n" + rgb).data, expected)
+
     def test_unsupported_and_corrupt_files_are_rejected(self) -> None:
         cases = {
             "not a png": b"GIF89a....",

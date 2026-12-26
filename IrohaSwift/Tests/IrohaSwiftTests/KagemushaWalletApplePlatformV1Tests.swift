@@ -202,16 +202,29 @@ private final class FakeProtectedData: @unchecked Sendable {
   }
 }
 
-/// File protection classes by path: `initial` until a class is set.
+/// File protection classes by path and optional lost writes to the real backup flag.
 private final class FakeFileProtection: @unchecked Sendable {
   private let lock = NSLock()
   private var classes: [String: FileProtectionType] = [:]
   private var readCount = 0
   private var setCount = 0
+  private var exclusionCount = 0
+  var backupResults: [Bool] = []
+  var exclusionFailure: POSIXError?
   var initial: FileProtectionType? = .complete
   var readFailure: KagemushaWalletAppleUnavailableV1?
   var setFailure: KagemushaWalletAppleUnavailableV1?
   var setTakesEffect = true
+
+  func applyBackupExclusion(_ root: URL) throws -> Bool {
+    let scripted: Bool? = locked {
+      exclusionCount += 1
+      return backupResults.isEmpty ? nil : backupResults.removeFirst()
+    }
+    if let exclusionFailure { throw exclusionFailure }
+    if let scripted { return scripted }
+    return try KagemushaWalletAppleSystemV1.live.applyBackupExclusion(root)
+  }
 
   func read(_ path: String) -> Result<FileProtectionType?, KagemushaWalletAppleUnavailableV1> {
     locked {
@@ -235,6 +248,7 @@ private final class FakeFileProtection: @unchecked Sendable {
 
   var reads: Int { locked { readCount } }
   var sets: Int { locked { setCount } }
+  var exclusions: Int { locked { exclusionCount } }
 
   private func locked<T>(_ body: () -> T) -> T {
     lock.lock()
@@ -378,8 +392,10 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
     let system = KagemushaWalletAppleSystemV1(
       keychain: keychain, secureEnclaveAvailable: { secureEnclave }, passcodeSet: { passcode },
       dataProtectionEnforced: { dataProtection },
-      applicationSupportDirectory: { .success(directory) }, probeReadable: probeReadable,
+      applicationSupportDirectory: { .success(directory) },
+      probeReadable: probeReadable,
       fileProtection: { protection.read($0) }, setFileProtection: { protection.set($0, $1) },
+      applyBackupExclusion: { try protection.applyBackupExclusion($0) },
       sysctl: sysctl, diagnostic: { diagnostics.record($0) })
     let platform = KagemushaWalletApplePlatformV1(
       appAttest: appAttest, accessGroup: Self.accessGroup, system: system, keychainNamespace: keychainNamespace)
@@ -439,8 +455,9 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
   }
 
   private static func isExcludedFromBackup(_ path: String) throws -> Bool? {
-    try URL(fileURLWithPath: path, isDirectory: true)
-      .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+    var reader = URL(fileURLWithPath: path, isDirectory: true)
+    reader.removeAllCachedResourceValues()
+    return try reader.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
   }
 
   /// Observe a failed flag check before teardown without changing the stored flag or preparing again.
@@ -1258,7 +1275,8 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
       let originalFiles = try files()
       let one = Data([1])
       let originals = try KagemushaWalletOpenOriginalsV1(credential: one,
-        enrollmentCertificates: one, account: one, assetScope: one)
+        enrollmentCertificates: one, account: one, accountPublicKey: Data(repeating: 1, count: 32),
+        assetScope: one)
       // This ID was never registered. Real Native performs begin/refusal; only fixture
       // cleanup acknowledges release of synthetic test DATA and cannot admit custody.
       final class UnregisteredRuntimeCleanup: KagemushaWalletNativeCloseDriverV1, @unchecked Sendable {
@@ -1569,19 +1587,20 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
     XCTAssertEqual(try manager.contentsOfDirectory(atPath: path), ["canary"])
     XCTAssertNil(failure(platform.storageState()))
     XCTAssertEqual(protection.reads, 1)
-    let inode = try manager.attributesOfItem(atPath: canary)[.systemFileNumber] as? NSNumber
+    let inode = try XCTUnwrap(manager.attributesOfItem(atPath: canary)[.systemFileNumber] as? NSNumber)
+    let rootInode = try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber)
+    let firstWrites = protection.exclusions
+    XCTAssertTrue((1...2).contains(firstWrites))
 
     try manager.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: path)
-    var reset = URL(fileURLWithPath: path, isDirectory: true)
-    var values = URLResourceValues()
-    values.isExcludedFromBackup = false
-    try reset.setResourceValues(values)
-    XCTAssertEqual(try Self.isExcludedFromBackup(path), false)
-
     XCTAssertEqual(try platform.custodyRootPath().get(), path)
     XCTAssertEqual(
       (try manager.attributesOfItem(atPath: path)[.posixPermissions] as? NSNumber)?.intValue, 0o700,
       "mode is re-applied on every preparation")
+    XCTAssertTrue((1...2).contains(protection.exclusions - firstWrites),
+      "reopening the same directory must call the live exclusion setter again")
+    XCTAssertEqual(try manager.attributesOfItem(atPath: path)[.systemFileNumber] as? NSNumber, rootInode)
+    XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: canary)), Data([0x01]))
     let backupExclusionAfterPreparation = Result { try Self.isExcludedFromBackup(path) }
     if case let .success(observed) = backupExclusionAfterPreparation, observed != true {
       print(Self.custodyBackupFailureDiagnostics(path, observed: observed))
@@ -1595,16 +1614,137 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
       "the canary is never rewritten")
   }
 
+  func testCustodyRootRepairsMissingBackupExclusionWithoutReplacingTheCanary() throws {
+    // Model a restored directory. On macOS, clearing a flag and immediately setting it
+    // again can race with Foundation's handling of the first change.
+    let base = try temporaryDirectory()
+    let manager = FileManager.default
+    let root = base.appendingPathComponent(Platform.custodyRootName, isDirectory: true)
+    try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    let canary = root.appendingPathComponent(Platform.canaryName)
+    try Data([0x01]).write(to: canary)
+    let inode = try XCTUnwrap(
+      manager.attributesOfItem(atPath: canary.path)[.systemFileNumber] as? NSNumber)
+    XCTAssertEqual(try Self.isExcludedFromBackup(root.path), false)
+
+    let protection = FakeFileProtection()
+    protection.backupResults = [false]
+    let platform = try makePlatform(protection: protection, base: base, prepared: false)
+    XCTAssertEqual(try platform.custodyRootPath().get(), root.path)
+    XCTAssertEqual(protection.exclusions, 2, "retry an acknowledged write that did not stick")
+    let observed = try Self.isExcludedFromBackup(root.path)
+    XCTAssertEqual(observed, true, Self.custodyBackupFailureDiagnostics(root.path, observed: observed))
+    XCTAssertEqual(
+      try manager.attributesOfItem(atPath: canary.path)[.systemFileNumber] as? NSNumber, inode)
+    XCTAssertEqual(try Data(contentsOf: canary), Data([0x01]))
+  }
+
+  func testCustodyRootRefusesUnconfirmedBackupExclusionBeforeWritingFiles() throws {
+    let base = try temporaryDirectory()
+    let protection = FakeFileProtection()
+    protection.backupResults = [false, false]
+    let platform = try makePlatform(protection: protection, base: base, prepared: false)
+    XCTAssertEqual(failure(platform.custodyRootPath()), .platform(Status.invalidCustodyRoot))
+    XCTAssertEqual(protection.exclusions, 2)
+    XCTAssertEqual(failure(platform.storageState()), .platform(Status.custodyRootNotPrepared))
+    let root = base.appendingPathComponent(Platform.custodyRootName, isDirectory: true)
+    XCTAssertEqual(try Self.isExcludedFromBackup(root.path), false)
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+  }
+
+  func testBackupExclusionErrorRevokesPreparedRootWithoutRetrying() throws {
+    let protection = FakeFileProtection()
+    let platform = try makePlatform(protection: protection)
+    XCTAssertNil(failure(platform.storageState()))
+    let attempts = protection.exclusions
+    protection.exclusionFailure = POSIXError(.EPERM)
+    XCTAssertEqual(failure(platform.custodyRootPath()), .io(EPERM))
+    XCTAssertEqual(protection.exclusions, attempts + 1, "failed requests are never retried")
+    XCTAssertEqual(failure(platform.storageState()), .platform(Status.custodyRootNotPrepared))
+  }
+
+  func testCustodyRootReappliesBackupExclusionAfterRestoration() throws {
+    let base = try temporaryDirectory()
+    let platform = try makePlatform(base: base, prepared: false, liveProbe: true)
+    let path = try platform.custodyRootPath().get()
+    XCTAssertEqual(try Self.isExcludedFromBackup(path), true)
+    let root = URL(fileURLWithPath: path, isDirectory: true)
+    let manager = FileManager.default
+    // Restore a directory without the flag at the same path. Toggling the flag
+    // off on the live directory can leave a delayed reset racing the next open.
+    try manager.moveItem(at: root, to: base.appendingPathComponent("prior-root"))
+    try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    try manager.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: path)
+    let rootInode = try XCTUnwrap(manager.attributesOfItem(atPath: path)[.systemFileNumber] as? NSNumber)
+    let canary = root.appendingPathComponent("canary")
+    try Data([0x01]).write(to: canary, options: .withoutOverwriting)
+    let inode = try XCTUnwrap(manager.attributesOfItem(atPath: canary.path)[.systemFileNumber] as? NSNumber)
+    XCTAssertEqual(try Self.isExcludedFromBackup(path), false)
+
+    XCTAssertEqual(try platform.custodyRootPath().get(), path)
+    XCTAssertEqual(try Self.isExcludedFromBackup(path), true)
+    let restored = try manager.attributesOfItem(atPath: path)
+    XCTAssertEqual(restored[.systemFileNumber] as? NSNumber, rootInode)
+    XCTAssertEqual((restored[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+    XCTAssertEqual(try manager.attributesOfItem(atPath: canary.path)[.systemFileNumber] as? NSNumber, inode)
+    XCTAssertEqual(try Data(contentsOf: canary), Data([0x01]))
+    XCTAssertNil(failure(platform.storageState()))
+  }
+
+  func testCustodyBackupExclusionChecksEveryOpenAndBoundsRetries() throws {
+    let protection = FakeFileProtection()
+    protection.backupResults = [true, false, true, false, false, true]
+    let platform = try makePlatform(protection: protection, prepared: false)
+    let path = try platform.custodyRootPath().get()
+    XCTAssertEqual(protection.exclusions, 1)
+    let canary = URL(fileURLWithPath: path).appendingPathComponent("canary")
+    let original = try FileManager.default.attributesOfItem(atPath: canary.path)
+
+    XCTAssertEqual(try platform.custodyRootPath().get(), path)
+    XCTAssertEqual(protection.exclusions, 3)
+    XCTAssertNil(failure(platform.storageState()))
+
+    XCTAssertEqual(failure(platform.custodyRootPath()), .platform(Status.invalidCustodyRoot))
+    XCTAssertEqual(protection.exclusions, 5)
+    XCTAssertEqual(failure(platform.storageState()), .platform(Status.custodyRootNotPrepared))
+    XCTAssertEqual(try Data(contentsOf: canary), Data([0x01]))
+    XCTAssertEqual(try platform.custodyRootPath().get(), path)
+    XCTAssertEqual(protection.exclusions, 6)
+    XCTAssertNil(failure(platform.storageState()))
+    let recovered = try FileManager.default.attributesOfItem(atPath: canary.path)
+    XCTAssertEqual(original[.systemFileNumber] as? NSNumber, recovered[.systemFileNumber] as? NSNumber)
+  }
+
+  func testCustodyBackupExclusionPropagatesWriteFailure() throws {
+    let protection = FakeFileProtection()
+    protection.exclusionFailure = POSIXError(.EIO)
+    let platform = try makePlatform(protection: protection, prepared: false)
+    XCTAssertEqual(failure(platform.custodyRootPath()), .io(EIO))
+    XCTAssertEqual(failure(platform.storageState()), .platform(Status.custodyRootNotPrepared))
+  }
+
+  func testCustodyBackupWriteFailureOnReopenRevokesReadiness() throws {
+    let protection = FakeFileProtection()
+    protection.backupResults = [true]
+    let platform = try makePlatform(protection: protection, prepared: false)
+    let path = try platform.custodyRootPath().get()
+    XCTAssertNil(failure(platform.storageState()))
+    XCTAssertEqual(protection.exclusions, 1)
+
+    protection.exclusionFailure = POSIXError(.EIO)
+    XCTAssertEqual(failure(platform.custodyRootPath()), .io(EIO))
+    XCTAssertEqual(protection.exclusions, 2, "a thrown error must stop preparation immediately")
+    XCTAssertEqual(failure(platform.storageState()), .platform(Status.custodyRootNotPrepared))
+    let canary = URL(fileURLWithPath: path).appendingPathComponent("canary")
+    XCTAssertEqual(try Data(contentsOf: canary), Data([0x01]))
+  }
+
   func testCustodyBackupFailureDiagnosticsPreserveFalseFlagAndOriginalFiles() throws {
     let root = try temporaryDirectory()
     let manager = FileManager.default
     let canary = root.appendingPathComponent("canary")
     let bytes = Data([0x01, 0x03, 0x07])
     try bytes.write(to: canary)
-    var reset = root
-    var values = URLResourceValues()
-    values.isExcludedFromBackup = false
-    try reset.setResourceValues(values)
     XCTAssertEqual(try Self.isExcludedFromBackup(root.path), false)
     let rootBefore = try manager.attributesOfItem(atPath: root.path)
     let canaryBefore = try manager.attributesOfItem(atPath: canary.path)

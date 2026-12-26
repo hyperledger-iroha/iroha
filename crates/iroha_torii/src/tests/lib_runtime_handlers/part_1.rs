@@ -13,7 +13,7 @@ use iroha_config::parameters::{
     actual::{NoritoRpcTransport, TelemetryProfile},
     defaults,
 };
-use iroha_core::torii_proxy::ToriiRoutingPlanHintV1;
+use iroha_core::torii_proxy::{ToriiHostedHttpProxyRequestV1, ToriiRoutingPlanHintV1};
 use iroha_core::{
     kiso::KisoHandle,
     kura::Kura,
@@ -290,6 +290,7 @@ impl ReadinessNode {
             genesis_account,
             consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
             config: NodeConfig {
+                role: iroha_config::parameters::actual::NodeRole::Validator,
                 records_dir: directory.path().join("records"),
                 installation_log: directory.path().join("keys/installation.log"),
                 bodies_dir: directory.path().join("bodies"),
@@ -2067,6 +2068,13 @@ fn signed_app_headers_for_network(
             .expect("signature header"),
     );
     headers.insert(
+        crate::HEADER_PUBLIC_KEY,
+        crate::canonical_public_key_header_value(key_pair.public_key())
+            .expect("encode valid public key header")
+            .parse()
+            .expect("public key header"),
+    );
+    headers.insert(
         crate::HEADER_TIMESTAMP_MS,
         timestamp_ms.to_string().parse().expect("timestamp header"),
     );
@@ -2300,6 +2308,20 @@ pub fn mk_native_app_state_for_tests_with_world(world: World) -> SharedAppState 
         None,
         None,
         iroha_data_model::block::consensus::SumeragiRootScope::Global,
+    )
+}
+
+/// Create a signed genesis for the requested chain label, with its own exact network ID.
+pub(crate) fn mk_native_app_state_for_chain(world: World, chain_id: ChainId) -> SharedAppState {
+    mk_app_state_for_tests_with_native_scope(
+        AppFixtureWorld::PreGenesis(world),
+        None,
+        None,
+        None,
+        None,
+        (chain_id, crate::signed_query_test_network_id()),
+        None,
+        Some(iroha_data_model::block::consensus::SumeragiRootScope::Global),
     )
 }
 
@@ -2648,9 +2670,24 @@ fn mk_app_state_for_tests_with_native_scope(
         )
         .expect("valid operator-signature defaults"),
     );
-    let soracloud_public_inflight_total = defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get();
-    let soracloud_public_inflight =
-        Arc::new(tokio::sync::Semaphore::new(soracloud_public_inflight_total));
+    let soracloud_hosted_http = iroha_config::parameters::actual::SoracloudHostedHttp::default();
+    let soracloud_public_lane =
+        super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
+            total: defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get(),
+            per_service: soracloud_hosted_http.max_inflight_per_service.get(),
+            per_client: soracloud_hosted_http.max_inflight_per_client.get(),
+        });
+    #[cfg(feature = "connect")]
+    let soracloud_proxy_lane = || {
+        super::tenant_lane::PeerLane::new(
+            super::tenant_lane::LaneLimits {
+                total: soracloud_hosted_http.proxy_max_inflight.get(),
+                per_service: soracloud_hosted_http.proxy_max_inflight_per_service.get(),
+                per_client: soracloud_hosted_http.max_inflight_per_client.get(),
+            },
+            soracloud_hosted_http.proxy_max_inflight_per_peer.get(),
+        )
+    };
     let soracloud_mutation_inflight = Arc::new(tokio::sync::Semaphore::new(
         defaults::torii::SORACLOUD_MUTATION_MAX_INFLIGHT.get(),
     ));
@@ -2710,6 +2747,8 @@ fn mk_app_state_for_tests_with_native_scope(
         "default query memory pool admits one stored ordinary query"
     );
     Arc::new(AppState {
+        #[cfg(feature = "telemetry")]
+        metrics_scrapes: Default::default(),
         build_status: crate::build_identity_test_fixture::build_identity().status(),
         shutdown_signal: ShutdownSignal::new(),
         events,
@@ -2749,6 +2788,7 @@ fn mk_app_state_for_tests_with_native_scope(
         sccp_history: std::sync::Mutex::new(
             iroha_core::smartcontracts::isi::sccp::read::SccpHistoryNodeCache::new(),
         ),
+        endpoint_execution: crate::EndpointExecution::for_test(),
         sccp_history_budget: iroha_core::state::AllocationBudget::new(
             usize::try_from(defaults::torii::SCCP_HISTORY_CACHE_MAX_BYTES.get())
                 .expect("default cache fits usize"),
@@ -2851,6 +2891,10 @@ fn mk_app_state_for_tests_with_native_scope(
             &norito_rpc_cfg.mtls_trusted_proxy_cidrs,
         )),
         preauth_gate: Arc::new(limits::PreAuthGate::disabled()),
+        stream_admission: {
+            let http = iroha_config::parameters::actual::ToriiHttpTransport::default();
+            SocketAdmission::new(http.max_streams, http.max_streams_per_client)
+        },
         queue,
         pipeline_status_cache,
         mcp,
@@ -2877,7 +2921,17 @@ fn mk_app_state_for_tests_with_native_scope(
         #[cfg(feature = "app_api")]
         tx_history_access_policy: Arc::new(TxHistoryAccessPolicy::default()),
         telemetry,
-        soracloud_public_inflight,
+        unverified_body_shares: super::shares::Shares::new(64 * 1024 * 1024),
+        unverified_body_memory: super::ByteWeightedMemoryPool::new(64 * 1024 * 1024)
+            .expect("test body pool"),
+        soracloud_public_lane,
+        #[cfg(feature = "connect")]
+        soracloud_forward_lane: soracloud_proxy_lane(),
+        #[cfg(feature = "connect")]
+        soracloud_hosting_lane: soracloud_proxy_lane(),
+        soracloud_hosted_http,
+        #[cfg(feature = "app_api")]
+        inrou_routes: Default::default(),
         #[cfg(feature = "app_api")]
         sns_name_cache: Arc::new(sns::SnsNameRecordCache::new()),
         ivm_tooling_inflight,
@@ -3357,12 +3411,15 @@ async fn torii_ram_lfe_uses_config_runtime() {
     // Retain exclusive directory ownership through configuration and Torii teardown.
     let _data_dir = crate::test_utils::TestDataDirGuard::new();
     let mut cfg = crate::test_utils::mk_minimal_root_cfg();
-    let signer =
-        checked_torii_test_ed25519_keypair(0x9f, "derive Torii RAM-LFE config signer fixture key");
+    let signer = checked_torii_test_keypair_from_seed_byte(
+        0x9f,
+        Algorithm::MlDsa87,
+        "Torii RAM-LFE fixture signer",
+    );
     cfg.torii.ram_lfe = Some(iroha_config::parameters::actual::ToriiRamLfe {
         programs: vec![iroha_config::parameters::actual::ToriiRamLfeProgram {
             program_id: "phone_retail".parse().expect("program id"),
-            secret: iroha_crypto::RamLfeSecret::try_from(vec![0x01, 0x02, 0x03, 0x04])
+            secret: iroha_crypto::RamLfeSecret::try_from(vec![0x32; 32])
                 .expect("valid RAM-LFE test secret"),
             hidden_program: iroha_crypto::default_bfv_programmed_hidden_program(),
             signer_private_key: signer.private_key().clone(),

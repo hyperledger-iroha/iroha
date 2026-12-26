@@ -41,6 +41,8 @@ structure Kaigi where
   /-- Raw metadata size and canonical decoding. -/
   calls : Domain → String → Option (Nat × Option Call)
   metadataKey : String → Option String
+  /-- `session::rows::depends_on` of a stored typed call, by domain, name and account. -/
+  typed : Domain → String → AccountId → Bool := fun _ _ _ => false
   rosterHash : List Nat → Nat
 
 def validateCall (calls : Kaigi) (b : Bindings) (c : Call) : Check Unit := do
@@ -88,6 +90,7 @@ def validateCall (calls : Kaigi) (b : Bindings) (c : Call) : Check Unit := do
       seen := hop.relay :: seen
 
 def indexed (w : World Bindings) (calls : Kaigi) (id : AccountId) (dep : Dependency) : Check Unit := do
+  if dep.kind == 3 then return ← check (calls.typed dep.domain dep.key id)
   if dep.kind < 2 then return ← RelayHome.dependency w.fam id dep
   check (w.fam.domainExists dep.domain) .notFound
   let (size,data) ← need (calls.calls dep.domain dep.key)

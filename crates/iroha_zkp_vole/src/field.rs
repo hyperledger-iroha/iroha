@@ -20,12 +20,12 @@
 //!
 //! # Constant time
 //!
-//! This is the portable implementation; no hardware carry-less multiplier is used.
-//! No operation branches on, or indexes memory by, element values. Carry-less
-//! multiplication of 64-bit words uses integer multiplication of operands with
+//! No operation branches on, or indexes memory by, element values. With `accel`,
+//! public CPU capabilities select PMULL or PCLMULQDQ where available; the products of
+//! [`Gf256`] are then formed and reduced in vector registers.
+//! Portable multiplication of 64-bit words uses integer multiplication of operands with
 //! three-bit holes, so it is constant time wherever the target's 64-bit integer
 //! multiplier is, which holds on the 64-bit targets this workspace builds for.
-// TODO: add carry-less-multiply instruction paths behind the `accel` feature.
 
 use core::{
     fmt,
@@ -38,6 +38,14 @@ use zeroize::Zeroize;
 use crate::params::SecurityLevel;
 
 pub mod poly;
+
+#[cfg(all(
+    feature = "accel",
+    target_endian = "little",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[allow(unsafe_code)]
+mod accel;
 
 /// Errors of field-element decoding and of the binary polynomial helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -128,10 +136,37 @@ const fn spread32(x: u64) -> u64 {
 }
 
 /// `out ^= a * b` over `GF(2)[x]`; `out` holds at least `a.len() + b.len()` words.
-fn mul_limbs(a: &[u64], b: &[u64], out: &mut [u64]) {
+#[inline]
+fn mul_limbs<const A: usize, const B: usize, const N: usize>(
+    a: &[u64; A],
+    b: &[u64; B],
+    out: &mut [u64; N],
+) {
+    #[cfg(all(
+        feature = "accel",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if accel::try_mul(a, b, out) {
+        return;
+    }
+    accumulate(a, b, out, clmul64);
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "keep the common limb schedule inside the CPU-specific target-feature boundary"
+)]
+#[inline(always)]
+fn accumulate<const A: usize, const B: usize, const N: usize>(
+    a: &[u64; A],
+    b: &[u64; B],
+    out: &mut [u64; N],
+    product: impl Fn(u64, u64) -> (u64, u64),
+) {
     for (i, &x) in a.iter().enumerate() {
         for (j, &y) in b.iter().enumerate() {
-            let (low, high) = clmul64(x, y);
+            let (low, high) = product(x, y);
             out[i + j] ^= low;
             out[i + j + 1] ^= high;
         }
@@ -148,6 +183,11 @@ fn square_limbs(a: &[u64], out: &mut [u64]) {
 
 /// Reduce `buf` modulo `x^(64 n) + sum_t x^t` over the low taps `t < 64`, leaving
 /// the result in `buf[..n]` and zero above.
+#[expect(
+    clippy::inline_always,
+    reason = "specialize the shifts for each field's fixed reduction taps and product width"
+)]
+#[inline(always)]
 fn reduce_limbs(buf: &mut [u64], n: usize, taps: &[u32]) {
     let mut i = buf.len();
     while i > n {
@@ -276,6 +316,50 @@ pub trait BinaryField:
     }
 }
 
+/// Products a field can take from a CPU-specific kernel of its own. `None` leaves
+/// the call to the limb schedule every field shares.
+trait Kernel: Sized {
+    /// `sum_i a[i] * b[i]`.
+    #[inline]
+    fn kernel_dot<const N: usize>(_a: &[Self; N], _b: &[Self; N]) -> Option<Self> {
+        None
+    }
+
+    /// `self` times the polynomial `value`.
+    #[inline]
+    fn kernel_mul_u64(&self, _value: u64) -> Option<Self> {
+        None
+    }
+}
+
+impl Kernel for Gf128 {}
+impl Kernel for Gf192 {}
+impl Kernel for Gf384 {}
+impl Kernel for Gf576 {}
+impl Kernel for Gf768 {}
+
+impl Kernel for Gf256 {
+    #[cfg(all(
+        feature = "accel",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    fn kernel_dot<const N: usize>(a: &[Self; N], b: &[Self; N]) -> Option<Self> {
+        accel::dot(a, b)
+    }
+
+    #[cfg(all(
+        feature = "accel",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    fn kernel_mul_u64(&self, value: u64) -> Option<Self> {
+        accel::mul_word(self, value)
+    }
+}
+
 /// One of the three `lambda`-bit fields, with the embeddings the protocol uses.
 pub trait LambdaField: BinaryField {
     /// The security level whose `lambda` is [`BinaryField::BITS`].
@@ -293,6 +377,10 @@ pub trait LambdaField: BinaryField {
     /// `self * Self::from_u64(value)`.
     #[must_use]
     fn mul_u64(self, value: u64) -> Self;
+
+    /// `sum_i a[i] * b[i]`, reduced once.
+    #[must_use]
+    fn dot<const N: usize>(a: &[Self; N], b: &[Self; N]) -> Self;
 
     /// `ByteCombine` of the bits of `byte`: the image of the `GF(2^8)` element
     /// `byte` under the field embedding that sends its generator to `alpha_8`.
@@ -359,6 +447,8 @@ macro_rules! binary_field {
             /// The reduction polynomial without its leading term.
             const LOW: u64 = 0 $(| (1u64 << $tap))+;
 
+            // Keep both the modulus and the product width visible to the optimizer.
+            #[inline(always)]
             fn reduced(buf: &mut [u64]) -> Self {
                 reduce_limbs(buf, $limbs, Self::TAPS);
                 let mut limbs = [0u64; $limbs];
@@ -379,6 +469,7 @@ macro_rules! binary_field {
             };
             type Bytes = [u8; $limbs * 8];
 
+            #[inline]
             fn from_bytes(bytes: &[u8]) -> Result<Self, FieldError> {
                 if bytes.len() != Self::BYTES {
                     return Err(FieldError::InvalidLength {
@@ -387,11 +478,8 @@ macro_rules! binary_field {
                     });
                 }
                 let mut limbs = [0u64; $limbs];
-                for (limb, chunk) in limbs.iter_mut().zip(bytes.chunks_exact(8)) {
-                    let mut word = [0u8; 8];
-                    word.copy_from_slice(chunk);
-                    *limb = u64::from_le_bytes(word);
-                    word.zeroize();
+                for (limb, word) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                    *limb = u64::from_le_bytes(*word);
                 }
                 Ok(Self(limbs))
             }
@@ -404,6 +492,7 @@ macro_rules! binary_field {
                 bytes
             }
 
+            #[inline]
             fn mul_bit(self, bit: u8) -> Self {
                 let mask = mask64(bit);
                 Self(self.0.map(|limb| limb & mask))
@@ -464,6 +553,7 @@ macro_rules! binary_field {
             type Output = Self;
 
             #[allow(clippy::suspicious_arithmetic_impl)]
+            #[inline]
             fn add(mut self, rhs: Self) -> Self {
                 self += rhs;
                 self
@@ -472,6 +562,7 @@ macro_rules! binary_field {
 
         impl AddAssign for $name {
             #[allow(clippy::suspicious_op_assign_impl)]
+            #[inline]
             fn add_assign(&mut self, rhs: Self) {
                 for (limb, other) in self.0.iter_mut().zip(rhs.0) {
                     *limb ^= other;
@@ -482,7 +573,11 @@ macro_rules! binary_field {
         impl Mul for $name {
             type Output = Self;
 
+            #[inline]
             fn mul(self, rhs: Self) -> Self {
+                if let Some(product) = Self::kernel_dot(&[self], &[rhs]) {
+                    return product;
+                }
                 let mut buf = [0u64; 2 * $limbs];
                 mul_limbs(&self.0, &rhs.0, &mut buf);
                 Self::reduced(&mut buf)
@@ -490,6 +585,7 @@ macro_rules! binary_field {
         }
 
         impl MulAssign for $name {
+            #[inline]
             fn mul_assign(&mut self, rhs: Self) {
                 *self = *self * rhs;
             }
@@ -535,9 +631,25 @@ macro_rules! lambda_field {
                 Self(limbs)
             }
 
+            #[inline]
             fn mul_u64(self, value: u64) -> Self {
+                if let Some(product) = self.kernel_mul_u64(value) {
+                    return product;
+                }
                 let mut buf = [0u64; $limbs + 1];
                 mul_limbs(&self.0, &[value], &mut buf);
+                Self::reduced(&mut buf)
+            }
+
+            #[inline]
+            fn dot<const N: usize>(a: &[Self; N], b: &[Self; N]) -> Self {
+                if let Some(sum) = Self::kernel_dot(a, b) {
+                    return sum;
+                }
+                let mut buf = [0u64; 2 * $limbs];
+                for (a, b) in a.iter().zip(b) {
+                    mul_limbs(&a.0, &b.0, &mut buf);
+                }
                 Self::reduced(&mut buf)
             }
 
@@ -875,7 +987,32 @@ mod tests {
             let expected = clmul_reference(x, y);
             assert_eq!(bmul64(x, y), expected.0, "{x:#x} {y:#x}");
             assert_eq!(clmul64(x, y), expected, "{x:#x} {y:#x}");
+            let mut selected = [0; 2];
+            mul_limbs(&[x], &[y], &mut selected);
+            assert_eq!(selected, [expected.0, expected.1], "{x:#x} {y:#x}");
         }
+    }
+
+    #[test]
+    fn selected_multiplier_accumulates_each_limb_into_existing_words() {
+        fn check<const A: usize, const B: usize, const N: usize>(rng: &mut SplitMix) {
+            for _ in 0..128 {
+                let a: [u64; A] = core::array::from_fn(|_| rng.next());
+                let b: [u64; B] = core::array::from_fn(|_| rng.next());
+                let mut actual: [u64; N] = core::array::from_fn(|_| rng.next());
+                let mut expected = actual;
+                accumulate(&a, &b, &mut expected, clmul_reference);
+                mul_limbs(&a, &b, &mut actual);
+                assert_eq!(actual, expected);
+            }
+        }
+        let mut rng = SplitMix(3);
+        check::<2, 2, 4>(&mut rng);
+        check::<3, 3, 6>(&mut rng);
+        check::<4, 4, 8>(&mut rng);
+        check::<4, 1, 5>(&mut rng);
+        check::<4, 12, 16>(&mut rng);
+        check::<12, 12, 24>(&mut rng);
     }
 
     #[test]
@@ -1149,6 +1286,22 @@ mod tests {
             assert!(embedded.to_bytes().as_ref()[8..].iter().all(|b| *b == 0));
             assert_eq!(x.mul_u64(t), x * embedded);
         }
+        // Sums of products.
+        assert_eq!(F::dot::<0>(&[], &[]), F::ZERO);
+        for _ in 0..8 {
+            let a: [F; 8] = core::array::from_fn(|_| rng.element());
+            let b: [F; 8] = core::array::from_fn(|_| rng.element());
+            assert_eq!(F::dot(&[a[0]], &[b[0]]), mul_reference(a[0], b[0]));
+            assert_eq!(
+                F::dot(&[a[0], a[1]], &[b[0], b[1]]),
+                a[0] * b[0] + a[1] * b[1]
+            );
+            let mut sum = F::ZERO;
+            for (a, b) in a.iter().zip(b) {
+                sum += mul_reference(*a, b);
+            }
+            assert_eq!(F::dot(&a, &b), sum);
+        }
         // Widening and the rectangular product.
         for _ in 0..8 {
             let x: F = rng.element();
@@ -1198,6 +1351,91 @@ mod tests {
             ],
             23,
         );
+    }
+
+    /// Operands at the extremes of the product and of the reduction, and random ones.
+    fn kernel_operands() -> Vec<Gf256> {
+        let mut rng = SplitMix(41);
+        let top = 1 << 63;
+        let mut elements = vec![
+            Gf256::ZERO,
+            Gf256::ONE,
+            Gf256([u64::MAX; 4]),
+            Gf256([0, 0, 0, top]),
+            Gf256([0, 0, 0, u64::MAX]),
+            Gf256([top, 0, top, 0]),
+            Gf256([0, top, 0, 1]),
+        ];
+        elements.extend((0..9).map(|_| rng.element::<Gf256>()));
+        elements
+    }
+
+    /// Products, sums of products and products with a word are the bit-serial ones,
+    /// whichever implementation the build and the CPU select.
+    #[test]
+    fn combined_products_are_their_definitions() {
+        let elements = kernel_operands();
+        for &a in &elements {
+            for &b in &elements {
+                let product = mul_reference(a, b);
+                assert_eq!(a * b, product);
+                let square = mul_reference(b, b);
+                assert_eq!(Gf256::dot(&[a, b], &[b, b]), product + square);
+                for value in [b.0[0], b.0[3]] {
+                    let expected = mul_reference(a, Gf256::from_u64(value));
+                    assert_eq!(a.mul_u64(value), expected);
+                }
+            }
+        }
+        // An odd number of equal terms leaves one of them.
+        let all = [Gf256([u64::MAX; 4]); 9];
+        assert_eq!(Gf256::dot(&all, &all), mul_reference(all[0], all[0]));
+        assert_eq!(Gf256::dot::<0>(&[], &[]), Gf256::ZERO);
+        // Fields without a kernel take the shared schedule.
+        assert_eq!(Gf128::kernel_dot(&[Gf128::ONE], &[Gf128::ONE]), None);
+        assert_eq!(Gf192::ONE.kernel_mul_u64(1), None);
+    }
+
+    /// The instruction kernels against the portable limb schedule. Only a build with
+    /// the kernels has this test.
+    #[cfg(all(
+        feature = "accel",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn kernels_agree_with_the_portable_limb_schedule() {
+        fn portable<const N: usize>(a: &[Gf256; N], b: &[Gf256; N]) -> Gf256 {
+            let mut buf = [0u64; 8];
+            for (a, b) in a.iter().zip(b) {
+                accumulate(&a.0, &b.0, &mut buf, clmul64);
+            }
+            Gf256::reduced(&mut buf)
+        }
+        let Some(one) = accel::dot(&[Gf256::ONE], &[Gf256::ONE]) else {
+            // Every CPU that runs macOS has the instructions.
+            assert_ne!(std::env::consts::OS, "macos");
+            return;
+        };
+        assert_eq!(one, Gf256::ONE);
+        let elements = kernel_operands();
+        for &a in &elements {
+            for &b in &elements {
+                assert_eq!(accel::dot(&[a], &[b]), Some(portable(&[a], &[b])));
+                assert_eq!(
+                    accel::dot(&[a, b], &[b, b]),
+                    Some(portable(&[a, b], &[b, b]))
+                );
+                for value in [b.0[0], b.0[3]] {
+                    let mut buf = [0u64; 5];
+                    accumulate(&a.0, &[value], &mut buf, clmul64);
+                    let expected = Gf256::reduced(&mut buf);
+                    assert_eq!(accel::mul_word(&a, value), Some(expected));
+                }
+            }
+        }
+        let all = [Gf256([u64::MAX; 4]); 9];
+        assert_eq!(accel::dot(&all, &all), Some(portable(&all, &all)));
     }
 
     #[test]

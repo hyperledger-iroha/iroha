@@ -32,6 +32,7 @@ theorem common_within (l : Lane) (c : Effects) : (common l).Within c := by unfol
 
 /-- The model retains the idempotent already-active branch. -/
 def activateAfter (s : State) (key : VKey) (v : Validator) : Except Err State := do
+  checkPeerSuite s key.1 v.peer
   peerRegistered s key.1 v.peer v.activation
   match v.status with
   | .pending atHeight =>
@@ -60,6 +61,18 @@ theorem activate_ok (a key) (w w' : World State) :
       valAt s key = .ok v ∧ activateAfter s key v = .ok out ∧ w' = {w with fam := out} := by
   isi_ok [activate, common_ok, eligibleLane, readResult_ok]
 
+theorem exceptBindOk (c : Except Err α) (f : α → Except Err β) (b : β) :
+    (c >>= f) = .ok b ↔ ∃ a, c = .ok a ∧ f a = .ok b := by
+  cases c <;> simp [Bind.bind, Except.bind]
+
+/-- Rechecking the incumbent suite also applies to an already active validator. -/
+theorem activate_suite {a key} {w w' : World State}
+    (h : (activate a key).run w = .ok ((),w')) :
+    ∃ s v, lifecycle w.fam = .ok s ∧ valAt s key = .ok v ∧ checkPeerSuite s key.1 v.peer = .ok () := by
+  obtain ⟨_, _, s, v, out, hs, hv, done, _⟩ := (activate_ok ..).mp h
+  simp only [activateAfter, exceptBindOk] at done
+  exact ⟨s, v, hs, hv, done.choose_spec.1⟩
+
 theorem activate_within (a key) : (activate a key).Within Effects.tables := by
   unfold activate; effects [common_within, readResult_within]
 
@@ -69,6 +82,11 @@ theorem activate_authority (a key) {w w' : World State}
 
 isi "iroha.staking.activate_public_lane_validator" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for ActivatePublicLaneValidator",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_staking_peer_suite(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_authority(",
@@ -85,19 +103,56 @@ isi "iroha.staking.activate_public_lane_validator" where
   characterization := [activate_ok]
   effects := [activate_within]
   authority := [activate_authority]
+  invariant := [activate_suite]
 
 structure Rebind where
   key : VKey
   peer : Nat
   signature : Nat
 
-def consent (s : State) (x : Rebind) (v : Validator) :=
-  s.verifyRebind s.network x.key.1 x.key.2 x.peer v.activation v.peer x.signature
+/-- A PQ cancellation challenges every seat, even when there is no threshold
+transcript. The signed outcome chooses which proof list counts. -/
+def Readiness.missed (r : Readiness) (committee : List Nat) (peer : Nat) : Bool :=
+  r.outcome.any fun (decision, beacon) =>
+    decision == .cancel && (committee.findIdx? (· == peer)).any fun index =>
+      if beacon == .pqV1 then !r.pq.contains index
+      else r.credentials && !r.threshold.contains index
+
+def renewalHash (s : State) (v : Validator) (epoch : Nat) : Option Nat := do
+  let p ← s.schedule.preparations epoch
+  let r ← s.readiness epoch
+  guard (v.key.1 == 0 && v.electionExit.isNone && v.deactivation.isNone &&
+    p.target == epoch && v.activation <= p.first && r.missed p.seats.keys v.peer)
+  guard (1 < p.first && p.first <= s.height)
+  s.cutoffHash (p.first - 1)
+
+def consent (s : State) (x : Rebind) (v : Validator) : Bool :=
+  match v.status with
+  | .awaitingReadiness epoch =>
+    x.peer == v.peer && (renewalHash s v epoch).any fun cutoff =>
+      s.verifyRenewal s.network x.key.2 v.peer v.activation cutoff x.signature
+  | _ => s.verifyRebind s.network x.key.1 x.key.2 x.peer v.activation v.peer x.signature
+
+theorem renewal_requires_missed_readiness {s x v epoch}
+    (h : consent s x v) (status : v.status = .awaitingReadiness epoch) :
+    x.peer = v.peer ∧ ∃ p r hash, s.schedule.preparations epoch = some p ∧
+      s.readiness epoch = some r ∧ p.target = epoch ∧ r.missed p.seats.keys v.peer ∧
+      s.cutoffHash (p.first - 1) = some hash ∧
+      s.verifyRenewal s.network x.key.2 v.peer v.activation hash x.signature := by
+  simp only [consent, status, Bool.and_eq_true, beq_iff_eq, Option.any_eq_true] at h
+  obtain ⟨same,hash,found,sig⟩ := h
+  simp only [renewalHash, Option.bind_eq_bind, Option.bind_eq_some_iff] at found
+  obtain ⟨p,hp,r,hr,_,hg,_,_,hc⟩ := found
+  simp [guard] at hg
+  obtain ⟨_,_,_,target,_,missed⟩ := hg
+  exact ⟨same,p,r,hash,hp,hr,target,missed,hc,sig⟩
 
 def rebindAfter (s : State) (x : Rebind) (v : Validator) : Except Err State := do
+  checkPeerSuite s x.key.1 x.peer
   if v.peer == x.peer then
     check (consent s x v) .verification
-    return s
+    return if v.status matches .awaitingReadiness _ then
+      setValidator s x.key {v with status := .active} else s
   check (s.genesis || sat64 (s.height + 1) < v.activation)
   check (v.status matches .pending _)
   peerRegistered s x.key.1 x.peer v.activation
@@ -129,8 +184,34 @@ theorem rebind_within (a x) : (rebind a x).Within Effects.tables := by
 theorem rebind_authority (a x) {w w' : World State}
     (h : (rebind a x).run w = .ok ((),w')) : a = x.key.2 := ((rebind_ok ..).mp h).2.1
 
+/-- Even a same-peer renewal rechecks the signing suite. The owner and peer must
+authenticate a cancellation against the original cutoff to restore eligibility. -/
+theorem rebind_suite_and_renewal {a x} {w w' : World State}
+    (h : (rebind a x).run w = .ok ((),w')) :
+    ∃ s v, lifecycle w.fam = .ok s ∧ valAt s x.key = .ok v ∧ checkPeerSuite s x.key.1 x.peer = .ok () ∧
+    ∀ epoch, v.status = .awaitingReadiness epoch →
+      x.peer = v.peer ∧ ∃ p r hash, s.schedule.preparations epoch = some p ∧
+        s.readiness epoch = some r ∧ p.target = epoch ∧ r.missed p.seats.keys v.peer ∧
+        s.cutoffHash (p.first - 1) = some hash ∧
+        s.verifyRenewal s.network x.key.2 v.peer v.activation hash x.signature := by
+  obtain ⟨_, _, s, v, out, hs, hv, done, _⟩ := (rebind_ok ..).mp h
+  simp only [rebindAfter, exceptBindOk] at done
+  obtain ⟨_, suite, rest⟩ := done
+  refine ⟨s, v, hs, hv, suite, ?_⟩
+  intro epoch status
+  apply renewal_requires_missed_readiness _ status
+  split at rest
+  · simp only [exceptBindOk] at rest
+    simpa [check] using rest.choose_spec.1
+  · simp [status, exceptBindOk, check] at rest
+
 isi "iroha.staking.rebind_public_lane_validator_peer" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for RebindPublicLaneValidatorPeer",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_staking_peer_suite(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_authority(",
@@ -139,11 +220,17 @@ isi "iroha.staking.rebind_public_lane_validator_peer" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn finalize_released_exits(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn verify_rebind_peer_consent(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn readiness_cutoff_height(",
+    "crates/iroha_core/src/sumeragi/epoch_election.rs::pub(crate) fn missed_readiness(",
+    "crates/iroha_core/src/sumeragi/epoch_election.rs::fn missing_seat_proof(",
+    "crates/iroha_data_model/src/isi/staking.rs::pub fn renew_readiness(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_peer_registered(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved("]
   model := rebind
   characterization := [rebind_ok]
   effects := [rebind_within]
   authority := [rebind_authority]
+  invariant := [rebind_suite_and_renewal]
 
 end Iroha.Isi.Finance.Staking

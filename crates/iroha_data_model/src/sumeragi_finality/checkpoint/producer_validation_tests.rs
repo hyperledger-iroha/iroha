@@ -35,7 +35,7 @@ fn independent_export(
         network_id: NetworkId::from_genesis_hash(verifier.genesis.hash()),
         chain_id: verifier.chain_id.clone(),
         genesis_wire: verifier
-            .genesis
+            .signed_genesis()?
             .canonical_resultless_proposal()
             .map_err(malformed)?
             .encode_wire()

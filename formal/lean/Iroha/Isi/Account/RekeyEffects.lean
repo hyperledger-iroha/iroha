@@ -61,7 +61,22 @@ theorem before_ok {s : Retention.First} {l : Ledger} {z : Authz} {old new : Acco
   obtain ⟨_,_,h⟩ := bind_ok h
   obtain ⟨_,hn,h⟩ := bind_ok h
   obtain ⟨_,_,h⟩ := bind_ok h
+  obtain ⟨_,_,h⟩ := bind_ok h
   exact ⟨by simpa using check_ok hn,check_ok h,hc⟩
+
+/-- An ID that an earlier rekey gave up is not rekeyed once the root selects typed Kaigi calls. -/
+theorem before_not_given_up {s : Retention.First} {l : Ledger} {z : Authz} {old new : AccountId} {ds}
+    {links : List (AccountId × AccountId)} (typed : s.typedCalls = true)
+    (followed : Registry.LifecycleAccountHistory.graph s.predecessor old = .ok links)
+    (h : Retention.beforeParliament s l z old new ds = .ok ()) : links.lookup old = none := by
+  simp only [Retention.beforeParliament] at h
+  iterate 10 obtain ⟨_,_,h⟩ := bind_ok h
+  obtain ⟨_,hg,_⟩ := bind_ok h
+  cases gone : links.lookup old with
+  | none => rfl
+  | some next =>
+    rw [typed, Registry.LifecycleAccountHistory.given_up_not_rekeyable followed gone] at hg
+    cases hg
 
 /-- The scan's snapshot is the complete enumeration of the predecessor's stored balances, the
 predecessor exists, and the successor does not. -/
@@ -69,10 +84,14 @@ theorem scan_ok {c : Preflight.Codec} {w : World Preflight.State} {old new home}
     (h : Preflight.scan c w old new home = .ok plan) :
     plan.assets = Preflight.held w.fam w.ledger old ∧ w.ledger.account new = false ∧
       w.ledger.account old = true ∧ Retention.receiptsClear w.fam.receipts old = true ∧
-      Retention.custody w.fam.custody old = .ok () := by
+      Retention.custody w.fam.custody old = .ok () ∧ w.fam.monetary.rekeyClear old = true ∧
+      w.fam.referenda.openOf new = none := by
   simp only [Preflight.scan] at h
   obtain ⟨⟨⟩,hb,h⟩ := bind_ok h
   obtain ⟨_,_,h⟩ := bind_ok h
+  obtain ⟨_,ho,h⟩ := bind_ok h
+  obtain ⟨_,_,h⟩ := bind_ok h
+  obtain ⟨_,hm,h⟩ := bind_ok h
   obtain ⟨_,hr,h⟩ := bind_ok h
   obtain ⟨_,_,h⟩ := bind_ok h
   have done : plan.assets = Preflight.held w.fam w.ledger old := by
@@ -83,6 +102,6 @@ theorem scan_ok {c : Preflight.Codec} {w : World Preflight.State} {old new home}
           | (cases h; rfl)
           | (obtain ⟨_,_,h'⟩ := bind_ok h; replace h := h'; clear h')
   obtain ⟨x,y,z⟩ := before_ok hb
-  exact ⟨done,x,y,check_ok hr,z⟩
+  exact ⟨done,x,y,check_ok hr,z,check_ok hm,Option.isNone_iff_eq_none.1 (check_ok ho)⟩
 
 end Iroha.Isi.Account.Rekey.Whole

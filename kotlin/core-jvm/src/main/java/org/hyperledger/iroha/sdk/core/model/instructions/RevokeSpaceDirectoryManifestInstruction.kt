@@ -75,21 +75,15 @@ class RevokeSpaceDirectoryManifestInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RevokeSpaceDirectoryManifestInstruction {
-            val u = UaidLiteral.canonicalize(require(arguments, "uaid"), "uaid")
+            val u = UaidLiteral.canonicalize(arguments.requiredArgument("uaid"), "uaid")
             val ds = requireLong(arguments, "dataspace")
             val re = requireLong(arguments, "revoked_epoch")
             val reason = arguments["reason"]
             return RevokeSpaceDirectoryManifestInstruction(u, ds, re, reason, LinkedHashMap(arguments))
         }
 
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
         private fun requireLong(arguments: Map<String, String>, key: String): Long {
-            val value = require(arguments, key)
+            val value = arguments.requiredArgument(key)
             try {
                 return value.toLong()
             } catch (ex: NumberFormatException) {

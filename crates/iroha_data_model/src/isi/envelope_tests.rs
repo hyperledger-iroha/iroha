@@ -157,7 +157,7 @@ fn wire_id_rule_matches_the_interface_wire_id_rule() {
                 wire_id: wire_id.to_owned(),
                 payload: crate::runtime::definition::SchemaV1::Codec("norito:test@v1".into()),
                 rejection_codes: Vec::new(),
-                events: Vec::new(),
+                events: Vec::new().into(),
                 metering_class: "native.test".into(),
                 contract_statement: [0; 32],
             },

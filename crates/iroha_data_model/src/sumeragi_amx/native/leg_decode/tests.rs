@@ -1,15 +1,12 @@
 //! Canonical graph parity, actual nested layouts and original-prefix retry controls.
 
 use super::*;
-use crate::account::{
-    AccountController, MultisigMember, MultisigPolicy,
-    prepared_decode::{MemberParts, MembersDestination},
-};
+use crate::account::{MultisigMember, MultisigPolicy};
 use iroha_allocation::{AllocationRefusal, ChargedBuffer, release::ReleaseRegistration};
 use iroha_crypto::PublicKey;
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_model_base::domain::DomainId;
-use norito::core::{DecodeBudgetContext, DecodeLimits, SequenceSpan};
+use norito::core::{DecodeBudgetContext, DecodeLimits};
 use std::{
     alloc::Layout,
     task::{Context, Poll, Waker},
@@ -37,20 +34,6 @@ impl<'source> OneShotLegDecode<'source> {
             .try_decode_retained(self.source)
     }
 }
-fn original_span_bytes(leg: &AmxTransferLegV1) -> usize {
-    [leg.source.account(), &leg.destination]
-        .iter()
-        .map(|account| match account.controller() {
-            AccountController::Single(_) => 0,
-            AccountController::Multisig(policy) => {
-                Layout::array::<SequenceSpan>(policy.members().len())
-                    .unwrap()
-                    .size()
-            }
-        })
-        .sum()
-}
-
 fn key(seed: u8) -> PublicKey {
     KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
         .public_key()
@@ -82,28 +65,56 @@ fn leg(source: AccountId, destination: AccountId, amount: Quantity) -> AmxTransf
             AssetBalanceScope::Dataspace(DataSpaceId::new(u64::MAX)),
         ),
         destination,
+        retail_assessment: None,
         amount,
     }
 }
-fn actual_controller_layouts(account: &AccountId) -> usize {
-    match account.controller() {
-        AccountController::Single(key) => key.retained_allocation_layout().size(),
-        AccountController::Multisig(policy) => {
-            let count = policy.members().len();
-            Layout::array::<MultisigMember>(count).unwrap().size()
-                + Layout::array::<AllocationCharge>(count).unwrap().size()
-                + policy
-                    .members()
-                    .iter()
-                    .map(|member| member.public_key().retained_allocation_layout().size())
-                    .sum::<usize>()
-        }
-    }
-}
+/// The completed leg's retained graph: the amount's digits.
 fn exact_retained(leg: &AmxTransferLegV1) -> usize {
-    actual_controller_layouts(leg.source.account())
-        + actual_controller_layouts(&leg.destination)
-        + leg.amount.admission_clone_layout().unwrap().size()
+    leg.amount.admission_clone_layout().unwrap().size()
+}
+
+#[test]
+fn funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment() {
+    let ordinary = leg(single(1), single(3), Quantity::from(17_u32));
+    let mut reviewed = ordinary.clone();
+    reviewed.retail_assessment = Some(RetailFeeAssessmentV1 {
+        account_id: ordinary.source.account().clone(),
+        retail_enrolled: true,
+        billing_month_start_ms: 1_793_451_600_000,
+        policy_revision: 3,
+        payments_used_before: 12,
+        qualifying_payments: 1,
+        fee_minor: 7,
+        state_commitment: [7; 32],
+        intent_hash: [8; 32],
+        expires_at_ms: 1_793_451_630_000,
+    });
+    let bytes = norito::encode_canonical(&reviewed).unwrap();
+    let pool = AllocationBudget::new(exact_retained(&reviewed) + controls());
+    let decoded = OneShotLegDecode::new(&bytes, &pool).try_decode().unwrap();
+    assert_eq!(decoded.canonical(), &reviewed);
+    assert_eq!(
+        norito::decode_canonical::<AmxTransferLegV1>(&bytes).unwrap(),
+        reviewed
+    );
+    let json = norito::json::to_json(&reviewed).unwrap();
+    assert_eq!(
+        norito::json::from_str::<AmxTransferLegV1>(&json).unwrap(),
+        reviewed
+    );
+    let effects = crate::sumeragi_amx::native_transfer_effects_hash(&reviewed).unwrap();
+    assert_ne!(
+        effects,
+        crate::sumeragi_amx::native_transfer_effects_hash(&ordinary).unwrap()
+    );
+    reviewed.retail_assessment.as_mut().unwrap().fee_minor += 1;
+    assert_ne!(
+        effects,
+        crate::sumeragi_amx::native_transfer_effects_hash(&reviewed).unwrap()
+    );
+    drop(decoded);
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 fn controls() -> usize {
     PreparedDecodeWorkspace::allocation_layouts()
@@ -135,11 +146,8 @@ fn funded_native_leg_matches_ordinary_canonical_single_multisig_uuid_scope_and_d
             let bytes = norito::encode_canonical(&original).unwrap();
             let ordinary = norito::decode_canonical::<AmxTransferLegV1>(&bytes).unwrap();
             let expected = exact_retained(&ordinary);
-            // Span scratch is real transient storage and must coexist with the
-            // partially built controller. It is absent from the final graph.
-            let spans = original_span_bytes(&original);
-            let pool = AllocationBudget::new(expected + spans + controls());
-            let foreign = AllocationBudget::new(expected + spans + controls());
+            let pool = AllocationBudget::new(expected + controls());
+            let foreign = AllocationBudget::new(expected + controls());
             let pending = OneShotLegDecode::new(&bytes, &pool);
             assert!(core::ptr::eq(
                 pending.original_source().as_ptr(),
@@ -163,15 +171,6 @@ fn funded_native_leg_matches_ordinary_canonical_single_multisig_uuid_scope_and_d
                     .admission_clone_layout()
                     .unwrap(),
                 ordinary.amount.mantissa().admission_clone_layout().unwrap()
-            );
-            let key_sum = |account: &AccountId| actual_controller_layouts(account);
-            assert_eq!(
-                key_sum(decoded.canonical().source.account()),
-                key_sum(ordinary.source.account())
-            );
-            assert_eq!(
-                key_sum(&decoded.canonical().destination),
-                key_sum(&ordinary.destination)
             );
             pool.set_limit_bytes(0);
             drop(decoded);
@@ -231,7 +230,7 @@ fn funded_native_leg_preserves_exact_original_capacity_release_generation_and_fi
     assert_eq!(owner.canonical(), &original);
     assert_eq!(pool.reserved_bytes(), expected);
     pool.set_limit_bytes(expected);
-    let probe = key(1).retained_allocation_layout();
+    let probe = Layout::new::<u8>();
     let full = pool.try_reserve(probe).unwrap_err();
     let AllocationRefusal::Capacity { release, .. } = &full else {
         panic!("retained graph must occupy exact credit")
@@ -252,66 +251,6 @@ fn funded_native_leg_preserves_exact_original_capacity_release_generation_and_fi
     );
 }
 
-#[test]
-fn funded_multisig_members_keep_actual_vector_capacity_key_ledger_and_existing_relation() {
-    let account = multisig(1);
-    let policy = account.multisig_policy().unwrap();
-    let _flags = ncore::DecodeFlagsGuard::enter(ncore::default_encode_flags());
-    let mut body = Vec::new();
-    ncore::serialize_to_buffer(policy, &mut body).unwrap();
-    ncore::with_payload_ctx(&body, || {
-        let mut offset = 0;
-        let _version = ncore::framed_field::<u8>(&body, &mut offset).unwrap();
-        let _threshold = ncore::framed_field::<u16>(&body, &mut offset).unwrap();
-        let field = ncore::framed_field::<Vec<MultisigMember>>(&body, &mut offset).unwrap();
-        let pool = AllocationBudget::new(4096);
-        let mut destination = MembersDestination::new(&pool);
-        field
-            .with_payload(|bytes| {
-                destination
-                    .decode(bytes, &pool, None)
-                    .map_err(|error| super::destination(error.into()))
-            })
-            .unwrap();
-        let parts = MemberParts::new(
-            destination.members.take().unwrap(),
-            destination.keys.take().unwrap(),
-        );
-        drop(destination);
-        let count = policy.members().len();
-        let values = parts.members.as_ref().unwrap();
-        assert_eq!(values.capacity(), count);
-        assert_eq!(values.len(), count);
-        let original = values.as_ptr();
-        assert_eq!(
-            parts.charge.layout(),
-            Layout::array::<MultisigMember>(values.capacity()).unwrap()
-        );
-        assert_eq!(parts.keys.capacity(), count);
-        assert_eq!(parts.keys.as_slice().len(), count);
-        for (member, charge) in values.iter().zip(parts.keys.as_slice()) {
-            assert_eq!(
-                charge.layout(),
-                member.public_key().retained_allocation_layout()
-            );
-            assert!(charge.belongs_to(&pool));
-        }
-        let exact = actual_controller_layouts(&account);
-        assert_eq!(
-            pool.reserved_bytes(),
-            exact,
-            "span scratch has already dropped"
-        );
-        let retained = parts.finish(policy.version(), policy.threshold()).unwrap();
-        assert_eq!(retained.value, *policy);
-        assert!(core::ptr::eq(retained.value.members().as_ptr(), original));
-        assert_eq!(pool.reserved_bytes(), exact);
-        pool.set_limit_bytes(0);
-        drop(retained);
-        assert_eq!(pool.reserved_bytes(), 0);
-    });
-}
-
 fn replace_amount(frame: &[u8], scale: u32) -> Vec<u8> {
     let view = ncore::from_bytes_view(frame).unwrap();
     let _flags = ncore::DecodeFlagsGuard::enter(view.flags());
@@ -319,6 +258,9 @@ fn replace_amount(frame: &[u8], scale: u32) -> Vec<u8> {
         let mut offset = 0;
         let _source = ncore::framed_field::<AssetId>(view.as_bytes(), &mut offset).unwrap();
         let _destination = ncore::framed_field::<AccountId>(view.as_bytes(), &mut offset).unwrap();
+        let _assessment =
+            ncore::framed_field::<Option<RetailFeeAssessmentV1>>(view.as_bytes(), &mut offset)
+                .unwrap();
         let amount_start = offset;
         let amount = ncore::framed_field::<Quantity>(view.as_bytes(), &mut offset).unwrap();
         let mut amount_offset = 0;
@@ -356,13 +298,15 @@ fn funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_wi
     let late = replace_amount(&frame, u32::MAX);
     assert!(norito::decode_canonical::<AmxTransferLegV1>(&late).is_err());
     let observation = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
-    let first_key = key(1);
-    let first_key_frame = norito::encode_canonical(&first_key).unwrap();
-    let (decoded_key, first_key_usage) = ncore::with_decode_limits_measured(observation, || {
-        norito::decode_canonical::<PublicKey>(&first_key_frame)
-    });
-    assert_eq!(decoded_key.unwrap(), first_key);
-    assert!(first_key_usage.total_elements() > 0);
+    // The first element work of the leg is the source account's 50 ID bytes.
+    let first_account = single(1);
+    let first_account_frame = norito::encode_canonical(&first_account).unwrap();
+    let (decoded_account, first_account_usage) =
+        ncore::with_decode_limits_measured(observation, || {
+            norito::decode_canonical::<AccountId>(&first_account_frame)
+        });
+    assert_eq!(decoded_account.unwrap(), first_account);
+    assert_eq!(first_account_usage.total_elements(), 50);
     let (valid, census) = ncore::with_decode_limits_measured(observation, || {
         norito::decode_canonical::<AmxTransferLegV1>(&frame)
     });
@@ -370,8 +314,8 @@ fn funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_wi
     let ceiling = census
         .total_elements()
         .checked_sub(1)
-        .expect("both original keys consume successful work");
-    assert!(ceiling >= key(1).retained_allocation_layout().size());
+        .expect("both original accounts consume successful work");
+    assert!(ceiling >= first_account_usage.total_elements());
     let limits = DecodeLimits::new(usize::MAX, usize::MAX, ceiling, usize::MAX, 64);
     let ordinary = DecodeBudgetContext::new(limits);
     let actual = DecodeBudgetContext::new(limits);
@@ -422,8 +366,8 @@ fn funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_wi
         } else {
             assert_eq!(
                 usage.total_elements(),
-                first_key_usage.total_elements(),
-                "the outer observer charges the first key before the shared context refuses it"
+                first_account_usage.total_elements(),
+                "the outer observer charges the first account before the shared context refuses it"
             );
             assert_eq!(
                 actual.consumed_allocated_bytes(),
@@ -645,280 +589,125 @@ fn funded_native_leg_destination_reset_retains_backing_and_rechecks_original_fra
 }
 
 #[test]
-fn completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund() {
-    let original = leg(multisig(1), multisig(5), Quantity::from(u128::MAX));
-    let frame = norito::encode_canonical(&original).unwrap();
-    let graph = exact_retained(&original);
-    let pool = AllocationBudget::new(graph + controls() + original_span_bytes(&original));
-    let foreign = AllocationBudget::new(pool.limit_bytes());
-    let pending = OneShotLegDecode::new(&frame, &pool);
-    let owner = pending.try_decode_retained().unwrap();
-    assert_eq!(owner.canonical(), &original);
-    assert!(owner.belongs_to(&pool));
-    assert!(!owner.belongs_to(&foreign));
-    assert_eq!(owner.allocation_bytes(), Some(graph + controls()));
-    assert_eq!(pool.reserved_bytes(), graph + controls());
-    let AccountController::Multisig(source) = owner.canonical().source.account().controller()
-    else {
-        panic!("original multisig source");
-    };
-    let members = source.members().as_ptr();
-    let key = source.members()[0].public_key().to_bytes().1.as_ptr();
-    let scope = DecodeBudgetContext::new(DecodeLimits::new(usize::MAX, 0, 0, 0, 0));
-    scope.with(|| {
-        let borrowed = owner.canonical();
-        assert_eq!(borrowed, &original);
-        let AccountController::Multisig(source) = borrowed.source.account().controller() else {
-            panic!("same completed controller");
-        };
-        assert_eq!(source.members().as_ptr(), members);
-        assert_eq!(source.members()[0].public_key().to_bytes().1.as_ptr(), key);
-    });
-    assert_eq!(pool.reserved_bytes(), graph + controls());
-    assert_eq!(pending.original_source().as_ptr(), frame.as_ptr());
-    drop(owner);
-    assert_eq!(pool.reserved_bytes(), 0);
-}
-
-#[test]
-fn partial_native_multisig_retains_original_member_ledger_spans_and_key_pointer_through_retry() {
-    let original = leg(multisig(1), single(5), Quantity::from(17_u32));
-    let frame = norito::encode_canonical(&original).unwrap();
-    let graph = exact_retained(&original);
-    let span_bytes = original_span_bytes(&original);
-    let pool = AllocationBudget::new(graph + controls() + span_bytes);
-    let AccountController::Multisig(policy) = original.source.account().controller() else {
-        panic!("original multisig");
-    };
-    let prefix = controls()
-        + span_bytes
-        + Layout::array::<MultisigMember>(2).unwrap().size()
-        + Layout::array::<AllocationCharge>(2).unwrap().size()
-        + policy.members()[0]
-            .public_key()
-            .retained_allocation_layout()
-            .size();
-    let blocker = pool.try_reserve_bytes(pool.limit_bytes() - prefix).unwrap();
-    let mut pending = PendingAmxTransferLegDecodeV1::new(&frame, &pool);
-    let failure = pending.decode(&frame).unwrap_err();
-    let Error::Allocation(ChargedBufferError::Admission(refusal)) = failure else {
-        panic!("original second member key refusal");
-    };
-    let AllocationRefusal::Capacity { release, .. } = &refusal else {
-        panic!("actual occupancy");
-    };
-    let members = &pending.destination.source.account.policy.members;
-    let original_members = members.members.as_ref().unwrap().as_slice().as_ptr();
-    let original_ledger = members.keys.as_ref().unwrap().as_slice().as_ptr();
-    assert_eq!(members.members.as_ref().unwrap().as_slice().len(), 1);
-    let original_key = members.members.as_ref().unwrap().as_slice()[0]
-        .public_key()
-        .to_bytes()
-        .1
-        .as_ptr();
-    assert_eq!(members.span_allocation_bytes(), Some(span_bytes));
-    assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
-    let mut waiter = registration();
-    let mut context = Context::from_waker(Waker::noop());
-    assert_eq!(waiter.poll_wait(release, &mut context), Poll::Pending);
-    let repeated = pending.decode(&frame).unwrap_err();
-    let Error::Allocation(ChargedBufferError::Admission(repeated)) = repeated else {
-        panic!("same second member key refusal");
-    };
-    assert_eq!(repeated, refusal);
-    let members = &pending.destination.source.account.policy.members;
-    assert_eq!(
-        members.members.as_ref().unwrap().as_slice().as_ptr(),
-        original_members
-    );
-    assert_eq!(
-        members.keys.as_ref().unwrap().as_slice().as_ptr(),
-        original_ledger
-    );
-    assert_eq!(
-        members.members.as_ref().unwrap().as_slice()[0]
-            .public_key()
-            .to_bytes()
-            .1
-            .as_ptr(),
-        original_key
-    );
-    assert_eq!(waiter.poll_wait(release, &mut context), Poll::Pending);
-    drop(blocker);
-    assert_eq!(waiter.poll_wait(release, &mut context), Poll::Ready(()));
-    waiter.cancel();
-    let complete = pending.try_decode_retained(&frame).unwrap();
-    assert_eq!(complete.canonical(), &original);
-    let AccountController::Multisig(policy) = complete.canonical().source.account().controller()
-    else {
-        panic!("same original controller");
-    };
-    assert_eq!(policy.members().as_ptr(), original_members);
-    assert_eq!(
-        policy.members()[0].public_key().to_bytes().1.as_ptr(),
-        original_key
-    );
-    assert_eq!(
-        pool.reserved_bytes(),
-        graph + controls(),
-        "transient spans retire only after complete canonical success"
-    );
-    assert_eq!(
-        pending.original_source_identity(),
-        (frame.as_ptr() as usize, frame.len())
-    );
-    drop(complete);
-    drop(pending);
-    assert_eq!(pool.reserved_bytes(), 0);
-}
-
-#[test]
-fn partial_native_member_values_survive_original_ledger_refusal_without_prefix_refund() {
-    let original = leg(multisig(1), single(5), Quantity::from(17_u32));
-    let frame = norito::encode_canonical(&original).unwrap();
-    let span_bytes = original_span_bytes(&original);
-    let pool = AllocationBudget::new(exact_retained(&original) + controls() + span_bytes);
-    let prefix = controls() + span_bytes + Layout::array::<MultisigMember>(2).unwrap().size();
-    let blocker = pool.try_reserve_bytes(pool.limit_bytes() - prefix).unwrap();
-    let mut pending = PendingAmxTransferLegDecodeV1::new(&frame, &pool);
-    let failure = pending.decode(&frame).unwrap_err();
-    let Error::Allocation(ChargedBufferError::Admission(refusal)) = failure else {
-        panic!("original key-ledger refusal");
-    };
-    let members = &pending.destination.source.account.policy.members;
-    assert_eq!(members.members.as_ref().unwrap().capacity(), 2);
-    assert!(members.members.as_ref().unwrap().as_slice().is_empty());
-    assert!(members.keys.is_none());
-    assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
-    let mut waiter = registration();
-    let mut context = Context::from_waker(Waker::noop());
-    let AllocationRefusal::Capacity {
-        release,
-        requested_bytes,
-        ..
-    } = &refusal
-    else {
-        panic!("original occupied pool");
-    };
-    assert_eq!(
-        *requested_bytes,
-        Layout::array::<AllocationCharge>(2).unwrap().size()
-    );
-    assert_eq!(waiter.poll_wait(release, &mut context), Poll::Pending);
-    drop(blocker);
-    assert_eq!(waiter.poll_wait(release, &mut context), Poll::Ready(()));
-    waiter.cancel();
-    let owner = pending.try_decode_retained(&frame).unwrap();
-    assert_eq!(owner.canonical(), &original);
-    drop(owner);
-    drop(pending);
-    assert_eq!(pool.reserved_bytes(), 0);
-}
-
-#[test]
 fn partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry() {
-    let original = leg(single(1), single(3), Quantity::from(17_u32));
-    let frame = norito::encode_canonical(&original).unwrap();
-    let pool = AllocationBudget::new(exact_retained(&original) + controls());
-    let source_bytes = actual_controller_layouts(original.source.account());
-    let blocker = pool
-        .try_reserve_bytes(pool.limit_bytes() - controls() - source_bytes)
-        .unwrap();
+    let original = leg(single(1), multisig(3), Quantity::from(u128::MAX));
+    let mut frame = norito::encode_canonical(&original).unwrap();
+    let identity = (frame.as_ptr() as usize, frame.len());
+    let graph = exact_retained(&original);
+    let pool = AllocationBudget::new(controls() + graph);
+    let foreign = AllocationBudget::new(pool.limit_bytes());
+    // Both 50-byte commitments are inline. The first allocation after the
+    // workspace is the exact native backing for the amount's digits.
+    let blocker = pool.try_reserve_bytes(graph).unwrap();
     let mut pending = PendingAmxTransferLegDecodeV1::new(&frame, &pool);
-    assert!(pending.decode(&frame).is_err());
-    let source_key = pending
-        .destination
-        .source
-        .complete
-        .as_ref()
-        .unwrap()
-        .value
-        .account()
-        .try_signatory()
-        .unwrap()
-        .to_bytes()
-        .1
-        .as_ptr();
+    let Err(Error::Allocation(ChargedBufferError::Admission(refusal))) = pending.decode(&frame)
+    else {
+        panic!("expected an original-pool refusal at the amount");
+    };
+    let digits = original.amount.admission_clone_layout().unwrap();
+    assert_eq!(refusal, pool.try_reserve(digits).unwrap_err());
     let replacement = frame.clone();
+    for substitute in [&replacement[..], &frame[..frame.len() - 1]] {
+        assert!(matches!(
+            pending.decode(substitute),
+            Err(Error::Invariant("original native AMX leg source changed"))
+        ));
+    }
+    // The same address and length are insufficient if the bytes changed.
+    *frame.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        pending.decode(&replacement),
+        pending.decode(&frame),
         Err(Error::Invariant("original native AMX leg source changed"))
     ));
-    assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
-    assert!(pending.belongs_to(&pool));
-    let foreign = AllocationBudget::new(pool.limit_bytes());
-    assert!(!pending.belongs_to(&foreign));
-    drop(blocker);
-    let complete = pending.try_decode_retained(&frame).unwrap();
+    *frame.last_mut().unwrap() ^= 1;
+    assert_eq!(pending.original_source_identity(), identity);
     assert_eq!(
-        complete
-            .canonical()
-            .source
-            .account()
-            .try_signatory()
-            .unwrap()
-            .to_bytes()
-            .1
-            .as_ptr(),
-        source_key
+        pending.destination.source.complete.as_ref(),
+        Some(&original.source)
     );
-    assert_eq!(complete.canonical(), &original);
-    drop(complete);
+    assert_eq!(
+        pending.destination.receiver.as_ref(),
+        Some(&original.destination)
+    );
+    assert!(matches!(
+        pending.destination.assessment,
+        Some(DecodedAssessment(None))
+    ));
+    assert!(pending.destination.amount.is_none());
+    assert!(pending.destination.complete.is_none());
+    assert!(pending.belongs_to(&pool));
+    assert!(!pending.belongs_to(&foreign));
+    assert_eq!(pool.try_reserve(digits).unwrap_err(), refusal);
+    drop(blocker);
+
+    pending.decode(&frame).unwrap();
+    assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+    // A refund and reacquisition would change this generation even if the
+    // byte total stayed identical. Keep the digits and controls through handoff.
+    let occupied = pool.try_reserve(digits).unwrap_err();
+    assert!(matches!(
+        pending.try_decode_retained(&replacement),
+        Err(Error::Invariant("original native AMX leg source changed"))
+    ));
+    let complete = pending.try_decode_retained(&frame).unwrap();
     drop(pending);
+    assert_eq!(complete.canonical(), &original);
+    assert!(complete.belongs_to(&pool));
+    assert!(!complete.belongs_to(&foreign));
+    assert_eq!(complete.allocation_bytes(), Some(graph + controls()));
+    assert_eq!(pool.try_reserve(digits).unwrap_err(), occupied);
+    drop(complete);
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]
 fn partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing() {
-    let original = leg(multisig(1), single(5), Quantity::from(17_u32));
+    let original = leg(multisig(1), single(5), Quantity::from(u128::MAX));
     let frame = norito::encode_canonical(&original).unwrap();
-    let graph = exact_retained(&original);
-    let spans = original_span_bytes(&original);
-    let context_bytes = DecodeBudgetContext::allocation_layout().size();
-    let pool = AllocationBudget::new(graph + controls() + spans + context_bytes);
     let limits = norito::canonical_decode_limits(frame.len());
+    let (ordinary, census) = ncore::with_decode_limits_measured(limits, || {
+        norito::decode_canonical::<AmxTransferLegV1>(&frame)
+    });
+    assert_eq!(ordinary.unwrap(), original);
+    let graph = exact_retained(&original);
+    let context_bytes = DecodeBudgetContext::allocation_layout().size();
+    let pool = AllocationBudget::new(context_bytes + controls() + graph);
     let outer = DecodeBudgetContext::try_new_owned(
         DecodeLimits::new(
             limits.max_sequence_elements(),
             limits.max_field_bytes(),
-            limits.max_total_elements().checked_mul(8).unwrap(),
-            limits.max_total_allocated_bytes().checked_mul(8).unwrap(),
+            limits.max_total_elements().checked_mul(4).unwrap(),
+            limits.max_total_allocated_bytes().checked_mul(4).unwrap(),
             limits.max_nesting_depth(),
         ),
         &pool,
     )
     .unwrap();
-    let source_bytes = actual_controller_layouts(original.source.account());
-    let prefix = context_bytes + controls() + spans + source_bytes;
-    let blocker = pool.try_reserve_bytes(pool.limit_bytes() - prefix).unwrap();
+    let remaining = || {
+        outer.with(|| {
+            ncore::active_decode_limits_remaining()
+                .unwrap()
+                .max_total_elements()
+        })
+    };
+    let blocker = pool.try_reserve_bytes(graph).unwrap();
     let mut pending = PendingAmxTransferLegDecodeV1::new(&frame, &pool);
+    let before = remaining();
     let refusal = outer.with(|| pending.decode(&frame)).unwrap_err();
-    let Error::Allocation(ChargedBufferError::Admission(refusal)) = refusal else {
-        panic!("receiver key refuses after completed original multisig source");
-    };
-    let AllocationRefusal::Capacity { release, .. } = &refusal else {
-        panic!("actual original occupancy");
-    };
-    let AccountController::Multisig(source) = pending
-        .destination
-        .source
-        .complete
-        .as_ref()
-        .unwrap()
-        .value
-        .account()
-        .controller()
+    let Error::Allocation(ChargedBufferError::Admission(AllocationRefusal::Capacity {
+        release,
+        ..
+    })) = refusal
     else {
-        panic!("retained complete original source");
+        panic!("digits must refuse after both original accounts");
     };
-    let members = source.members().as_ptr();
-    let key = source.members()[0].public_key().to_bytes().1.as_ptr();
+    assert_eq!(before - remaining(), census.total_elements());
     let mut waiter = registration();
     let mut context = Context::from_waker(Waker::noop());
-    assert_eq!(waiter.poll_wait(release, &mut context), Poll::Pending);
-    // Source Asset -> Account -> Policy -> member Vec crosses depth four.
-    // The unprepared receiver has only Account -> key at this point. Borrowing
-    // the completed source must still enter its own original nested boundary.
+    assert_eq!(waiter.poll_wait(&release, &mut context), Poll::Pending);
+
+    // Revisit the root field, the nested source account and the cumulative
+    // element ceiling after the first 50-byte commitment, even on cached input.
     for ceiling in [
         DecodeLimits::new(
             usize::MAX,
@@ -927,20 +716,24 @@ fn partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_
             usize::MAX,
             limits.max_nesting_depth(),
         ),
-        DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 4),
+        DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 2),
+        DecodeLimits::new(
+            usize::MAX,
+            usize::MAX,
+            50,
+            usize::MAX,
+            limits.max_nesting_depth(),
+        ),
     ] {
-        let expected = outer
-            .with(|| {
-                ncore::with_decode_limits_scope(ceiling, || {
-                    norito::decode_canonical_for_admission::<AmxTransferLegV1>(&frame, limits)
-                })
-            })
-            .unwrap_err();
+        let expected = ncore::with_decode_limits_scope(ceiling, || {
+            norito::decode_canonical_for_admission::<AmxTransferLegV1>(&frame, limits)
+        })
+        .unwrap_err();
         let actual = outer
             .with(|| ncore::with_decode_limits_scope(ceiling, || pending.decode(&frame)))
             .unwrap_err();
         let Error::Decode(actual) = actual else {
-            panic!("cached canonical field/depth boundary must refuse before receiver allocation");
+            panic!("cached boundary must refuse before digit allocation");
         };
         assert_eq!(actual.kind(), ncore::DecodeAttemptErrorKind::EnclosingLimit);
         assert_eq!(actual.kind(), expected.kind());
@@ -948,34 +741,27 @@ fn partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_
             actual.into_error().decode_resource_error(),
             expected.into_error().decode_resource_error()
         );
+        assert_eq!(
+            pending.destination.source.complete.as_ref(),
+            Some(&original.source)
+        );
+        assert_eq!(
+            pending.destination.receiver.as_ref(),
+            Some(&original.destination)
+        );
+        assert!(pending.belongs_to(&pool));
         assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
-        let AccountController::Multisig(source) = pending
-            .destination
-            .source
-            .complete
-            .as_ref()
-            .unwrap()
-            .value
-            .account()
-            .controller()
-        else {
-            panic!("same retained original controller");
-        };
-        assert_eq!(source.members().as_ptr(), members);
-        assert_eq!(source.members()[0].public_key().to_bytes().1.as_ptr(), key);
-        assert_eq!(waiter.poll_wait(release, &mut context), Poll::Pending);
+        assert_eq!(waiter.poll_wait(&release, &mut context), Poll::Pending);
     }
+    assert!(before - remaining() >= census.total_elements() + 50);
     drop(blocker);
-    assert_eq!(waiter.poll_wait(release, &mut context), Poll::Ready(()));
+    assert_eq!(waiter.poll_wait(&release, &mut context), Poll::Ready(()));
     waiter.cancel();
+    let before_retry = remaining();
     let complete = outer.with(|| pending.try_decode_retained(&frame)).unwrap();
+    assert_eq!(before_retry - remaining(), census.total_elements());
     assert_eq!(complete.canonical(), &original);
-    let AccountController::Multisig(source) = complete.canonical().source.account().controller()
-    else {
-        panic!("same completed original source");
-    };
-    assert_eq!(source.members().as_ptr(), members);
-    assert_eq!(source.members()[0].public_key().to_bytes().1.as_ptr(), key);
+    assert!(complete.belongs_to(&pool));
     assert_eq!(pool.reserved_bytes(), context_bytes + graph + controls());
     drop(complete);
     drop(pending);
@@ -984,271 +770,28 @@ fn partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
-// Locate the actual scalar through the canonical field/element owners. The
-// fixture changes no header, length, key encoding or other policy component.
-fn invalid_multisig_scalar_frame(frame: &[u8], member_weight: bool, value: u16) -> Vec<u8> {
-    let view = ncore::from_bytes_view(frame).unwrap();
-    let _flags = ncore::DecodeFlagsGuard::enter(view.flags());
-    ncore::with_payload_ctx(view.as_bytes(), || {
-        let mut offset = 0;
-        let start = view.as_bytes().as_ptr() as usize;
-        let position = ncore::framed_field::<AssetId>(view.as_bytes(), &mut offset).unwrap()
-            .with_payload(|asset| {
-                let mut offset = 0;
-                let position = ncore::framed_field::<AccountId>(asset, &mut offset).unwrap()
-                    .with_payload(|account| {
-                        assert_eq!(tag(account).unwrap(), 1);
-                        let mut offset = 4;
-                        let position = ncore::framed_field::<MultisigPolicy>(account, &mut offset).unwrap()
-                            .with_payload(|policy| {
-                                let mut offset = 0;
-                                let _version = ncore::framed_field::<u8>(policy, &mut offset).unwrap();
-                                let threshold = ncore::framed_field::<u16>(policy, &mut offset).unwrap();
-                                let position = if member_weight {
-                                    ncore::framed_field::<Vec<MultisigMember>>(policy, &mut offset).unwrap()
-                                        .with_payload(|members| {
-                                            let mut spans = [SequenceSpan { start: 0, end: 0 }; 2];
-                                            let prepared = ncore::prepare_element_sequence(members, &mut spans).unwrap();
-                                            let mut position = None;
-                                            prepared.decode_elements::<MultisigMember, std::convert::Infallible>(|index, field| {
-                                                field.with_payload(|member| {
-                                                    let mut offset = 0;
-                                                    let _key = ncore::framed_field::<PublicKey>(member, &mut offset).unwrap();
-                                                    let weight = ncore::framed_field::<u16>(member, &mut offset).unwrap();
-                                                    if index == 0 { position = Some(weight.bytes().as_ptr() as usize - start); }
-                                                    Ok(())
-                                                })
-                                            }).unwrap();
-                                            Ok::<_, DecodeIntoError<std::convert::Infallible>>(position.unwrap())
-                                        }).unwrap()
-                                } else {
-                                    threshold.bytes().as_ptr() as usize - start
-                                };
-                                Ok::<_, DecodeIntoError<std::convert::Infallible>>(position)
-                            }).unwrap();
-                        Ok::<_, DecodeIntoError<std::convert::Infallible>>(position)
-                    }).unwrap();
-                Ok::<_, DecodeIntoError<std::convert::Infallible>>(position)
-            }).unwrap();
-        let mut body = view.as_bytes().to_vec();
-        body[position..position + 2].copy_from_slice(&value.to_le_bytes());
-        ncore::frame_bare_with_header_flags::<AmxTransferLegV1>(&body, view.flags()).unwrap()
-    })
-}
-
 #[test]
-fn invalid_native_multisig_retains_original_policy_and_member_prefix_on_replay() {
-    let original = leg(multisig(1), single(5), Quantity::from(17_u32));
-    let valid = norito::encode_canonical(&original).unwrap();
-    for member_weight in [false, true] {
-        let frame = invalid_multisig_scalar_frame(&valid, member_weight, 0);
-        let ordinary = norito::decode_canonical::<AmxTransferLegV1>(&frame).unwrap_err();
-        let expected = if member_weight {
-            crate::account::MultisigPolicyError::MemberWeightZero
-        } else {
-            crate::account::MultisigPolicyError::ZeroThreshold
-        };
-        let norito::Error::Message(ordinary_message) = &ordinary else {
-            panic!("canonical intrinsic multisig diagnostic");
-        };
-        assert_eq!(ordinary_message, &expected.to_string());
-        let pool = AllocationBudget::new(
-            exact_retained(&original) + controls() + original_span_bytes(&original),
-        );
-        let mut pending = PendingAmxTransferLegDecodeV1::new(&frame, &pool);
-        let assert_cause = |error: Error| {
-            let Error::Multisig(error) = error else {
-                panic!("original typed canonical policy/member rejection");
-            };
-            assert_eq!(error, expected);
-            assert_eq!(error.to_string(), ordinary.to_string());
-        };
-        assert_cause(pending.decode(&frame).unwrap_err());
-        let members = &pending.destination.source.account.policy.members;
-        let values = members.members.as_ref().unwrap();
-        let ledger = members.keys.as_ref().unwrap();
-        let original_values = values.as_slice().as_ptr();
-        let original_ledger = ledger.as_slice().as_ptr();
-        assert_eq!(values.capacity(), 2);
-        assert_eq!(ledger.capacity(), 2);
-        let original_key = if member_weight {
-            assert!(values.as_slice().is_empty());
-            assert!(ledger.as_slice().is_empty());
-            members.key.as_ref().unwrap().get().to_bytes().1.as_ptr()
-        } else {
-            assert_eq!(values.as_slice().len(), 2);
-            assert_eq!(ledger.as_slice().len(), 2);
-            assert!(members.key.is_none());
-            values.as_slice()[0].public_key().to_bytes().1.as_ptr()
-        };
-        assert_eq!(
-            members.span_allocation_bytes(),
-            Some(original_span_bytes(&original))
-        );
-        let admitted = pool.reserved_bytes();
-        assert!(admitted > controls() + original_span_bytes(&original));
-        assert_cause(pending.decode(&frame).unwrap_err());
-        let members = &pending.destination.source.account.policy.members;
-        assert_eq!(
-            members.members.as_ref().unwrap().as_slice().as_ptr(),
-            original_values
-        );
-        assert_eq!(
-            members.keys.as_ref().unwrap().as_slice().as_ptr(),
-            original_ledger
-        );
-        let key = if member_weight {
-            members.key.as_ref().unwrap().get().to_bytes().1.as_ptr()
-        } else {
-            members.members.as_ref().unwrap().as_slice()[0]
-                .public_key()
-                .to_bytes()
-                .1
-                .as_ptr()
-        };
-        assert_eq!(key, original_key);
-        assert_eq!(
-            pool.reserved_bytes(),
-            admitted,
-            "terminal validators must not consume/refund original prefix backing"
-        );
-        assert!(pending.belongs_to(&pool));
-        drop(pending);
-        assert_eq!(pool.reserved_bytes(), 0);
-    }
-}
-
-// Each measured replay begins only after the actual original partial graph and
-// both canonical controls exist. Independent ordinary diagnostics precede the
-// observation; the current source and every retained pointer remain unchanged.
-fn assert_multisig_semantic_replay_has_no_diagnostic_allocation(member_weight: bool) {
-    use crate::amx_prepare_streaming_allocations::measured;
-
-    let original = leg(multisig(1), single(5), Quantity::from(17_u32));
-    let valid = norito::encode_canonical(&original).unwrap();
-    let original_policy = original.source.account().multisig_policy().unwrap();
-    let total_weight: u32 = original_policy
-        .members()
-        .iter()
-        .map(|member| u32::from(member.weight()))
-        .sum();
-    let threshold = u16::try_from(total_weight.checked_add(1).unwrap()).unwrap();
-    let expected = if member_weight {
-        crate::account::MultisigPolicyError::MemberWeightZero
-    } else {
-        crate::account::MultisigPolicyError::ThresholdExceedsTotal {
-            threshold,
-            total_weight,
-        }
-    };
-    let frame = invalid_multisig_scalar_frame(
-        &valid,
-        member_weight,
-        if member_weight { 0 } else { threshold },
-    );
-    let ordinary = norito::decode_canonical::<AmxTransferLegV1>(&frame).unwrap_err();
-    let norito::Error::Message(message) = &ordinary else {
-        panic!("canonical intrinsic multisig diagnostic");
-    };
-    assert_eq!(message, &expected.to_string());
-    let ordinary_message = ordinary.to_string();
-    let original_source = (frame.as_ptr() as usize, frame.len());
-    let pool = AllocationBudget::new(
-        exact_retained(&original) + controls() + original_span_bytes(&original),
-    );
-    let mut pending = PendingAmxTransferLegDecodeV1::new(&frame, &pool);
-    let failure = pending.decode(&frame).unwrap_err();
-    assert_eq!(failure.to_string(), ordinary_message);
-    let workspace = std::ptr::from_ref(pending.workspace.as_ref().unwrap());
-    assert!(pending.workspace.as_ref().unwrap().belongs_to(&pool));
-    let members = &pending.destination.source.account.policy.members;
-    let values = members.members.as_ref().unwrap();
-    let ledger = members.keys.as_ref().unwrap();
-    let values_pointer = values.as_slice().as_ptr();
-    let ledger_pointer = ledger.as_slice().as_ptr();
-    assert_eq!(values.capacity(), original_policy.members().len());
-    assert_eq!(ledger.capacity(), original_policy.members().len());
-    let key_pointer = if member_weight {
-        assert!(values.as_slice().is_empty());
-        assert!(ledger.as_slice().is_empty());
-        members.key.as_ref().unwrap().get().to_bytes().1.as_ptr()
-    } else {
-        assert_eq!(values.as_slice().len(), original_policy.members().len());
-        assert_eq!(ledger.as_slice().len(), original_policy.members().len());
-        assert!(members.key.is_none());
-        values.as_slice()[0].public_key().to_bytes().1.as_ptr()
-    };
-    assert_eq!(
-        members.span_allocation_bytes(),
-        Some(original_span_bytes(&original))
-    );
-    let admitted = pool.reserved_bytes();
-    assert!(admitted > controls() + original_span_bytes(&original));
-    let occupied_bytes = pool.limit_bytes().checked_sub(admitted).unwrap();
-    let occupied = pool.try_reserve_bytes(occupied_bytes).unwrap();
-    assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
-    for _ in 0..3 {
-        let (result, allocations) = measured(|| pending.decode(&frame));
-        let failure = result.unwrap_err();
-        assert_eq!(failure.to_string(), ordinary_message);
-        // This same regression body is valid before and after the typed cause
-        // repair. The earlier codec carrier must still classify as intrinsic.
-        if let Error::Decode(cause) = &failure {
-            assert_eq!(cause.kind(), ncore::DecodeAttemptErrorKind::Invalid);
-        }
-        assert!(!matches!(
-            failure,
-            Error::Allocation(_) | Error::Scope(_) | Error::Invariant(_)
-        ));
-        assert_eq!(pending.original_source_identity(), original_source);
-        assert_eq!(
-            std::ptr::from_ref(pending.workspace.as_ref().unwrap()),
-            workspace
-        );
-        let members = &pending.destination.source.account.policy.members;
-        assert_eq!(
-            members.members.as_ref().unwrap().as_slice().as_ptr(),
-            values_pointer
-        );
-        assert_eq!(
-            members.keys.as_ref().unwrap().as_slice().as_ptr(),
-            ledger_pointer
-        );
-        let key = if member_weight {
-            members.key.as_ref().unwrap().get().to_bytes().1.as_ptr()
-        } else {
-            members.members.as_ref().unwrap().as_slice()[0]
-                .public_key()
-                .to_bytes()
-                .1
-                .as_ptr()
-        };
-        assert_eq!(key, key_pointer);
-        assert_eq!(
-            members.span_allocation_bytes(),
-            Some(original_span_bytes(&original))
-        );
-        assert!(pending.belongs_to(&pool));
-        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
-        assert_eq!(
-            allocations,
-            [0, 0, 0],
-            "retained multisig semantic replay must not allocate a diagnostic or replacement backing"
-        );
-    }
-    drop(pending);
-    assert_eq!(pool.reserved_bytes(), occupied_bytes);
-    drop(occupied);
+fn completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund() {
+    let original = leg(multisig(1), multisig(5), Quantity::from(u128::MAX));
+    let frame = norito::encode_canonical(&original).unwrap();
+    let graph = exact_retained(&original);
+    let pool = AllocationBudget::new(graph + controls());
+    let foreign = AllocationBudget::new(pool.limit_bytes());
+    let pending = OneShotLegDecode::new(&frame, &pool);
+    let owner = pending.try_decode_retained().unwrap();
+    assert_eq!(owner.canonical(), &original);
+    assert!(owner.belongs_to(&pool));
+    assert!(!owner.belongs_to(&foreign));
+    assert_eq!(owner.allocation_bytes(), Some(graph + controls()));
+    assert_eq!(pool.reserved_bytes(), graph + controls());
+    let scope = DecodeBudgetContext::new(DecodeLimits::new(usize::MAX, 0, 0, 0, 0));
+    scope.with(|| {
+        let borrowed = owner.canonical();
+        assert_eq!(borrowed, &original);
+        assert_eq!(borrowed.source.account(), original.source.account());
+    });
+    assert_eq!(pool.reserved_bytes(), graph + controls());
+    assert_eq!(pending.original_source().as_ptr(), frame.as_ptr());
+    drop(owner);
     assert_eq!(pool.reserved_bytes(), 0);
-}
-
-#[test]
-fn invalid_native_multisig_threshold_replay_preserves_original_cause_without_diagnostic_allocations()
- {
-    assert_multisig_semantic_replay_has_no_diagnostic_allocation(false);
-}
-
-#[test]
-fn invalid_native_multisig_member_replay_preserves_original_cause_without_diagnostic_allocations() {
-    assert_multisig_semantic_replay_has_no_diagnostic_allocation(true);
 }

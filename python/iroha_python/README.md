@@ -9,10 +9,35 @@ public integration guidance.
 
 The pure `iroha-python` wheel depends on the separate `iroha-native` wheel,
 whose `iroha_native._crypto` extension owns all cryptographic identity admission.
-Account constructors and exact I105 parsers require ABI 33 and preserve all eleven
-key algorithms and complete weighted multisig policies. `AccountId` is always
-domainless. Missing native validation fails explicitly, and canonical parsers
-reject surrounding whitespace.
+Building an `AccountAddress` from a key or a weighted multisig policy requires
+ABI 34 for key admission. The domainless `AccountId` is a 50-byte commitment
+and carries no key or policy. `AccountAddress.from_i105` uses the native codec
+and rejects surrounding whitespace. `from_canonical_bytes` checks the ID
+structure in Python.
+
+## Native identifier policies and claims
+
+`TransactionDraft` registers inactive RAM-LFE programs and identifier policies
+under its authority, activates them separately, deactivates programs and
+revokes opaque identifiers. Program registration takes the full native policy
+record with a signed HKDF-SHA3-512 commitment. The public summaries returned by
+`ToriiClient.list_ram_lfe_program_policies()` and `list_identifier_policies()`
+omit that commitment.
+
+For owner requests, select a chain discriminant and the same exact network in
+`LocalSigningContext` and `ToriiCanonicalRequestAuth`. Call
+`prepare_identifier_claim` with the beneficiary, policy, normalized input and a
+fresh private 32-byte nonce encoded as lowercase hex. Keep the input and nonce
+out of logs. Pass the same values and the original `output_opening` to
+`issue_identifier_claim_receipt`. The `phone#retail` policy requires
+`phone_e164`, the `phone_retail` program and an independent attestor. Supply its
+signed canonicality statement separately. Use `resolve_identifier` to look up a
+live binding under the same owner policy.
+
+`TransactionDraft.claim_identifier(account, receipt)` accepts the exact public
+response and checks the network, beneficiary and original opening. The ledger
+verifies signatures, live permissions and expiry. Use
+`get_identifier_claim_by_receipt` to read the persisted binding after commitment.
 
 ## Local contract argument verification
 
@@ -53,6 +78,19 @@ rejects substituted pins, context, payload presence and artifact bytes. Its
 report includes the fixture/log digests and actual package origins. The runner
 must independently retain source, executable and installed-wheel custody; this
 component check sends no transaction and does not qualify a live execution.
+
+The native `sorafs_gateway_fetch` option `manifest_cid_hex` is exact lowercase hex
+of the 36-byte CIDv1 dag-cbor/BLAKE3-256 root. The separate `manifest_id_hex`
+remains a 32-byte manifest digest. For `manifest_envelope_b64`, use canonical
+standard base64 of the exact council-approval JSON whose digest is retained on
+chain. The encoded header must be nonempty, contain no whitespace and fit in
+64 KiB. Omit the option when you have no approval evidence.
+
+The native gateway uses direct HTTPS. It refuses `transport_policy="soranet-strict"`,
+a `policy_override` dictionary requesting that transport, or
+`write_mode="upload-pq-only"` before provider or proxy setup. A direct
+override cannot relax a strict base policy. Anonymity policy labels express
+provider preferences and cannot establish a private route.
 
 ## Quickstart
 
@@ -396,6 +434,119 @@ bytes. Python and PyO3 expose no generic owner-bundle, witness, polynomial,
 blinding, or secret constructor. ZK-X509 retains its separate authenticated
 profile-owned transport.
 
+### Local Ed25519 role vault
+
+Use `PrivacyWalletWorkerControllerV1.role_vault_status()` to check an
+authenticated worker before accessing wrapping material. A locked session
+raises `PrivacyWalletRoleVaultLockedV1`. Call `open_role_vault` with an
+absolute owner-private directory, the 32 network identity bytes, the chain
+discriminant, sorted distinct wallet IDs and a dedicated 32-byte wrapping
+key in a mutable bytearray. The controller erases the buffer after the call.
+Use `create=True` only for explicit initialization in an empty location.
+Use `create=False` to reopen and preserve the exact ordered identities.
+The worker holds an exclusive lock until the session closes. Preserve an
+incomplete directory after an interrupted creation for operator review.
+
+IPWW command 16 carries canonical public JSON fields `vault_dir`, `create`,
+`wallet_ids`, `network_id` (lowercase hex) and `chain_discriminant`, followed
+by the 32 raw wrapping bytes in the same authenticated frame. The encrypted
+store binds the network, discriminant and role selection to the Ed25519 seeds.
+Command 17 accepts `{}` and returns public identities and local readiness.
+No signing seeds are exported. This inventory alone grants no protocol
+execution, funding or settlement capability.
+
+After opening, `build_orchard_pool(network_id=..., pool_id_hex=...,
+asset=..., reserve_account=...)` returns one unsigned
+`BootstrapPrivacyOrchardPoolV1` instruction with Global balances. Supply the
+opened network's 32 bytes, a nonzero 32-byte pool ID in lowercase hex, the
+canonical asset definition address and the reserve account's exact I105
+address for the opened prefix. The controller rebuilds the instruction with
+`Instruction.bootstrap_privacy_orchard_pool` and checks every Norito byte.
+Command 19 also supports `build_public_setup(network_id=..., protocol=...,
+setup_step=..., public_params=...)`. The SDK rebuilds the instruction locally
+with `Instruction.privacy_public_setup_v1` before sending the same frozen
+parameters to the worker. It returns that local instruction only if both
+encoders agree. The request contains exactly `network_id_hex`, `protocol`,
+`setup_step` and `public_params` in compact, key-sorted UTF-8 JSON within
+16 KiB. The response is limited to 128 KiB. Its success result contains
+only `network_id_hex` and `instruction_hex`.
+
+| Protocol | Step | Exact public parameters |
+| --- | --- | --- |
+| `orchard-halo2-actions-v1` | `bootstrap_pool` | `pool_id_hex`, `asset`, `reserve_account` |
+| `monero-fcmp-plus-plus-v1` | `bootstrap_pool` | `pool_id_hex`, `asset`, `initial_outputs` |
+| `iroha-ivm-private-note-stark-v1` | `bootstrap_pool` | `pool_id_hex`, `asset`, `initial_note_commitments_hex`, `program_id_hex`, `reserve_account` |
+| `pq-masp-stark-v1` | `bootstrap_pool` | `pool_id_hex`, `asset`, `initial_note_commitments_hex` |
+| `vega-existing-credential-zk-v1` | `register_issuer` | `issuer_id_hex`, `issuer_public_key_hex` |
+| `iroha-zk-ams-v1` | `bootstrap_registry` | `issuer_id_hex`, `issuer_public_key_hex`, `registry_id_hex`, `policy_id_hex`, `policy_digest_hex`, `initial_registry_root_hex` |
+| `zk-ace-pq-authorization-v1` | `register_policy` | `policy_id_hex`, `identity_commitment_hex`, `policy_digest_hex`, `asset`, `source_allowlist` |
+| `iroha-bootle-lantern-anoncred-v1` | `register_issuer_policy` | `issuer_id_hex`, `policy_id_hex`, `issuer_parameter_id_hex`, `first_column_blocks`, `required_disclosure_bitmap`, `allowed_values` |
+| `iroha-zk-x509-stark-p256-v1` | `register_trust_anchor` | `trust_anchor_id_hex`, `trust_store_digest_hex`, `ca_membership_root_hex` |
+| `iroha-zk-x509-stark-p256-v1` | `register_policy` | `trust_anchor_id_hex`, `policy_id_hex`, `policy_digest_hex`, `required_key_usage`, `required_extended_key_usages`, `required_disclosed_attribute_indices` |
+| `iroha-zk-x509-stark-p256-v1` | `register_crl` | `trust_anchor_id_hex`, `certificate_policy_id_hex`, `crl_number`, `crl_der_digest_hex`, `issuer_spki_digest_hex`, `this_update_unix_seconds`, `next_update_unix_seconds` |
+
+Supply lowercase hex without a prefix. IDs, digests, roots and note
+commitments are nonzero 32-byte values. Use canonical asset definition
+addresses and exact I105 accounts for the opened chain prefix. The SDK
+constructs active epoch-one registrations and computes their record digests.
+Vega and ZK-AMS require a compressed 33-byte SEC1 P-256 issuer public key.
+
+- For proof-managed pools, supply a nonempty ordered list of commitments
+  or FCMP++ outputs. Each output contains only the 32-byte fields
+  `output_key_hex`, `linking_tag_generator_hex` and `amount_commitment_hex`.
+  The ledger orders FCMP++ tuples by native output ID. Both encoders check
+  the model's strict order and compute the initial frontier with the engine.
+  Reserve-backed pools use Global balances.
+- ZK-ACE takes a nonzero 48-byte identity commitment comprising six
+  little-endian Goldilocks integers, each below `0xffffffff00000001`.
+  Supply 1–256 distinct sources in strictly increasing native `AccountId`
+  order. Sorting the I105 strings can produce a different order. The
+  request byte limit still applies.
+- Bootle/Lantern takes eight first-column blocks of 64 integer coefficients
+  each in 0–12288, with at least 256 nonzero coefficients overall. The
+  SDK expands the matrix and computes the issuer parameter digest.
+  `required_disclosure_bitmap` is an integer in 0–255. Supply eight arrays
+  in attribute order. If bit `i` is clear, array `i` must be empty. If set,
+  an empty array permits any disclosed value. Otherwise supply up to 32
+  strictly increasing 16-character lowercase hex strings per array, ordered
+  by their exact eight little-endian bytes. Zero is a valid attribute.
+- X.509 policy registration requires an active trust anchor on the ledger.
+  `required_key_usage` contains exactly four booleans. Set
+  `digital_signature` to `true` and explicitly select `content_commitment`,
+  `key_encipherment` and `key_agreement`. Supply a nonempty ordered subset
+  of `["client_authentication", "document_signing", "wallet_identity"]`
+  and a strictly increasing subset of `[0, 1, 2, 3]` for disclosure
+  indices. The latter may be empty.
+- X.509 CRL registration requires an active anchor and policy. Supply the
+  exact signed DER and issuer SPKI digests, CRL number and update times.
+  The three numeric fields are unsigned 64-bit integers. `thisUpdate` must
+  be at most 253402300799 Unix seconds and `nextUpdate` strictly later.
+  At execution, the block second must fall in `[thisUpdate, nextUpdate)`,
+  within the supported calendar and at most 300 seconds after `thisUpdate`.
+
+Command 19 constructs unsigned instructions only. Matching bytes establish
+local encoding agreement. The caller still verifies the approved artifacts,
+governance authority, active dependencies and chain state. No request signs,
+submits, grants network access, proves issuer key possession or qualifies
+a private action.
+
+For an empty Orchard pool, pass the same independently selected
+`chain_discriminant`, `pool_id_hex`, `asset_definition_id` and
+`reserve_account` to `orchard_bootstrap_rows_v1`. Send all four selectors
+together with `ToriiClient.get_state_rows_proof(height, rows, canonical_auth=auth)`.
+Pass its original bytes to `verify_orchard_bootstrap_rows_v1` with the same
+selection, the expected `height`, original `admission_height`, marked
+`network_id_hex`, a pinned `StateProofSchemaV1`, trusted `checkpoint_hex`
+and consecutive `proof_frames_hex` beginning at that checkpoint. Advance
+longer histories with `advance_public_finality_checkpoint_v1` first. The
+last page accepts 1–64 frames totaling at most 16 MiB. The checkpoint has
+the same byte limit and the State proof is bounded at 32 MiB.
+
+Success establishes the initial pool, Global reserve custody, head and
+root provenance at one certified height. An advanced pool, incomplete row
+set or different admission height fails verification. Any transaction
+attribution, current spendability or action approval requires separate evidence.
+
 Atomic private settlement uses a purpose-separated command family on that
 same authenticated process boundary. Call
 `import_private_settlement_credential()` with an owner-only native `APWB`
@@ -529,8 +680,9 @@ from this authenticated page API.
 `fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64`. It validates the
 outer Norito frame and canonical Base64, bounded compact lengths and row order,
 and every nested statement, proof envelope, submission instruction, intent
-projection, unsigned payload, signed payload, and pipeline-hash binding. The
-decoded models are frozen and snapshot mutable byte inputs.
+projection, unsigned payload, signed payload, and pipeline-hash binding.
+Each signed row must include an Ed25519 authority witness matching the
+unsigned payload. The decoded models are frozen and snapshot mutable byte inputs.
 
 ```python
 from pathlib import Path
@@ -594,7 +746,7 @@ bucket.
 from iroha_python import ToriiClient, account_faucet_claim_hash_v1, authority_fee_payment
 
 client = ToriiClient("https://taira.sora.org")
-account_id = "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+account_id = "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
 
 exists = client.account_exists(account_id)
 balance = client.asset_balance(account_id, "ds#wonderland.is")
@@ -787,40 +939,54 @@ After installing both SDK and native wheels, run
 the actual packaged proof, GIL progress, typed native preflight and owner closure.
 This integration check requires the native extension and never substitutes a mock.
 
-## Dataspace lifecycle helpers
+## Data space planning and status
 
-SDK users can plan and check their own Nexus dataspaces without copying helper
-scripts. Planning is pure Python: it returns the manifest, config snippet, and
-rollout summary, and writing is explicit.
+Plan a data space and one of its lanes offline. Supply the data space manifest
+hash as 32 bytes in hex and provide the real validator account and peer ID
+for each binding. The planner checks the shape, distinct identities and
+committee size. The node verifies the identities and governance policy.
+
+```python
+from iroha_python import DataspaceSpec, plan_dataspace, write_dataspace_plan
+
+
+def prepare_payments(dataspace_hash, validator_peers):
+    spec = DataspaceSpec(
+        dataspace_alias="boi",
+        dataspace_hash=dataspace_hash,
+        lane_alias="boi-payments",
+        lane_id=7,
+        governance_module="parliament",
+        settlement_handle="xor_global",
+        validators=[
+            {"validator": account_id, "peer_id": peer_id}
+            for account_id, peer_id in validator_peers
+        ],
+        route_instructions=["TransferAsset"],
+    )
+    return write_dataspace_plan(plan_dataspace(spec), "build/dataspaces")
+```
+
+For `3f + 1` bindings (`1 ≤ f ≤ 10`), the planner writes the data space
+`fault_tolerance` and a quorum of `2f + 1`. Each binding may include a public
+`torii_url`. The outputs are `boi-payments.manifest.json`, a TOML catalog
+snippet and a review summary. The manifest name preserves the lane alias
+exactly. For an existing data space, check its descriptor and avoid adding a
+duplicate. These files describe a candidate configuration for offline review.
+
+Use an authenticated client to check an already configured data space.
 
 ```python
 from iroha_python import (
-    DataspaceSpec,
     LocalSigningContext,
     NetworkId,
     ToriiCanonicalRequestAuth,
     ToriiClient,
-    plan_dataspace,
-    write_dataspace_plan,
 )
 
 network_id = NetworkId.parse(
     "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
 )
-
-spec = DataspaceSpec(
-    dataspace_alias="boi",
-    dataspace_id=42,
-    lane_alias="boi-payments",
-    lane_id=7,
-    governance_module="parliament",
-    settlement_handle="xor_global",
-    validators=["validator01"],
-    route_instructions=["TransferAsset"],
-)
-
-plan = plan_dataspace(spec)
-write_dataspace_plan(plan, "build/dataspaces", force=True)
 
 client = ToriiClient(
     "http://127.0.0.1:8080",
@@ -829,23 +995,23 @@ client = ToriiClient(
         network_id=network_id.literal,
         account_id="<authority-account>",
         signer=wallet.sign,
+        public_key=wallet.public_key,
     ),
 )
-status = client.smoke_dataspace("boi")
+status = client.smoke_dataspace(42)
 print(status.dataspace_id, status.ready)
 ```
 
-The same client exposes dataspace-oriented Space Directory wrappers:
+Space Directory calls take a separate `AssetPermissionManifest` payload for the
+selected account and data space. Supply its version, timestamps, epochs and
+permission entries through `permission_fields`.
 
 ```python
 publish_draft = client.publish_dataspace_manifest(
     authority="<authority-account>",
     uaid="uaid:" + "11" * 32,
     dataspace=42,
-    manifest={
-        "version": "1",
-        "entries": [{"effect": {"allow": True}}],
-    },
+    manifest=permission_fields,
 )
 
 revoke_draft = client.revoke_dataspace_manifest(
@@ -858,8 +1024,9 @@ revoke_draft = client.revoke_dataspace_manifest(
 # pipeline; Torii never accepts private signing material on these routes.
 ```
 
-For dataspace-scoped balances, build the concrete asset bucket with
-`compose_asset_id` and submit mutations through the SDK transaction helpers.
+Use `compose_asset_id` with a canonical asset definition and an I105 account ID.
+Omit `scope` for a global balance. For a balance in a data space, pass
+`dataspace:<id>` with a canonical unsigned 64-bit decimal ID.
 `mint_fee_payment` and `transfer_fee_payment` are recommended intents quoted
 for their respective exact unsigned payloads:
 
@@ -1025,7 +1192,7 @@ plan_draft = client.create_subscription_plan(
 # transaction through the normal transaction pipeline.
 
 subscription = client.create_subscription(
-    authority="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    authority="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
     private_key="subscriber-private-key-hex",
     subscription_id="sub-001",
     plan_id="aws_compute#commerce",
@@ -1168,8 +1335,10 @@ for completion in client.iter_trigger_completions(filter=F.block_height >= 1_200
 proof_payload = b"...PorProofV1 bytes..."
 verdict_payload = b"...AuditVerdictV1 bytes..."
 
-proof = client.record_sorafs_por_proof(proof=proof_payload)
-verdict = client.record_sorafs_por_verdict(verdict=verdict_payload)
+# Use the exact rows from prepare_scheduled_por_witnesses_v1 in signed sample order.
+# Configure each client's operator_signing_context for its own role.
+proof = provider_client.record_sorafs_por_proof(proof=proof_payload, witnesses=car_witness_rows)
+verdict = auditor_client.record_sorafs_por_verdict(verdict=verdict_payload)
 status_bytes = client.get_sorafs_por_status(manifest_hex="ab" * 32, status="verified")
 weekly_report = client.get_sorafs_por_weekly_report("2026-W05")
 ingestion = client.get_sorafs_por_ingestion_status(manifest_hex="ab" * 32)
@@ -1183,6 +1352,7 @@ billing_auth = ToriiCanonicalRequestAuth(
     network_id=NetworkId.parse(os.environ["IROHA_NETWORK_ID"]).literal,
     account_id=os.environ["IROHA_ACCOUNT_ID"],
     signer=external_request_signer,
+    public_key=external_request_signer_public_key,
 )
 checkpoint = os.environ["SORAFS_BILLING_CHECKPOINT_HEX"]
 statements = client.list_sorafs_billing_statements(
@@ -1294,6 +1464,9 @@ client.submit_sorafs_orderbook_cancel(
     b"...versioned SignedTransaction with one CancelSorafsOrderbookOrder ISI...",
     expected_receipt_signer=torii_receipt_public_key,
 )
+# Under the reliability selection the channel buyer verifies the delivered
+# bytes and signs the transaction containing the provider's exact receipt.
+# expected_receipt_signer authenticates Torii's submission response.
 client.submit_sorafs_orderbook_receipt(
     b"...versioned SignedTransaction with one RecordSorafsOrderbookSettlementReceipt ISI...",
     expected_receipt_signer=torii_receipt_public_key,
@@ -1322,7 +1495,7 @@ print(order_outcome["status"], pdp_outcome["code"])
 # Account listings (collection queries; see "Collection queries" above)
 from iroha_python import F
 
-account = "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+account = "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
 assets = client.accounts.assets(account).list(filter=F.asset_alias == "xor#wonderland", limit=10)
 # History is newest first; a page may hold fewer rows than `limit` while next_cursor continues.
 txs = client.accounts.transactions(account).list(filter=F.result_ok == True, limit=5)
@@ -1356,7 +1529,7 @@ info = client.create_connect_session_info({
 })
 print(info.app_uri)
 print(info.wallet_token)
-```
+
 # Connect URI helpers
 from iroha_python.connect import ConnectUri, build_connect_uri, parse_connect_uri
 
@@ -1369,7 +1542,7 @@ uri = build_connect_uri(ConnectUri(
 ))
 parsed = parse_connect_uri(uri)
 assert parsed.sid == preview.sid_base64url
-
+```
 
 ## Sora VPN native lease flow
 
@@ -1396,6 +1569,7 @@ auth = ToriiCanonicalRequestAuth(
     network_id=NetworkId.parse(os.environ["IROHA_NETWORK_ID"]).literal,
     account_id="merchant@paynet",
     signer=wallet_key.sign,
+    public_key=wallet_key.public_key,
 )
 
 quote = client.create_vpn_quote(
@@ -1451,7 +1625,7 @@ config = TransactionConfig(
     network_id=NetworkId.parse(
         "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
     ),
-    authority="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    authority="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
     fee_payment=authority_fee_payment(charge_limits=[]),
     ttl_ms=120_000,
 )
@@ -1462,7 +1636,7 @@ client = ToriiClient(
 )
 draft = TransactionDraft(config)
 draft.register_domain("wonderland") \
-     .register_account("sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6", metadata={"role": "admin"}) \
+     .register_account("soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD", metadata={"role": "admin"}) \
      .register_asset_definition(
         "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
         owning_domain="wonderland",
@@ -1474,7 +1648,7 @@ draft.register_domain("wonderland") \
      ) \
      .mint_asset_quantity(
         # Balance buckets are `<base58-definition-id>#<i105-account-id>[#dataspace:<id>]`.
-        "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+        "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
         10,
      )
 
@@ -1484,24 +1658,105 @@ pair = Ed25519KeyPair.from_private_key(bytes([1] * 32))
 envelope, fee_quote = draft.quote_and_sign(client, pair.private_key)
 receipt = client.submit_transaction_envelope(envelope)
 if isinstance(receipt, dict):
-    print("Submitted tx:", receipt.get("payload", {}).get("tx_hash"))
+    print(receipt["payload"]["entrypoint_hash"])
 ```
 
+The client authenticates the signed transaction bytes and checks any envelope hash
+before sending the POST once. Use a session without response hooks, ambient credentials
+or cookies. The client rechecks those settings after data model validation because a
+response hook or authentication challenge can replay the POST. Submission and status
+reads check the retry policy for the URL including session query parameters. They
+reject redirects and mismatched response URLs before interpreting success or error
+responses.
+
+HTTP `202` must include exactly one
+`x-iroha-entrypoint-hash` and one `x-iroha-signed-transaction-hash` matching the local
+lowercase hash. The client requests an uncompressed response and checks any declared
+length against the bytes received. An empty acknowledgment returns `None`. JSON and Norito receipts
+must carry that same identity in both checksummed `hash:…#…` fields. The client
+checks the receipt structure and transaction identity. To verify a receipt against
+a trusted signer, use `verify_transaction_submission_receipt_v1` with its Norito bytes.
+If the response is lost or invalid, check global status by the local hash before
+submitting again. After a signed dispatch starts, `ToriiClient` attaches
+`signed_transaction_hash_hex` to errors from the dispatch, acknowledgment or
+subsequent wait. This also applies to interrupted submissions.
+
+`register_sorafs_pin_manifest(envelope)` checks the signed bytes against the
+envelope hash before dispatch. It sends the
+registration POST once, even with POST retries enabled. The bounded JSON
+admission must name that same transaction. If the reply is lost or inconsistent,
+use `signed_transaction_hash_hex` on the exception to check global status.
+Admission alone does not establish finality or storage custody.
+
+`NexusAppClient` retains the local transaction identifier on
+`NexusAppError.signed_transaction_hash_hex` when submission or receipt validation
+fails. This identifies the transaction to reconcile without proving dispatch or
+admission. The facade snapshots the receipt before waiting so a delegated waiter
+cannot change the validated result. A `KeyboardInterrupt` or `asyncio.CancelledError`
+propagates with the same hash and does not trigger another submission.
+
+`NexusAppClient.build_transfer_draft` records the resolved creation time and
+the 100,000 ms default lifetime in `draft.input`. The input keeps independent
+copies of the fee selection and metadata. Rebuild from it on the same client
+to reproduce the signing bytes. The `wait` option takes a boolean and
+nonempty `wait_options` require `wait=True`.
+
+When a draft helper runs with `wait=False`, a lost POST acknowledgment can leave
+the result uncertain. The helper retains the signed envelope and hash with
+`submission.status` set to `submission_timeout_pending_status`. Reconcile that
+hash before retrying. Failures during data model validation, a connection
+timeout before dispatch, and errors reading an HTTP rejection still raise.
+
 Public pipeline status is metadata-only. `get_transaction_status(...)` returns exactly the
-canonical hash, closed status kind, optional committed height, scope, and resolution source;
-retired rejection, diagnostic, trigger, and batch fields are rejected. Raw reads may explicitly
-select `local` or `global`. Every wait, submit-and-wait, and contract-and-wait helper is fixed to
-`global`; only an exact `Applied` status resolved from `state` succeeds. State-resolved `Rejected`
-and `Expired` always fail, while queue/cache and pre-Applied lifecycle observations remain
-progress. Wait APIs expose no scope or configurable success-status override. Signed transaction
-hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf` marker) and are never
-trimmed, case-folded, prefix-stripped, or loosely rebound from embedded contract response aliases.
-Status reads accept only an exact HTTP `200` envelope or `404` not-found response; `202` and `204`
-are protocol errors. Polling intervals and timeouts must be finite and non-negative, and
-`max_attempts` must be a positive integer; invalid values are rejected rather than coerced.
+canonical hash, closed status kind, optional positive 64-bit unsigned block height, scope,
+and resolution source. It rejects retired rejection, diagnostic, trigger, and batch fields.
+Raw reads may explicitly select `local` or `global`. Every wait, submit-and-wait, and
+contract-and-wait helper is fixed to `global`. Only an exact `Applied` status resolved from
+`state` at a positive block height succeeds. Signed submit-and-wait helpers
+bind their waiter before dispatch and validate its result against the original
+hash, including when the waiter is supplied by the caller. The wait deadline
+also covers validation. A late failure is retained as the timeout's cause.
+With `wait=True`, `NexusAppClient` raises `status_wait_unavailable`
+before submitting if the custom Torii client has no waiter. If the waiter returns an
+invalid response or fails to confirm finality for the submitted hash, the error is
+`status_wait_non_applied`. An exception from the waiter produces `status_wait_failed`.
+Both errors expose the submitted hash as `NexusAppError.signed_transaction_hash_hex`.
+With an explicit timeout, Nexus checks the deadline when the waiter returns or raises
+and after validating its response. Expiry produces `status_wait_failed` with a
+`TimeoutError` cause.
+State-resolved `Rejected` and `Expired` always fail, while queue/cache and pre-Applied lifecycle
+observations remain progress. Wait APIs expose no scope or configurable success-status override.
+Signed transaction hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf`
+marker) and are never trimmed, case-folded, prefix-stripped, or loosely rebound from
+embedded contract response aliases.
+Status reads require an HTTP `200` JSON envelope of at most 64 KiB
+matching the requested hash and scope. A `200` with an `x-iroha-reject-code`
+header fails before the SDK reads the body or calls the status observer.
+Status reads return `None` only for an HTTP `404`
+`application/json` error of at most 4096 bytes with code
+`pipeline_transaction_status_not_found` and the same hash and
+scope in `details.pipeline_transaction_status_not_found`. If supplied, the
+`x-iroha-reject-code` header must match that code. Other responses, including
+unrelated `404` errors, `202`, and `204`, raise an error.
+An uncompressed status or absence response must match any declared
+`Content-Length`. The SDK checks the wait deadline between streamed chunks.
+Polling intervals must be finite and non-negative. If provided, `max_attempts` must be
+a positive integer. A standalone wait with `timeout=0` times out without a read.
+Submit-and-wait helpers require any supplied timeout to be finite and positive and
+check polling options before signing or submitting. The polling deadline covers
+status reads, HTTP retry delays and callbacks. The client limits each retry to the
+remaining time. Synchronous readers, callbacks and custom waiters must return
+control before the SDK can report a timeout. At or after the deadline a timeout
+takes precedence over their result or exception, even for `Applied`.
+Each `on_status` callback receives a separate copy of the response so its edits
+cannot affect finality or the result returned to the caller. This includes custom
+waiters used by Torii and Nexus submission helpers. A custom waiter must report
+the requested hash and global scope, and the callback kind must match the record.
+For an absent status both kind and record are `None`. Callbacks retained by a
+waiter are ignored after it returns, raises or reaches the polling deadline.
 Nexus submission-and-wait bindings accept only the finalizer's exact `signed_transaction` and
-`hash_hex` fields and the canonical receipt fields `payload.entrypoint_hash` and
-`payload.signed_transaction_hash`; camel-case and alternate hash aliases are rejected.
+`hash_hex` fields. Both `payload.entrypoint_hash` and `payload.signed_transaction_hash`
+in a receipt must identify the finalized transaction.
 An involved account or operator can
 request the committed transaction and trigger completions with a canonical signed query:
 
@@ -1543,7 +1798,7 @@ atomically with the accepted application result. The low-level
 inputs with exact committed-query response bytes for offline consumers. Both
 helpers authenticate rejected results; check `result_ok` before treating an
 operation as successful. Header signatures alone do not authenticate outputs.
-The ABI-33 native call returns projection JSON and checkpoint bytes separately.
+The ABI-34 native call returns projection JSON and checkpoint bytes separately.
 An authenticated contract rejection includes a nullable `message` from the
 contract's static error catalog, preserving its exact Unicode text and spacing.
 
@@ -1565,7 +1820,7 @@ transaction bytes for the same accounts and terms. Constructor failures restore
 the prior ambient account context.
 
 `Instruction.from_norito_bytes` and `Instruction.to_json` operate on canonical
-prefix-neutral controller bytes. The latter returns a framed-base64 JSON string,
+instructions containing prefix-neutral account IDs. The latter returns a framed-base64 JSON string,
 not a textual account projection. `Instruction.from_json(..., chain_discriminant=...)`
 also admits structured account-bearing JSON under the selected context. Binary
 instructions retain no historical display prefix; adding them to another builder
@@ -1623,15 +1878,19 @@ config = TransactionConfig(
     fee_payment=requested_fee_payment,
     ttl_ms=120_000,
 )
-envelope, quote = TransactionDraft(config).register_domain("payments").quote_and_sign(
+envelope, quote = TransactionDraft(config).register_domain("payments.sora").quote_and_sign(
     client,
     pair.private_key,
 )
 ```
 
-`quote_and_sign` calls account-signed `POST /v1/fees/quote`, verifies that the
-returned intent retained the payer, exact program/revision, and gas bound, and
-replaces only the charge maxima. Use
+`quote_and_sign` calls account-signed `POST /v1/fees/quote` with the signer's
+single-key `authority_witness` (the fee basis counts the witness bytes the
+signed transaction carries), verifies that the returned intent retained the
+payer, exact program/revision, and gas bound, and replaces only the charge
+maxima. It validates against the same native payload JSON used for signing,
+even when a custom quote client edits its copy. The returned quote retains the
+validated intent and evidence independently of that client. Use
 `client.get_fee_sponsor_program(program_id, canonical_auth=auth)` to inspect the
 exact lifecycle record before constructing a sponsored draft. Metadata keys
 named `fee_sponsor`, `gas_asset_id`, or `gas_limit` are retired and rejected;
@@ -1641,13 +1900,13 @@ Apply metadata updates or transfer ownership without dropping to raw Norito:
 
 ```python
 draft.set_account_key_value("nickname", "Queen Alice")
-draft.transfer_domain("wonderland", destination="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-draft.transfer_asset_definition("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", destination="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-draft.transfer_nft("nft#dataspace", destination="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
+draft.transfer_domain("wonderland", destination="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3")
+draft.transfer_asset_definition("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", destination="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3")
+draft.transfer_nft("nft#dataspace", destination="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3")
 draft.transfer_rwa(
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$commodities",
     quantity="2.5",
-    destination="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    destination="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
 )
 ```
 
@@ -1741,8 +2000,8 @@ governance = RepoGovernance(
 
 draft.repo_initiate(
     agreement_id="daily_repo",
-    initiator="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
-    counterparty="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    initiator="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
+    counterparty="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
     cash_leg=cash,
     collateral_leg=collateral,
     rate_bps=250,
@@ -1796,15 +2055,15 @@ from iroha_python import (
 delivery_leg = SettlementLeg(
     asset_definition_id="<bond_asset_definition_base58>",
     quantity="10",
-    from_account="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
-    to_account="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    from_account="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
+    to_account="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
     metadata={"isin": "ABC123"},
 )
 payment_leg = SettlementLeg(
     asset_definition_id="<cash_asset_definition_base58>",
     quantity="1000",
-    from_account="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-    to_account="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    from_account="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+    to_account="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
 )
 plan = SettlementPlan(
     order=SettlementExecutionOrder.PAYMENT_THEN_DELIVERY,
@@ -1822,8 +2081,8 @@ draft.settlement_dvp(
 counter_leg = SettlementLeg(
     asset_definition_id="<counter_asset_definition_base58>",
     quantity="900",
-    from_account="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-    to_account="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    from_account="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+    to_account="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
 )
 draft.settlement_pvp(
     settlement_id=f"trade_pvp${payment_leg.from_account}",
@@ -1928,7 +2187,8 @@ print(json.dumps(manifest, indent=2))
 manifest_json = draft.to_manifest_json(indent=2)
 Path("transaction_manifest.json").write_text(manifest_json, encoding="utf-8")
 ```
-# Connect frames
+
+### Connect frames
 
 ```python
 from iroha_python import (
@@ -2003,7 +2263,7 @@ preimage = build_connect_approve_preimage(
     app_public_key=preview.app_key_pair.public_key,
     nonce=preview.nonce,
     wallet_ciphertext=wallet_ct,
-    account_id="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    account_id="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
     permissions=ConnectPermissions(methods=["SIGN_REQUEST_TX"], events=[]),
     proof=ConnectSignInProof(
         domain="example.org",
@@ -2035,7 +2295,6 @@ client.send_connect_control_frame(
 
 # Node operators may inspect the exact-network signed aggregate separately via
 # `operator_client.get_connect_status()`. Do not give its signing key to apps.
-```
 ```
 
 ```python
@@ -2078,8 +2337,11 @@ and cursor iteration (see [Collection queries](#collection-queries) and
 
 ## Governance helpers
 
-Protected-namespace admission flows can be orchestrated directly from the SDK. Setter
-endpoints require the Torii API token if the node enforces one.
+`draft_protected_namespaces` returns an unsigned draft of the transaction that
+replaces the protected contract namespaces. It requires the client's immutable
+`OperatorSigningContext`, changes nothing on the chain and refuses a draft that
+carries another list. Sign and submit the returned `iroha.set_parameter`
+instruction with an account that holds `CanSetParameters`.
 
 ```python
 from iroha_python import (
@@ -2091,18 +2353,21 @@ from iroha_python import (
 
 client = create_torii_client(
     "http://127.0.0.1:8080",
-    auth_token="admin-token",
-    api_token="torii-token",
+    operator_signing_context=operator_signing_context,
 )
 canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
     account_id=canonical_i105_account_id,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 
-client.set_protected_namespaces(["apps", "system"])
+draft = client.draft_protected_namespaces(["universal"])
+assert draft.submitted is False
+print("Instruction to check, sign and submit:", draft.tx_instructions[0])
 # Namespace labels are exact printable-ASCII tokens; whitespace and non-ASCII
 # aliases are rejected before dispatch rather than trimmed.
+# This reads the committed policy, not the draft.
 protected = client.get_protected_namespaces(canonical_auth=canonical_auth)
 governed_contract = client.get_governance_contract_typed(
     "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
@@ -2153,7 +2418,7 @@ under the referendum asset's frozen smallest-unit scale by Core.
 
 A network changes its runtime through governed change sets: SORA Parliament
 schedules a `ChangeSetV1` that moves the universal root from its committed
-selection to a successor selection at an effective height.
+selection to a successor selection. The effective height is the earliest activation height.
 
 The change-set routes (`/v1/runtime/upgrades*`) are operator routes: the client
 signs them with its `operator_signing_context`, so construct it with the
@@ -2172,6 +2437,7 @@ canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
     account_id=canonical_i105_account_id,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 
 # ABI policy and change-set counters advertised by the node
@@ -2211,11 +2477,11 @@ attestation = client.attest_runtime_upgrade_typed(snapshot.items[0].id_hex)
 Both proposal drafts return the `ProposeRuntimeUpgradeProposal` instruction for
 local signing and submission; a proposal with endorsements returns the release
 addition's `ProposeEndorsedRuntimeUpgradeProposal` instead, which a root executes
-once a change set activates it. There is no activation call: at the start of its
-effective height a scheduled change set activates when every committee member
-has attested support for it, its frozen notice has elapsed and it still applies
-to the committed selection; otherwise it lapses. The node, not its operator,
-decides support: `attest_runtime_upgrade` returns one
+once a change set activates it. The support window starts at `effective_height`
+and lasts `support_window_blocks` blocks. Activation at block start requires
+elapsed notice, support from every member of that height’s committee and a change
+that still applies to the committed selection. A change still waiting at the end
+of its window lapses. `attest_runtime_upgrade` returns one
 `iroha.runtime.support.attest.v1` instruction the node signed only if its release
 executes the successor selection and its key is a committee member, and
 `get_runtime_release` names any committed or scheduled selection the release
@@ -2223,8 +2489,9 @@ cannot execute with the first definition it lacks.
 
 `RuntimeUpgradeListItem` types the change-set identity, effective height,
 predecessor and successor selections, status (`Scheduled`, or `Activated`,
-`Lapsed` and `Cancelled` with their height) and frozen `RuntimeNotice`; `record`
-keeps the complete `ChangeSetRecordV1` object, including published definitions,
+`Lapsed` and `Cancelled` with their height), frozen `RuntimeNotice` and
+`support_window_blocks`. The `record` field keeps the complete
+`ChangeSetRecordV1` object, including published definitions,
 transitions and attestations. Change-set identities are exact lowercase
 64-character hex. `GovernanceProposalRuntimeUpgrade` reads a `RuntimeUpgrade`
 Parliament proposal: its `Schedule` or `Cancel` action, the frozen notice and
@@ -2265,8 +2532,8 @@ print("RTT buckets:", status.rtt.buckets)
 ```
 
 Pipeline preflight requires exactly the fields Torii serves, including the
-current `ivm_max_cycles_upper_bound` and `ivm_admission_cycle_limit` fields, and
-rejects any other field. Fee sink, sponsor custody, and fee-exempt authority
+ZK trace ceiling `ivm_max_cycles_upper_bound`. All integer fields must fit
+the unsigned 64-bit wire range. Fee sink, sponsor custody, and fee-exempt authority
 values must be exact canonical I105 account ids, never account aliases. Its
 `sumeragi` section carries only `block_cadence_ms`, the signed-genesis target
 block time. Torii serves no stall threshold, so `stall_threshold_ms` is derived
@@ -2314,14 +2581,82 @@ the audit trail.
 ## Kaigi instruction identities
 
 The typed builders in `iroha_python.kaigi` obtain canonical `AccountId`,
-`DomainId`, and `Name` frames from the required native extension. Account inputs
-retain their full controller, including multisig member keys, weights, and
-threshold. Domain normalization and exact NFC name validation use the same
-pinned profiles as the node. Identity comparisons use the domainless controller
-bytes, so different I105 display prefixes cannot disguise duplicate accounts.
+`DomainId`, and `Name` frames from the required native extension. The account
+payload is a counted 50-byte commitment. Domain normalization and exact NFC
+name validation use the same pinned profiles as the node. Identity comparisons
+use the domainless ID bytes, so changing the I105 display prefix cannot hide
+a duplicate account.
 Use the SDK and extension from the same source revision; a missing canonical
 identity encoder is an error. The resulting instruction archive is decoded and
 checked again by the native transaction builder.
+
+## Private Kaigi calls
+
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native extension derives the public outputs, proves the action and verifies the
+proof before the builder returns.
+
+```python
+from iroha_python import KaigiBlindingV1, KaigiPrivateCallsV1
+
+with KaigiBlindingV1.generate() as blinding:
+    save_privately(blinding.export_copy())  # leaving needs the same opening
+    participation = client.get_kaigi_call_participation(call_id, canonical_auth=canonical_auth)
+    state = participation.call_state(host_id=host_id)
+    join = KaigiPrivateCallsV1.join(state, blinding).to_instruction()
+```
+
+`client` is a `ToriiClient`. Its read is signed by the account and returns only that
+account's standing. A missing call raises `ToriiNotFoundError`; a refused signature raises
+`ToriiUnauthorizedError` or `ToriiForbiddenError`. An account that was rekeyed also passes
+the identity it was created with. Without it the read is refused, and the error carries the
+account that the answer named as `named_account_id`: the call knows this member as that
+account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `record_usage` work the same way; only a first join needs the
+`host_id` from the invitation. When a rejection maps to a value through
+`KaigiStaleStateV1.from_rejection`, the call changed after the proof was made:
+read the participation again and build a new instruction. Every other refusal is a
+`KaigiProofErrorV1` with a stable `KaigiProofErrorCodeV1`.
+
+## Typed Kaigi calls
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `set_media_key`,
+`withdraw_media_key`, `set_tariff`, `fund_usage`, `top_up_usage`, `claim_usage`,
+`refund_usage` and `prune`. A member pays by opening a deposit and signing vouchers
+for the service it received; the host claims with the newest voucher. A closed call stays
+readable for its members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person, open a
+deposit with exactly that tariff and instance, then read the serial number that the vouchers
+name.
+
+```python
+view = client.get_kaigi_call(call_id)
+confirm_price(view.tariff)  # the person agrees to exactly this tariff
+call = view.call_instance()
+with KaigiVoucherKeyV1.generate() as key:
+    save_privately(key.export_copy())  # every voucher of this deposit needs the same key
+    submit(KaigiSessionCallsV1.fund_usage(call, view.tariff, key, "12.5").to_instruction())
+
+    paying = client.get_kaigi_call_participation(call_id, canonical_auth=canonical_auth)
+    voucher = key.sign(
+        KaigiUsageVoucherBodyV1.for_call(
+            call,
+            payer=paying.original_account_id,
+            serial=paying.deposit.serial,
+            cumulative_ms=served_ms,
+        )
+    )
+    send_to_host(voucher.frame)
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing.
+`tariff` is `None` until the host has set it, and `call_instance()` refuses a call that is
+not typed. `set_media_key(call_id, KaigiMediaKeyIdV1.of(media_public_key))` names a member's
+media key. This SDK does not carry encrypted media: it has no handshakes, rooms or certified
+roster reads.
 
 ## Kaigi relay inventory
 
@@ -2423,7 +2758,7 @@ for record in manifests.items:
 # immutable LocalSigningContext and matching canonical_request_auth configured.
 publish_draft = client.publish_space_directory_manifest(
     {
-        "authority": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+        "authority": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
         # Exact AssetPermissionManifest JSON: numeric version 1, mandatory
         # issued_ms/activation_epoch, and omitted (never null) optional fields.
         "manifest": manifest_payload,
@@ -2432,7 +2767,7 @@ publish_draft = client.publish_space_directory_manifest(
 )
 revoke_draft = client.revoke_space_directory_manifest(
     {
-        "authority": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+        "authority": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
         "uaid": uaid_literal,
         "dataspace": 11,
         "revoked_epoch": 9216,
@@ -2457,10 +2792,10 @@ trigger_id = "hourly-reward"
 # 1) Build the instruction with the high-level helper.
 register = Instruction.register_time_trigger(
     trigger_id=trigger_id,
-    authority="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    authority="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
     action=Instruction.mint_asset(
         asset_id="<base58-asset-definition-id>#<i105-account-id>",
-        account_id="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+        account_id="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
         value=1,
     ),
     interval_ms=3_600_000,
@@ -2472,7 +2807,7 @@ envelope, status = client.build_and_submit_transaction(
     network_id=NetworkId.parse(
         "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
     ),
-    authority="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    authority="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
     private_key=bytes.fromhex("11" * 32),
     fee_payment=authority_fee_payment(charge_limits=[]),
     instructions=[register],
@@ -2534,7 +2869,7 @@ Connect frame encoding and crypto helpers require the compiled
 `iroha-native` wheel from `../iroha_native` before running tests that exercise Connect payloads.
 
 From the repository root, the SoraFS V1 native parity lane uses exact Python
-3.12 and rebuilds the ABI-33 extension from the current clean source revision:
+3.12 and rebuilds the ABI-34 extension from the current clean source revision:
 
 ```bash
 SORAFS_PYTHON_SDK_PYTHON_BIN=/path/to/python3.12 \
@@ -2714,7 +3049,7 @@ The workflow now:
 
 1. Builds exactly one wheel candidate with `python -m build` and seals and structurally preflights it before installation.
 2. Installs the wheel into a fresh virtualenv, authenticates the complete installed package and native-extension provenance against that seal, and rejects path or file aliases.
-3. Requires the installed native extension to expose bridge ABI 33 and a non-empty compiled-profile catalog accepted by its native validator, then runs the Norito RPC parity suite.
+3. Requires the installed native extension to expose bridge ABI 34 and a non-empty compiled-profile catalog accepted by its native validator, then runs the Norito RPC parity suite.
 4. Runs `twine check` followed by a `twine upload --dry-run` call so PyPI metadata and credentials are validated ahead of time.
 
 The smoke harness accepts no signing, provenance, key, or manifest-output
@@ -2881,9 +3216,25 @@ result = client.submit_iso_pacs008(
 Each submission and status poll generates a fresh timestamp and nonce and signs
 the exact method, path, sorted query, and body hash. Requests are dispatched
 once with transport retries and redirect following disabled. `profile` is a
-signed query parameter; bearer/API tokens, application-account auth headers,
+signed query parameter. Use a session without default query parameters or
+response hooks. The SDK checks the adapter for the prepared URL and rejects
+redirected responses, mismatched URLs and success responses carrying
+`x-iroha-reject-code`. Bearer/API tokens, application-account auth headers,
 the retired `X-Iroha-Iso-Profile` header, and precomputed operator headers are
 rejected before dispatch.
+
+`wait_for_iso_message_status` and both `submit_iso_pacs*_and_wait` methods
+wait for rejection or settlement. Torii reports settlement as `Accepted` with
+`pacs002_code="ACSC"`. Set `resolve_on_accepted=True` to return earlier on
+acceptance. The submit helpers validate the `wait` options before sending a
+payment. Both submission routes preserve the exact XML bytes, including
+whitespace in UTF-8 strings. If Torii reports a `payload_hash` on submission
+or during the attached wait, it must match the SHA-256 digest of those bytes.
+A standalone wait pins the first reported hash. Once reported, that hash must
+remain present and unchanged on every subsequent status record. The transaction
+hash may change. The SDK checks the message ID and rejects duplicate JSON keys
+or contradictory status and pacs.002 codes before calling the poll observer.
+Submission and status responses must use `application/json` and fit within 64 MiB.
 
 ## Configuration & overrides
 
@@ -2943,9 +3294,9 @@ no environment variables need to be exported.
 - Expose typed wrappers for `DomainId`, `AccountId`, `AssetDefinitionId`, and
   `AssetId` so Python code can compose Norito payloads with on-chain
   identifiers while preserving Rust validation semantics.
-- Extend the Torii client with configurable retries/auth headers, JSON helper
-  methods for `/status`, `/v1/health`, `/v1/configuration`, `/v1/metrics`,
-  and block queries, laying the groundwork for optional gRPC parity.
+- The Torii client reads plain-text liveness from `/health` and the signed block
+  wire version from `/v1/api/version`. Its JSON helpers cover `/status`,
+  `/v1/configuration`, `/v1/metrics` and block queries.
 - Extend the Torii client with governance helpers (proposal deployment, ballot
   submission, referendum status) so clients can orchestrate governance flows
   without hand-crafted HTTP requests.
@@ -3031,7 +3382,13 @@ The `validator_staking` module exposes immutable `StakingMonetaryPlanV1`,
 compact layout uses the existing Norito codec and mandatory native identity
 validation. Monetary preconditions are typed; `fee_claim` binds one mandatory
 automatic entitlement, its custody, beneficiary revision, and replay sequence.
-Amounts use `KotodamaQuantity`. These
+A generation holds one voting suite, all BLS-normal or all ML-DSA-65 keys. The
+`beacon` of an authorization is `None` before the initial ceremony is installed,
+a `StakingInstalledBeaconV1`, or a `StakingPqBeaconV1`; its version is 2 only for
+the activation that hands voting from BLS-normal to ML-DSA-65, at epoch 3 or
+later. Both values apply the checks of the Rust `validate` methods.
+Amounts use `KotodamaQuantity`. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. These
 codecs do not authenticate preparation observations, the network's pinned XOR,
 custody, signatures or finality; those remain execution/evidence checks.
 
@@ -3052,14 +3409,30 @@ ordered balance set before returning the plan for review. There is one dispatch
 with no retry or redirect. Execution must recompute all monetary effects and
 preconditions before any signed plan changes ledger balances.
 
+Pass a reviewed preparation to `build_register_public_lane_validator_instruction`,
+`build_bond_public_lane_stake_instruction`,
+`build_finalize_public_lane_unbond_instruction` or
+`build_claim_public_lane_rewards_instruction`. Each builder takes the caller's own
+terms again, refuses a preparation that answers another request, and returns the
+canonical instruction for signing.
+
+Omit `delegation` at registration for self-stake only. Pass
+`delegation=StakingDelegationTermsV1(commission_bps=0)` to accept nominations
+without commission. The rate must be an integer from 0 to 10,000 basis points
+(0% to 100% inclusive).
+Nominators restate the exact registered rate. Self-bonds omit it.
+
 Python preparation uses one original absolute deadline, including request
-preparation, worker startup, headers, body and validation. On POSIX, its owned
-Requests worker prepares the request and resolves the original Session and
+preparation, worker startup, headers, body and validation. On POSIX and Windows,
+its owned Requests worker prepares the request and resolves the original Session and
 ambient authentication, proxy, TLS and certificate settings exactly once, so
 NETRC reads and system proxy discovery share the same deadline. A bounded Norito
 pipe returns the exact prepared request metadata and at most
-256 KiB. Deadline expiry terminates and reaps only that worker. Cleanup allows
-up to 1.2 seconds beyond the deadline. Before starting the worker, the parent
+256 KiB. Windows starts the worker suspended, assigns it to a private
+kill-on-close Job before resuming it and uses nonblocking anonymous pipes.
+The Job includes the Python virtual environment launcher and its interpreter.
+Deadline expiry terminates and reaps the owned worker. Cleanup allows up to
+1.2 seconds beyond the deadline. Before starting the worker, the parent
 requires the exact ToriiClient and rejects relevant instance method overrides,
 custom client/default-header storage and altered request graphs before parent
 header copying, formatting or virtual dispatch. The original request graph is
@@ -3070,9 +3443,12 @@ mappings and modified pool settings without invoking their methods. Scalar and
 collection bounds, including the 512 KiB IPC envelope, are checked before the
 full encoder runs. The worker bounds the prepared URL before dispatch and rejects
 compressed responses and response cookie mutation before reading their bodies.
-The same worker runs the canonical native SoraFS alias-proof policy. Successful
-outcomes retain the exact alias evaluation and increment the current client
-counters once. Standard warning logging runs only in that worker, through owned
+It also rejects HTTP 200 responses carrying `x-iroha-reject-code`, even when
+the header is empty, before reading the plan or evaluating alias proofs.
+The same worker runs the canonical native SoraFS alias-proof policy. Only after
+the complete response passes validation within the deadline does the client
+store the alias evaluation and increment its counters once. Standard warning
+logging runs only in that worker, through owned
 duplicates of the admitted stream descriptors; the parent never writes, flushes
 or closes the original log stream. A blocked log sink shares the original
 deadline. Timed-out operations do not publish a completed alias evaluation.
@@ -3080,7 +3456,10 @@ Custom warning callbacks, logger/handler/filter subclasses, nonstandard streams,
 custom formatters and custom counter storage are rejected before dispatch. The
 bounded route supports standard Logger/RootLogger chains, NullHandler and
 StreamHandler with the default message formatter, including the standard
-last-resort stderr handler. Other client routes retain their configured hooks.
+last-resort stderr handler. Windows accepts redirected standard streams with
+the system ANSI code page. Interactive Windows console streams lack transferable
+file descriptors for the worker. Use a standard file or pipe handler, or a
+NullHandler, for that route. Other client routes retain their configured hooks.
 Configured ordinary request headers (including API authorization) are preserved.
 Other platforms are explicitly unsupported by this bounded owner. There are no
 redirects, retries, transport fallback or credentials in IPC files/arguments.

@@ -150,17 +150,24 @@ impl JsonSerialize for RetainedFastPauseView {
 /// # Errors
 /// Refuses original-source, deadline, cancellation and original response-budget failures.
 pub fn fast_pause(
-    view: &impl StateReadOnly,
+    view: &StateView<'_>,
     budget: &AllocationBudget,
     control: SccpNativeReadControl<'_>,
 ) -> Result<SccpNativeDataV1<RetainedFastPauseView>> {
     let source = source_identity(view, control)?;
-    pause_page(view.world(), source.timestamp_ms, budget, control)
+    pause_page(
+        view.world(),
+        source.timestamp_ms,
+        &view.gov.citizenship_bond_amount,
+        budget,
+        control,
+    )
 }
 
 fn pause_page(
     world: &impl WorldReadOnly,
     time: u64,
+    minimum_bond: &iroha_primitives::numeric::Quantity,
     budget: &AllocationBudget,
     control: SccpNativeReadControl<'_>,
 ) -> Result<SccpNativeDataV1<RetainedFastPauseView>> {
@@ -192,7 +199,7 @@ fn pause_page(
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     // The external Parliament owns eligibility. An unavailable observation retains raw
     // original records, with None seats; it never invents an eligible empty committee.
-    if let Ok(Some(seats)) = fast_pause::current_seats(world, time) {
+    if let Ok(Some(seats)) = fast_pause::current_seats(world, time, minimum_bond) {
         if response.panel.as_ref().is_none_or(|panel| {
             !core::ptr::eq(
                 core::ptr::from_ref(&**panel),
@@ -302,6 +309,53 @@ mod tests {
     use std::{sync::atomic::AtomicBool, time::Duration};
 
     #[test]
+    fn pause_view_rechecks_an_accepted_reserve_against_the_current_citizenship() {
+        use crate::smartcontracts::isi::sccp::test_support::sample_pause_panel;
+        use iroha_data_model::{IntoKeyValue, Registrable, account::Account};
+        let mut chain = super::super::tests::active_chain();
+        chain.commit_at(2_000, Vec::new());
+        let panel = sample_pause_panel(1);
+        let member = panel.drawn[18].clone();
+        chain.setup_world_at(3_000, |tx| {
+            let retained =
+                RetainedSccpPausePanel::admit(&panel, tx.sccp_evidence_preparation_budget())
+                    .unwrap();
+            store::pause_panel::set(tx, Some(retained));
+            let (_, account) = Account::new(member.clone()).build(&member).into_key_value();
+            tx.world.accounts.insert(member.clone(), account);
+            tx.world.citizens.insert(
+                member.clone(),
+                crate::state::CitizenshipRecord {
+                    owner: member.clone(),
+                    amount: tx.gov.citizenship_bond_amount.clone(),
+                    bonded_height: 1,
+                },
+            );
+        });
+        let stop = AtomicBool::new(false);
+        let budget = AllocationBudget::new(4096);
+        for present in [true, false] {
+            if !present {
+                chain.setup_world_at(3_000, |tx| {
+                    tx.world.citizens.remove(member.clone());
+                });
+            }
+            let view = chain.state().view();
+            let page = fast_pause(&view, &budget, super::super::tests::control(&stop)).unwrap();
+            let wire: SccpFastPauseViewV1 =
+                norito::decode_from_bytes(&norito::to_bytes(page.data()).unwrap()).unwrap();
+            assert_eq!(wire.panel.as_ref(), Some(&panel));
+            assert!(wire.eligibility_available);
+            let seats = wire.seats.unwrap();
+            assert_eq!(seats.primary[0], panel.drawn[0]);
+            assert_eq!(seats.primary[1], panel.drawn[if present { 18 } else { 1 }]);
+            assert_eq!(seats.backup, panel.drawn[9..18]);
+            drop(page);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
     fn pause_view_retains_original_nonempty_graphs_and_matches_public_codecs() {
         use crate::smartcontracts::isi::sccp::test_support::{
             blank_state, header, sample_fast_pause, sample_fast_pause_round, sample_pause_panel,
@@ -329,7 +383,14 @@ mod tests {
         };
         let budget = AllocationBudget::new(4096);
         let original_bytes = tx.sccp_evidence_preparation_budget().reserved_bytes();
-        let response = pause_page(&*tx.world, 10_000, &budget, control).unwrap();
+        let response = pause_page(
+            &*tx.world,
+            10_000,
+            &tx.gov.citizenship_bond_amount,
+            &budget,
+            control,
+        )
+        .unwrap();
         assert_eq!(
             tx.sccp_evidence_preparation_budget().reserved_bytes(),
             original_bytes
@@ -351,9 +412,9 @@ mod tests {
         let wire: SccpFastPauseViewV1 =
             norito::json::from_json(&norito::json::to_json(response.data()).unwrap()).unwrap();
         assert_eq!(wire.panel, Some(sample_pause_panel(1)));
-        assert_eq!(wire.rounds.len(), 8);
-        assert_eq!(wire.active.len(), 4);
-        assert_eq!(wire.suspended.len(), 4);
+        assert_eq!(wire.rounds.len(), 2 * NETWORKS.len());
+        assert_eq!(wire.active.len(), NETWORKS.len());
+        assert_eq!(wire.suspended.len(), NETWORKS.len());
         assert_eq!(wire.rounds[0].round, sample_fast_pause_round(1));
         assert_eq!(wire.active[0].pause, sample_fast_pause(1));
         assert!(wire.seats.is_none() && !wire.eligibility_available);
@@ -379,7 +440,8 @@ mod tests {
             stop: &stop,
         };
         let budget = AllocationBudget::new(4096);
-        let response = pause_page(view.world(), 1, &budget, control).unwrap();
+        let minimum_bond = &view.gov.citizenship_bond_amount;
+        let response = pause_page(view.world(), 1, minimum_bond, &budget, control).unwrap();
         let json = norito::json::to_json(response.data()).unwrap();
         let wire: SccpFastPauseViewV1 = norito::json::from_json(&json).unwrap();
         assert!(!wire.eligibility_available && wire.seats.is_none() && wire.panel.is_none());
@@ -391,12 +453,18 @@ mod tests {
             wire
         );
         assert!(matches!(
-            pause_page(view.world(), 1, &AllocationBudget::new(0), control),
+            pause_page(
+                view.world(),
+                1,
+                minimum_bond,
+                &AllocationBudget::new(0),
+                control
+            ),
             Err(SccpNativeReadError::Allocation(_))
         ));
         stop.store(true, Ordering::Release);
         assert!(matches!(
-            pause_page(view.world(), 1, &budget, control),
+            pause_page(view.world(), 1, minimum_bond, &budget, control),
             Err(SccpNativeReadError::Cancelled)
         ));
         assert!(matches!(

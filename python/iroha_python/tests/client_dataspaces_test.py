@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10,7 +12,14 @@ import pytest
 import requests
 from iroha_torii_client.client import canonical_request_message
 
-from iroha_python import DataspaceSpec, NetworkId, ToriiClient, plan_dataspace, write_dataspace_plan
+from iroha_python import (
+    DataspaceSpec,
+    NetworkId,
+    RuntimeUpgradeHook,
+    ToriiClient,
+    plan_dataspace,
+    write_dataspace_plan,
+)
 from iroha_python.address import AccountAddress
 from iroha_python.crypto import Ed25519KeyPair
 
@@ -102,134 +111,291 @@ def lane_config(
     }
 
 
-def test_plan_dataspace_generates_manifest_catalog_and_summary(tmp_path: Path) -> None:
-    spec = DataspaceSpec(
-        dataspace_alias="boi",
-        dataspace_id=42,
-        lane_alias="boi-payments",
-        lane_id=7,
-        governance_module="parliament",
-        settlement_handle="xor_global",
-        validators=["validator01"],
-        route_instructions=["TransferAsset"],
+def validator_bindings(count: int = 4) -> list[dict[str, str]]:
+    return [{"validator": f"validator{i}", "peer_id": f"peer{i}"} for i in range(count)]
+
+
+def planning_spec(**patch: object) -> DataspaceSpec:
+    return replace(
+        DataspaceSpec(
+            dataspace_alias="boi",
+            dataspace_id=42,
+            dataspace_hash="2a" + "00" * 7 + "ab" * 24,
+            lane_alias="BoI-Payments",
+            lane_id=7,
+            governance_module="parliament",
+            settlement_handle="xor_global",
+            validators=validator_bindings(),
+        ),
+        **patch,
     )
 
-    plan = plan_dataspace(spec)
 
-    assert plan.manifest["lane"] == "boi-payments"
-    assert plan.manifest["quorum"] == 1
+def test_plan_dataspace_generates_manifest_catalog_and_summary(tmp_path: Path) -> None:
+    bindings = validator_bindings(7)
+    bindings[1]["torii_url"] = "https://validator.example:8080/api"
+    spec = planning_spec(
+        validators=bindings, route_instructions=["TransferAsset"], route_accounts=["account"],
+        runtime_upgrade=RuntimeUpgradeHook(metadata_key="upgrades", allow=False),
+    )
+    plan = plan_dataspace(spec)
+    assert plan.manifest == {
+        "lane": "BoI-Payments",
+        "governance": "parliament",
+        "version": 1,
+        "validators": bindings,
+        "quorum": 5,
+        "protected_namespaces": ["BoI-Payments"],
+        "hooks": {"runtime_upgrade": {
+            "allow": False, "require_metadata": False, "metadata_key": "upgrades", "allowed_ids": [],
+        }},
+    }
+    assert plan.kura_segment == "lane_007_boi_payments"
+    assert plan.merge_segment == "lane_007_boi_payments_merge"
+    assert plan.manifest_name == "BoI-Payments.manifest.json"
+    assert plan.summary["dataspace_id"] == 42
+    assert plan.summary["fault_tolerance"] == 2
+    assert plan.summary["runtime_upgrade"] == plan.manifest["hooks"]["runtime_upgrade"]
+    assert not any(k.startswith("space_directory") for k in plan.summary)
+    assert "cargo" not in json.dumps(plan.summary)
+    assert "restart" not in json.dumps(plan.summary).lower()
+    assert "fault_tolerance = 2" in plan.catalog_snippet
     assert 'alias = "boi"' in plan.catalog_snippet
     assert "dataspace:42" not in plan.catalog_snippet
-    assert plan.summary["dataspace_id"] == 42
-
     outputs = write_dataspace_plan(plan, tmp_path)
-    assert outputs["manifest"].read_text(encoding="utf-8").startswith("{\n")
+    assert set(outputs) == {"manifest", "catalog", "summary"}
+    assert json.loads(outputs["manifest"].read_bytes()) == plan.manifest
+    assert json.loads(outputs["summary"].read_bytes()) == plan.summary
     assert outputs["catalog"].read_text(encoding="utf-8") == plan.catalog_snippet
 
 
 def test_plan_dataspace_escapes_toml_strings() -> None:
-    spec = DataspaceSpec(
+    spec = planning_spec(
         dataspace_alias='boi"retail',
-        dataspace_id=42,
-        lane_alias='lane\none',
-        lane_id=7,
-        governance_module="parliament",
-        settlement_handle="xor_global",
-        validators=["validator01"],
-        metadata={'owner"team': "payments\nops"},
+        lane_description="line\nbreak",
+        metadata={'owner"team': "payments\nops", "team.channel": "a\\b\x7f"},
         route_accounts=['alice"retail'],
         route_instructions=['Transfer"Asset'],
+        visibility="restricted",
     )
+    snippet = plan_dataspace(spec).catalog_snippet
+    assert 'description = "line\\nbreak"' in snippet
+    assert 'dataspace = "boi\\"retail"' in snippet
+    assert '"owner\\"team" = "payments\\nops"' in snippet
+    assert '"team.channel" = "a\\\\b\\u007f"' in snippet
+    assert 'instruction = "Transfer\\"Asset"' in snippet
+    assert 'account = "alice\\"retail"' in snippet
+    if sys.version_info >= (3, 11):
+        import tomllib
 
+        nexus = tomllib.loads(snippet)["nexus"]
+        assert nexus["lane_catalog"] == [{
+            "index": 7, "alias": spec.lane_alias, "dataspace": spec.dataspace_alias,
+            "description": spec.lane_description, "visibility": "restricted",
+            "lane_type": "default_public", "governance": "parliament", "settlement": "xor_global",
+            "storage": "full_replica", "metadata": spec.metadata,
+        }]
+        assert nexus["dataspace_catalog"] == [{
+            "id": 42, "alias": spec.dataspace_alias, "manifest_hash": spec.dataspace_hash,
+            "fault_tolerance": 1,
+        }]
+        instruction, account = nexus["routing_policy"]["rules"]
+        assert instruction["matcher"]["instruction"] == spec.route_instructions[0]
+        assert account["matcher"]["account"] == spec.route_accounts[0]
+        for rule in (instruction, account):
+            assert rule["lane"] == 7
+            assert rule["dataspace"] == spec.dataspace_alias
+            assert "description" in rule["matcher"]
+
+
+@pytest.mark.parametrize("f", range(1, 11))
+def test_plan_dataspace_uses_native_committee_geometry(f: int) -> None:
+    spec = planning_spec(validators=validator_bindings(3 * f + 1))
     plan = plan_dataspace(spec)
+    assert plan.summary["fault_tolerance"] == f
+    assert plan.manifest["quorum"] == 2 * f + 1
+    assert plan == plan_dataspace(replace(spec, quorum=2 * f + 1))
 
-    assert 'alias = "lane\\none"' in plan.catalog_snippet
-    assert 'dataspace = "boi\\"retail"' in plan.catalog_snippet
-    assert '"owner\\"team" = "payments\\nops"' in plan.catalog_snippet
+
+def test_plan_dataspace_hash_and_registry_identity() -> None:
+    plan = plan_dataspace(planning_spec(
+        dataspace_hash="0x" + "FF" * 32, dataspace_id=None, lane_alias="東京",
+        manifest_name="export.json", catalog_name="export.toml", summary_name="review.json",
+    ))
+    assert plan.summary["dataspace_id"] == (1 << 64) - 1
+    assert 'manifest_hash = "' + "ff" * 32 + '"' in plan.catalog_snippet
+    assert "\nid = " not in plan.catalog_snippet
+    assert plan.slug == "lane7"
+    assert plan.manifest_name == "export.json"
+    assert plan.summary["registry_manifest_name"] == "東京.manifest.json"
+    assert plan.catalog_name == "export.toml"
+    assert plan.summary_name == "review.json"
+    universal = plan_dataspace(planning_spec(
+        dataspace_alias="universal", dataspace_hash=None, dataspace_id=None
+    ))
+    assert universal.summary["dataspace_id"] == 0
+    assert "manifest_hash" not in universal.catalog_snippet
 
 
 @pytest.mark.parametrize(
     ("patch", "match"),
     [
         ({"dataspace_alias": ""}, "dataspace_alias"),
+        ({"dataspace_alias": " boi"}, "dataspace_alias"),
         ({"lane_alias": ""}, "lane_alias"),
+        ({"lane_alias": "Bad\nLane"}, "lane_alias"),
+        ({"lane_alias": "δ" * 65}, "lane_alias"),
+        ({"lane_alias": "../alias"}, "lane_alias"),
         ({"lane_id": -1}, "lane_id"),
-        ({"validators": []}, "validators"),
-        ({"validators": ["validator 01"]}, "whitespace"),
-        ({"validators": ["validator@is"]}, "encoded account identifier"),
+        ({"lane_id": True}, "lane_id"),
+        ({"lane_id": (1 << 32) - 1}, "lane_id"),
+        ({"validators": ["validator01"]}, "validators"),
+        *[({"validators": validator_bindings(size)}, "validators") for size in (0, 1, 3, 5, 34, 257)],
         ({"quorum": 0}, "quorum"),
-        ({"quorum": 3}, "quorum"),
+        ({"quorum": 2}, "quorum"),
+        ({"quorum": 4}, "quorum"),
+        ({"quorum": 3.0}, "quorum"),
         ({"dataspace_id": -1}, "dataspace_id"),
+        ({"dataspace_id": 1 << 64}, "dataspace_id"),
+        ({"dataspace_id": 43}, "dataspace_id"),
+        ({"dataspace_hash": None}, "dataspace_hash"),
         ({"dataspace_hash": "not-hex"}, "dataspace_hash"),
+        ({"dataspace_hash": "00" * 31 + "  "}, "dataspace_hash"),
+        ({"dataspace_hash": "00" * 32, "dataspace_id": None}, "reserved"),
+        ({"dataspace_alias": "universal"}, "reserved"),
+        ({"dataspace_alias": "universal", "visibility": "restricted"}, "public"),
+        ({"visibility": "private"}, "visibility"),
+        ({"storage_profile": "commitment_only"}, "privacy commitments"),
+        ({"storage_profile": "split_replica"}, "privacy commitments"),
+        ({"governance_module": "a" * 129}, "governance_module"),
+        ({"protected_namespaces": ["a" * 129]}, "protected namespace"),
+        ({"protected_namespaces": ["with space"]}, "protected namespace"),
+        ({"protected_namespaces": [str(i) for i in range(513)]}, "512"),
+        ({"route_instructions": [" "]}, "route matcher"),
+        ({"route_accounts": [""]}, "route matcher"),
+        ({"metadata": {"": "x"}}, "metadata"),
+        ({"metadata": {"k": 10}}, "metadata"),
+        ({"runtime_upgrade": RuntimeUpgradeHook("bad@key")}, "metadata_key"),
     ],
 )
-def test_plan_dataspace_rejects_invalid_inputs(
-    patch: dict[str, object],
-    match: str,
-) -> None:
-    fields: dict[str, object] = {
-        "dataspace_alias": "boi",
-        "lane_alias": "boi-payments",
-        "lane_id": 7,
-        "governance_module": "parliament",
-        "settlement_handle": "xor_global",
-        "validators": ["validator01", "validator02"],
-        "quorum": 2,
-    }
-    fields.update(patch)
-    spec = DataspaceSpec(**fields)
-
+def test_plan_dataspace_rejects_invalid_inputs(patch: dict[str, object], match: str) -> None:
     with pytest.raises(ValueError, match=match):
-        plan_dataspace(spec)
+        plan_dataspace(planning_spec(**patch))
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "da_shard_id", "da_manifest_policy", "confidential_key_version",
+        "scheduler.any", "settlement.buffer_account", "autoscale.managed",
+        "autoscale.created_height", "autoscale.drain_state", "autoscale.committee_v1",
+    ],
+)
+def test_plan_dataspace_rejects_reserved_metadata(key: str) -> None:
+    with pytest.raises(ValueError, match="reserved"):
+        plan_dataspace(planning_spec(metadata={key: "value"}))
+    plan_dataspace(planning_spec(metadata={"autoscale.contact": "owner", "scheduler": "notes"}))
+
+
+@pytest.mark.parametrize(
+    ("binding", "match"),
+    [
+        ({"peer_id": "p"}, "validator"),
+        ({"validator": "v"}, "peer_id"),
+        ({"validator": "", "peer_id": "p"}, "validator"),
+        ({"validator": "v", "peer_id": " "}, "peer_id"),
+        ({"validator": "v", "peer_id": "p", "weight": 1}, "validators"),
+        ({"validator": "validator 01", "peer_id": "p"}, "whitespace"),
+        ({"validator": "validator@is", "peer_id": "p"}, "encoded identity"),
+        ({"validator": "validator1", "peer_id": "p"}, "duplicate validator"),
+        ({"validator": "v", "peer_id": "peer1"}, "duplicate peer_id"),
+        ({"validator": "v" * 513, "peer_id": "p"}, "validator"),
+        ({"validator": "v", "peer_id": "p" * 513}, "peer_id"),
+        *[({"validator": "v", "peer_id": "p", "torii_url": url}, "torii_url") for url in (
+            "", "https://", "no-scheme", "https://user:secret@validator", "https://bogus:port",
+            "https://validator?token", "https://validator#", "https://v/" + "x" * 4096,
+        )],
+    ],
+)
+def test_plan_dataspace_rejects_invalid_bindings(binding: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        plan_dataspace(planning_spec(validators=[binding, *validator_bindings()[1:]]))
 
 
 @pytest.mark.parametrize(
     "name_patch",
     [
-        {"manifest_name": "../escape.json"},
-        {"catalog_name": "/tmp/escape.toml"},
-        {"summary_name": "nested/summary.json"},
-        {"space_directory_name": r"nested\\manifest.to"},
+        {"manifest_name": "../escape.json"}, {"catalog_name": "/tmp/escape.toml"},
+        {"summary_name": "nested/summary.json"}, {"summary_name": r"nested\summary.json"},
+        {"manifest_name": ".."},
     ],
 )
-def test_plan_dataspace_rejects_artifact_path_traversal(
-    name_patch: dict[str, str],
-) -> None:
-    spec = DataspaceSpec(
-        dataspace_alias="boi",
-        dataspace_id=42,
-        lane_alias="boi-payments",
-        lane_id=7,
-        governance_module="parliament",
-        settlement_handle="xor_global",
-        validators=["validator01"],
-        **name_patch,
-    )
-
+def test_plan_dataspace_rejects_artifact_path_traversal(name_patch: dict[str, str]) -> None:
     with pytest.raises(ValueError, match="file name"):
-        plan_dataspace(spec)
+        plan_dataspace(planning_spec(**name_patch))
 
 
-def test_write_dataspace_plan_rejects_tampered_artifact_path(
-    tmp_path: Path,
-) -> None:
-    plan = plan_dataspace(
-        DataspaceSpec(
-            dataspace_alias="boi",
-            dataspace_id=42,
-            lane_alias="boi-payments",
-            lane_id=7,
-            governance_module="parliament",
-            settlement_handle="xor_global",
-            validators=["validator01"],
-        )
-    )
-    tampered = replace(plan, manifest_name="../escape.json")
-
+def test_write_dataspace_plan_rejects_tampered_artifact_path(tmp_path: Path) -> None:
+    plan = plan_dataspace(planning_spec())
     with pytest.raises(ValueError, match="file name"):
-        write_dataspace_plan(tampered, tmp_path)
-
+        write_dataspace_plan(replace(plan, manifest_name="../escape.json"), tmp_path)
     assert not (tmp_path.parent / "escape.json").exists()
+    with pytest.raises(ValueError, match="distinct"):
+        plan_dataspace(planning_spec(summary_name=plan.manifest_name.upper()))
+    with pytest.raises(ValueError, match="distinct"):
+        write_dataspace_plan(replace(plan, summary_name=plan.catalog_name), tmp_path, force=True)
+    assert not list(tmp_path.iterdir())
+
+
+def test_write_dataspace_plan_refuses_links_and_existing_outputs(tmp_path: Path) -> None:
+    plan = plan_dataspace(planning_spec())
+    original = tmp_path / "original"
+    original.write_text("unchanged", encoding="utf-8")
+    output = tmp_path / plan.summary_name
+    for target in (original, tmp_path / "absent"):
+        output.symlink_to(target)
+        with pytest.raises(ValueError, match="symlink"):
+            write_dataspace_plan(plan, tmp_path, force=True)
+        output.unlink()
+        assert not (tmp_path / plan.manifest_name).exists()
+    directory = tmp_path / "linked"
+    directory.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        write_dataspace_plan(plan, directory / "nested", force=True)
+    output.hardlink_to(original)
+    with pytest.raises(FileExistsError):
+        write_dataspace_plan(plan, tmp_path)
+    catalog = tmp_path / plan.catalog_name
+    catalog.hardlink_to(original)
+    with pytest.raises(ValueError, match="distinct"):
+        write_dataspace_plan(plan, tmp_path, force=True)
+    catalog.unlink()
+    write_dataspace_plan(plan, tmp_path, force=True)
+    assert original.read_text(encoding="utf-8") == "unchanged"
+    assert json.loads(output.read_bytes()) == plan.summary
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_write_dataspace_plan_restores_previous_files_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    plan = plan_dataspace(planning_spec())
+    if existing:
+        write_dataspace_plan(plan, tmp_path)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    original_link = os.link
+
+    def publish(source: Path, target: Path) -> None:
+        assert not (tmp_path / plan.summary_name).exists()
+        if source.name == "summary":
+            raise OSError("simulated publication failure")
+        original_link(source, target)
+
+    monkeypatch.setattr(os, "link", publish)
+    replacement = plan_dataspace(planning_spec(governance_module="other"))
+    with pytest.raises(OSError, match="publication failure"):
+        write_dataspace_plan(replacement, tmp_path, force=True)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
 def test_client_dataspace_readiness_accepts_lane_governance_status() -> None:
@@ -353,6 +519,18 @@ def test_client_dataspace_smoke_rejects_wrong_expected_dataspace_id() -> None:
 
     with pytest.raises(AssertionError, match="expected 42"):
         client.smoke_dataspace("is", expected_dataspace_id=42, status=status)
+
+
+def test_get_health_uses_the_public_plain_text_route() -> None:
+    healthy = response(200)
+    healthy._content = b"Healthy"
+    healthy.headers["Content-Type"] = "text/plain; charset=utf-8"
+    session = FakeSession([healthy])
+    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+
+    assert client.get_health() == "Healthy"
+    assert [(call["method"], call["path"]) for call in session.calls] == [("GET", "/health")]
+    assert session.calls[0]["headers"]["Accept"] == "text/plain"
 
 
 def test_get_status_rejects_missing_canonical_route_without_fallback() -> None:
@@ -1253,8 +1431,19 @@ def test_nexus_lane_lifecycle_surfaces_stale_transaction_without_refetch(
     assert session.calls[0]["path"] == "/v1/nexus/lifecycle"
 
 
-def test_compose_asset_id_accepts_dataspace_scope_shortcut() -> None:
-    assert (
-        ToriiClient.compose_asset_id("abc", "alice@boi", scope="42")
-        == "abc#alice@boi#dataspace:42"
-    )
+def test_compose_asset_id_uses_exact_asset_account_and_balance_scope() -> None:
+    definition, account = SETTLEMENT_ASSET_DEFINITION_ID, SETTLEMENT_ACCOUNT_ID
+    literal = f"{definition}#{account}"
+    assert ToriiClient.compose_asset_id(definition, account) == literal
+    for scope in ("dataspace:0", "dataspace:42", "dataspace:18446744073709551615"):
+        assert ToriiClient.compose_asset_id(definition, account, scope=scope) == f"{literal}#{scope}"
+    for invalid in (
+        "", "42", "global", "dataspace:", "dataspace:+1", "dataspace:01", "dataspace:１",
+        "dataspace:1\n", "dataspace:18446744073709551616", "dataspace:" + "9" * 5000,
+    ):
+        with pytest.raises(ValueError, match="compose_asset_id.scope"):
+            ToriiClient.compose_asset_id(definition, account, scope=invalid)
+    with pytest.raises(ValueError, match="asset_definition_id"):
+        ToriiClient.compose_asset_id("abc", account)
+    with pytest.raises(ValueError, match="account_id"):
+        ToriiClient.compose_asset_id(definition, "alice@boi")

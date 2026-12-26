@@ -22,7 +22,7 @@ Features:
 - Collection queries for every Torii collection: typed filter builder with canonical text and JSON forms, cursor pages and on-demand iteration, typed `{code, message, details}` errors
 - Torii HTTP client (balances, transactions, explorer instructions/transactions/RWAs, subscriptions, VPN quote/session/receipt flows, pipeline recovery, time service, ZK attachments, contracts)
 - KAGEMUSHA wallet V1 wire helpers (`KagemushaWalletWireV1`) and the iPhone platform adapter of the Rust wallet Advance provider (`KagemushaWalletApplePlatformV1`)
-- Petal Stream animated optical transport (format 5): stream encoder/assembler, camera-frame decoder, turn and katakana band readers, software and vector renderers, SwiftUI player and AVFoundation camera analyzer
+- Petal Stream format 6 with a stream encoder/assembler, camera-frame decoder, turn and katakana band readers, software and vector renderers, SwiftUI player and AVFoundation camera analyzer
 - Health & metrics helpers (fetch `/v1/health` text probe and `/v1/metrics` Prometheus/JSON payloads)
 - Norito envelope encoder (header + CRC64-XZ) for the current layouts and the dense layout (`NoritoWireLayout`)
 - Required Native NoritoBridge integration (`dist/NoritoBridge.xcframework`) powering transfer/mint/burn builders and JSON inspection helpers
@@ -173,10 +173,13 @@ Rust provider. Trusted native application startup calls the bridge's
 `start_native_wallet` loader with independently provisioned installation pins,
 authenticated genesis and the complete signed producer graph. Swift receives only
 that opaque runtime handle. `KagemushaWalletRuntimeV1.begin` submits exact
-credential, Enrollment CertificateSet, account and asset-scope originals; the
-existing Ed25519 account signs the returned native challenge. A successful finish
-transfers custody to `KagemushaWalletV1`. Failed finish consumes the challenge and
-retains the runtime for a fresh begin. `cancelPendingOpen` recovers interrupted
+credential, Enrollment CertificateSet, account, account public key and asset-scope
+originals. The key is the account's 32-byte Ed25519 key; Native requires that it binds
+the account (`specs/account_id_commitment.md` section 6.5). The existing account signs
+the returned native challenge, and finish presents the same key with the signature. A successful finish
+transfers custody to `KagemushaWalletV1`. A refused finish, for a key that does not bind
+the account or a wrong signature, keeps the pending challenge, and begin returns that same
+challenge again. `cancelPendingOpen` recovers interrupted
 begin delivery; `retryOpenCompletion` recovers an interrupted finish response for
 the same live handle without repeating authorization.
 
@@ -193,7 +196,7 @@ The expectation is mandatory: `.fresh` or `.originalUnstarted(exactProjection)`.
 A continuation retains the original request ID, full original projection and every
 exact action/companion original, and needs a newly issued Native review plus fresh
 confirmation. Native authenticates current source and definite absence; a generic
-Unknown status or a hash-only old marker grants no continuation. ABI33 has no
+Unknown status or a hash-only old marker grants no continuation. The bridge ABI has no
 old review overload or request-ID-at-execute fallback.
 
 Execution returns `executed`, `existing`, or `retainedReview`. Only typed Native65
@@ -231,11 +234,12 @@ the original server attempt for a fresh signed permit.
 The issuer still owns live-challenge, account eligibility and platform verification.
 Native authenticates and retains its exact E6 evidence and signed credential before
 selecting credential zero. `loadRuntime` qualifies the complete proof-source graph;
-`beginEnrolled` then starts the separate account-admission challenge using those retained
-originals. Missing artifacts remain unavailable without losing enrollment custody.
+`beginEnrolled(accountPublicKey:)` then starts the separate account-admission challenge
+using those retained originals. Enrollment begin, authorize and E5 retention carry the same
+account key. Missing artifacts remain unavailable without losing enrollment custody.
 
-E1 refusals use the closed `u16` codes 1–12 of the design's §2.4 table, relayed by BPNG
-Core unchanged and never replaced by free text. `KagemushaWalletEnrollmentRefusalV1`
+E1 refusals use the closed `u16` codes 1–12 of the design's §2.4 table. The service
+relays the issuer's code unchanged without substituting free text. `KagemushaWalletEnrollmentRefusalV1`
 names each code, and its `holderClass` (`phone`, `app`, `attempt` or `account`) says what
 the holder can do; the app owns the wording. `init(relayedCode:)` admits a code only when
 Native's closed table (`connect_norito_kagemusha_wallet_enrollment_refusal_v1`) and this
@@ -269,8 +273,11 @@ pass the saved `da_request.json` and `da_response.json` to
 `iroha app da authorize-pin --request da_request.json --response da_response.json --operator-public-key KEY`
 using the producer's CLI configuration and the trusted Torii receipt verification
 key. Set `submission.pinScopeSignature` to the resulting signature bytes and
-resubmit the same request. The final `accepted` status acknowledges local
-admission. Native publication supplies the independent provider evidence.
+resubmit the same request. A finalized `.taikaiSegment` pin returns `published`
+for local stream publication. Other DA classes return `accepted` for local
+admission. A finalized duplicate can return either class's corresponding
+status on the first call. Provider storage confirmation requires independent
+evidence.
 
 Configure the client with its local network signing context and canonical account credentials for prove and verify calls. Use `getDaProofPolicies`,
 `listDaCommitments`, `proveDaCommitment`, `verifyDaCommitment`,
@@ -625,7 +632,7 @@ A separate `MOBILE_SDK_LOCAL_UNIT_ARTIFACT_DIR` input may select a producer-vali
 single-host macOS archive for debug unit tests. It requires genuine current-source
 static capture, strict archive auditing, complete-archive native consumer checks, and the
 explicit `local-unit` artifact schema. It retains every package test and exact
-ABI-33 admission. It cannot be selected together with the external/release input;
+ABI-34 admission. It cannot be selected together with the external/release input;
 iOS and Release compilation reject it. It is never accepted by the canonical
 three-slice validator, pin owner, archive owner, or release publication.
 
@@ -708,7 +715,7 @@ let feePayment = FeePaymentIntent.authority(chargeLimits: [], gasLimit: nil)
 let toriiAuth = try ToriiClientAuthentication.bearerToken(
     walletToken,
     accountId: accountId,
-    dataspaceId: "mibank.paynet"
+    dataspaceId: "banka.paynet"
 )
 let torii = ToriiClient(
     baseURL: toriiURL,
@@ -722,7 +729,8 @@ let torii = ToriiClient(
 // contains a key or token.
 // The bundled Norito bridge encodes the exact receipt body and verifies its
 // domain-separated hash, exact genesis-derived network, and authority signature before
-// prepare or submit.
+// prepare or submit. The signature is checked under the receipt's
+// `authority_public_key` only after that key builds the receipt's authority account.
 // An older/missing bridge fails closed; JSON is never used as receipt hash input.
 let onboardingIntent = try ToriiAccountOnboardingPlanRequest(
     alias: "merchant@paynet",
@@ -802,8 +810,11 @@ case let .prepared(envelope):
 // bytes and this independently configured policy to both prepare and submit.
 // A V1 claim always carries a positive direct PoW anchor height and nonempty
 // canonical lowercase nonce hex; neither field has a null/optional form.
+// The faucet authority's key (canonical multihash) comes from the same trusted
+// configuration and must build `configuredFaucetAuthority`.
 let faucetPolicy = try ToriiAccountFaucetPolicyV1(
     faucetAuthority: configuredFaucetAuthority,
+    faucetAuthorityPublicKey: configuredFaucetAuthorityPublicKey,
     assetDefinitionId: configuredFaucetAssetDefinitionId,
     amount: try KotodamaQuantity(configuredFaucetAmount)
 )
@@ -965,27 +976,46 @@ decoding and signature verification.
 ### Petal Stream optical transport
 
 Petal Stream is the animated "streaming QR" in the Sakura-storm look (format
-5). A frame is a portrait card: a square of four sakura-blossom finders, a
+6). Each portrait card shows a square of four sakura-blossom finders, a
 storm of 3,376 petals on 34 concentric bands (light inside a faint `天`, pink
 outside) and three dotted rings, with a band of 306 katakana tiles above and
-below it. The square carries five independent lanes (ring dots `D` and the
+below it. Pink centres and five pink stamens mark each blossom. The ring dots
+and glyphs on dark tiles fade from pink to ice blue towards the edges of the
+card. The square carries five independent lanes (ring dots `D` and the
 four quarter-turn sectors `0`–`3` of the petal field), each one whitened
 Reed–Solomon codeword of fountain-coded 16-byte atoms, and a turn lane on top
 of every field lane: once a field lane is read, the first 360 of its lit petals
 each show two more bits by being turned 0°, 45°, 90° or 135° about their
-centres. Each band carries two kana lanes: its 298 data tiles show one bit in
-their polarity (a light tile with its katakana in ink, or a dark one with it in
-pink: lanes `P0`, `P1`) and four in their katakana (one of イロハニヘトワカレムノケアヒスン:
-lanes `K0`, `K1`). Every fourth frame repeats the stream beacon in lane `D`, so
-a receiver can join at any frame and any single readable lane is useful.
+centres. Up to 64 more lit petals carry extra parity in groups of four.
+Each band's 298 data tiles show one bit in
+their polarity (light or dark tiles, lanes `P0`, `P1`) and four in their
+katakana (one of イロハニヘトワカレムノケアヒスン in
+lanes `K0`, `K1`).
+
+Every frame carries a checked stream beacon (`0x60`) in the final slot of
+one rotating field sector. The four sectors carry 19 atoms in total. Lane
+`D` repeats the beacon every fourth frame and adds one atom otherwise. With
+turns and both katakana bands, a frame carries up to 52 atoms (832 bytes).
+A receiver can join through any one field sector, even in a mirrored capture
+with the rings obscured.
+
+Before the first beacon the assembler stores one copy of each distinct
+combination of tag, atom ID and bytes. Beacons bind the lane header, lane
+number and metadata with CRC-32C. The tag must match the low payload CRC
+byte and all three reserved bytes must be zero. The assembler consumes a
+field beacon before its atoms, including after a merge. A stream change
+requires consecutive sightings of the new identity on two distinct frames.
+The scanner skips repair lanes when it rejects a checked identity, even
+if the short stream tags match.
+
 `Sources/IrohaSwift/Petal/` is a function-by-function port of the normative
 Rust crate `crates/iroha_petal` (decoder, turn and band readers included) and
-passes the shared fixtures `fixtures/petal/petal_stream_v5.json` and
-`fixtures/petal/petal_captures_v5.json`.
+passes the shared fixtures `fixtures/petal/petal_stream_v6.json` and
+`fixtures/petal/petal_captures_v6.json`.
 
 ```swift
-// Sender: play an IPM1 message at the default 12 fps. Payloads may be up to
-// 16 MiB - 1; receivers accept 64 KiB by default. `kind` is application-defined.
+// Play an IPM1 message with automatic pacing. Payloads may be up to
+// 16 MiB - 1. Receivers accept 64 KiB by default.
 let encoder = try PetalStreamEncoder(payload: message.encoded, kind: 1)
 PetalStreamView(encoder: encoder)                    // IrohaSwiftTransferUI
 
@@ -996,14 +1026,33 @@ let analyzer = PetalCameraAnalyzer { outcome in       // IrohaSwiftMobileTranspo
 analyzer.attach(to: videoDataOutput)
 ```
 
+`PetalStreamView` shows the first `encoder.systematicFrames` cards at up
+to 12 fps. For 12,182 bytes this takes 39 cards and 204 display ticks at
+60 Hz (3.4 s). The view then sends fresh cards at up to 10 fps to give
+slower cameras time to combine captures. Throughout playback every fourth
+card lasts an extra 1/60 s. This helps a camera avoid repeatedly exposing
+across card changes. The opening pass runs once, even when the 16-bit
+counter wraps.
+Set `framesPerSecond` in the initializer for a fixed rate throughout playback.
+Custom players can use `encoder.playback.seconds(at:)` and
+`encoder.playback.frame(at:)` to schedule frames against a monotonic clock.
+
+Use `outcome.phase.guidance` for camera feedback and `outcome.progress.rank`
+out of `outcome.progress.sourceAtoms` for progress. The scanner searches for
+the card, synchronizes on a checked beacon and receives independent atoms.
+After 1.5 seconds without rank growth it suggests reframing. Completion
+requires a verified payload CRC. A new stream restarts the idle and
+absolute timeouts.
+
 - `PetalStreamEncoder` / `PetalStreamAssembler` are the sender and receiver
   stream codecs; `PetalDecoder.decode(_:)` reads one `PetalLuma` frame (any
   rotation, optionally mirrored) and `PetalScanSession` combines decoding,
   reassembly and idle/absolute timeouts. The field lanes are first read against
-  the light and dark levels of the finders; a lane that stays unreadable is read
-  again with every petal rescaled by its neighbourhood, so over-exposure,
-  veiling light, glare and shadows cancel out, and the pose (`PetalPose`) is
-  searched for lens distortion when the plain pose misses the outer petals.
+  the light and dark levels of the finders. The decoder searches the pose
+  (`PetalPose`) for lens distortion when it misses the outer petals. For unread
+  sectors it compares local contrast normalisation with subtraction of light
+  from nearby petals. Only the more uniformly separated result gets a second
+  Reed–Solomon search per sector, including when captures are averaged.
 - `PetalScanSession` averages up to four captures of each of the last six
   shown frames to recover field lanes lost to noise or display banding.
   Independently decoded lane headers identify each group; unkeyed or torn
@@ -1013,19 +1062,28 @@ analyzer.attach(to: videoDataOutput)
   attempts and recoveries (`.laneD` and `.fieldLanes` the single-capture reads).
   `PetalDecoder.fieldEvidence(_:frame:)` and `.mergeFields(_:skip:)` expose the
   same averaging for custom camera pipelines.
-- `PetalTurns` holds the turn lanes: the carrier order, the codec (each turn
-  lane is one RS(90, 68) codeword of four repair atoms and a CRC-32C check
-  bound to the header of the field lane it rides on) and the reader.
-  `PetalTurns.readTurns(_:frame:skip:)` samples every carrier petal of a
-  decoded capture in its own frame along a smooth correction of the pose, fits
-  the camera's blur, and gives each carrier the turn whose template matches
-  best once its lit neighbours are subtracted; a sharp 720p camera reads the
-  turn lanes (in the reference simulator a 12 KB Payment arrives in 1.65 s at
-  12 fps, against 2.98 s with format 2), a blurrier one the rest of the
-  frame. `PetalScanSession` tries each turn lane once per shown frame, backs
-  off after tries that read nothing (a camera too soft or too shaky for the
-  turns), and reports what it read in `PetalScanOutcome.turned` and
-  `PetalScanStats.turnTries`/`turnLanes`;
+- Each turn lane starts with an RS(90, 68) codeword containing four repair
+  atoms and a CRC-32C check bound to the field lane header.
+  `PetalTurns.carriers(_:sector:)` lists the 360 core cells.
+  `PetalTurns.physicalCarriers(_:sector:)` includes the extra parity cells.
+  `PetalFrameCells.setTurns(_:)` places the core and computes this parity.
+  `turnWord(sector:)` returns the 90-byte core. The reader tries the core
+  first. If it fails and extra parity is available, the reader retries with
+  up to 38 parity bytes, treating any missing suffix as erasures. If the lane
+  still fails, the reader divides its sector into four arcs and removes each
+  turn position's mean score per arc to compensate for directional blur.
+  A final trial uses stronger neighbour subtraction on that sector's saved
+  samples. If score margins are consistent, it retries Reed–Solomon once
+  with one low-confidence byte erased per four available parity bytes.
+  Every attempt requires the field-bound CRC-32C.
+  `PetalTurns.readTurns(_:frame:skip:)` fits pose offsets and camera blur
+  from a sample of the carrier petals and their neighbours. If the fitted
+  blur is too high the reader stops there. Otherwise it reuses the sampled
+  windows and initial decisions, reads the remaining petals, then subtracts
+  lit neighbours to refine each turn. `PetalScanSession` tries each
+  turn lane once per shown frame and backs off after failed reads. It reports
+  the results in `PetalScanOutcome.turned` and
+  `PetalScanStats.turnTries`/`turnLanes`.
   `PetalTurns.observedTurns(_:frame:)` exposes every carrier's decision for
   diagnostics. The reader builds its tables once and reuses its working memory
   across captures.
@@ -1033,25 +1091,53 @@ analyzer.attach(to: videoDataOutput)
   codeword of one repair atom, `K0`/`K1` one RS(149, 116) codeword of seven,
   each closed by a CRC-32C over the stream tag, the frame and the lane) and the
   band reader. `PetalKana.readKana(_:frame:header:skip:)` places every tile of
-  a decoded capture by the square's pose, finds each band's eight pilot tiles,
-  fits an affine correction, the camera's blur and the light and dark levels to
-  them, and gives each data tile the polarity its level shows and the katakana
-  whose template correlates best; the check also accepts the frames before and
-  after the square's, which a rolling shutter can show. `PetalScanSession`
-  reads each band once per shown frame, with its own back-off, and the bands go
-  first: a capture whose bands read a lane tries the turn lanes too only when
-  its work and the session's last turn try fit a 30 fps camera's frame time
-  (`PetalScanSession.captureBudgetMilliseconds`), and otherwise leaves them to
-  the shown frame's next capture, because both on one capture overran a 12 fps
-  frame on a slow phone core. The session times its work on the monotonic
-  clock; `init(limits:workCost:)` takes a model's costs in their place, and
-  `PetalScanStats.spareTurns` counts the captures that had the time.
+  a decoded capture by the square's pose. For 5–7.5 px projected glyphs it
+  tries a 6 × 6 grid with integer weights. The reader can reuse these
+  samples to estimate local brightness, spill from nearby strokes and
+  varying blur. The reader uses Reed–Solomon parity to search for likely
+  glyph changes. When optical scores are close, the reader uses the tile's
+  verified colour to order alternatives. If no match fits the image, the
+  reader can recalibrate the scores and correct for contrast across the
+  band. It then ranks changes using pairs of plausible glyphs that differ by
+  the same bits. The last ranking estimates light spread from nearby tiles.
+  It tries alternatives earlier on weak tiles surrounded by the same colour.
+  It also checks for two nearly tied alternatives when the tiles on both
+  sides are light. For combinations of four changes, the ranking determines
+  which pairs the reader tries together. When three or four changes fit the
+  remaining parity bits, the reader uses image scores to choose among up to
+  32 matches per ranking. It checks all 33 parity bytes and the frame-bound
+  CRC on one selected word. Only a complete, frame-matched pair skips the
+  pilot search. The full read fits an
+  affine correction, blur and light and dark levels to each band's eight
+  pilots, then gives each data tile the polarity its level shows and the
+  katakana whose template correlates best. The first check also accepts the
+  previous and next frames to account for rolling shutter. If the pilot
+  threshold fails even with 13 erasures, the reader fits a new threshold to
+  visible polarity tiles and retries with 0, 7 or 13 erasures. If the glyph
+  lane fails, a verified polarity lane selects the light or dark template
+  scores for each tile. All 16 glyph scores contribute to a confidence estimate.
+  If four erasure trials fail, the reader can retry on the central 8 × 8
+  samples. At the strongest fitted blur it uses a 6 × 6 grid across the tile
+  and templates that downweight light from neighbours. For weak bands it can
+  reuse those samples to subtract light predicted by the four neighbours'
+  verified polarities. All retries require the verified polarity frame's CRC-32C. `PetalScanSession` reads each band
+  once per shown frame with its own back-off. After merging,
+  the session skips optional reads as soon as the payload verifies. If no band
+  reads a lane it can try turns immediately. After a successful band read,
+  `PetalScanSession.captureBudgetMilliseconds` gives a 33.3 ms baseline for
+  the total work. While tracking, the reader can use 90% of the shorter of
+  the last two intervals. Three steady intervals can raise this to 95% of
+  the shortest of the three minus the difference between the longest and
+  shortest. Each interval counts for at most 200 ms and the budget stays
+  capped at 180 ms. A pause over 500 ms or a repeated or reversed timestamp
+  clears the estimate. When the budget rises, a turn read can use up to
+  1.5 budgets if the previous capture skipped turns and two base reads
+  plus the turn read fit two budgets. The session measures work
+  on a monotonic clock. `init(limits:workCost:)` accepts model costs instead.
+  `PetalScanStats.spareTurns` counts actual turn attempts after band success.
   `PetalScanOutcome.kana` and
   `PetalScanStats.kanaTries`/`kanaLanes` report the reads, and
-  `PetalKana.observeBand(_:frame:band:)` exposes every tile's decision. In the
-  reference simulator a 12 KB Payment shown upright at 12 fps arrives in about
-  1.2 s with a sharp 720p camera (1.65 s with format 3) and 1.75 s with a soft
-  one (2.98 s).
+  `PetalKana.observeBand(_:frame:band:)` exposes every tile's decision.
 - When a thumb, a glare or the edge of the frame hides one corner blossom,
   three blossoms that form a corner still locate the code: the fourth corner is
   inferred, refined against the dotted rings and reported as
@@ -1061,7 +1147,9 @@ analyzer.attach(to: videoDataOutput)
   blossoms from the last pose (at most 500 ms old) instead of searching the
   whole image; `PetalScanStats.tracked` and `.inferred` count both.
 - `PetalRenderer` is the pixel-exact reference software renderer of the card
-  (`PetalRenderer.cardHeightPixels(_:)` tall for a given width);
+  (`PetalRenderer.cardHeightPixels(_:)` tall for a given width).
+  For widths of 256–438 px it samples the katakana bands on an 8 × 8 grid
+  per pixel while keeping the requested supersampling for the square.
   `PetalDrawList` describes a frame for vector backends (finders, the faint
   `天`, lit petals as notched ellipses along their turned axes, lit dots, and
   the katakana tiles with their glyph strokes, `kanaGlyphStrokes(_:)`) and
@@ -1187,16 +1275,22 @@ Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify methods use
 the same required authentication contract; claim receipt additionally requires
 the exact canonical I105 path account to equal `canonicalAuth.accountId`.
 
-RAM execution responses contain ciphertext and an execution receipt. They do not
-supply a plaintext opening; identifier resolution requires the caller's independently
-authenticated `outputOpening`. Production rejects the insecure `bfv-affine-v1` and
-`bfv-programmed-v1` profiles. Private identifier execution remains unavailable until
-a secure encryption profile is implemented and qualified.
-The local `encryptInput` and plaintext `encryptedRequest` entry points throw
-`ToriiClientError.ramLfeEncryptionUnavailable` before handling the input. Public
-seed overrides are removed. Requests constructed from existing ciphertext remain
-DTOs; they do not establish encryption support. Exact-lift arithmetic is retained
-only in test fixtures.
+RAM-LFE owner requests send normalized input and a fresh 32-byte nonce to the
+trusted resolver. Use an authenticated confidential channel. The resolver sees the
+input and returns an opaque HKDF-SHA3-512 PRF result and signed execution receipt.
+Encrypted evaluation remains unavailable. The BFV profiles are codec diagnostics
+only and cannot pass production receipt verification.
+
+Pin an active policy independently before calling
+`verifyExecutionResolverAttestation(using:)` or
+`verifyResolverAttestation(using:intendedNetworkId:)`. Both require ML-DSA-87.
+The signed message is the UTF-8 domain (`iroha.ram_lfe.execution.v1` or
+`iroha.identifier.resolution.v1`), a zero byte and the complete bare Compact V1
+Norito payload. Verification uses pure ML-DSA with an empty context. The identifier
+helper also requires the independently selected network. A valid resolver signature
+does not authenticate the separate opening authority, phone canonicality authority
+or ledger admission. Verify those independently. The phone attestor must have a
+different ML-DSA-87 key from both the resolver and the opener.
 
 ### Sora VPN native lease flow
 
@@ -1282,7 +1376,7 @@ let finality = try await torii.waitForDetachedAssetTransferFinality(
 )
 ```
 
-Preparation fails closed unless ABI-33 native inspection proves the versioned
+Preparation fails closed unless ABI-34 native inspection proves the versioned
 scaffold has the exact authority, network identity, protocol receipt chain, definition, source scope, amount,
 destination, memo, typed fee payer, creation time, TTL, and no extra metadata.
 The prepare route obtains the canonical fee quote and replaces only the charge
@@ -1294,9 +1388,39 @@ Submission locally verifies Ed25519 authority/signature binding, uses native
 finalization, and requires Torii's final transaction and entrypoint hashes to
 match. `IrohaSDK` forwards the same prepare, submit, and finality methods.
 
-For locally assembled transactions, build the complete unsigned payload first,
-then call `quoteAndApplyFees(unsignedPayload:canonicalAuth:)`. Sign the returned
-payload without changing any other field. `quoteFees` and
+For crash recovery, persist the evidence from `finalizeDetachedAssetTransfer`
+before calling `submitFinalizedDetachedAssetTransfer`. If the response is lost
+or ambiguous, pass that same evidence to `recoverDetachedAssetTransferSubmission`
+on the original network. Recovery checks the exact global hash and can replay
+only the saved signed request. The entire clock confidence interval must fit
+the five-minute creation age and thirty-second future skew limits and end
+before expiry. Otherwise recovery polls without posting. It reports expiry
+only after a fresh global lookup confirms absence beyond that interval.
+
+Detached transfers and clock reads require a direct response from the requested
+URL. A success carrying a rejection code cannot confirm a transfer or supply
+the clock for a replay. The client accepts a healthy `application/json` sample
+of at most 64 KiB from `/v1/time/now` and ignores that endpoint's HTTP `Date`
+header. Keep the evidence across timeouts, cancellations and lookup failures.
+
+For a locally assembled transaction, give `quoteFees` or `quoteAndApplyFees`
+the witness you will attach when signing. For example, for Ed25519 use the
+transaction key even if a separate off-chain key authenticates the HTTP request.
+
+```swift
+let result = try await torii.quoteAndApplyFees(
+    unsignedPayload: unsigned,
+    authorityWitness: .single(algorithm: .ed25519, publicKey: transactionKey.publicKey),
+    canonicalAuth: auth
+)
+```
+
+For multisig, pass `AuthorityWitness(policy: spec.policy)`. The SDK checks that
+the witness commits to `unsigned["authority"]` before dispatch. The quote body
+contains `payload` and `authority_witness` as separate fields. Sign `result.payload`
+unchanged. The Ed25519 convenience method `InstructionTransactionV1.quotedPayload`
+also takes a separate `transactionKey: Keypair` to sign its local drafts.
+`quoteFees` and
 `getFeeSponsorProgram` expose the underlying account-signed
 `/v1/fees/quote` and exact program lookup routes. Transaction metadata named
 `fee_sponsor`, `gas_asset_id`, or `gas_limit` is retired and rejected.
@@ -1321,7 +1445,7 @@ guard assessment.intentHash == intentHash.map { String(format: "%02X", $0) }.joi
 let canonicalMarker = try assessment.marker()
 ```
 
-The three ABI-33 retail fee operations use native typed Norito and reject
+The three ABI-34 retail fee operations use native typed Norito and reject
 noncanonical markers. Local decoding does not verify that an assessment is
 current or authorized. Signed read and verified finality remain required before
 payment approval; admission checks the assessment against ledger state.
@@ -1348,6 +1472,9 @@ throwing `ToriiContractStateQuery` with one typed target (`.address` or
 non-canonical base64, selector/target substitution, invalid pagination, and the
 retired per-entry `decode_error` shape. A Torii JSON decode failure is instead a
 top-level `ToriiClientError.api` carrying Torii's stable error envelope.
+
+Both phases of a detached contract call require a response from the requested
+URL. An HTTP success carrying a rejection code cannot confirm the call.
 
 Wallets must use the two-step detached call flow when the signing key is held by
 the client. Build the invocation from a trusted contract artifact and argument
@@ -1618,15 +1745,48 @@ Combine users can call `accountTransferHistoryPublisher` for the same flow.
 ### Account addresses
 
 ```swift
-let address = try AccountAddress.fromAccount(publicKey: Data(repeating: 0, count: 32))
-print(try address.canonicalHex())
+let address = try AccountAddress.fromAccount(publicKey: signingKey.publicKey(), algorithm: "ed25519")
+print(try address.canonicalHex())          // 0x and 100 lowercase hex digits
 print(try address.toI105(networkPrefix: 753))
 ```
 
-Account addresses are domainless and accept no domain label or selector. Alias
-labels and routing context are managed separately. Account addresses validate
-public key lengths for known algorithms (ed25519 requires 32 bytes; secp256k1
-requires 33 bytes when enabled) and reject empty keys.
+An account ID is 50 bytes: a header, a curve byte and the BLAKE2b-384 commitment to the
+account's single key, multisig policy or protocol domain (`specs/account_id_commitment.md`).
+`AccountAddress` wraps those bytes (`idBytes`); it holds no key or policy, so a signer's key
+travels next to the account and is checked by commitment, never read out of the ID.
+`fromAccount` admits the key through the native owner
+(`connect_norito_account_public_key_admit_v1`) before committing to it, and
+`MultisigPolicyBuilder.buildAccountAddress()` does the same for every member. Parsing,
+rendering and the Norito form (the `Vec<u8>` of the 50 bytes,
+`noritoAccountIdPayload(layout:)`) are pure Swift. Account addresses are domainless and accept
+no domain label or selector; alias labels and routing context are managed separately.
+
+### Payment requests in numeric QR codes
+
+Use a plain I105 QR for sharing an address. For a payment request, give the
+renderer the exact ASCII digits returned by `PaymentQRV1` and select numeric
+mode at level M, starting at version 10 with a four-module quiet zone.
+Preserve all zeroes when scanning. Supply both network values from the
+wallet's trusted configuration. See the [payment QR format](../specs/payment_qr.md).
+
+```swift
+let digits = try PaymentQRV1.encode(
+    networkId: networkId, chainDiscriminant: chainDiscriminant,
+    accountId: recipientI105, amount: "12.5",
+    assetDefinitionId: assetDefinitionId, description: "Coffee"
+)
+let request = try PaymentQRV1.decode(
+    scannedDigits, expectedNetworkId: networkId, chainDiscriminant: chainDiscriminant
+)
+```
+
+Supply at least one of the three payment fields. An amount requires a canonical
+Base58 asset definition ID and exact positive Quantity text (`"12.5"` is valid,
+`"12.50"` is refused). The description takes 1–128 UTF-8 bytes. The decoder
+checks the genesis hash and renders the 50-byte recipient with the configured
+I105 sentinel. A checksum detects accidental damage. Treat all scanned fields as
+untrusted and confirm the recipient, asset and amount before signing separately.
+Decoding never signs or submits a transaction.
 
 ### Pipeline submission defaults
 
@@ -1635,9 +1795,26 @@ requires 33 bytes when enabled) and reject empty keys.
 helpers in `TxBuilder` (for example `submitAndWait(transfer:keypair:)`) wrap the same
 flow. No additional configuration is required when targeting Torii builds that ship the
 pipeline surface. The primary binary submitter rejects noncanonical or non-V1 signed wires before
-network access and accepts only HTTP `202` as admission success.
-If `/v1/pipeline/transactions/status` responds with `404`, Torii likely restarted or
-evicted the in-memory status cache; the SDK treats this as "pending" and continues polling.
+network access. Its HTTP `202` acknowledgment must include both `x-iroha-entrypoint-hash` and
+`x-iroha-signed-transaction-hash` matching the lowercase transaction hash computed from the
+signed payload. Before submitting a saved `SignedTransactionEnvelope`, the SDK verifies
+that its polling hash matches the signed bytes. The JSON submission method checks
+agreement between the headers and any receipt.
+Fee quotes, sponsor program lookups, submissions and pipeline status reads
+require the response URL to match the request and reject a successful HTTP status carrying
+`x-iroha-reject-code`. This also applies to sessions using a custom URL protocol.
+
+When using a custom `ToriiTransactionSubmitting`, `IrohaSDK.submit` accepts
+a minimal acknowledgement or a receipt with both hashes matching the signed
+envelope. If either hash is missing or mismatched, reconcile the envelope
+hash before deciding how to proceed. Cancellation before or during generation
+of the idempotency key prevents dispatch.
+
+Status polling treats HTTP `404` as pending only when Torii returns
+`pipeline_transaction_status_not_found` and the requested hash and global scope in
+`details.pipeline_transaction_status_not_found`. If present, `x-iroha-reject-code`
+must contain that same code exactly once. Other `404` responses throw and cannot
+trigger a detached transfer replay.
 Pipeline submissions include an `Idempotency-Key` header derived from the transaction
 hash. This deduplication hint does not authorize replay after an ambiguous outcome;
 reconcile the exact hash first. Override `sdk.pipelineSubmitOptions.idempotencyKeyFactory`
@@ -1666,15 +1843,21 @@ if #available(iOS 15.0, macOS 12.0, *) {
     Task {
         let envelope = try sdk.buildSignedTransfer(transfer: transfer, keypair: kp)
         let status = try await sdk.submitAndWait(envelope: envelope) // POSTS + polls
-        print("final state:", status.content.status.state)
+        print("final state", status.state)
     }
 }
 ```
 
 If you need the immediate submission receipt without waiting for a terminal state,
-call `torii.submitTransaction(data: envelope.norito)` directly. The returned
-`ToriiSubmitTransactionResponse` includes the receipt payload and signature; use
-`receipt.hash` (or `receipt.payload.txHash`) to poll with `torii.getTransactionStatus(hashHex:)`.
+call `torii.submitTransaction(data: envelope.norito)` directly. An empty acknowledgment
+returns `nil`. For JSON and NoritoBridge receipts, Swift validates the checksummed
+`hash:…#…` literals against the acknowledgment headers and exposes the hashes as
+lowercase hex. For this signed submission, `receipt.hash` (the entrypoint hash) and
+`receipt.payload.signedTransactionHash` both match `envelope.hashHex`. Use
+`receipt.hash` or `envelope.hashHex` with `torii.getTransactionStatus(hashHex:)`.
+The SDK requires a canonical signer multihash and a nonzero signature encoded as
+uppercase hexadecimal bytes. These format checks do not authenticate the signer.
+
 `submitTransaction` validates the transaction submit schema from `/v1/node/capabilities`
 (`data_model_version` + `signed_transaction_schema_hash_hex`) and throws
 `ToriiClientError.dataModelMismatch` or
@@ -1691,15 +1874,14 @@ if #available(iOS 15, macOS 12, *) {
         let balances = try await torii.accountAssets(of: accountId).page()
         print("balances:", balances.items)
 
-        try await sdk.submit(transfer: transfer, keypair: kp)
-
         let status = try await sdk.submitAndWait(transfer: transfer, keypair: kp)
-        print("final status:", status.content.status.kind)
+        print("final status", status.status.kind)
 
         let timeSnapshot = try await sdk.getTimeNow()
         print("network time", timeSnapshot.now)
     }
 }
+```
 
 ### Pipeline status polling
 
@@ -1707,7 +1889,9 @@ if #available(iOS 15, macOS 12, *) {
 POST to `/v1/pipeline/transactions` and poll `/v1/pipeline/transactions/status` until a
 canonical `Applied` status or a failure (`Rejected`/`Expired`) is observed. `Approved` and
 `Committed` remain progress states. Tune only polling timing via
-`PipelineStatusPollOptions` or by setting `sdk.pipelinePollOptions`:
+`PipelineStatusPollOptions` or by setting `sdk.pipelinePollOptions`. A positive
+`timeout` covers both status reads and the waits between them. Zero disables the
+time limit. The SDK checks polling options and REST availability before submitting.
 
 ```swift
 var options = PipelineStatusPollOptions()
@@ -1716,7 +1900,7 @@ options.timeout = 20        // abort if no status within 20 seconds
 
 if #available(iOS 15, macOS 12, *) {
     let status = try await sdk.submitAndWait(envelope: envelope, pollOptions: options)
-    print("hash", status.content.hash, "status", status.content.status.kind)
+    print("hash", status.hash, "status", status.status.kind)
 }
 ```
 
@@ -1724,9 +1908,8 @@ The public status response is deliberately metadata-only: an exact canonical typ
 transaction hash matching `^[0-9a-f]{63}[13579bdf]$`,
 closed status kind, optional committed height, read scope, and resolution source. The
 decoder rejects unknown status kinds and retired rejection, diagnostic, trigger, or batch
-fields. Status lookups request exact `scope=global`; responses accept only the current exact
-`local` or `global` scope values; every other spelling is invalid. Detailed
-committed-transaction data requires an involved account or operator to
+fields. Status lookups request `scope=global` and require the same scope and hash
+in the response. Detailed committed-transaction data requires an involved account or operator to
 submit a canonical signed `FindTransactions` query; Swift does not expose that method until
 its generated signed-query surface is available.
 
@@ -1735,8 +1918,11 @@ polls. The finality policy is not configurable: only a global, state-resolved `A
 observation with a positive block height proves execution. State-resolved failures bubble
 up as `PipelineStatusError.failure` (`Rejected`/`Expired`), while queue/cache hints remain
 pending even when they carry a terminal kind. Other non-final observations eventually yield
-`PipelineStatusError.timeout` when no terminal status arrives in time. Failure errors expose
-the status kind but never public rejection or execution details.
+`PipelineStatusError.timeout` when no terminal status arrives in time.
+`ToriiPipelineTransactionStatus.isTerminal`, `isApplied`, and `isRejected` all require
+global scope and State resolution. For local submission observations, inspect
+`state` to see the reported kind and poll the transaction hash for finality.
+Failure errors expose the status kind but never public rejection or execution details.
 
 Need to monitor a transaction initiated elsewhere? Use the dedicated helper:
 
@@ -1744,14 +1930,51 @@ Need to monitor a transaction initiated elsewhere? Use the dedicated helper:
 if #available(iOS 15, macOS 12, *) {
     do {
         let status = try await sdk.pollPipelineStatus(hashHex: String(repeating: "b", count: 64))
-        print(status.content.status.kind)
+        print(status.status.kind)
     } catch {
         print("pipeline error:", error)
     }
 }
 ```
 
+### Recovering a Nexus transfer
+
+Nexus transfer drafts use the current Unix time in milliseconds when
+`creationTimeMs` is omitted and a 100,000 ms lifetime when `ttlMs` is omitted.
+Both values appear in `draft.input` and the signing payload. Rebuilding from
+`draft.input` preserves the timestamp and reproduces the signing bytes.
+An explicit lifetime or nonce must be positive. The nonce may be absent.
+
+After a failed `NexusAppClient.transferWithWallet` or `finalizeAndSubmit` call,
+inspect `NexusAppError.submissionState`. A `.notSubmitted` failure precedes
+the call to Torii. Both `.unknown(transactionHashHex:)` and
+`.submitted(transactionHashHex:)` carry the local transaction hash. Use it
+to check pipeline status before deciding whether to submit again.
+
+A submitter error or a receipt with a missing or conflicting hash leaves the
+outcome unknown. An ordinary receipt must bind both its entrypoint and signed
+transaction hashes to the local envelope. A successful minimal acknowledgement
+may omit the receipt. Once acknowledged, a cancelled status wait reports
+`status_wait_aborted` and a timeout reports `status_wait_failed`. Both retain
+`.submitted`. Task cancellation detected before dispatch still throws
+`CancellationError`.
+
+Custom `NexusToriiSubmitting` implementations must conform to `Sendable` and
+should check cancellation before dispatching a queued POST. The client
+forwards cancellation synchronously to the submitter. Cancellation while awaiting the
+acknowledgement returns `submit_failed` with `.unknown`, even when final status
+polling was disabled. The transport may still complete the POST. The client
+ignores late replies and never submits a second time. The polling deadline
+starts after acknowledgement. A timeout of zero leaves polling cancellable
+without a deadline.
+
 ### Caller-managed transaction archive
+
+A single-key signed transaction carries the signature, payload, empty
+multisig option and [authority witness](../specs/account_id_commitment.md#52-transactions).
+The witness encodes the algorithm and key of the payload authority. Detached
+review rejects a missing or different witness. The signing prehash and
+external transaction ID remain bound to the payload.
 
 `FilePendingTransactionQueue` can persist signed envelopes for explicit application recovery,
 but `IrohaSDK` never drains or submits that archive. A signed transaction submission is one
@@ -1770,6 +1993,47 @@ try archive.enqueue(envelope)
 `FilePendingTransactionQueue` stores base64-encoded `SignedTransactionEnvelope` blobs, so
 operators can archive or inspect them later. Archiving does not authorize automatic replay;
 the application owns reconciliation and any later explicit submission.
+
+### Native payment workflow
+
+`NativePaymentSession` uses the authenticated ABI-34 bridge. Supply
+independently pinned signed genesis, a runtime software signing key and a separate
+32-byte finality key. Keep that finality key outside configuration and journals.
+Recovery requires the same key, journal and checkpoint directories, intent and
+fee terms. Swift does not guarantee erasure of managed secret copies.
+
+```swift
+let session = try NativePaymentSession(
+    configuration: configuration, signedGenesis: genesis, pins: trustedPins,
+    softwareKey: signingKey, finalityKey: checkpointKey, workQueue: paymentQueue)
+defer { try? session.close() }
+let payment = try session.payment(intent: intent, fees: fees)
+defer { try? payment.close() }
+let outcome = try await payment.submit(options: NativePaymentRunOptions())
+defer { try? outcome.close() }
+if let receipt = try outcome.receipt() {
+    defer { try? receipt.close() }
+    let credit = try inbox.credit(receipt, customer: customer, destinationAsset: destination)
+}
+```
+
+Pass the complete SettleAtomic intent and fee policy as `NoritoJSON`. Use a
+background queue for blocking native waits. Cancellation signals observation
+and awaits accepted work. `resume` keeps the existing transaction identity and
+`recover` only observes it. Only `submit` with `retryRejectedStep` can authorize
+a replacement after authenticated rejection. Each submit can sign at most
+one new transaction. The payment retains up to eight transaction identities
+including the original. The allocation budget covers
+bridge input snapshots and retained output bytes. The in-memory verifier window
+is independent of the three encrypted checkpoints for each payment.
+
+`NativePaymentReceiver` verifies consecutive proofs and execution evidence
+against independent pins and expected terms. `NativePaymentInbox` accepts only
+an opaque verified receipt for credit. Deliver `pendingNotification` before
+calling `acknowledge`. For a full return, pass the original receipt, an unsigned
+decimal expiry and explicit fees to `session.fullReturn`. Obtain the verified
+link through `outcome.linkedReturn()` or `NativePaymentVerifiedReturn.verify`.
+The original settlement remains successful.
 
 ### Native privacy bridge
 
@@ -1792,7 +2056,7 @@ stale native bridge fail closed. The signed fetch bypasses local cached response
 and sends `Cache-Control: no-cache, no-store` for current committed state.
 `PrivacyExact12CapabilityAdmissionV1` issues
 an opaque per-protocol token only when the committed row is available and
-byte-identical to the ABI33 native-validated compiled catalog. The generic
+byte-identical to the native-validated compiled catalog. The generic
 transaction-frame initializer rejects both privacy submission wires, and the admitted
 factory revalidates the native catalog, manifest, consensus action ceiling, and
 protocol-specific request or envelope profile tuple at construction and final encoding.
@@ -1804,7 +2068,7 @@ Final batch encoding also compares the token and statement against the batch's
 exact `networkId`; an admission from another network cannot be reused. Managed
 fixture projection and standalone native validation do not mint network authority.
 
-ABI33 requires exactly seven privacy C exports, including
+The bridge ABI requires exactly seven privacy C exports, including
 `iroha_privacy_validate_exact12_capability_manifest_v1` and
 `iroha_privacy_validate_exact12_submit_proof_construction_v1`. Swift passes the exact
 Torii archive to the canonical Rust validator before projecting its fields.
@@ -1824,7 +2088,7 @@ does not claim engineering release, platform or network qualification.
 envelopes, submit instructions, transaction intents, unsigned payloads, signed
 transactions, and transaction hashes for all twelve rows;
 `validateExact12FixtureBundleV1(_:)`
-accepts only the canonical bundle and enforces a 2 MiB input ceiling. ABI 33
+accepts only the canonical bundle and enforces a 2 MiB input ceiling. ABI 34
 availability requires both compiled-catalog symbols, both exact-12 fixture symbols,
 the capability-manifest and construction validators, the zeroizing-free symbol,
 and successful typed probes. Generic
@@ -2026,40 +2290,30 @@ exact proof-vector ceiling without allocating proof storage.
 
 ### Multisig spec builder
 
-The Swift SDK provides a multisignature builder so apps can assemble
-deterministic registration payloads before submitting `MultisigRegister`
-instructions. The helper mirrors `MultisigSpec` from the executor data model,
-validates quorum, TTL, and signatory bounds, and exports the JSON layout
-Torii expects. This example uses three Ed25519 keypairs and the network's
-configured I105 prefix.
+Use `setThreshold(_:)` and `addMember(publicKey:weight:)` in place of
+`setQuorum(_:)` and `addSignatory(accountId:weight:)`. Supply canonical public-key
+multihashes for the signers. Each weight and the threshold are positive `UInt16`
+values. The builder sorts members by algorithm name and key bytes, rejects
+duplicates and checks that the total weight reaches the threshold.
 
 ```swift
-let quorum: UInt16 = 3
-let specBuilder = MultisigSpecBuilder()
-    .setQuorum(quorum)
-    .setTransactionTtl(milliseconds: 86_400_000) // 1 day
-let policyBuilder = MultisigPolicyBuilder().setThreshold(quorum)
-let members: [(publicKey: Data, weight: UInt8)] = [
-    (signatoryA.publicKey, 2), (signatoryB.publicKey, 1), (signatoryC.publicKey, 1)
-]
-for member in members {
-    let account = try AccountAddress.fromAccount(publicKey: member.publicKey)
-    specBuilder.addSignatory(accountId: try account.toI105(networkPrefix: networkPrefix),
-                             weight: member.weight)
-    policyBuilder.addMember(algorithm: .ed25519, weight: UInt16(member.weight),
-                            publicKey: member.publicKey)
-}
-
-let specPayload = try specBuilder.build()
-let specJSON = try specBuilder.encodeJSON(prettyPrinted: true)
-let multisigAccount = try policyBuilder.buildAccountAddress().toI105(networkPrefix: networkPrefix)
+let specPayload = try MultisigSpecBuilder()
+    .setThreshold(3)
+    .setTransactionTtl(milliseconds: 86_400_000)
+    .addMember(publicKey: signerAMultihash, weight: 2)
+    .addMember(publicKey: signerBMultihash, weight: 1)
+    .build()
+let specJSON = try specPayload.encodeJSON(prettyPrinted: true)
+let multisigAccount = try specPayload.accountAddress().toI105(networkPrefix: networkPrefix)
 ```
 
-`MultisigSpecBuilder` enforces the 255-member limit, rejects zero-length TTLs, and ensures
-the quorum can actually be met (total signatory weight ≥ quorum). The resulting
-`MultisigSpecPayload` encodes signatories as `{ "<encoded_account_id>": weight }`.
-Feed the JSON blob directly into your transaction
-builder or store it alongside governance approvals for reproducibility. Use
+Registration and `ToriiMultisigSpecResponse.spec` share `MultisigSpecPayload`.
+Read `spec.policy.members` and `spec.policy.threshold`. The wire fields are
+`policy` (version 1, threshold and members with `public_key` and `weight`)
+and `transaction_ttl_ms`. The SDK rejects a zero TTL, a policy larger than
+262,144 encoded bytes or a mismatch with the supplied account.
+
+Use
 `specPayload.previewProposalExpiry(requestedTtlMs:now:)` to surface the effective TTL
 and approximate expiry for proposal/relayer flows; it clamps overrides to the policy cap
 and flags when a requested TTL was reduced for UX messaging. Call
@@ -2095,7 +2349,7 @@ if #available(iOS 15.0, macOS 12.0, *) {
 }
 ```
 `accountId` is the canonical multisig account id that the specification derives
-(`specs/references/multisig_policy_schema.md`). A network that has activated
+(`specs/account_id_commitment.md` §3.2). A network that has activated
 `iroha.multisig.derived_registration.v1` refuses any other id. Alias domains are independent of
 canonical account identity, and direct multisig signing is forbidden.
 
@@ -2158,18 +2412,19 @@ Swift concurrency is not an option.
 
 The runtime changes only through governed change sets (`ChangeSetV1`): SORA Parliament
 schedules a change set that moves the committed selection from its predecessor to its
-successor at an effective height. `listRuntimeUpgrades()` returns the committed selection and
-its identity, the attesting committee and digest, and every recorded change set with its
-status (`scheduled`, `activated`, `lapsed` or `cancelled`) and frozen notice; each record also
-keeps its complete JSON. `proposeRuntimeUpgrade(changeSet:provenance:)` and
+successor. `listRuntimeUpgrades()` returns the committed selection and its identity, the
+next block's committee and every recorded change set with its status (`scheduled`,
+`activated`, `lapsed` or `cancelled`), frozen notice and `supportWindowBlocks`. Each record
+also keeps its complete JSON. `proposeRuntimeUpgrade(changeSet:provenance:)` and
 `cancelRuntimeUpgrade(idHex:)` draft the Parliament proposal for local signing. While the
 universal root commits a `runtime_provenance_policy_v1`, a proposal that schedules a change set
 needs `ToriiRuntimeChangeSetEndorsement`s from its threshold of distinct trusted release
 signers (`iroha runtime upgrade endorse` prints one); a root without that policy takes none. All three are operator routes and require the
 client's `ToriiOperatorSigningContext` (see the operator context below); without it they fail
-before any request is sent. Nothing activates a change set by request: at the start of its
-effective height it activates when every committee member attested it, its notice elapsed and
-it still applies to the committed selection, and lapses otherwise.
+before any request is sent. The support window starts at `effectiveHeight` and lasts
+`supportWindowBlocks` blocks. Activation at block start requires elapsed notice, support
+from every member of that height’s committee and a change that still applies to the
+committed selection. A change still waiting at the end of its window lapses.
 
 ```swift
 if #available(iOS 15, macOS 12, *) {
@@ -2226,8 +2481,9 @@ let recovery = try await operatorTorii.getPipelineRecovery(height: 42)
 let clock = try await operatorTorii.getTimeStatus()
 ```
 
-`ToriiPipelinePreflightPipeline` exposes the current
-`ivmMaxCyclesUpperBound` and `ivmAdmissionCycleLimit` values. Preflight fee
+`ToriiPipelinePreflightPipeline` exposes the ZK trace ceiling
+`ivmMaxCyclesUpperBound` and decoded instruction limit
+`ivmMaxDecodedInstructions` as `UInt64` values. Preflight fee
 accounts must be exact canonical I105 ids; alias-shaped `name@domain` values
 fail decoding.
 
@@ -2369,7 +2625,8 @@ keeps every other event as a `.data` or `.other` notice, so new event kinds neve
 fail a stream. Statuses are typed from their variant names
 (`PipelineTransactionState`, `ToriiPipelineBlockEvent.Status`); a rejected
 transaction carries a `ToriiTransactionRejectionCode` and a fixed public
-`rejectionReason`. Event filters use the same builder over `ToriiEventFields`,
+`rejectionReason`. The codes `ivm_fault` and `anonymous_ballot` decode as
+`.ivmFault` and `.anonymousBallot`. Event filters use the same builder over `ToriiEventFields`,
 restricted to what subscriptions can match: `==` and `in` combined with `&&` and
 `||`, `!` only over a status equality, and `txBlockHeight.isNull`. Other built
 filters are rejected locally with `invalid_filter`; `streamEvents(filterText:)`
@@ -2475,7 +2732,7 @@ The layout is chosen explicitly and never guessed from payload bytes:
   dense header, truncated input and a checksum mismatch. Decoders written for
   the current layouts refuse a dense frame instead of reading it.
 - A headerless payload's owner names it. The public encoders
-  `AccountAddress.noritoAccountControllerPayload(layout:)` and
+  `AccountAddress.noritoAccountIdPayload(layout:)` and
   `CanonicalNorito.encodeAccountId(_:layout:)` take `layout:`, and so do the
   SDK's internal fee-payment, metadata, executable, transaction-payload and
   signed-transaction codecs that the transaction builders and inspectors use.
@@ -2554,6 +2811,13 @@ outputs and all generated SDK mirrors together; never use Java resources, an arc
 or a retained historical payload as an alternate Swift fixture source.
 
 ### Connect (WalletConnect-style relay)
+
+`ConnectQueueJournal` counts the entire Norito envelope against
+`maxBytesPerQueue`. A live record that exceeds the limit on its own throws
+`ConnectQueueError.overflow` and leaves the stored queue unchanged. A record
+that fits exactly can replace older entries after the journal prunes expired ones.
+Journal handles in the same process serialize operations for each session and
+direction. Separate processes must coordinate access to shared files themselves.
 
 For a qualified deployment carrying complete native execution proofs, construct
 `ConnectClient` with `webSocketFactory: .urlSessionForExecutionProofs()`. This
@@ -2680,7 +2944,23 @@ The Android and JavaScript SDKs use the same seed/attempt mapping, so reconnect 
 
 ### Governance API helpers
 
-`ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals, submit ballots, and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
+For anonymous Parliament, call
+`ToriiClient.draftAnonymousParliamentInstructionV1(_:instructionJSON:expectedFrame:canonicalAuth:)`
+with `.attempts`, `.transitions` or `.credentials`. Supply only public instruction
+JSON and a trusted compact Norito frame from the wallet (for enrollment,
+`registration.nrt`). The SDK checks the exact wire ID and bytes before returning
+the draft. Runtime upgrades use their own signed creator. Keep voter secrets local
+and submit a wallet-produced ballot only through `AnonymousBallotClientV1`.
+It uses an ephemeral session without account credentials, cookies or
+redirects. All three ballot routes request identity encoding and require
+HTTPS by default. Use `allowLocalHTTP: true` only for development with
+exact `localhost`, loopback or an RFC 1918 IPv4 literal. Only a complete
+UTF-8 JSON refusal served as `application/json` within 65,536 bytes can
+supply a stable code. A handled submission has an empty 202 response.
+Confirm inclusion in the whole public board. The choice and tally are
+public. The network origin may be visible.
+
+`ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals and ballots and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
 
 ```swift
 let canonicalAuth = ToriiCanonicalRequestAuth(
@@ -2696,7 +2976,7 @@ let proposal = ToriiGovernanceDeployContractProposalRequest(proposalOperator: ca
                                                                 signer: "ed25519:…",
                                                                 signature: "ed25519:…"
                                                             ))
-let draft = try await torii.submitGovernanceDeployContractProposal(
+let draft = try await torii.draftGovernanceDeployContractProposal(
     proposal,
     canonicalAuth: canonicalAuth
 )
@@ -2724,7 +3004,7 @@ JSON.
 Both V1 ZK submission formats share `GovernanceZkBallotPublicInputs`, whose
 only fields are `root_hint`, `owner`, `amount`, `duration_blocks`, `direction`,
 and `nullifier`. The flat envelope and nested `BallotProof` routes are available
-through `submitGovernanceZkBallotV1` and `submitGovernanceZkBallotProofV1`.
+through `draftGovernanceZkBallotV1` and `draftGovernanceZkBallotProofV1`.
 Plain ballots accept a `UInt64` duration in Swift and encode it as the canonical
 decimal JSON string required by Torii. ZK backend tags are exact non-empty
 tokens: whitespace and control-character variants are rejected before an HTTP
@@ -2746,7 +3026,7 @@ rejects duplicate JSON keys and noncanonical integer tokens. Live network identi
 authorization, bootstrap authentication and committed state remain node checks.
 
 The same helpers are exposed on `IrohaSDK` via convenience methods (for example,
-`sdk.submitGovernancePlainBallot(...)`, `sdk.getGovernanceProposal(idHex:)`). Unlock statistics (`/v1/gov/locks/stats`) accept optional `height` and `referendum_id` filters.
+`sdk.draftGovernancePlainBallot(...)`, `sdk.getGovernanceProposal(idHex:)`). Unlock statistics (`/v1/gov/locks/stats`) accept optional `height` and `referendum_id` filters.
 
 ### Norito RPC helper
 
@@ -2930,10 +3210,11 @@ pairs, including the compact `ChainId` and `TransactionSignature` wrappers.
 
 ## Development commands
 
-- Run the package tests:
+- From the repository root on macOS, build the matching native bridge and run
+  the package tests.
 
   ```bash
-  swift test --package-path IrohaSwift --disable-automatic-resolution
+  python3.12 scripts/test_swift_local.py
   ```
 
 - Render/validate the parity + CI dashboards (uses sample feeds by default):
@@ -2979,41 +3260,109 @@ the modulus, including zero. Commitment and nullifier wrappers each contain
 one scalar field. They have no hash marker, alias tag or issuance timestamp.
 The roster root remains a separate marked Iroha hash.
 
-Account-controller policies retain the full u16 member count (1–65,535). The
-public address constructors and parsers require the ABI-33 Rust address codec
-for complete key and policy admission. Canonical I105 parsers reject surrounding
-Unicode whitespace; unavailable native validation is an
-explicit error. The
-address decoder requires the single canonical count layout, V1 policy version,
-nonzero weights, reachable threshold and members ordered by algorithm name and
-full public-key bytes. `MultisigPolicyBuilder` sorts input members into that
-order and rejects duplicates. Tests use the same canonical account encoder as
-applications.
+Kaigi uses the same [account addresses](#account-addresses) as other instructions.
+Swift parses the 50-byte commitment from I105 text and rejects surrounding
+whitespace. Building an address from a key or policy requires native key
+admission. `MultisigPolicyBuilder` checks the V1 policy, 1–65,535 members,
+positive weights and a positive, reachable threshold. It sorts members by
+algorithm name and public-key bytes and rejects duplicate keys.
 
 `KaigiPrivacyStateV1.decodeCanonicalRecordJSON` reads the full retained record,
 including original host and retained original participant accounts. It checks
 strict scalar/integer JSON, duplicate and unknown fields, effective participant
 limits, lifecycle, roster ownership and reserved leave/end history capacity.
-Arbitrary metadata keeps its own JSON values. Account comparisons retain full
-controllers, including multisig policy, independent of network display prefixes.
+Arbitrary metadata keeps its own JSON values. Account comparisons use the
+domainless ID bytes, independent of the I105 display prefix.
 The redacted Torii application view cannot supply this record. This projection
 does not authenticate a response, recompute the roster root, check canonical
 account ordering, establish rekey authority or verify an authorization proof.
 
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native bridge derives the public outputs, proves the action and verifies the
+proof before the builder returns. Proving blocks, so call it away from the main
+thread.
+
+```swift
+let blinding = try KaigiBlindingV1.generate()
+defer { blinding.close() }
+try savePrivately(blinding.exportCopy()) // leaving needs the same opening
+let participation = try await torii.getKaigiCallParticipation(
+    callID: callID, canonicalAuth: canonicalAuth)
+let join = try KaigiPrivateCallsV1.join(
+    participation.callState(hostID: hostID), blinding: blinding)
+```
+
+`torii` is a `ToriiClient`. Its read is signed by the account and returns only that
+account's standing. A missing call fails with `ToriiClientError.api` status 404 and
+a refused signature with 401 or 403. An account that was rekeyed also passes the
+identity it was created with. Without it the read is refused, and the error carries
+the account that the answer named as `namedAccountID`: the call knows this member as
+that account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `recordUsage` work the same way; only a first join
+needs the `hostID` from the invitation. When `KaigiStaleStateV1.fromRejection`
+recognizes a rejection, the call changed after the proof was made: read the
+participation again and build a new instruction. Every refusal of the native bridge
+is a `KaigiProofErrorV1` with a stable `KaigiProofErrorCodeV1`.
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `setMediaKey`,
+`withdrawMediaKey`, `setTariff`, `fundUsage`, `topUpUsage`, `claimUsage`,
+`refundUsage` and `prune`. A member pays by opening a deposit and signing vouchers
+for the service it received; the host claims with the newest voucher. A closed call
+stays readable for its members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person,
+open a deposit with exactly that tariff and instance, then read the serial number that
+the vouchers name.
+
+```swift
+let view = try await torii.getKaigiCall(callID: callID)
+guard let tariff = view.tariff else { return } // nil until the host has set it
+try await confirmPrice(tariff) // the person agrees to exactly this tariff
+let call = try view.callInstance()
+let key = try KaigiVoucherKeyV1.generate()
+defer { key.close() }
+try savePrivately(key.exportCopy()) // every voucher of this deposit needs the same key
+try await submit(KaigiSessionCallsV1.fundUsage(
+    call, tariff: tariff, voucherKey: key, amount: "12.5"))
+
+let paying = try await torii.getKaigiCallParticipation(
+    callID: callID, canonicalAuth: canonicalAuth)
+guard let deposit = paying.deposit else { return }
+let voucher = try key.sign(
+    KaigiUsageVoucherBodyV1(
+        call: call, payer: paying.originalAccountID, serial: deposit.serial,
+        cumulativeMs: servedMs))
+sendToHost(voucher.frame)
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or
+instance differs from the stored one. A voucher with a wrong serial or instance pays
+nothing. `callInstance()` refuses a call that is not typed.
+`KaigiMediaKeyIdV1.of(publicKey:)` identifies the media key that `setMediaKey` names.
+This SDK does not carry encrypted media: it has no handshakes, rooms or certified
+roster reads.
+
 `KaigiFinalWireFixturesV1.swift` pins all nine transparent instruction forms,
 all five private actions and a complex private create to Rust-owned model
-bytes. Its synthetic proofs are wire fixtures. Proof generation, native bridge
-qualification and four-validator execution require separate evidence. The
-canonical Swift package always requires the real ABI33 NoritoBridge artifact.
+bytes. Its synthetic proofs are wire fixtures. `KaigiPrivateCallsV1Tests` proves
+and verifies every private action over `fixtures/kaigi/private_proofs_v1.json`.
+`KaigiSessionCallsV1Tests` does the same for typed-call instructions and vouchers
+over `fixtures/kaigi/session_instructions_v1.json`.
+Four-validator execution requires separate evidence. The canonical Swift package
+always requires the real exact-ABI NoritoBridge artifact.
 
 `ValidatorStakingNoritoV1` decodes first-release authority generations, epoch
 authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
-`fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, invalid withdrawal hash widths or markers,
-retired reward-plan layouts, invalid fee custody and
-noncanonical quantity decimals. This structural codec
+`fixtures/validator_staking/norito_v1.tsv`, with generations and authorizations of
+BLS-normal and ML-DSA-65 committees; the consumer tests refuse its `refused_*` rows
+and also reject truncated records, malformed peer bindings, empty or all-zero signatures,
+invalid withdrawal hash widths or markers,
+retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
+and noncanonical quantity decimals. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. This structural codec
 does not verify signatures, custody, or committee activation.
 
 The enrollment handle's explicit `abandon` action permanently closes an unused enrollment

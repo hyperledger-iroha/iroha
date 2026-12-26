@@ -18,11 +18,12 @@ pub use receipt::{
     TX_SUBMISSION_RECEIPT_DOMAIN, TransactionSubmissionReceipt, TransactionSubmissionReceiptPayload,
 };
 pub use signed::{
-    AuthorityFeePayment, DEFAULT_TRANSACTION_TIME_TO_LIVE, ExecutionStep, FeeChargeKind,
-    FeeChargeLimit, FeePaymentIntent, FeePaymentIntentError, PrivacySubmissionRefV1,
-    SignedTransaction, SponsorFeePayment, TransactionBuilder, TransactionDomain,
+    AuthorityFeePayment, AuthorizingKeys, BoundAuthorityWitness, CarriedAuthorityWitness,
+    DEFAULT_TRANSACTION_TIME_TO_LIVE, ExecutionStep, FeeChargeKind, FeeChargeLimit,
+    FeePaymentIntent, FeePaymentIntentError, PrivacySubmissionRefV1, ReferencedKeys,
+    ReferencedMembers, SignedTransaction, SponsorFeePayment, TransactionBuilder, TransactionDomain,
     TransactionEntrypoint, TransactionPayload, TransactionResult, TransactionResultInner,
-    TransactionSignature,
+    TransactionSignature, fee_metered_bytes, fee_metered_draft_bytes,
 };
 pub use signed_attachments::{
     ActionAuthorityBindingV1, ActionIntentV1, ActionInvocationBindingV1, ActionOperationV1,

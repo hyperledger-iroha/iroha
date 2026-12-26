@@ -35,12 +35,16 @@ TIMERS = f"{CORE}/machine/timers.rs"
 DRIVER = f"{NODE}/driver/mod.rs"
 INGRESS = f"{NODE}/driver/ingress.rs"
 INTAKE = f"{CORE}/machine/intake.rs"
+PREPARE_REPLAY = f"{CORE}/machine/prepare_replay.rs"
 CRYPTO = f"{CORE}/crypto.rs"
 MESSAGE = f"{CORE}/message.rs"
 PREIMAGE = f"{CORE}/preimage.rs"
 PERSIST = f"{NODE}/driver/persist.rs"
+LANE_RUNNER = f"{NODE}/lanes/runner.rs"
+LANE_STARTUP = f"{NODE}/lanes/runner/startup.rs"
 EXEC = f"{NODE}/driver/exec.rs"
 EXECUTOR = f"{NODE}/executor.rs"
+TAIRA_RESUME = f"{NODE}/certified_chain/taira_resume.rs"
 PUBLICATION = f"{NODE}/executor/publication.rs"
 PREPARATION = f"{NODE}/executor/preparation.rs"
 REPLAY = f"{NODE}/executor/replay.rs"
@@ -57,18 +61,35 @@ _BINDINGS = {
     f"{CORE}/lib.rs": ("pub mod api;", "mod machine;", "pub mod prepare_admission;", "pub mod crypto;", "pub mod safety;",
                        "pub mod topology;", "pub mod types;", "pub mod message;", "pub mod preimage;"),
     MESSAGE: ("vote_content! { Vote, Qc }",),
-    MACHINE: ("mod intake;", "mod timeout;", "mod timers;", "mod restart;", "mod votes;", "mod proposal;", "mod round;", "mod sync;", "mod control;"),
+    MACHINE: ("mod intake;", "mod prepare_replay;", "mod timeout;", "mod timers;", "mod restart;", "mod votes;", "mod proposal;", "mod round;", "mod sync;", "mod control;"),
     SYNC: ("use super::{Core, MAX_WANTS, Via, Want};",),
     f"{CORE}/types.rs": ("pub type ValidatorIndex = u32;", "mod control_witness;",
                          "pub use control_witness::{ControlWitness, MAX_CONTROL_WITNESS_BYTES};"),
     "crates/iroha_core/src/lib.rs": ("#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod sumeragi;",),
-    f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;", "pub mod executor;"),
+    f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;", "pub mod executor;", "pub mod lanes;"),
+    f"{NODE}/lanes/mod.rs": ("pub mod runner;", "pub mod step;"),
+    LANE_RUNNER: ("mod startup;",),
     EXECUTOR: ("pub(crate) mod publication;", "mod preparation;", "mod replay;"),
     DRIVER: ("pub mod ingress;", "pub mod barrier;", "pub mod persist;", "pub mod exec;", "mod startup;", "pub mod serve;", "mod node_gate;"),
 }
 
 # Every model renderer in this group supplies the complete method definition.
 _RULES = {
+    "replayThreshold": (TYPES, None, "pub const fn fault_threshold("),
+    "replayQuorum": (TYPES, None, "pub const fn quorum("),
+    "replaySlots": (f"{CORE}/api.rs", None, "pub(crate) const fn prepare_replay_slots("),
+    "replayBound": (f"{CORE}/api.rs", "Footprint", "pub fn bound(n: usize,"),
+    "replayFootprint": (MACHINE, "Core", "fn footprint("),
+    "replayRecover": (PREPARE_REPLAY, "Core", "pub(super) fn recover_prepare("),
+    "replayRetain": (PREPARE_REPLAY, "Core", "pub fn retain_first_prepare("),
+    "replayStored": (PREPARE_REPLAY, "Core", "fn stored_prepare("),
+    "replayAck": (DRIVER, "Kernel", "fn acknowledge_dispatched_prepare("),
+    "replayDispatch": (PREPARE_REPLAY, "Core", "pub fn dispatched_prepare("),
+    "replayAccept": (PREPARE_REPLAY, "Core", "pub fn acknowledge_prepare("),
+    "replayRequest": (PREPARE_REPLAY, "Core", "pub fn request_prepare_replay("),
+    "replayRetire": (PREPARE_REPLAY, "Core", "pub(super) fn retire_prepare_replay("),
+    "replayIntake": (PREPARE_REPLAY, "Core", "pub(super) fn receive_prepare_replay("),
+    "replayBroadcast": (PREPARE_REPLAY, "Core", "pub(super) fn replay_prepare("),
     "bitmapGet": (TYPES, "Bitmap", "pub fn get(&self, index: ValidatorIndex) -> bool"),
     "bitmapCount": (TYPES, "Bitmap", "pub fn count_ones(&self)"),
     "bitmapIndexOf": (TYPES, None, "pub(crate) fn index_of(position: usize)"),
@@ -85,6 +106,7 @@ _RULES = {
     "executorPrepareCall": (EXECUTOR, "StateExecutor", "fn prepare_with_origin( &mut self, block: &AvailableBody, commit_qc:"),
     "executorParentApplied": (EXECUTOR, EXECUTOR_WORKER, "fn parent_applied("),
     "executorPublicationPending": (EXECUTOR, EXECUTOR_WORKER, "fn publication_pending("),
+    "executorPublicationHashes": (kura_append.WITNESSED, "WitnessedBlock", "pub(super) fn publication_hashes("),
     "executorStage": (kura_append.STORE, "Staging", "pub fn stage("),
     "executorAdmission": (EXECUTOR, None, "fn require_body_admission("),
     "executorCall": (EXECUTOR, "StateExecutor", "fn call<T>("),
@@ -190,6 +212,8 @@ _BINDING_TOKENS = {
     "qcHashDomain": (PREIMAGE, 'pub const TAG_QC: &[u8] = b"sumeragi/qc";'),
     "blockHashDomain": (PREIMAGE, 'pub const TAG_BLOCK: &[u8] = b"sumeragi/block";'),
     "platformUnix": (f"{FS}/lib.rs", '#[cfg(unix)] #[path = "unix.rs"] mod platform;'),
+    "windowsOwner": (f"{FS}/lib.rs", "#[cfg(windows)] pub mod windows;"),
+    "platformWindows": (f"{FS}/lib.rs", "#[cfg(windows)] use windows as platform;"),
     "platformApple": (f"{FS}/unix.rs", '#[cfg(target_vendor = "apple")] #[path = "apple_sync.rs"] pub(super) mod apple_sync;'),
     "barrierCommand": (f"{FS}/apple_sync.rs", "const F_BARRIERFSYNC: i32 = 85;"),
     "recordExtension": (RECORDS, 'const RECORD_EXTENSION: &str = "record";'),
@@ -205,7 +229,12 @@ _WORKER_NEW = """fn new(driver: Driver<N, R, B, K, C, E>, config: DriverConfig, 
 # filesystem and worker scheduling are interfaces to the proofs.
 _WIRING = {
     "restartReplayRange": (f"{NODE}/node.rs", None, "fn prepare_with_checkpoint_writer_inner("),
+    "restartGenesis": (f"{NODE}/node.rs", None, "fn prepare_genesis("),
     "restartReplayState": (f"{NODE}/node.rs", None, "fn prepare_restored("),
+    # An isolated replay must retain the copied lane root and a certified successor.
+    "restartArchivedSuffix": (f"{NODE}/node.rs", "IsolatedSource", "fn admits_archived_suffix("),
+    "restartCurrentIdentity": (f"{NODE}/node.rs", None, "fn restored_current_identity("),
+    "restartTairaIdentity": (f"{NODE}/node.rs", None, "fn restored_taira_identity("),
     "restartReplayWorker": (REPLAY, "impl Worker<'_>", "fn replay_with_encoder("),
     "restartReplayRetire": (REPLAY, "impl Worker<'_>", "fn retire_completed_replay("),
     "routeSyncBuffer": (SYNC, "Core", "pub(super) fn process_sync_buffer("),
@@ -225,6 +254,10 @@ _WIRING = {
     "qcDigestEntry": (MESSAGE, "Qc", "pub fn digest(&self, crypto:"),
     "qcDigest": (PREIMAGE, None, "pub fn qc_digest("),
     "qcDigestPreimage": (PREIMAGE, None, "pub fn qc_digest_preimage("),
+    "executorInstance": (TAIRA_RESUME, None, "pub(crate) fn authenticated_instance("),
+    "executorRoot": (TAIRA_RESUME, None, "pub(crate) fn authenticated_root("),
+    "executorTaira": (TAIRA_RESUME, None, "pub(super) fn taira_context("),
+    "executorArchiveWire": (TAIRA_RESUME, None, "fn check_archived_wire("),
     "executorVerifyPrepared": (EXECUTOR, EXECUTOR_WORKER, "fn verify_prepared_certificate("),
     "executorWorkerOrigin": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_origin( &mut self, block: &AvailableBody, qc:"),
     "executorEncoder": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_with_encoder("),
@@ -305,9 +338,25 @@ _WIRING = {
     "nativePrepareSigner": (f"{NODE}/crypto.rs", None, "impl Signer for KeyPairSigner {"),
     "certifiedFor": (f"{CORE}/machine/proposal.rs", "Core", "pub(super) fn certified_results("),
     "admissionCheck": (f"{CORE}/prepare_admission.rs", "ExecutionAdmission", "pub fn check("),
+    "verifyPrepareVote": (f"{CORE}/safety.rs", "SafetyRecord", "fn verifies_prepare("),
     "verifyPrepareSignature": (f"{CORE}/safety.rs", "SafetyRecord", "pub fn prepare_signature_verifies("),
     "restoreRound": (RESTART, "Core", "pub(super) fn restore_round("),
+    "laneCreation": (f"{NODE}/lanes/step.rs", None, "fn create("),
+    "spawnLanes": (LANE_RUNNER, "LaneRunner", "pub fn spawn(inputs: LaneRunnerInputs)"),
+    "laneBoot": (LANE_RUNNER, "LaneRunner", "fn new(inputs: LaneRunnerInputs) -> std::io::Result<Self>"),
+    "laneReconcile": (LANE_RUNNER, "Inner", "fn reconcile(self: &Arc<Self>)"),
+    "laneEligible": (LANE_STARTUP, "Inner", "fn startup_eligible("),
+    "prepareLane": (LANE_STARTUP, "Inner", "fn prepare_lane("),
+    "laneProvenance": (LANE_STARTUP, None, "fn may_seed_lane("),
+    "installRecords": (PERSIST, None, "pub fn install_records<R: RecordStore + ?Sized>("),
+    "installUnderLock": (PERSIST, None, "pub(in crate::sumeragi) fn install_records_with<R: RecordStore + ?Sized>("),
+    "reconcileStore": (PERSIST, None, "pub fn reconcile_store_id<R: RecordStore + ?Sized>("),
     "startNode": (f"{NODE}/node.rs", "Prepared", "pub fn start<N: Net + 'static>(self,"),
+    "guardSigningKey": (f"{NODE}/node.rs", None, "pub(in crate::sumeragi) fn guard_signing_key("),
+    "bindSigningKey": (NODE_GATE, "NodeGate", "pub(in crate::sumeragi) fn bind_signing_key("),
+    "keyContradicted": (NODE_GATE, "NodeGate", "pub(super) fn contradicted("),
+    "commitContradiction": (NODE_GATE, "NodeGate", "pub(super) fn commit_contradiction("),
+    "closeNodeGate": (NODE_GATE, "NodeGate", "pub(crate) fn close("),
     "driverNew": (DRIVER, _BACKEND_IMPL.format(owner="Driver"), "pub fn new("),
     "driverSpawn": (DRIVER, _BACKEND_IMPL.format(owner="Driver"), "pub fn spawn("),
     "spawn": (STARTUP, None, "pub fn spawn<N, R, B, K, C, E>("),
@@ -334,18 +383,37 @@ _WIRING = {
     "openWithFaults": (RECORDS, "FileRecordStore", "pub fn open_with_faults("),
     "instanceDir": (RECORDS, "FileRecordStore", "pub fn instance_dir("),
     "recordName": (RECORDS, "FileRecordStore", "pub fn record_name("),
+    "contradictionPath": (RECORDS, "FileRecordStore", "fn contradiction_path("),
+    "markContradiction": (RECORDS, "FileRecordStore", "pub(in crate::sumeragi) fn mark_contradiction("),
+    "checkSigningKey": (RECORDS, "FileRecordStore", "pub(in crate::sumeragi) fn check_signing_key("),
     "durableDir": (RECORDS, "FileRecordStore", "fn durable_dir("),
     "createDir": (RECORDS, None, "pub fn create_dir_durable("),
     "atomicWrite": (RECORDS, None, "pub fn write_atomic("),
     "syncDir": (RECORDS, None, "pub fn sync_dir("),
     "syncFile": (f"{FS}/lib.rs", None, "pub fn sync_file_before_rename("),
     "appleSync": (f"{FS}/apple_sync.rs", None, "pub(crate) fn before_rename("),
+    "appleBarrierOrFlush": (f"{FS}/apple_sync.rs", None, "fn barrier_or_flush("),
     "appleBarrier": (f"{FS}/apple_sync.rs", None, "fn barrier(file:"),
+    # Windows maps the same staged head, tail, file flush, rename and directory
+    # barrier to the shared NTFS writer. Pin the dispatch and actual handle operations
+    # as well as the record-store adapter whose fault events exercise that order.
+    "observedWrite": (f"{FS}/lib.rs", "OwnerDirectory", "pub fn write_atomic_observed("),
+    "windowsWrite": (f"{FS}/windows.rs", "Directory", "pub(super) fn write_atomic_observed("),
+    "windowsStage": (f"{FS}/windows.rs", "Directory", "pub(super) fn write_atomic_from_staging_observed("),
+    "windowsOpen": (f"{FS}/windows.rs", None, "fn open_file("),
+    "windowsPath": (f"{FS}/windows.rs", None, "fn wide_path("),
+    "windowsRename": (f"{FS}/windows.rs", None, "fn rename_handle("),
+    "windowsRenamePolicy": (f"{FS}/windows.rs", None, "fn rename_handle_with_policy("),
+    "windowsSync": (f"{FS}/windows.rs", "Directory", "pub(super) fn sync("),
+    "windowsSyncLink": (f"{FS}/windows.rs", None, "fn sync_retained_directory_link("),
+    "windowsBarrier": (f"{FS}/windows.rs", None, "fn sync_directory_metadata("),
 }
 
 # These are the reviewed lint/derive attributes directly on the selected item.
 # A cfg on the item, its impl, or the file module path changes its ownership check.
 _ATTRIBUTES = {
+    "installRecords": "#[allow(clippy::too_many_arguments)]",
+    "installUnderLock": "#[allow(clippy::too_many_arguments)]",
     "restartReplayRange": '#[expect(clippy::result_large_err, reason = "Retain the original typed local refusal.")]',
     "restartBlank": "#[allow(clippy::too_many_lines)]",
     "headerHashChunks": "#[must_use]",
@@ -370,12 +438,17 @@ _ATTRIBUTES = {
 # Each match arm is a complete brace-delimited token group. The surrounding
 # pinned item fixes its outer match, evaluation order and reachability.
 _ARMS = {
+    "replayRound": ("messageIntake", "round => {"),
+    "replayRefusal": ("poll", "if self.custody.refused() != self.replay_refusals {"),
+    "replayWrite": ("poll", "if let Some((seq, mut write)) = self.persist.next(now) {"),
     "crashReplayResult": ("restartReplayWorker", "match self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay)? {"),
     "routeRestoreCandidate": ("installRestart", "if let Some(record) = recommit_candidate(&records, t) && (self.config(record.height).is_some() || !Self::record_has_round_certificates(record)) {"),
     "feedbackLoop": ("runLoop", "if let Some(event) = kernel.next_input(now) {"),
     "feedbackHalted": ("handleCore", "if self.halted.is_some() {"),
     "feedbackRecovery": ("handleCore", "Event::PublicationRecoveryRequired { height } => {"),
     "executorPrepareDispatch": ("executorServe", "Request::Prepare(block, qc, origin, reply) => {"),
+    "executorPreparePending": ("executorPrepareInner", "if let Some(pending) = &self.pending_commit {"),
+    "executorAcquireJournal": ("executorPrepareInner", "if hashes.is_none() {"),
     "executorResultMismatch": ("executorPrepareInner", "if live.result != qc.result {"),
     "executorEncodeParts": ("executorPrepareInner", """for (slot, part) in [
         (header_wire, super::commitment::CertificatePart::Header(block.header()),),
@@ -398,7 +471,7 @@ _ARMS = {
     "completeFailure": ("complete", "Err(write) => {"),
 }
 
-for key in ("restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
+for key in ("guardSigningKey", "restartGenesis", "restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
             "executorOperations", "executorAdmission", "executorWorkerCommit", "executorCommitWith", "executorCommitInner",
             "executorFinish", "executorPrepareInner"):
     _ATTRIBUTES[key] = _ATTRIBUTES["applyRecoveryRefusal"]
@@ -423,7 +496,14 @@ def _item(text, code, key, path, owner, declaration):
     attr = _ATTRIBUTES.get(key, "")
     # read_body expects the first body brace after the supplied *prefix*.
     prefix = declaration.removesuffix("{").rstrip()
-    if key in {"lanePop", "wireLimits", "wireEncode", "noticeEpochFollows", "noticeConfigFollows", "blockHeaderHash", "qcDigestEntry"}:
+    if path == kura_append.VALID:
+        # The builder and ValidBlock both implement try_sign. Require the
+        # unconditional valid module and the method in its declared impl.
+        module = read_body(text, code, "pub(crate) mod valid", None, path)
+        masked = _source_code(module)
+        start = masked.index("{") + 1
+        item = read_body(module[start:-1], masked[start:-1], _source_code(f"{attr} {prefix}"), owner, path)
+    elif key in {"lanePop", "wireLimits", "wireEncode", "noticeEpochFollows", "noticeConfigFollows", "blockHeaderHash", "qcDigestEntry"}:
         # The file has another method of the same name and signature. Require the
         # single unconditional owner first, then the single method inside that impl.
         impl = read_body(text, code, f"impl {owner}", None, path)
@@ -604,6 +684,7 @@ def sources(root: Path = ROOT):
     rules["voteFooter"] = record_vote[vote.start():record_vote.rindex("}")]
     rules["prepareSigner"] = items["defaultPrepare"]
     rules["admissionCheck"] = items["admissionCheck"]
+    rules["verifyPrepareVote"] = items["verifyPrepareVote"]
     rules["verifyPrepareSignature"] = items["verifyPrepareSignature"]
     rules["recordSnapshot"] = items["persist"]
     restore = items["restoreRound"]
@@ -670,6 +751,15 @@ def sources(root: Path = ROOT):
     if start is None:
         raise ValueError("missing first write of staged bytes")
     rules["fileOrder"] = atomic[start.start():atomic.rindex("}")]
+    # Records stage in their destination directory. A second, different staging
+    # parent is never used by this adapter.
+    native = items["windowsStage"]
+    code = _source_code(native)
+    first = list(re.finditer(_token_pattern("before(AtomicWriteStep::WriteHead,"), code))
+    last = list(re.finditer(_token_pattern("self.sync()?;"), code))
+    if len(first) != 1 or len(last) != 1 or first[0].start() >= last[0].start():
+        raise ValueError("expected one NTFS write through its directory barrier")
+    rules["windowsFileOrder"] = native[first[0].start():last[0].end()]
     return rules, pins
 
 

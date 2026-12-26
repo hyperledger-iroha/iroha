@@ -15,7 +15,8 @@ use crate::managed::{
     },
     service_bootstrap::{ManagedServiceBootstrap, authorization::GeneratedBootstrapAuthorization},
     stream_token_custody::{
-        bootstrap_test_support::NativeEnrollmentReads, renewal_tests::wait_until,
+        bootstrap_test_support::NativeEnrollmentReads,
+        renewal_tests::{paced_interval_ms, wait_until},
     },
 };
 use iroha_core::state::StateReadOnly as _;
@@ -30,8 +31,9 @@ use iroha_wallet::operations::NativePreparationPhase;
 use std::{collections::BTreeMap, num::NonZeroU64, path::PathBuf};
 use zeroize::Zeroizing;
 
-/// One parent startup's budget in this fixture; each startup takes its own.
-const STARTUP_BUDGET: Duration = Duration::from_secs(300);
+/// One parent startup's budget in this fixture; each startup takes its own. The first one also
+/// waits for its body to expire, which takes up to two minutes on a slow host.
+const STARTUP_BUDGET: Duration = Duration::from_secs(600);
 
 #[test]
 fn expired_initial_body_uses_fresh_parent_authorization_and_preserves_original_native_custody() {
@@ -114,6 +116,9 @@ fn assert_native_fee(
         .expect("actual native fee settlement");
     receipt.validate_for_network_input(input, height).unwrap();
     assert_eq!(receipt.schedule.instruction_count, instruction_count as u64);
+    // The prerequisite already established these authorities. No controller write
+    // may be charged against reserve, configure or the recovered enrollment.
+    assert_eq!(native.bootstrap_controller_gas[&height], 0);
     assert_eq!(receipt.schedule.gas_used, gas);
     assert!(receipt.fee_amount <= *options.max_total_fees.get(&receipt.fee_asset_id).unwrap());
     assert_eq!(
@@ -130,6 +135,7 @@ fn assert_native_fee(
 // second startup traverses native retained finality on the ordinary test-thread stack.
 #[inline(never)]
 fn prepare_expired_initial(temporary: &tempfile::TempDir) -> ExpiredInitial {
+    let started = Instant::now();
     let ports = crate::managed::LocalnetPorts::reserve().unwrap();
     let prepared = crate::localnet::prepare_localnet_at(
         "initial-body-retirement",
@@ -160,6 +166,7 @@ fn prepare_expired_initial(temporary: &tempfile::TempDir) -> ExpiredInitial {
     drop(owner);
     assert_eq!(native.chain.commit(vec![log]), vec![true]);
     assert_eq!(native.chain.height(), 2);
+    let setup = started.elapsed();
     drop(ports);
     // The original parent authorizes all prerequisites with one immutable fee intent.
     // SetSorafsReservePolicy, custody Configure and custody Enroll each meter 128 gas.
@@ -229,10 +236,12 @@ fn prepare_expired_initial(temporary: &tempfile::TempDir) -> ExpiredInitial {
     assert_eq!(state.control().next_sequence, 1);
     assert!(state.control().active_head.is_none());
     let now = now_ms().unwrap();
+    // The body and its wallet request are both retained before the signing deadline.
+    let signing_ms = paced_interval_ms(3_000, setup);
     let short = ManagedCustodyEnrollmentInterval {
         issued_at_unix_ms: now,
-        expires_at_unix_ms: now + 6_000,
-        deadline_unix_ms: now + 3_000,
+        expires_at_unix_ms: now + signing_ms + 3_000,
+        deadline_unix_ms: now + signing_ms,
     };
     assert!(short.expires_at_unix_ms - short.issued_at_unix_ms < policy.max_validity_ms);
     let unsigned = owner
@@ -277,7 +286,10 @@ fn prepare_expired_initial(temporary: &tempfile::TempDir) -> ExpiredInitial {
     );
     assert!(!old_wallet.join("payload.json").exists());
     assert!(!old_wallet.join("operation.json").exists());
-    wait_until(short.expires_at_unix_ms, Duration::from_secs(8));
+    wait_until(
+        short.expires_at_unix_ms,
+        Duration::from_millis(signing_ms + 5_000),
+    );
     let peers = UnavailablePeers::start(&prepared);
     let expired = owner
         .recover_enroll_selected_if_present(

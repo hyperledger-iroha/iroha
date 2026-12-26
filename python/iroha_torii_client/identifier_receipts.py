@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import base64
 import binascii
-import hashlib
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
+
+from ._account_id import AccountIdLayoutError, encode_account_id_norito
 
 
 def _require_exact_non_empty_string(value: Any, context: str) -> str:
@@ -21,21 +22,6 @@ def _require_exact_non_empty_string(value: Any, context: str) -> str:
         raise ValueError(f"{context} must not contain surrounding whitespace")
     return value
 
-
-_IDENTIFIER_COMPACT_ALGORITHM_TAGS = {
-    0x01: 0,  # Ed25519
-    0x04: 1,  # secp256k1
-    0x03: 2,  # BLS normal
-    0x05: 3,  # BLS small
-    0x02: 4,  # ML-DSA
-    0x0A: 5,  # GOST R 34.10-2012 256 A
-    0x0B: 6,  # GOST R 34.10-2012 256 B
-    0x0C: 7,  # GOST R 34.10-2012 256 C
-    0x0D: 8,  # GOST R 34.10-2012 512 A
-    0x0E: 9,  # GOST R 34.10-2012 512 B
-    0x0F: 10,  # SM2
-    0x10: 11,  # ML-DSA-87
-}
 
 _IDENTIFIER_PUBLIC_KEY_MULTICODEC = {
     0xED: "ed25519",
@@ -393,28 +379,12 @@ def _identifier_account_id_payload(
     if "@" in literal:
         raise ValueError("payload.account_id must be a canonical I105 account id")
     canonical = decode_i105(literal)
-    if len(canonical) < 4:
-        raise ValueError("payload.account_id contains an invalid account address payload")
-    controller_tag = canonical[1]
-    if controller_tag != 0:
-        raise ValueError(
-            "payload.account_id multisig controllers are not supported by this verifier"
-        )
-    curve_id = canonical[2]
-    key_len = canonical[3]
-    public_key = canonical[4:]
-    if len(public_key) != key_len:
-        raise ValueError("payload.account_id contains an invalid single-key controller")
+    # Every account class is a 50-byte ID, so a multisig account is encoded like
+    # any other (specs/account_id_commitment.md section 2.3).
     try:
-        compact_tag = _IDENTIFIER_COMPACT_ALGORITHM_TAGS[curve_id]
-    except KeyError as exc:
-        raise ValueError(
-            f"payload.account_id uses unsupported public-key curve {curve_id}"
-        ) from exc
-    public_key_payload = _identifier_byte_vec(bytes((compact_tag,)) + public_key)
-    return _identifier_u32(0, "payload.account_id.controller") + _identifier_sized_field(
-        public_key_payload
-    )
+        return encode_account_id_norito(canonical)
+    except AccountIdLayoutError as error:
+        raise ValueError(f"payload.account_id is not an account ID: {error}") from error
 
 
 def _identifier_normalize_attestation(attestation: Any) -> Dict[str, Any]:
@@ -475,6 +445,8 @@ def _identifier_decode_varint(data: bytes, offset: int, context: str) -> Tuple[i
         value |= (byte & 0x7F) << shift
         index += 1
         if (byte & 0x80) == 0:
+            if data[offset:index] != _identifier_compact_length(value):
+                raise ValueError(f"{context} contains a noncanonical multihash varint")
             return value, index
         shift += 7
         if shift > 63:
@@ -488,7 +460,11 @@ def _identifier_decode_public_key(value: Any, context: str) -> Tuple[str, bytes]
     multihash_literal = literal
     if ":" in literal:
         prefix, multihash_literal = literal.split(":", 1)
+        if not prefix:
+            raise ValueError(f"{context} has an empty algorithm prefix")
         prefixed_algorithm = prefix.lower()
+    if any(char.isspace() for char in multihash_literal):
+        raise ValueError(f"{context} multihash must not contain whitespace")
     if multihash_literal.startswith(("0x", "0X")):
         raise ValueError(f"{context} must be a bare multihash hex literal")
     if len(multihash_literal) % 2 != 0:
@@ -513,20 +489,6 @@ def _identifier_decode_public_key(value: Any, context: str) -> Tuple[str, bytes]
     ):
         raise ValueError(f"{context} algorithm prefix does not match the multihash payload")
     return algorithm, payload
-
-
-def _identifier_iroha_prehash(message: bytes) -> bytes:
-    digest = bytearray(hashlib.blake2b(message, digest_size=32).digest())
-    digest[-1] |= 1
-    return bytes(digest)
-
-
-def _identifier_verify_ed25519(public_key: bytes, message: bytes, signature: bytes) -> bool:
-    try:
-        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
-    except (InvalidSignature, ValueError):
-        return False
-    return True
 
 
 def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
@@ -595,16 +557,26 @@ def encode_identifier_resolution_receipt_attestation(attestation: Mapping[str, A
     )
 
 
+def _identifier_authority_key(policy: Mapping[str, Any], role: str) -> Optional[bytes]:
+    if policy.get(role) is None:
+        return None
+    algorithm, key = _identifier_decode_public_key(policy[role], "policy." + role)
+    if algorithm != "ml-dsa-87" or len(key) != 2592 or not any(key):
+        return None
+    return key
+
+
 def verify_identifier_resolution_receipt(
     receipt: Mapping[str, Any],
     policy_summary: Mapping[str, Any],
     *,
     decode_i105: Callable[[str], bytes],
 ) -> bool:
-    """Verify a signed identifier-resolution receipt against a policy summary.
+    """Verify the ML-DSA-87 resolver signature with a trusted policy summary.
 
-    Proof attestations are intentionally not accepted here; they require an
-    external verifier bound to the declared proof backend.
+    This authenticates the full compact payload. Callers must separately verify
+    the opening, any phone attestation, current policy and expiry. Proof
+    attestations require an external verifier bound to the proof backend.
     """
 
     receipt_record = _require_mapping(receipt, "identifier resolution receipt")
@@ -627,18 +599,41 @@ def verify_identifier_resolution_receipt(
         raise RuntimeError(
             "verify_identifier_resolution_receipt: proof attestations require an external verifier"
         )
-    algorithm, public_key = _identifier_decode_public_key(
-        policy.get("resolver_public_key"),
-        "policy.resolver_public_key",
-    )
-    if algorithm != "ed25519":
-        raise RuntimeError(
-            f"verify_identifier_resolution_receipt: {algorithm} verification is not available in the Python SDK"
-        )
+    public_key = _identifier_authority_key(policy, "resolver_public_key")
+    opening_key = _identifier_authority_key(policy, "output_opening_public_key")
     signed_payload = encode_identifier_resolution_receipt_payload(
         payload,
         decode_i105=decode_i105,
     )
-    prehash = _identifier_iroha_prehash(signed_payload)
     signature = _identifier_hex_bytes(attestation["signature"], "receipt.attestation.signature")
-    return _identifier_verify_ed25519(public_key, prehash, signature)
+    execution = payload["execution"]
+    opening = payload["opening"]
+    program_id = policy.get("program_id")
+    if (
+        public_key is None
+        or opening_key is None
+        or policy.get("active") is not True
+        or policy.get("backend") != "hkdf-sha3-512-prf-v1"
+        or execution["backend"] != policy["backend"]
+        or execution["verification_mode"] != "signed"
+        or execution["program_id"] != program_id
+        or opening["payload"]["program_id"] != program_id
+        or len(_identifier_exact_hex_bytes(opening["signature"], "payload.opening.signature")) != 4627
+        or len(signature) != 4627
+    ):
+        return False
+    phone = (policy_id == "phone#retail", program_id == "phone_retail",
+             policy.get("normalization") == "phone_e164")
+    if policy_id.startswith("phone#") or any(phone):
+        attestor = _identifier_authority_key(policy, "phone_retail_attestor_public_key")
+        if not all(phone) or attestor is None or attestor in (public_key, opening_key):
+            return False
+    elif policy.get("phone_retail_attestor_public_key") is not None:
+        return False
+    try:
+        MLDSA87PublicKey.from_public_bytes(public_key).verify(
+            signature, b"iroha.identifier.resolution.v1\x00" + signed_payload
+        )
+    except (InvalidSignature, ValueError):
+        return False
+    return True

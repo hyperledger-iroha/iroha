@@ -1,5 +1,7 @@
 target
 /target
+# Cross-image output staging must start empty. Keep the workspace's nested bins crates.
+/bins
 **/target
 .git
 .cache

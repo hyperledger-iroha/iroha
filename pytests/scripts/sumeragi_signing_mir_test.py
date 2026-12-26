@@ -38,12 +38,12 @@ def mutate_item(mir, method, old, new):
     ("try_prepare::{closure#1}", "_3 = Eq(move _4, move _5);", "_3 = Ne(move _4, move _5);"),
     # Rewire both calls and the incoming Some/None join, preserving operand definitions.
     ("try_commit", "PERSIST_AFTER_CAST", ""),
-    ("record_vote", "((*_85).8: std::option::Option<types::Signature>) = move _80;",
-                    "((*_85).8: std::option::Option<types::Signature>) = const std::option::Option::<Signature>::None;"),
+    ("record_vote", "bb52: {\n        _135 = const false;\n        ((*_88).8: std::option::Option<types::signatures::IndividualWire>) = move _81;",
+                    "bb52: {\n        _135 = const false;\n        ((*_88).8: std::option::Option<types::signatures::IndividualWire>) = const std::option::Option::<IndividualWire>::None;"),
     ("persist", "_16 = <SafetyRecord as Clone>::clone(move _17)", "_16 = unreviewed_snapshot(move _17)"),
     ("sign_timeout::{closure#3}", "_3 = Gt(copy _2, move _4);", "_3 = Ge(copy _2, move _4);"),
     ("record_vote", "resume;", "unrecognized_cleanup();"),
-    ("try_prepare", "bb52: {\n        unreachable;", "bb53: {\n        return;\n    }\n\n    bb52: {\n        unreachable;"),
+    ("try_prepare", "bb54: {\n        unreachable;", "bb55: {\n        return;\n    }\n\n    bb54: {\n        unreachable;"),
     ("build_timeout::{closure#0}", "((*_2).4: u64)", "((*_2).3: u64)"),
 ])
 def test_check_rejects_mir_change(signing_mir, monkeypatch, method, old, new):
@@ -77,9 +77,13 @@ machine::Core::persist | loan Core.safety, loan SafetyRecord.high_tc, loan Safet
 machine::Core::send | construct Action::Send
 message::TimeoutVote::clone | construct TimeoutVote
 message::TimeoutVote::try_deserialize | construct TimeoutVote
+message::Vote::clone | construct Vote
 message::Vote::try_deserialize | construct Vote
 message::WireMessage::clone | construct WireMessage::Timeout, construct WireMessage::Vote
 message::WireMessage::try_deserialize | construct WireMessage::Timeout, construct WireMessage::Vote
+prepare_replay::Core::replay_prepare | construct WireMessage::Vote
+prepare_replay::Core::retain_first_prepare | write SafetyRecord.first_prepare
+prepare_replay::Core::stored_prepare | construct Vote
 proposal::Core::try_prepare | call cast_vote, loan Core.safety, write SafetyRecord.prepare, write SafetyRecord.prepare_signature
 propose::Core::propose_block | loan Core.safety, write SafetyRecord.proposal, write SafetyRecord.proposal_signature
 propose::Core::send_proposal | loan Core.safety, write SafetyRecord.proposal_signature
@@ -172,14 +176,17 @@ def test_build_timeout_rejects_changed_signed_fields(signing_mir, owner, origina
         signing.generate_build_timeout(changed)
 
 @pytest.mark.parametrize(("old", "new"), [
-    ("_19 = &((*_1).8: std::option::Option<types::Signature>);",
-     "_19 = &((*_1).6: std::option::Option<types::Signature>);"),
+    ("_19 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);",
+     "_19 = &((*_1).6: std::option::Option<types::signatures::IndividualWire>);"),
     ("_23 = &((*_1).10: std::option::Option<message::Qc>);",
      "_23 = &((*_1).4: std::option::Option<message::Qc>);"),
     ("proposal_signature: move _14, prepare: move _16, prepare_signature: move _18",
      "proposal_signature: move _18, prepare: move _16, prepare_signature: move _14"),
-    ("drop(_22) -> [return: bb13, unwind terminate(cleanup)];",
-     "drop(_22) -> [return: bb14, unwind terminate(cleanup)];"),
+    ("first_prepare: move _26", "first_prepare: move _18"),
+    ("drop(_24) -> [return: bb14, unwind terminate(cleanup)];",
+     "drop(_24) -> [return: bb15, unwind terminate(cleanup)];"),
+    ("drop(_22) -> [return: bb15, unwind terminate(cleanup)];",
+     "drop(_22) -> [return: bb16, unwind terminate(cleanup)];"),
 ])
 def test_clone_mutations_fail_check(signing_mir, monkeypatch, old, new):
     item = signing.reader.method(signing_mir, "crates/iroha_sumeragi/src/safety.rs", "clone",

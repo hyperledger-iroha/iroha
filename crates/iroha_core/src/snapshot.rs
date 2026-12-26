@@ -50,6 +50,9 @@ pub(crate) mod checkpoint_store;
 pub mod checkpoints;
 mod errors;
 mod startup_recovery;
+/// Offline extraction of the certified first current Taira State, before commissioning.
+pub mod taira_candidate;
+pub mod taira_genesis;
 /// Transfer retained checkpoint bytes with body-independent certified history.
 pub mod transfer;
 pub use startup_recovery::StartupRecovery;
@@ -115,6 +118,12 @@ pub(crate) enum SnapshotCaptureError {
     /// Checked checkpoint serialization refused its byte cap or allocation.
     #[error("bounded checkpoint serialization failed: {0}")]
     BoundedEncoding(norito::json::BoundedJsonError),
+    /// The next block's beacon election also reads the block before this one.
+    #[error("a snapshot at height {height} could not apply the beacon election in the next block")]
+    ElectionPredecessor {
+        /// Committed height that the writer skips.
+        height: usize,
+    },
     /// Canonical snapshot encoding or projection was rejected.
     #[error("invalid canonical State snapshot encoding: {0}")]
     #[cfg(test)]
@@ -140,6 +149,7 @@ impl From<SnapshotCaptureError> for crate::state::MergeLedgerCommitError {
                 Self::StateView(crate::state::StateViewError::Runtime(*error))
             }
             error @ (SnapshotCaptureError::Selection(_)
+            | SnapshotCaptureError::ElectionPredecessor { .. }
             | SnapshotCaptureError::BoundedEncoding(_)) => {
                 Self::ExecutionStatePublication(error.to_string())
             }
@@ -248,9 +258,46 @@ impl CapturedStateSnapshot {
     ) -> Result<Self, SnapshotCaptureError> {
         Self::capture_with_observer_and_releases(releases, || {})
     }
+    /// Capture a rolling snapshot, refusing a height that no restart could continue from.
+    fn capture_restorable(
+        releases: &mut crate::state::StateViewReleases<'_>,
+    ) -> Result<Self, SnapshotCaptureError> {
+        Self::capture_with_encoder(
+            releases,
+            || {},
+            |state, view| {
+                if crate::sumeragi::pq_beacon::next_block_applies_election(view) {
+                    return Err(SnapshotCaptureError::ElectionPredecessor {
+                        height: view.block_hashes.len(),
+                    });
+                }
+                Self::encode(state, view)
+            },
+        )
+    }
     fn capture_with_observer_and_releases(
         releases: &mut crate::state::StateViewReleases<'_>,
         after_serialization: impl FnOnce(),
+    ) -> Result<Self, SnapshotCaptureError> {
+        Self::capture_with_encoder(releases, after_serialization, Self::encode)
+    }
+    fn encode(
+        state: &State,
+        view: &crate::state::StateView<'_>,
+    ) -> Result<String, SnapshotCaptureError> {
+        // TODO: Bound the ordinary snapshot serializer's allocation while
+        // preserving the exact JSON encoding.
+        let mut json = String::new();
+        serialize_state_snapshot(state, view, &mut json)?;
+        Ok(json)
+    }
+    fn capture_with_encoder(
+        releases: &mut crate::state::StateViewReleases<'_>,
+        after_serialization: impl FnOnce(),
+        encode: impl FnOnce(
+            &State,
+            &crate::state::StateView<'_>,
+        ) -> Result<String, SnapshotCaptureError>,
     ) -> Result<Self, SnapshotCaptureError> {
         let state = releases.state();
         let publication = state.view_publication_release();
@@ -268,10 +315,7 @@ impl CapturedStateSnapshot {
             }
             error => SnapshotCaptureError::Read(error),
         })?;
-        // TODO: Bound the serializer's allocation while preserving the exact JSON
-        // encoding. The existing writer resource limits run after this allocation.
-        let mut json = String::new();
-        serialize_state_snapshot(state, &view, &mut json)?;
+        let json = encode(state, &view)?;
         after_serialization();
         let after = state.state_view_generation();
         if generation != after || !after.is_multiple_of(2) {
@@ -1125,6 +1169,14 @@ impl SnapshotMaker {
                 Err(TryWriteError::Capture(error)) if error.is_observation_changed() => {
                     iroha_logger::debug!(%error, "Deferring snapshot until a stable State observation is available");
                 }
+                Err(TryWriteError::Capture(SnapshotCaptureError::ElectionPredecessor {
+                    height,
+                })) => {
+                    iroha_logger::debug!(
+                        height,
+                        "Keeping the previous snapshot until the next block applies its beacon election"
+                    );
+                }
                 Err(TryWriteError::CommitEvidenceResourceDeferred { height, reason }) => {
                     iroha_logger::debug!(height, %reason, "Deferring snapshot until original commit-evidence resources are available");
                     self.commit_evidence_refusal = Some(reason);
@@ -1447,6 +1499,23 @@ struct BoundSnapshotFile {
     bytes_sha256: Option<[u8; 32]>,
     max_bytes: u64,
 }
+impl BoundSnapshotFile {
+    /// Flush the bound original on a checkpoint retry without granting write access to readers.
+    fn sync_all(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+            let directory =
+                iroha_fs::OwnerDirectory::open(self.path.parent().ok_or_else(invalid)?)?;
+            directory.sync_regular_file(
+                self.path.file_name().ok_or_else(invalid)?,
+                iroha_fs::FileSnapshot::of(&self.handle, false)?,
+            )
+        }
+        #[cfg(not(windows))]
+        self.handle.sync_all()
+    }
+}
 #[derive(Clone, Debug)]
 enum BoundSnapshotDestination {
     Absent,
@@ -1620,24 +1689,36 @@ fn sync_snapshot_directory(
     path: &Path,
     expected_identity: StableSnapshotFileIdentity,
 ) -> Result<(), TryReadError> {
+    // Keep the entire NTFS path pinned while checking the expected generation and
+    // issuing the directory metadata barrier. A Windows file reader cannot fsync a directory.
+    #[cfg(windows)]
+    let directory = iroha_fs::OwnerDirectory::open(path)
+        .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
     if direct_snapshot_directory_identity(path)? != expected_identity {
         return Err(TryReadError::SnapshotBindingChanged(path.to_path_buf()));
     }
-    let file =
-        std::fs::File::open(path).map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
-    let opened_before = secure_file_metadata::from_file(&file)
+    #[cfg(windows)]
+    directory
+        .sync()
         .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
-    if !opened_before.is_dir() || stable_file_identity(&opened_before) != expected_identity {
-        return Err(TryReadError::SnapshotBindingChanged(path.to_path_buf()));
-    }
-    file.sync_all()
-        .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
-    let opened_after = secure_file_metadata::from_file(&file)
-        .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
-    if !opened_after.is_dir()
-        || stable_file_identity(&opened_after) != expected_identity
-        || direct_snapshot_directory_identity(path)? != expected_identity
+    #[cfg(not(windows))]
     {
+        let file = std::fs::File::open(path)
+            .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
+        let check = || {
+            let opened = secure_file_metadata::from_file(&file)
+                .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
+            if !opened.is_dir() || stable_file_identity(&opened) != expected_identity {
+                return Err(TryReadError::SnapshotBindingChanged(path.to_path_buf()));
+            }
+            Ok(())
+        };
+        check()?;
+        file.sync_all()
+            .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
+        check()?;
+    }
+    if direct_snapshot_directory_identity(path)? != expected_identity {
         return Err(TryReadError::SnapshotBindingChanged(path.to_path_buf()));
     }
     Ok(())
@@ -2576,6 +2657,17 @@ fn validate_snapshot_json_resources(
         .map_err(|_| TryReadError::Serialization(json::Error::InvalidUtf8))?;
     SnapshotJsonBudgetScanner::new(input, policy).scan()
 }
+
+/// Use startup's byte and structural limits for a local Taira migration candidate.
+/// No header, signed owner or execution authority follows from this scan.
+pub(crate) fn validate_taira_snapshot_resources(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES.get()
+        && validate_snapshot_json_resources(bytes, SnapshotResourcePolicy::default()).is_ok_and(
+            |summary| summary.has_space_directory_manifests && summary.block_hash_count.is_some(),
+        )
+}
+
 fn snapshot_object_field_raw<'a>(
     object: &'a str,
     wanted: &str,
@@ -3081,9 +3173,9 @@ fn verify_snapshot_root_identity(
     )
 }
 
-/// A local snapshot signature authenticates cache bytes, not execution of its World: the
-/// decoder authenticates a positive-height World against the certified parent World state
-/// root of its successor block before any caller can use it (E56).
+/// A local snapshot signature authenticates cache bytes, not execution. The decoder keeps a
+/// positive-height State as a claim until [`State::authenticate_restored_keyed_state`] rebuilds
+/// its keyed root and matches the parent State root that its certified successor binds (E56).
 fn verify_snapshot_restore_preflight(
     input: &str,
     block_hash_count: Option<usize>,
@@ -3096,7 +3188,7 @@ fn verify_snapshot_restore_preflight(
     Ok(())
 }
 
-/// Only the certified successor of a positive-height snapshot authenticates its World, so a
+/// Only the certified successor of a positive-height snapshot authenticates its State, so a
 /// snapshot at the Kura tip cannot be restored; refuse it before reading its payload.
 fn require_certified_successor(
     manifest: &EmergencyFastSnapshotManifestV1,
@@ -3446,6 +3538,12 @@ where
     }
     verify_signature_hex(signature_hex, &bundle_digest, verification_key)?;
     require_certified_successor(&fast_manifest, block_count)?;
+    kura.verify_taira_migration_snapshot(
+        fast_manifest.committed_height,
+        fast_manifest.tip_hash,
+        signed_payload_digest,
+    )
+    .map_err(TryReadError::InvalidSnapshotBoundary)?;
     let payload = read_bound_snapshot_payload(&generation.payload, read_buffer_budget)?.0;
     let bytes = payload.as_slice();
     let bytes_len = bytes.len();
@@ -3568,6 +3666,16 @@ where
         return Err(TryReadError::SnapshotGenerationInvalid {
             path: generation.snapshot_directory.join(SNAPSHOT_FILE_NAME),
             reason: format!("snapshot state activates a light-client profile: {unavailable}"),
+        });
+    }
+    // A checkpoint is retained at whatever height the committed policy names, and that can be
+    // the block before a beacon election. Such a State cannot apply the election, so startup
+    // continues with an older generation instead of failing replay on every restart.
+    if matches!(purpose, SnapshotRestorePurpose::Startup)
+        && crate::sumeragi::pq_beacon::next_block_applies_election(&state.view())
+    {
+        return Err(TryReadError::ElectionPredecessorRequired {
+            snapshot_height: snapshot_height_u64,
         });
     }
     // Runtime configuration is a semantic check on the newly decoded, still-isolated state. Canonicality was enforced while each
@@ -3872,13 +3980,17 @@ where
 fn snapshot_publication_error(context: &str, error: impl std::fmt::Display) -> TryWriteError {
     TryWriteError::PublicationIntegrity(format!("{context}: {error}"))
 }
+#[cfg(windows)]
+type SnapshotPointerTemp = iroha_fs::StagedOutputFile;
+#[cfg(not(windows))]
+type SnapshotPointerTemp = tempfile::NamedTempFile;
+
 fn create_synced_snapshot_temp(
     store_dir: &Path,
     directory_identity: StableSnapshotFileIdentity,
-    label: &str,
     bytes: &[u8],
     max_bytes: u64,
-) -> Result<(tempfile::NamedTempFile, BoundSnapshotFile), TryWriteError> {
+) -> Result<(SnapshotPointerTemp, BoundSnapshotFile), TryWriteError> {
     if direct_snapshot_directory_identity(store_dir)
         .map_err(|error| snapshot_publication_error("verify snapshot directory", error))?
         != directory_identity
@@ -3888,18 +4000,25 @@ fn create_synced_snapshot_temp(
             "snapshot directory identity changed",
         ));
     }
+    #[cfg(not(windows))]
     let mut temp = tempfile::Builder::new()
-        .prefix(&format!(".snapshot-{label}-"))
+        .prefix(".snapshot-current-")
         .tempfile_in(store_dir)
         .map_err(|error| TryWriteError::IO(error, store_dir.to_path_buf()))?;
-    temp.as_file_mut()
-        .write_all(bytes)
+    #[cfg(windows)]
+    let mut temp = iroha_fs::OwnerDirectory::open(store_dir)
+        .and_then(|directory| directory.stage_output(SNAPSHOT_CURRENT_FILE_NAME))
+        .map_err(|error| TryWriteError::IO(error, store_dir.to_path_buf()))?;
+    temp.write_all(bytes)
         .map_err(|error| TryWriteError::IO(error, temp.path().to_path_buf()))?;
-    temp.as_file_mut()
-        .flush()
+    temp.flush()
         .map_err(|error| TryWriteError::IO(error, temp.path().to_path_buf()))?;
+    #[cfg(not(windows))]
     temp.as_file()
         .sync_data()
+        .map_err(|error| TryWriteError::IO(error, temp.path().to_path_buf()))?;
+    #[cfg(windows)]
+    temp.sync_all()
         .map_err(|error| TryWriteError::IO(error, temp.path().to_path_buf()))?;
     let Some((binding, readback)) = bind_snapshot_file(temp.path(), max_bytes)
         .map_err(|error| snapshot_publication_error("bind snapshot temp", error))?
@@ -4568,12 +4687,143 @@ fn publish_generation_directory_noreplace(
     .map_err(std::io::Error::from)
 }
 #[cfg(windows)]
-fn publish_generation_directory_noreplace(
-    generations_dir: &Path,
-    staging_dir: &Path,
-    generation_name: &str,
+fn move_snapshot_directory_noreplace(
+    source: &Path,
+    source_identity: StableSnapshotFileIdentity,
+    destination: &Path,
+    parent_identity: StableSnapshotFileIdentity,
+    artifacts: impl IntoIterator<Item = BoundSnapshotFile>,
 ) -> std::io::Result<()> {
-    std::fs::rename(staging_dir, generations_dir.join(generation_name))
+    use iroha_fs::{FileSnapshot, OwnerDirectory, PublishMode};
+    use std::io::{Error, ErrorKind};
+
+    let changed = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            "snapshot directory or artifact changed",
+        )
+    };
+    let invalid = |error: TryReadError| match error {
+        TryReadError::IO(original, _) => original,
+        other => Error::new(ErrorKind::InvalidData, other.to_string()),
+    };
+    let parent = destination.parent().ok_or_else(changed)?;
+    let name = destination.file_name().ok_or_else(changed)?;
+    let original = OwnerDirectory::open(source)?;
+    let target = OwnerDirectory::open(parent)?;
+    let check = |path: &Path| -> std::io::Result<()> {
+        if direct_snapshot_directory_identity(path).map_err(invalid)? != source_identity
+            || direct_snapshot_directory_identity(parent).map_err(invalid)? != parent_identity
+            || !snapshot_generation_has_exact_artifact_inventory(path).map_err(invalid)?
+        {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    // NTFS refuses directory moves with any open descendants. Keep the directory
+    // pinned and bind every original child to its exact snapshot and digest before
+    // releasing its reader. No new file may stand in for an authenticated original.
+    let mut files = artifacts.into_iter();
+    let mut expected = Vec::with_capacity(checkpoint_store::ARTIFACTS.len());
+    for artifact in checkpoint_store::ARTIFACTS {
+        let file = files.next().ok_or_else(changed)?;
+        verify_bound_snapshot_file_metadata_at(&source.join(artifact), &file).map_err(invalid)?;
+        expected.push((
+            artifact,
+            FileSnapshot::of(&file.handle, false)?,
+            file.max_bytes,
+            file.bytes_sha256.ok_or_else(changed)?,
+        ));
+    }
+    if files.next().is_some() {
+        return Err(changed());
+    }
+    drop(files);
+    check(source)?;
+    let moved = if source.parent() == Some(parent) {
+        original.rename_to_sibling(name, PublishMode::CreateNew)?
+    } else {
+        original
+            .move_no_replace(&target, name)
+            .map_err(Error::other)?
+            .into_directory()?
+    };
+    check(destination)?;
+    for (artifact, snapshot, limit, digest) in expected {
+        let file =
+            bind_snapshot_file_handle(&destination.join(artifact), limit)?.ok_or_else(changed)?;
+        if FileSnapshot::of(&file.handle, false)? != snapshot || file.bytes_sha256 != Some(digest) {
+            return Err(changed());
+        }
+    }
+    moved.revalidate()?;
+    target.revalidate()?;
+    check(destination)
+}
+#[cfg(all(test, windows))]
+#[test]
+fn native_snapshot_moves_keep_exact_artifacts_and_refuse_occupied_names() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join("staging");
+    let occupied = root.path().join("occupied");
+    let pending = root.path().join("pending");
+    let retained = root.path().join("retained");
+    for path in [&staging, &occupied, &retained] {
+        std::fs::create_dir(path).unwrap();
+    }
+    for name in checkpoint_store::ARTIFACTS {
+        std::fs::write(staging.join(name), name).unwrap();
+    }
+    let identity = |path: &Path| direct_snapshot_directory_identity(path).unwrap();
+    let original = identity(&staging);
+    let existing = identity(&occupied);
+    let bind = |path: &Path| {
+        checkpoint_store::ARTIFACTS.map(|name| {
+            bind_snapshot_file_handle(&path.join(name), 64)
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let publish = |destination: &Path, files| {
+        move_snapshot_directory_noreplace(
+            &staging,
+            original,
+            destination,
+            identity(root.path()),
+            files,
+        )
+    };
+    assert_eq!(
+        publish(&occupied, bind(&staging)).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(identity(&occupied), existing);
+    let stale = bind(&staging);
+    let payload = staging.join(SNAPSHOT_FILE_NAME);
+    std::fs::rename(&payload, root.path().join("original")).unwrap();
+    std::fs::write(&payload, SNAPSHOT_FILE_NAME).unwrap();
+    assert!(publish(&pending, stale).is_err());
+    assert!(!pending.exists());
+
+    publish(&pending, bind(&staging)).unwrap();
+    assert_eq!(identity(&pending), original);
+    let destination = retained.join("1-2");
+    move_snapshot_directory_noreplace(
+        &pending,
+        original,
+        &destination,
+        identity(&retained),
+        bind(&pending),
+    )
+    .unwrap();
+    assert!(!pending.exists());
+    assert_eq!(identity(&destination), original);
+    for name in checkpoint_store::ARTIFACTS {
+        assert_eq!(
+            std::fs::read(destination.join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
 }
 #[cfg(not(any(
     target_vendor = "apple",
@@ -4815,7 +5065,18 @@ fn publish_immutable_snapshot_generation(
     ];
     sync_snapshot_directory(&staging_dir, snapshot_identity)
         .map_err(|error| snapshot_publication_error("sync staging generation", error))?;
-    match publish_generation_directory_noreplace(&generations_dir, &staging_dir, digest_hex) {
+    #[cfg(windows)]
+    let publication = move_snapshot_directory_noreplace(
+        &staging_dir,
+        snapshot_identity,
+        &snapshot_directory,
+        generations_dir_identity,
+        artifacts,
+    );
+    #[cfg(not(windows))]
+    let publication =
+        publish_generation_directory_noreplace(&generations_dir, &staging_dir, digest_hex);
+    match publication {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return bind_existing_snapshot_generation_for_write(
@@ -4836,6 +5097,7 @@ fn publish_immutable_snapshot_generation(
     drop(staging);
     sync_snapshot_directory(&generations_dir, generations_dir_identity)
         .map_err(|error| snapshot_publication_error("sync generations directory", error))?;
+    #[cfg(not(windows))]
     for (binding, name) in artifacts.iter().zip([
         SNAPSHOT_FILE_NAME,
         SNAPSHOT_DIGEST_FILE_NAME,
@@ -4882,7 +5144,6 @@ fn publish_snapshot_current_pointer(
     let (pointer_temp, pointer_binding) = create_synced_snapshot_temp(
         store_dir,
         store_dir_identity,
-        "current",
         &pointer_bytes,
         SNAPSHOT_CURRENT_MAX_BYTES,
     )?;
@@ -4970,12 +5231,21 @@ fn publish_snapshot_current_pointer(
             error,
         ));
     }
-    let persisted = pointer_temp
-        .persist(&pointer_path)
-        .map_err(|error| TryWriteError::IO(error.error, pointer_path.clone()))?;
-    persisted
-        .sync_all()
+    // The admitted predecessor and concurrent snapshot readers still hold the
+    // old original. NTFS needs a handle-based replacement that preserves them.
+    #[cfg(windows)]
+    pointer_temp
+        .publish()
         .map_err(|error| TryWriteError::IO(error, pointer_path.clone()))?;
+    #[cfg(not(windows))]
+    {
+        let persisted = pointer_temp
+            .persist(&pointer_path)
+            .map_err(|error| TryWriteError::IO(error.error, pointer_path.clone()))?;
+        persisted
+            .sync_all()
+            .map_err(|error| TryWriteError::IO(error, pointer_path.clone()))?;
+    }
     verify_bound_snapshot_file_at(&pointer_path, &pointer_binding)
         .map_err(|error| snapshot_publication_error("verify current pointer", error))?;
     sync_snapshot_directory(store_dir, store_dir_identity)
@@ -5100,7 +5370,7 @@ fn try_write_snapshot_with_limit_and_policy(
                 let _publication_guard = SNAPSHOT_PUBLICATION_LOCK.lock();
                 // TODO: Add a `Write`-backed Norito JSON sink so production can emit this
                 // canonical payload directly into the authenticated staging descriptor.
-                let captured = CapturedStateSnapshot::capture_with_releases(&mut read_releases)
+                let captured = CapturedStateSnapshot::capture_restorable(&mut read_releases)
                     .map_err(TryWriteError::Capture)?;
                 try_write_snapshot_payload_with_limit_locked(
                     state,
@@ -5201,6 +5471,13 @@ fn try_write_snapshot_payload_with_limit_locked(
         ));
     }
     ensure_snapshot_commit_evidence(state, &geometry_checkpoint, &identity)?;
+    let digest_bytes: [u8; 32] = Sha256::digest(snapshot_bytes).into();
+    // Bind the very first current payload before signing or publishing it.
+    // Later generations still need their own authenticated native execution.
+    state
+        .kura()
+        .verify_taira_migration_snapshot(state_height, identity.tip, digest_bytes)
+        .map_err(TryWriteError::PublicationIntegrity)?;
     let mut store_builder = std::fs::DirBuilder::new();
     store_builder.recursive(true);
     #[cfg(unix)]
@@ -5214,7 +5491,6 @@ fn try_write_snapshot_payload_with_limit_locked(
     let store_dir = store_dir.as_ref();
     let directory_identity = direct_snapshot_directory_identity(store_dir)
         .map_err(|error| snapshot_publication_error("bind snapshot directory", error))?;
-    let digest_bytes: [u8; 32] = Sha256::digest(snapshot_bytes).into();
     let digest_vec = digest_bytes.to_vec();
     let digest_hex = hex::encode(&digest_vec);
     let merkle = SnapshotMerkleMetadata::from_bytes(snapshot_bytes, merkle_chunk_size);
@@ -5299,6 +5575,34 @@ pub(crate) fn try_write_snapshot(
         iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES,
     )
 }
+/// Publish the current State at any height, as the committed checkpoint policy does.
+#[cfg(test)]
+pub(crate) fn write_snapshot_at_any_height(
+    state: &State,
+    store_dir: impl AsRef<Path>,
+    signing_key: &KeyPair,
+    merkle_chunk_size: NonZeroUsize,
+) -> Result<(), TryWriteError> {
+    let captured = CapturedStateSnapshot::capture(state).map_err(TryWriteError::Capture)?;
+    let _publication_guard = SNAPSHOT_PUBLICATION_LOCK.lock();
+    try_write_snapshot_payload_with_limit_locked(
+        state,
+        store_dir,
+        signing_key,
+        (
+            merkle_chunk_size,
+            iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES,
+            SnapshotResourcePolicy::default(),
+        ),
+        captured.json.as_bytes(),
+        captured.identity,
+        &AllocationBudget::new(
+            iroha_config::parameters::defaults::snapshot::MAX_READ_BUFFER_BYTES.get(),
+        ),
+        true,
+    )
+    .map(|_| ())
+}
 struct DurableSnapshotGeometryCheckpoint {
     chain_id: ChainId,
     network_id: NetworkId,
@@ -5326,7 +5630,15 @@ fn ensure_snapshot_commit_evidence(
             "serialized native tip differs from its original State generation".into(),
         ));
     }
+    let taira = state.kura().taira_origin().is_some()
+        || identity.network_id.as_bytes()
+            == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
     if checkpoint.height == 0 {
+        if taira {
+            return Err(failure(
+                "Taira requires a current certified snapshot".into(),
+            ));
+        }
         if identity.native_tip.is_some() || identity.native_tip_undo.is_some() {
             return Err(failure(
                 "empty snapshot cannot carry native execution authority".into(),
@@ -5341,6 +5653,30 @@ fn ensure_snapshot_commit_evidence(
         return Err(failure(
             "snapshot height/hash differs from its original native execution".into(),
         ));
+    }
+    // A current genesis reader cannot authenticate the original archived
+    // bodies. A missing archive on this network must fail closed.
+    if taira {
+        return checkpoint
+            .native_tip
+            .verify_taira_write(
+                &state.ivm_execution_budget(),
+                &identity.chain_id,
+                &identity.network_id,
+                &checkpoint.block_hashes,
+                state.kura(),
+            )
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
+                    failure(reason)
+                }
+                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                    TryWriteError::CommitEvidenceResourceDeferred {
+                        height: checkpoint.height,
+                        reason,
+                    }
+                }
+            });
     }
     if state.kura().checkpoint_prefix_height() == Some(checkpoint.height) {
         let portable = state
@@ -6123,6 +6459,32 @@ mod native_snapshot_publication_tests {
     }
 
     #[test]
+    fn taira_write_rejects_current_only_history_without_the_original_archive() {
+        use iroha_data_model::sumeragi_finality::pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1};
+
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        chain.commit(Vec::new());
+        let mut captured = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        let mut checkpoint = geometry_checkpoint_from_snapshot(captured.json.as_bytes()).unwrap();
+        ensure_snapshot_commit_evidence(chain.state(), &checkpoint, &captured.identity).unwrap();
+
+        // Even matching tip and undo from a fully certified current-format
+        // history cannot authorize an original Taira network claim.
+        captured.identity.network_id = NetworkId::from_genesis_hash(
+            HashOf::from_untyped_unchecked(Hash::from_marked_bytes(TAIRA_NETWORK_ID_V1).unwrap()),
+        );
+        captured.identity.chain_id = ChainId::from(TAIRA_CHAIN_ID_V1);
+        checkpoint.network_id = captured.identity.network_id;
+        checkpoint.chain_id = captured.identity.chain_id.clone();
+        assert!(matches!(
+            ensure_snapshot_commit_evidence(chain.state(), &checkpoint, &captured.identity),
+            Err(TryWriteError::CommitEvidence { reason, .. })
+                if reason.contains("original strict archive")
+        ));
+    }
+
+    #[test]
     fn decoded_tip_claim_cannot_replace_original_execution_capture() {
         let mut chain =
             CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
@@ -6145,6 +6507,15 @@ mod world_through_selection_tests {
         test_catalog,
     };
 
+    /// The World member of the profile-owned generic carrier backing. It belongs to no native
+    /// addition, and every baseline leaves it uninstalled until a change set installs the
+    /// generic profile.
+    fn generic_backing() -> &'static str {
+        crate::runtime::catalog::generic_carriers::STORAGE_OWNER
+            .strip_prefix("world.")
+            .expect("the generic backing is a World field")
+    }
+
     #[test]
     fn a_snapshot_leaves_out_the_world_members_its_selection_does_not_install() {
         let names = |json: &str| -> Vec<String> {
@@ -6164,13 +6535,14 @@ mod world_through_selection_tests {
             &mut written,
         )
         .expect("write the baseline World");
-        let release_added: Vec<String> = crate::runtime::release_catalog()
+        let mut release_added: Vec<String> = crate::runtime::release_catalog()
             .expect("release catalog")
             .additions
             .iter()
             .flat_map(|addition| addition.storage.keys())
             .map(|field| field.trim_start_matches("world.").to_owned())
             .collect();
+        release_added.push(generic_backing().to_owned());
         assert_eq!(
             names(&written),
             names(&full)
@@ -6197,7 +6569,7 @@ mod world_through_selection_tests {
                 .collect();
             let expected: Vec<String> = names(&full)
                 .into_iter()
-                .filter(|key| !added.contains(&key.as_str()))
+                .filter(|key| !added.contains(&key.as_str()) && key != generic_backing())
                 .collect();
             assert_eq!(
                 names(&written),
@@ -6228,11 +6600,16 @@ mod world_through_selection_tests {
                 &mut written,
             )
             .expect("write a World before its nested addition activates");
-            let (full, written) = (members(&full), members(&written));
+            // The uninstalled generic carrier backing stays out at the top level as well.
+            let full: Vec<(String, String)> = members(&full)
+                .into_iter()
+                .filter(|(key, _)| key != generic_backing())
+                .collect();
+            let written = members(&written);
             assert_eq!(
                 written.iter().map(|(key, _)| key).collect::<Vec<_>>(),
                 full.iter().map(|(key, _)| key).collect::<Vec<_>>(),
-                "every top-level member stays, in canonical order"
+                "every other top-level member stays, in canonical order"
             );
             for ((key, before), (_, after)) in full.iter().zip(&written) {
                 if key != "triggers" {

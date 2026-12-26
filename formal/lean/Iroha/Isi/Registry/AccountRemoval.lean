@@ -25,7 +25,9 @@ def numeric : Slice State LifecycleRetirement.State where
 
 /-- `retail_fee::close_account`: nothing without an effective policy; otherwise settle the
 wallet and, when it was open, record its closure with a zero balance. -/
-def close (c : Reopen.PolicySource) (a : AccountId) : Prog Maintenance Unit :=
+def close (c : Reopen.PolicySource) (a : AccountId) : Prog Maintenance Unit := do
+  let w ← view
+  require (!w.fam.amx.retained a) .policy
   match c.registry with
   | none => pure ()
   | some _ => do
@@ -33,7 +35,7 @@ def close (c : Reopen.PolicySource) (a : AccountId) : Prog Maintenance Unit :=
     match reg.effective c.height c.now with
     | none => pure ()
     | some p => do
-      Reopen.settleKnown c (reg.prices.map Reopen.price) ⟨a,p.asset,.global⟩
+      Reopen.settleKnown c (reg.prices.map Reopen.price) (w.fam.amx.paymentAsset a p.asset)
       let w ← view
       match ← Alias.readResult (w.fam.wallets a) with
       | none => pure ()
@@ -145,7 +147,7 @@ theorem erase_within (ks) : (LifecycleRetirement.eraseKeys ks).Within budget := 
 theorem closing_within (w a) : (closing w a).Within budget :=
   Prog.Within.mono (c := Effects.transfers) (c' := budget) (fun _ => rfl) (fun _ => rfl)
     (by intro e; cases e <;> simp [Effects.transfers,budget,Effects.allows])
-    (Prog.Within.lift _ (close_within ..))
+    (Prog.Within.lift _ (close_within _ _))
 
 theorem teardown_within (a) : (teardown a).Within budget := by
   unfold teardown

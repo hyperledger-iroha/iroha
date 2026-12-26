@@ -8,6 +8,8 @@ mod borrowed_payload;
 mod encoding;
 #[cfg(feature = "bls")]
 pub use allocation::PrepaidBlsSignatureError;
+#[cfg(feature = "pqc")]
+pub use allocation::PrepaidMlDsaSignatureError;
 pub use allocation::{ChargedSignature, SignatureAllocationError};
 #[cfg(feature = "bls")]
 pub use bls::BlsSigningError;
@@ -22,6 +24,10 @@ pub(crate) mod ed25519;
 #[cfg(feature = "gost")]
 pub(crate) mod gost;
 pub(crate) mod mldsa;
+#[cfg(all(feature = "bls", feature = "pqc"))]
+pub mod mldsa_consensus;
+#[cfg(feature = "pqc")]
+pub mod mldsa_settlement;
 pub(crate) mod secp256k1;
 #[cfg(feature = "sm")]
 pub(crate) mod sm;
@@ -366,11 +372,8 @@ impl Signature {
     /// Fails if the message doesn't pass verification
     pub fn verify(&self, public_key: &PublicKey, payload: &[u8]) -> Result<(), Error> {
         let algorithm = public_key.try_algorithm()?;
-        if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
-            algorithm
-                .require_implementation(crate::CryptoOperation::VerifySignature)
-                .map_err(Error::UnsupportedImplementation)?;
-        }
+        admission::require_verifier(algorithm, self.payload())
+            .map_err(admission::SignatureVerificationError::into_error)?;
         #[cfg(feature = "bls")]
         {
             let (algorithm, key_bytes) = public_key.try_to_bytes()?;
@@ -532,6 +535,15 @@ fn visit_signature_payload_elements(
         }
         if end != bytes.len() {
             return Err(ncore::Error::LengthMismatch);
+        }
+        return Ok(());
+    }
+    // All visitors here only copy or compare bytes. No visitor changes the field
+    // ceiling or layout, so identical one-byte prefixes share one ceiling check.
+    let body = bytes.get(offset..).ok_or(ncore::Error::LengthMismatch)?;
+    if let Some(elements) = ncore::inspect_framed_byte_elements(body, count) {
+        for (index, byte) in elements.enumerate() {
+            visit(index, byte);
         }
         return Ok(());
     }
@@ -1234,6 +1246,37 @@ mod tests {
             Signature::try_from_bytes(&[0x11u8; 64]).expect("nonzero signature payload");
         assert_eq!(signature.payload(), &[0x11u8; 64]);
     }
+    #[test]
+    fn signature_element_walk_keeps_the_original_prefix_on_late_refusal() {
+        for flags in [0, ncore::header_flags::COMPACT_LEN] {
+            let _flags = ncore::DecodeFlagsGuard::enter(flags);
+            let header = if flags == 0 { 8 } else { 1 };
+            let mut bytes = 4_u64.to_le_bytes().to_vec();
+            for byte in [7, 9, 0, 8] {
+                bytes.extend_from_slice(&1_u64.to_le_bytes()[..header]);
+                bytes.push(byte);
+            }
+            let (count, offset) = signature_payload_geometry(&bytes).unwrap();
+            let mut out = [0xff; 4];
+            assert_eq!(count, out.len());
+            decode_signature_payload_elements(&bytes, offset, &mut out).unwrap();
+            assert_eq!(out, [7, 9, 0, 8]);
+            let limits = ncore::DecodeLimits::new(4, 1, 4, 4, 0);
+            for index in 0..count {
+                let mut malformed = bytes.clone();
+                malformed[offset + index * (header + 1)] = 2;
+                let mut prefix = [0xff; 4];
+                let error = ncore::with_decode_limits(limits, || {
+                    decode_signature_payload_elements(&malformed, offset, &mut prefix)
+                })
+                .unwrap_err();
+                assert!(error.is_decode_resource_limit());
+                assert_eq!(&prefix[..index], &out[..index]);
+                assert!(prefix[index..].iter().all(|&byte| byte == 0xff));
+            }
+        }
+    }
+
     #[test]
     fn canonical_unpacked_signature_decode_uses_exact_fallible_storage() {
         let payload = [0x11_u8; 64];

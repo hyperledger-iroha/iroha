@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Import a prepared Taira release or invoke its verified native operator tools.
 
-Requires Python 3.11+, local Git/GPG and the explicitly pinned MacStadium SSH
-routes. The Linux receiver requires root, Git, GPG and an existing private runtime
-root. Only signed public source, four executables and public receipts cross SSH.
+Requires Python 3.11+, Git, the selected GPG or OpenSSH verifiers and the
+pinned OVH SSH route. The x86_64 Linux receiver requires noninteractive sudo
+to root, Git, the source signature verifier and an existing private runtime root. Only signed public
+source, all release executables and public receipts cross SSH.
 Import never activates services. Explicit --native-plan delegates one operation
 to imported iroha/kagami; native code alone owns deployment and recovery.
 Guest credential files are passed as descriptors, never read by this transport.
@@ -25,24 +26,43 @@ import platform
 import re
 import select
 import signal
-import shlex
 import shutil
 import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 import types
 
 sys.dont_write_bytecode = True
-from release_artifact_contract import LINUX_GNU_TARGETS, linux_gnu_elf_matches_target
+# Load the release helpers only after checking the local controller signature.
+TARGET = "x86_64-unknown-linux-gnu"
+PROVIDER = "ovh"
+IDENTITIES = {"controller_commit", "controller_signer", "expected_commit", "expected_signer"}
+SIGNER = re.compile(r"(?:[0-9A-F]{40}|[0-9A-F]{64}|SHA256:[A-Za-z0-9+/]{43})")
 SCHEMA = "taira.release-transfer.v1"
 RESULT_SCHEMA = "taira.release-transfer.completed.v1"
-NAMES = ("iroha3d_taira", "iroha", "sorafs-node", "kagami")
-PACKAGES = ("irohad", "iroha_cli", "sorafs_node", "iroha_kagami")
+# The receiver loads only signed bootstrap modules. Keep the producer's
+# ordered package identities here so it can check the receipt independently.
+BINARIES = (
+    ("iroha3d_taira", "irohad"),
+    ("iroha", "iroha_cli"),
+    ("sorafs-node", "sorafs_node"),
+    ("kagami", "iroha_kagami"),
+    ("attachment_sanitizer", "iroha_torii"),
+    ("iroha-taira-connect", "iroha_torii"),
+    ("taira_bootle_lantern_broker", "irohad"),
+    ("sorafs_governance_dag", "irohad"),
+    ("sorafs_external_software_signer", "irohad"),
+)
+NAMES, PACKAGES = zip(*BINARIES)
 PROOF_NAMES = tuple("preparation/" + name for name in ("result.json", "request.json", "checks.json", "capture.json"))
 PAYLOAD_NAMES = (*NAMES, "source.pack", "source-capture.json", *PROOF_NAMES)
+BINARY_ROWS = slice(len(NAMES))
+SOURCE_PACK = PAYLOAD_NAMES.index("source.pack")
+PROOF_START = PAYLOAD_NAMES.index(PROOF_NAMES[0])
 MAX_BINARY = 512 * 1024**2
 MAX_PROOF = 16 * 1024**2
 MAX_BOOTSTRAP = 4 * 1024**2
@@ -192,52 +212,103 @@ def write_new(path, raw, *, mode=0o400):
     sync_directory(path.parent)
 
 
+def validate_identities(plan):
+    for role in ("controller", "expected"):
+        commit, signer = plan[role + "_commit"], plan[role + "_signer"]
+        need(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
+             and isinstance(signer, str) and SIGNER.fullmatch(signer),
+             f"full {role} commit and signing-key fingerprint required")
+
+
 def validate_plan(value):
-    need(isinstance(value, dict) and set(value) == {"schema", "preparation", "expected_commit",
-         "expected_signer", "guest_ssh", "backing_ssh", "backing_path", "runtime_root", "provider"}
-         and value["schema"] == SCHEMA and value["provider"] == "macstadium-dublin",
-         "exact MacStadium transfer plan required")
-    need(isinstance(value["expected_commit"], str) and isinstance(value["expected_signer"], str)
-         and re.fullmatch(r"[0-9a-f]{40}", value["expected_commit"]) is not None
-         and re.fullmatch(r"(?:[0-9A-F]{40}|[0-9A-F]{64})", value["expected_signer"]) is not None,
-         "full commit and GPG signer fingerprint required")
+    need(isinstance(value, dict) and set(value) == IDENTITIES | {
+         "schema", "preparation", "guest_ssh", "runtime_root", "provider"}
+         and value["schema"] == SCHEMA and value["provider"] == PROVIDER,
+         "exact OVH transfer plan required")
+    validate_identities(value)
     reference = value["preparation"]
     need(isinstance(reference, dict) and set(reference) == {"path", "sha256"}
          and digest(reference["sha256"]), "preparation path/digest required")
-    for path in (reference["path"], value["runtime_root"], value["backing_path"]):
+    for path in (reference["path"], value["runtime_root"]):
         # Remote paths are normalized here, but resolved only on their actual host.
         need(isinstance(path, str) and Path(path).is_absolute() and str(Path(path)) == path
              and path == os.path.normpath(path) and not any(ord(c) < 32 for c in path),
              "normalized absolute plan path required")
-    route_text = json.dumps([value["guest_ssh"], value["backing_ssh"], value["backing_path"]]).lower()
-    need(not any(word in route_text for word in ("vultr", "amazonaws", "aws.amazon")),
-         "banned infrastructure is not an operational input")
+    validate_route_policy(value["guest_ssh"])
     return value
 
 
-def authenticated_modules(root, commit, signer):
-    """Pin the complete executed local controller closure to the actual signed tree."""
+def validate_route_policy(route):
+    route_text = json.dumps(route).lower()
+    need(not any(word in route_text for word in ("macstadium", "vultr", "amazonaws", "aws.amazon")),
+         "banned infrastructure is not an operational input")
+
+
+def git_repository(root):
+    """Return a Git reader with only the explicitly selected signature engines enabled."""
     root = direct(root)
     environment = {key: os.environ[key] for key in ("PATH", "HOME", "GNUPGHOME") if key in os.environ}
     environment.update(LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
-    gpg = shutil.which("gpg", path=environment.get("PATH"))
-    need(gpg is not None, "GnuPG is required")
-    gpg = Path(gpg).resolve(strict=True)
-    info = gpg.stat()
-    need(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022 and os.access(gpg, os.X_OK),
-         "GnuPG executable is unsafe")
+    # Disable alternate signature engines until a verified implementation is selected.
+    prefix = ["/usr/bin/git", "--no-replace-objects", "-c", "gpg.ssh.program=/usr/bin/false",
+              "-c", "gpg.openpgp.program=/usr/bin/false", "-c", "gpg.x509.program=/usr/bin/false"]
+
     def git(*args):
-        result = subprocess.run(["/usr/bin/git", "--no-replace-objects", "-c", "gpg.format=openpgp",
-            "-c", "gpg.program=" + str(gpg), "-c", "gpg.openpgp.program=" + str(gpg), *args], cwd=root,
-            stdin=subprocess.DEVNULL, capture_output=True, env=environment, timeout=60)
+        result = subprocess.run([*prefix, *args], cwd=root, stdin=subprocess.DEVNULL,
+                                capture_output=True, env=environment, timeout=60)
         need(result.returncode == 0, "signed source Git verification failed")
         return result.stdout
+
     need(git("rev-parse", "--show-toplevel").strip() == os.fsencode(root)
-         and git("branch", "--show-current").strip() == b"optimizations", "canonical optimizations checkout required")
-    git("verify-commit", commit)
-    need(git("show", "--no-patch", "--format=%GF", commit).decode().strip() == signer,
-         "actual commit signer differs")
-    tree = git("rev-parse", commit + "^{tree}").decode().strip()
+         and git("branch", "--show-current").strip() == b"optimizations",
+         "canonical optimizations checkout required")
+    return git, prefix, environment
+
+
+def signed_tree(root, commit, signer, *, source_owner=None, controller_public_key=None):
+    """Authenticate the controller first, then independently authenticate the release."""
+    git, prefix, environment = git_repository(root)
+    with contextlib.ExitStack() as stack:
+        if signer.startswith("SHA256:"):
+            if source_owner is not None:
+                # Only the previously authenticated controller may supply this helper.
+                source_owner.verify_ssh_commit(root, commit, signer)
+            else:
+                # Controller bootstrap cannot import the unverified source helper.
+                need(controller_public_key is not None and direct(controller_public_key).suffix == ".pub",
+                     "SSH controller requires --controller-public-key pointing to an OpenSSH .pub file")
+                key = read(controller_public_key, maximum=16384).strip()
+                fields = key.split()
+                need(b"\n" not in key and b"\r" not in key and len(fields) >= 2
+                     and re.fullmatch(rb"[A-Za-z0-9@._+-]+", fields[0])
+                     and re.fullmatch(rb"[A-Za-z0-9+/]+=*", fields[1]), "expected a single OpenSSH public key")
+                allowed = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "allowed_signers"
+                write_new(allowed, b'controller namespaces="git" ' + b" ".join(fields[:2]) + b"\n")
+                prefix.extend(["-c", "gpg.format=ssh", "-c", "gpg.minTrustLevel=fully",
+                               "-c", "gpg.ssh.program=/usr/bin/ssh-keygen",
+                               "-c", "gpg.ssh.allowedSignersFile=" + str(allowed)])
+        else:
+            need(controller_public_key is None, "unexpected SSH key for GPG controller")
+            gpg = shutil.which("gpg", path=environment.get("PATH"))
+            need(gpg is not None, "GnuPG is required")
+            gpg = Path(gpg).resolve(strict=True)
+            info = gpg.stat()
+            need(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022 and os.access(gpg, os.X_OK),
+                 "GnuPG executable is unsafe")
+            prefix.extend(["-c", "gpg.format=openpgp", "-c", "gpg.program=" + str(gpg),
+                           "-c", "gpg.openpgp.program=" + str(gpg)])
+        if source_owner is None or not signer.startswith("SHA256:"):
+            git("verify-commit", commit)
+            need(git("show", "--no-patch", "--format=%GF", commit).decode().strip() == signer,
+                 "actual commit signer differs")
+    return git("rev-parse", commit + "^{tree}").decode().strip()
+
+
+def authenticated_modules(root, commit, signer, controller_public_key=None):
+    """Pin the complete local controller closure to its own reviewed signature."""
+    root = direct(root)
+    tree = signed_tree(root, commit, signer, controller_public_key=controller_public_key)
+    git, _, _ = git_repository(root)
     modules = {}
     for name in CONTROLLERS:
         relative = "scripts/" + name + ".py"
@@ -246,6 +317,15 @@ def authenticated_modules(root, commit, signer):
         need(raw == git("show", commit + ":" + relative), "controller differs from signed source: " + name)
         modules[name] = raw
     return tree, modules, load_signed_modules(modules, root)
+
+
+def authenticate_release(plan, root, controller_public_key):
+    controller = Path(__file__).resolve().parents[1]
+    _, modules, loaded = authenticated_modules(controller, plan["controller_commit"],
+                                              plan["controller_signer"], controller_public_key)
+    tree = signed_tree(root, plan["expected_commit"], plan["expected_signer"],
+                       source_owner=loaded["taira_source_capture"])
+    return tree, modules, loaded
 
 
 def load_signed_modules(modules, root):
@@ -273,7 +353,8 @@ def preparation_checks_match(request, checks):
             and checks["request"] == request)
 
 
-def admit_preparation(plan, loaded, tree):
+def admit_preparation(plan, loaded, tree, root):
+    from release_artifact_contract import linux_gnu_elf_matches_target
     release = loaded["taira_release"]
     path = direct(plan["preparation"]["path"])
     need(path.name == "result.json", "preparation result.json required")
@@ -284,14 +365,14 @@ def admit_preparation(plan, loaded, tree):
     request = release.read_record(output / "request.json")
     need(set(request) == BASE_FIELDS | {"schema", "repo_root", "target_dir"}
          and request["schema"] == release.SESSION_SCHEMA, "current exact preparation request required")
-    need(Path(request["repo_root"]) == Path(release.__file__).resolve().parents[1],
+    need(Path(request["repo_root"]) == root,
          "preparation belongs to a different checkout")
     need(preparation_checks_match(request, release.read_record(output / "checks.json")),
          "completed native qualification checkpoint differs")
     base = {key: request[key] for key in BASE_FIELDS}
     need(base["commit"] == plan["expected_commit"] and base["tree"] == tree
          and base["signer_fingerprint"] == plan["expected_signer"]
-         and base["target"] in LINUX_GNU_TARGETS and base["profile"] == "release"
+         and base["target"] == TARGET and base["profile"] == "release"
          and type(base["jobs"]) is int and base["jobs"] > 0
          and base["native_check_scope"] in ("basic", "full", "build-only")
          and base["source_unchanged"] is True and base["toolchain_unchanged"] is True
@@ -332,15 +413,16 @@ def validate_request(request):
     need(all(isinstance(request[key], str) for key in ("commit", "tree", "signer_fingerprint"))
          and re.fullmatch(r"[0-9a-f]{40}", request["commit"]) is not None
          and re.fullmatch(r"[0-9a-f]{40}", request["tree"]) is not None
-         and re.fullmatch(r"(?:[0-9A-F]{40}|[0-9A-F]{64})", request["signer_fingerprint"]) is not None
+         and SIGNER.fullmatch(request["signer_fingerprint"]) is not None
          and digest(request["result_sha256"]), "invalid transfer source identity")
-    need(isinstance(request["rows"], list) and len(request["rows"]) == 10, "ten exact payload rows required")
-    for row, name, limit in zip(request["rows"], PAYLOAD_NAMES,
-                                (*([MAX_BINARY] * 4), 4 * 1024**3, 64 * 1024**2, *([MAX_PROOF] * 4))):
+    need(isinstance(request["rows"], list) and len(request["rows"]) == len(PAYLOAD_NAMES),
+         "exact release payload rows required")
+    limits = (MAX_BINARY,) * len(NAMES) + (4 * 1024**3, 64 * 1024**2) + (MAX_PROOF,) * len(PROOF_NAMES)
+    for row, name, limit in zip(request["rows"], PAYLOAD_NAMES, limits, strict=True):
         need(isinstance(row, dict) and set(row) == {"name", "size", "sha256"}
              and row["name"] == name and type(row["size"]) is int and 0 < row["size"] <= limit
              and digest(row["sha256"]), "invalid payload row")
-    result, capture = request["rows"][6], request["rows"][9]
+    result, _, _, capture = request["rows"][PROOF_START:]
     need(result["sha256"] == request["result_sha256"]
          and (result["sha256"], result["size"]) == (capture["sha256"], capture["size"]),
          "preparation result/capture payload binding differs")
@@ -414,11 +496,46 @@ def expected_receipts(request, destination, facts):
                  "runtime_files_transferred", "runtime_files_included")),
          "source owner did not verify the exact signed source")
     binary = {"commit": request["commit"], "destination": str(destination / "artifacts/bin"),
-        "artifacts": request["rows"][:4], "all_hashes_verified": True, "activated": False}
+        "artifacts": request["rows"][BINARY_ROWS], "all_hashes_verified": True, "activated": False}
     source = {**facts, "commit": request["commit"], "tree": request["tree"],
         "source_root": str(destination / "source/source"), "result_sha256": request["result_sha256"],
         "activated": False, "runtime_files_transferred": False, "history_included": False}
     return binary, source
+
+
+def verify_build_identity(build, request):
+    """Bind the exact OVH target, preparation and every ELF role to the transfer."""
+    from release_artifact_contract import canonical_json_bytes
+    need(isinstance(build, dict) and set(build) == BASE_FIELDS | {"artifacts", "timings_seconds", "attempt"}
+         and sha(canonical_json_bytes(build)) == request["result_sha256"]
+         and build["commit"] == request["commit"] and build["tree"] == request["tree"]
+         and build["signer_fingerprint"] == request["signer_fingerprint"]
+         and build["target"] == TARGET and build["profile"] == "release"
+         and build["source_unchanged"] is True and build["toolchain_unchanged"] is True
+         and build["release_qualified"] is False and build["deployed"] is False
+         and build["native_check_scope"] in ("basic", "full", "build-only"), "native preparation identity differs")
+    need(isinstance(build["artifacts"], list) and len(build["artifacts"]) == len(NAMES),
+         "native preparation artifact census differs")
+    for artifact, row, package in zip(build["artifacts"], request["rows"][BINARY_ROWS], PACKAGES, strict=True):
+        need(isinstance(artifact, dict) and set(artifact) == {"name", "package", "path", "size", "sha256"}
+             and artifact["package"] == package
+             and {key: artifact[key] for key in ("name", "size", "sha256")} == row,
+             "native preparation/import artifact differs")
+
+
+def verify_receiver_payloads(request, destination):
+    """Recheck the pinned build and target on import and every reuse."""
+    from release_artifact_contract import linux_gnu_elf_matches_target
+    for row in request["rows"]:
+        path = payload_path(destination, row["name"])
+        with pinned(path, expected=row["sha256"], maximum=row["size"],
+                    mode=payload_mode(row["name"])) as (fd, size, _):
+            need(size == row["size"], "received payload size differs")
+            if row["name"] in NAMES:
+                need(linux_gnu_elf_matches_target(os.pread(fd, 20, 0), TARGET),
+                     "imported ELF differs from OVH x86_64 target")
+            elif row["name"] == "preparation/result.json":
+                verify_build_identity(decode(os.pread(fd, size, 0)), request)
 
 
 def verify_completed(request, destination, source_owner):
@@ -432,11 +549,7 @@ def verify_completed(request, destination, source_owner):
         private_directory(directory)
         need(set(os.listdir(directory)) == names, "completed import has missing or unexpected entries")
     need(read(destination / "request.json", mode=0o400) == canonical(request), "existing import request differs")
-    for row in request["rows"]:
-        mode = payload_mode(row["name"])
-        with pinned(payload_path(destination, row["name"]), expected=row["sha256"],
-                    maximum=row["size"], mode=mode) as (_, size, _):
-            need(size == row["size"], "retained payload size differs")
+    verify_receiver_payloads(request, destination)
     facts = source_owner.verify_import(destination / "source/source", destination / "source/source-capture.json",
         request["commit"], request["tree"], request["signer_fingerprint"])
     binary, source = expected_receipts(request, destination, facts)
@@ -507,10 +620,7 @@ def receive(request, stream, source_owner, capacity):
             request["commit"], request["tree"], request["signer_fingerprint"])
         binary, source = expected_receipts(request, destination, facts)
         # Rehash all received inputs after source processing, before success publication.
-        for row in request["rows"]:
-            with pinned(payload_path(destination, row["name"]), expected=row["sha256"], maximum=row["size"],
-                        mode=payload_mode(row["name"])) as (_, size, _):
-                need(size == row["size"], "received payload changed before publication")
+        verify_receiver_payloads(request, destination)
         write_new(destination / "artifacts/verified-manifest.json", canonical(binary))
         write_new(destination / "source/verified-manifest.json", canonical(source))
         completed = {"schema": RESULT_SCHEMA, "request_sha256": sha(canonical(request)),
@@ -540,41 +650,27 @@ class DeadlineReader:
 
 
 def remote_entry(envelope, stream):
-    """Closed import/capacity operations and explicit native invocation only."""
-    if envelope.get("operation") == "native-exec":
-        need(set(envelope) == {"operation", "request", "modules"}, "native envelope differs")
-        need(not DeadlineReader(stream, 60).read(1), "native invocation has unexpected payload")
-        need(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")
-             and os.geteuid() == 0, "native invocation requires AArch64 Linux root")
-        # Target policy does not widen the independently admitted host corridor.
-        # TODO: admit a different native target only with its actual supported host authority.
-        request = envelope["request"]
-        need(isinstance(request, dict) and isinstance(request.get("build"), dict)
-             and request["build"].get("target") == "aarch64-unknown-linux-gnu",
-             "native invocation target differs from the admitted AArch64 host")
-        return native_guest(envelope["request"])
-    capacity = importlib.import_module("taira_disk_capacity")
+    """Only the explicitly admitted OVH x86_64 Linux validator path may receive a release."""
+    need(set(envelope) == {"operation", "request", "modules", "provider", "target"}
+         and envelope["provider"] == PROVIDER and envelope["target"] == TARGET,
+         "expected the OVH x86_64 transfer envelope")
     operation = envelope["operation"]
+    need(operation in ("guest-capacity", "import", "native-exec"), "unknown transfer operation")
+    need(sys.platform == "linux" and platform.machine() == "x86_64"
+         and os.geteuid() == 0, "OVH receiver requires x86_64 Linux root")
     stream = DeadlineReader(stream, TIMEOUT if operation == "import" else 60)
     if operation != "import":
-        need(not stream.read(1), "capacity operation has unexpected payload")
-    need(set(envelope) == ({"operation", "path", "required", "modules"}
-         if operation == "backing-capacity" else {"operation", "request", "modules"}),
-         "remote operation fields differ")
-    if operation == "backing-capacity":
-        need(sys.platform == "darwin", "backing route must be the approved Mac")
-        path = direct(envelope["path"])
-        need(path.is_dir(), "backing directory is absent")
-        plan = {"schema": capacity.PLAN_SCHEMA, "allocations": [
-            {"path": str(path), "label": "guest complete allocation and Mac reserve",
-             "bytes": envelope["required"] + HEADROOM, "inodes": 1024}]}
-        return capacity.evaluate(plan)
-    need(sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")
-         and os.geteuid() == 0, "import receiver requires AArch64 Linux root")
+        need(not stream.read(1), "operation has unexpected payload")
+    request = envelope["request"]
+    if operation == "native-exec":
+        need(isinstance(request, dict) and isinstance(request.get("build"), dict)
+             and request["build"].get("target") == TARGET,
+             "native invocation target differs from the admitted OVH host")
+        return native_guest(request)
+    capacity = importlib.import_module("taira_disk_capacity")
     if operation == "guest-capacity":
-        return capacity_probe(envelope["request"], capacity)
-    need(operation == "import", "unknown transfer operation")
-    return receive(envelope["request"], stream, importlib.import_module("taira_source_capture"), capacity)
+        return capacity_probe(request, capacity)
+    return receive(request, stream, importlib.import_module("taira_source_capture"), capacity)
 
 
 # A constant command reads one bounded authenticated module envelope, then leaves
@@ -593,21 +689,23 @@ n=struct.unpack(">I",exact(4))[0]
 assert 0<n<=4194304
 raw=exact(n)
 e=json.loads(raw)
-for name in ("release_artifact_contract","taira_disk_capacity","taira_source_capture","taira_release_transfer"):
- r=e["modules"][name]; b=base64.b64decode(r["source"],validate=True)
+names=("release_artifact_contract","taira_disk_capacity","taira_source_capture","taira_release_transfer")
+assert set(e["modules"])==set(names)
+for name in names:
+ r=e["modules"][name];assert set(r)=={"source","sha256"}; b=base64.b64decode(r["source"],validate=True)
  assert hashlib.sha256(b).hexdigest()==r["sha256"]
  m=types.ModuleType(name);m.__file__="<signed-transfer>/"+name+".py";sys.modules[name]=m
  exec(compile(b,m.__file__,"exec"),m.__dict__)
 result=sys.modules["taira_release_transfer"].remote_entry(e,sys.stdin.buffer)
 print(json.dumps(result,sort_keys=True,separators=(",",":")))
 '''
-REMOTE_COMMAND = "/usr/bin/python3 -I -c " + shlex.quote(BOOTSTRAP)
 
 
 def remote_call(route, envelope, modules, output, retry, payloads=()):
-    argv = list(retry.validate_ssh(route))
-    argv[-1] = REMOTE_COMMAND
-    envelope = {**envelope, "modules": {name: {"source": base64.b64encode(modules[name]).decode(),
+    argv = list(retry.validate_ovh_guest(route))
+    # Keep the approved sudo role. Stdin carries the framed binary stream.
+    argv[-1] = retry.ovh_validator_command(BOOTSTRAP)
+    envelope = {**envelope, "provider": PROVIDER, "target": TARGET, "modules": {name: {"source": base64.b64encode(modules[name]).decode(),
                                               "sha256": sha(modules[name])} for name in MODULES}}
     raw = canonical(envelope)
     need(len(raw) <= MAX_BOOTSTRAP, "remote bootstrap exceeds bound")
@@ -618,8 +716,9 @@ def remote_call(route, envelope, modules, output, retry, payloads=()):
     with (output.with_suffix(".stdout")).open("xb") as stdout, (output.with_suffix(".stderr")).open("xb") as stderr:
         os.chmod(stdout.name, 0o600)
         os.chmod(stderr.name, 0o600)
+        ssh_env = {key: os.environ[key] for key in ("PATH", "HOME", "SSH_AUTH_SOCK") if key in os.environ}
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
-                              env={key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}, umask=0o077) as process:
+                              env=ssh_env, umask=0o077) as process:
             def send(data):
                 view = memoryview(data)
                 while view:
@@ -671,7 +770,7 @@ def remote_call(route, envelope, modules, output, retry, payloads=()):
     return decode(result_raw)
 
 
-def preparation_payloads(plan, build):
+def preparation_payloads(plan, build, root):
     """Carry exact qualified-check or explicitly unqualified build-only evidence."""
     from release_artifact_contract import canonical_json_bytes
     output = direct(plan["preparation"]["path"]).parent
@@ -692,14 +791,14 @@ def preparation_payloads(plan, build):
     need(isinstance(request, dict) and set(request) == BASE_FIELDS | {"schema", "repo_root", "target_dir"}
          and request["schema"] == "taira.local-preparation.v1"
          and all(request[key] == build[key] for key in BASE_FIELDS)
-         and Path(request["repo_root"]) == Path(__file__).resolve().parents[1]
+         and Path(request["repo_root"]) == root
          and preparation_checks_match(request, checks),
          "preparation request/checkpoint changed before transport")
     return [({"name": name, "size": len(value), "sha256": sha(value)}, path)
             for name, value, path in zip(PROOF_NAMES, raw, paths)]
 
 
-def make_request(plan, build, exported):
+def make_request(plan, build, exported, root):
     rows = [{key: row[key] for key in ("name", "size", "sha256")} for row in build["artifacts"]]
     payloads = [(row, Path(original["path"])) for row, original in zip(rows, build["artifacts"])]
     for name, path in (("source.pack", Path(exported["pack_path"])),
@@ -708,7 +807,7 @@ def make_request(plan, build, exported):
             row = {"name": name, "size": size, "sha256": checksum}
         rows.append(row)
         payloads.append((row, path))
-    proof_payloads = preparation_payloads(plan, build)
+    proof_payloads = preparation_payloads(plan, build, root)
     rows.extend(row for row, _ in proof_payloads)
     payloads.extend(proof_payloads)
     source_bytes = exported["source_bytes"]
@@ -723,12 +822,13 @@ def make_request(plan, build, exported):
             directories.add(entry["path"])
     need(all(type(value) is int and value >= 0 for value in (source_bytes, source_files, objects)),
          "source owner allocation census missing")
+    transport_bytes = sum(row["size"] for row in rows[SOURCE_PACK:PROOF_START])
     request = {"schema": SCHEMA, "commit": build["commit"], "tree": build["tree"],
         "signer_fingerprint": plan["expected_signer"], "result_sha256": plan["preparation"]["sha256"],
         "runtime_root": plan["runtime_root"], "rows": rows,
-        "allocation": {"bytes": sum(row["size"] for row in rows) + 2 * source_bytes + 2 * rows[4]["size"]
-                                + 2 * rows[5]["size"] + 128 * objects + 64 * 1024**2,
-                       "files": 2 * source_files + len(PROOF_NAMES) + 256,
+        "allocation": {"bytes": sum(row["size"] for row in rows) + 2 * source_bytes
+                                + 2 * transport_bytes + 128 * objects + 64 * 1024**2,
+                       "files": 2 * source_files + len(rows) + 256,
                        "directories": 2 * len(directories) + 1 + 256}}
     return validate_request(request), payloads
 
@@ -750,34 +850,27 @@ def progress(label):
         print(f"[taira-transfer] finished {label} ({time.monotonic() - started:.1f}s)", flush=True)
 
 
-def transfer(plan, root, output):
+def transfer(plan, root, output, controller_public_key=None):
     plan = validate_plan(plan)
     with progress("signed controller admission"):
-        tree, modules, loaded = authenticated_modules(root, plan["expected_commit"], plan["expected_signer"])
+        tree, modules, loaded = authenticate_release(plan, root, controller_public_key)
     return loaded["taira_release_transfer"].transfer_admitted(plan, root, output, tree, modules, loaded)
 
 
 def transfer_admitted(plan, root, output, tree, modules, loaded):
     """Continue only in the driver freshly loaded from its authenticated signed bytes."""
     with progress("completed preparation admission"):
-        build = admit_preparation(plan, loaded, tree)
+        build = admit_preparation(plan, loaded, tree, root)
     retry, source_owner = loaded["taira_retry"], loaded["taira_source_capture"]
-    retry.validate_ssh(plan["guest_ssh"])
-    retry.validate_ssh(plan["backing_ssh"])
+    retry.validate_ovh_guest(plan["guest_ssh"])
     output = fresh_directory(direct(output))
     write_new(output / "plan.json", canonical(plan))
     with progress("signed source capture"):
         exported = source_owner.export_source(Path(root), plan["expected_commit"], tree,
                                              plan["expected_signer"], output / "source-capture")
-    request, payloads = make_request(plan, build, exported)
+    request, payloads = make_request(plan, build, exported, root)
     write_new(output / "request.json", canonical(request))
     preliminary = request["allocation"]["bytes"] + HEADROOM
-    def backing(required, label):
-        result = remote_call(plan["backing_ssh"], {"operation": "backing-capacity",
-            "path": plan["backing_path"], "required": required}, modules, output / label, retry)
-        need(result.get("schema") == "taira.disk-capacity.result.v1" and result.get("passed") is True
-             and result.get("errors") == [], "insufficient physical backing capacity")
-    backing(HEADROOM, "backing-first")
     guest = remote_call(plan["guest_ssh"], {"operation": "guest-capacity", "request": request},
                         modules, output / "guest-capacity", retry)
     need(type(guest.get("reuse")) is bool
@@ -790,13 +883,12 @@ def transfer_admitted(plan, root, output, tree, modules, loaded):
     required = sum(row["bytes"] for row in allocations)
     need(required >= (HEADROOM if guest["reuse"] else preliminary),
          "guest capacity omitted declared payload/reserve")
-    backing(required, "backing-final")
     with progress("inactive guest import"):
         completed = remote_call(plan["guest_ssh"], {"operation": "import", "request": request},
                                 modules, output / "import", retry, payloads)
     destination = Path(plan["runtime_root"]) / import_name(request)
     binary = {"commit": request["commit"], "destination": str(destination / "artifacts/bin"),
-              "artifacts": request["rows"][:4], "all_hashes_verified": True, "activated": False}
+              "artifacts": request["rows"][BINARY_ROWS], "all_hashes_verified": True, "activated": False}
     need(completed.get("schema") == RESULT_SCHEMA and completed.get("request_sha256") == sha(canonical(request))
          and completed.get("binary") == binary and completed.get("activated") is False,
          "receiver completion identity differs")
@@ -805,8 +897,8 @@ def transfer_admitted(plan, root, output, tree, modules, loaded):
     need(source.get("source_root") == str(destination / "source/source")
          and source.get("result_sha256") == request["result_sha256"]
          and source.get("signer_fingerprint") == request["signer_fingerprint"]
-         and source.get("sha256") == request["rows"][4]["sha256"]
-         and source.get("size") == request["rows"][4]["size"]
+         and source.get("sha256") == request["rows"][SOURCE_PACK]["sha256"]
+         and source.get("size") == request["rows"][SOURCE_PACK]["size"]
          and source.get("source_bytes") == exported["source_bytes"]
          and source.get("file_count") == exported["file_count"]
          and source.get("runtime_files_included") is False,
@@ -834,16 +926,14 @@ def native_reference(value):
 
 
 def validate_native_plan(plan):
-    need(isinstance(plan, dict) and set(plan) == {"schema", "provider", "invocation_id",
-         "expected_commit", "expected_signer", "descriptor", "preparation", "import_request",
+    need(isinstance(plan, dict) and set(plan) == IDENTITIES | {
+         "schema", "provider", "invocation_id", "descriptor", "preparation", "import_request",
          "import_completed", "program", "argv", "files", "stdout_file", "timeout_seconds"}
-         and plan["schema"] == NATIVE_SCHEMA and plan["provider"] == "macstadium-dublin",
-         "exact MacStadium native invocation plan required")
-    need(isinstance(plan["invocation_id"], str) and re.fullmatch(r"[0-9a-f]{32}", plan["invocation_id"])
-         and isinstance(plan["expected_commit"], str) and re.fullmatch(r"[0-9a-f]{40}", plan["expected_commit"])
-         and isinstance(plan["expected_signer"], str)
-         and re.fullmatch(r"(?:[0-9A-F]{40}|[0-9A-F]{64})", plan["expected_signer"]),
-         "native invocation/source identity differs")
+         and plan["schema"] == NATIVE_SCHEMA and plan["provider"] == PROVIDER,
+         "exact OVH native invocation plan required")
+    validate_identities(plan)
+    need(isinstance(plan["invocation_id"], str) and re.fullmatch(r"[0-9a-f]{32}", plan["invocation_id"]),
+         "native invocation identity differs")
     for key in ("descriptor", "preparation", "import_request", "import_completed"):
         native_reference(plan[key])
     need(plan["program"] in ("iroha", "kagami"), "only imported iroha and kagami may execute")
@@ -873,26 +963,11 @@ def validate_native_plan(plan):
 
 def admit_native_records(plan, tree, build, request, completed):
     """Join bounded public receipts, not all imported payloads or the source tree."""
-    from release_artifact_contract import canonical_json_bytes
     validate_request(request)
     need(request["runtime_root"] == NATIVE_RUNTIME and request["commit"] == plan["expected_commit"]
          and request["tree"] == tree and request["signer_fingerprint"] == plan["expected_signer"]
          and request["result_sha256"] == plan["preparation"]["sha256"], "native import identity differs")
-    need(isinstance(build, dict) and set(build) == BASE_FIELDS | {"artifacts", "timings_seconds", "attempt"}
-         and sha(canonical_json_bytes(build)) == request["result_sha256"]
-         and build["commit"] == request["commit"] and build["tree"] == tree
-         and build["signer_fingerprint"] == request["signer_fingerprint"]
-         and build["target"] in LINUX_GNU_TARGETS and build["profile"] == "release"
-         and build["source_unchanged"] is True and build["toolchain_unchanged"] is True
-         and build["release_qualified"] is False and build["deployed"] is False
-         and build["native_check_scope"] in ("basic", "full", "build-only"), "native preparation identity differs")
-    need(isinstance(build["artifacts"], list) and len(build["artifacts"]) == 4,
-         "native preparation artifact census differs")
-    for artifact, row, package in zip(build["artifacts"], request["rows"], PACKAGES):
-        need(isinstance(artifact, dict) and set(artifact) == {"name", "package", "path", "size", "sha256"}
-             and artifact["package"] == package
-             and {key: artifact[key] for key in ("name", "size", "sha256")} == row,
-             "native preparation/import artifact differs")
+    verify_build_identity(build, request)
     destination = Path(NATIVE_RUNTIME) / import_name(request)
     need(isinstance(completed, dict) and set(completed) == {"schema", "request_sha256",
          "binary_transfer", "source_transfer", "activated", "binary", "source"},
@@ -1066,6 +1141,7 @@ def native_child(executable, program, plan, inputs, private_stdout, attempt, pri
 
 
 def native_guest(value):
+    from release_artifact_contract import linux_gnu_elf_matches_target
     need(isinstance(value, dict) and set(value) == {"plan", "tree", "build", "import_request", "completed"},
          "native request shape differs")
     plan = validate_native_plan(value["plan"])
@@ -1073,7 +1149,7 @@ def native_guest(value):
     destination = admit_native_records(plan, value["tree"], value["build"], request, completed)
     private_directory(destination)
     need(read(destination / "request.json", mode=0o400) == canonical(request), "guest import request differs")
-    for row in request["rows"][6:]:
+    for row in request["rows"][PROOF_START:]:
         read(payload_path(destination, row["name"]), row["sha256"], maximum=MAX_PROOF, mode=0o400)
     for name in ("binary", "source"):
         receipt = completed[name + "_transfer"]
@@ -1090,7 +1166,7 @@ def native_guest(value):
     private_directory(attempts)
     attempt = fresh_directory(attempts / plan["invocation_id"])
     write_new(attempt / "request.json", canonical(value))
-    row = next(row for row in request["rows"][:4] if row["name"] == plan["program"])
+    row = next(row for row in request["rows"][BINARY_ROWS] if row["name"] == plan["program"])
     program = destination / "artifacts/bin" / row["name"]
     private_directory(program.parent)
     with pinned(program, expected=row["sha256"], maximum=row["size"], mode=0o755) as (image, size, _), \
@@ -1113,29 +1189,28 @@ def native_guest(value):
     return result
 
 
-def invoke_native(plan, root, output):
+def invoke_native(plan, root, output, controller_public_key=None):
     plan = validate_native_plan(plan)
-    tree, modules, loaded = authenticated_modules(root, plan["expected_commit"], plan["expected_signer"])
-    return loaded["taira_release_transfer"].invoke_native_admitted(plan, output, tree, modules, loaded)
+    tree, modules, loaded = authenticate_release(plan, root, controller_public_key)
+    return loaded["taira_release_transfer"].invoke_native_admitted(plan, output, tree, modules, loaded, root)
 
 
-def invoke_native_admitted(plan, output, tree, modules, loaded):
+def invoke_native_admitted(plan, output, tree, modules, loaded, root):
     def record(key, mode=0o400):
         reference = plan[key]
         return decode(read(reference["path"], reference["sha256"], maximum=MAX_PROOF, mode=mode))
     descriptor = record("descriptor", mode=0o600)
     need(descriptor.get("schema") == "taira.runtime-deployment.v1"
+         and descriptor.get("provider") == PROVIDER and not {"backing_ssh", "backing_path"} & descriptor.keys()
          and descriptor.get("runtime_root") == NATIVE_RUNTIME
          and descriptor.get("public_origin") == "https://taira.sora.org", "approved descriptor identity differs")
     retry = loaded["taira_retry"]
-    need(not any(word in json.dumps(descriptor["guest_ssh"]).lower()
-                 for word in ("vultr", "amazonaws", "aws.amazon")),
-         "banned infrastructure is not an operational input")
-    retry.validate_ssh(descriptor["guest_ssh"])
+    validate_route_policy([descriptor["guest_ssh"], descriptor["edge_ssh"]])
+    retry.validate_ovh_routes(descriptor["guest_ssh"], descriptor["edge_ssh"])
     build, request, completed = record("preparation"), record("import_request"), record("import_completed")
     admit_native_records(plan, tree, build, request, completed)
-    proofs = preparation_payloads(plan, build)
-    need([row for row, _ in proofs] == request["rows"][6:], "native qualification proof pins differ")
+    proofs = preparation_payloads(plan, build, root)
+    need([row for row, _ in proofs] == request["rows"][PROOF_START:], "native qualification proof pins differ")
     value = {"plan": plan, "tree": tree, "build": build, "import_request": request, "completed": completed}
     output = fresh_directory(direct(output))
     write_new(output / "plan.json", canonical(plan))
@@ -1145,7 +1220,7 @@ def invoke_native_admitted(plan, output, tree, modules, loaded):
     try:
         result = remote_call(descriptor["guest_ssh"], {"operation": "native-exec", "request": value},
                              modules, output / "native", retry)
-        row = next(row for row in request["rows"][:4] if row["name"] == plan["program"])
+        row = next(row for row in request["rows"][BINARY_ROWS] if row["name"] == plan["program"])
         need(isinstance(result, dict) and result.get("schema") == NATIVE_RESULT_SCHEMA
              and result.get("invocation_id") == plan["invocation_id"]
              and result.get("plan_sha256") == sha(canonical(plan))
@@ -1167,13 +1242,16 @@ def main():
     operation = parser.add_mutually_exclusive_group(required=True)
     operation.add_argument("--plan", type=Path, help="closed owner-private public transfer plan; import only")
     operation.add_argument("--native-plan", type=Path, help="explicit one-shot invocation of imported iroha/kagami")
-    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="absolute optimizations checkout used for the signed candidate preparation")
+    parser.add_argument("--controller-public-key", type=Path,
+                        help="direct absolute OpenSSH .pub file for an SSH-signed controller")
     parser.add_argument("--output-dir", required=True, type=Path, help="fresh evidence directory under an existing private parent")
     args = parser.parse_args()
     os.umask(0o077)
     selected = args.native_plan if args.native_plan is not None else args.plan
     run = invoke_native if args.native_plan is not None else transfer
-    result = run(decode(read(selected, mode=0o600)), args.repo_root, args.output_dir)
+    result = run(decode(read(selected, mode=0o600)), args.repo_root, args.output_dir, args.controller_public_key)
     print(json.dumps(result, sort_keys=True))
     if args.native_plan is not None and (result["state"] != "process-exited" or result["exit_code"] != 0):
         raise SystemExit(2)

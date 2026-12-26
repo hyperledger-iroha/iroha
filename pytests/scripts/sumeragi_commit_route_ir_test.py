@@ -26,6 +26,26 @@ def test_release_requires_the_returned_watermark():
         gate.observe(graph, args, {}, leaves)
 
 
+def test_prepare_ack_uses_both_reported_sequence_and_returned_watermark():
+    graph = {
+        "bb0": ["_5 = PersistQueue::done(copy _2, copy _3) -> [return: bb1, unwind continue];"],
+        "bb1": ["_6 = driver::Kernel::acknowledge_dispatched_prepare(copy _1, copy _3, copy _5)"
+                " -> [return: bb2, unwind continue];"],
+        "bb2": ["return;"],
+    }
+    leaves = {
+        ("PersistQueue::done", "writer", "reported"): ("watermark", "done"),
+        ("driver::Kernel::acknowledge_dispatched_prepare", "kernel", "reported", "watermark"):
+            (None, "ack prepare"),
+    }
+    args = ["kernel", "writer", "reported"]
+    assert gate.observe(graph, args, {}, leaves)[0] == ["done", "ack prepare"]
+    for src, dst in [("copy _5", "copy _3"), ("copy _3", "copy _5")]:
+        changed = graph | {"bb1": [graph["bb1"][0].replace(src, dst)]}
+        with pytest.raises(gate.Unsupported):
+            gate.observe(changed, args, {}, leaves)
+
+
 def test_commit_preserves_body_and_qc_in_the_same_arc():
     # Use the same value representation as the production commit path.
     graph = {
@@ -80,6 +100,41 @@ def test_iteration_proof_requires_the_same_iterator_and_fresh_element():
     graph["bb3"][1] = graph["bb3"][1].replace("copy _8", "copy _9")
     with pytest.raises(gate.Unsupported):
         gate.observe(graph, args, {}, leaves, "repeat")
+
+
+def test_body_release_keeps_the_durable_watermark_across_the_effect_loop():
+    next_call = f"<{gate.ITER} as Iterator>::next"
+    graph = {
+        "bb0": ["_4 = PersistQueue::done(copy _1, copy _2) -> [return: bb1, unwind continue];"],
+        "bb1": ["_5 = &mut _3;", f"_6 = {next_call}(copy _5) -> [return: bb2, unwind continue];"],
+        "bb2": ["_7 = discriminant(_6);", "switchInt(move _7) -> [1: bb3, otherwise: bb4];"],
+        "bb3": [
+            "_8 = move ((_6 as Some).0: Action);",
+            "_9 = Kernel::effect(copy _1, copy _8) -> [return: bb5, unwind continue];",
+        ],
+        "bb4": ["_10 = Kernel::release_bodies(copy _1, copy _4) -> [return: bb6, unwind continue];"],
+        "bb5": ["goto -> bb1;"],
+        "bb6": ["return;"],
+    }
+    leaves = {
+        ("PersistQueue::done", "kernel", "reported"): ("durable", "done"),
+        (next_call, "batch"): (gate.NONE, "next"),
+        ("Kernel::effect", "kernel", "effect"): (None, "effect"),
+        ("Kernel::release_bodies", "kernel", "durable"): (None, "reclaim"),
+    }
+    args = ["kernel", "reported", "batch"]
+    trace, _ = gate.observe(graph, args, {}, leaves, live_across_loop=("durable",))
+    assert trace == ["done", "next", "reclaim"]
+    wrong_seq = {**graph, "bb4": [graph["bb4"][0].replace("copy _4", "copy _2")]}
+    with pytest.raises(gate.Unsupported):
+        gate.observe(wrong_seq, args, {}, leaves, live_across_loop=("durable",))
+
+    leaves[(next_call, "batch")] = (gate.some("effect"), "next")
+    trace, _ = gate.observe(graph, args, {}, leaves, "repeat", ("durable",))
+    assert trace == ["done", "next", "effect"]
+    overwritten = {**graph, "bb5": ["_4 = const false;", "goto -> bb1;"]}
+    with pytest.raises(gate.Unsupported, match="changed loop input"):
+        gate.observe(overwritten, args, {}, leaves, "repeat", ("durable",))
 
 
 @pytest.mark.parametrize(

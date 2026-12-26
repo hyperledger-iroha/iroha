@@ -13,7 +13,7 @@ pub mod retry;
 type DecodeError = OwnedPreparedDecodeError<AssetUidBindingDecodeError>;
 
 /// Preserve each original leaf/control refusal before formatting malformed State.
-fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
+pub(super) fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
     match error {
         OwnedPreparedDecodeError::Admission(original) => {
             ExecutionAttemptError::Deferred(original.into())
@@ -31,7 +31,7 @@ fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
             }
             original @ ChargedBufferError::Allocator { .. } => ExecutionAttemptError::Deferred(
                 AllocatorRefusal::try_from(original)
-                    .expect("matched physical UID binding refusal")
+                    .expect("matched physical UID policy refusal")
                     .into(),
             ),
         },
@@ -41,6 +41,12 @@ fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
             AllocatorRefusal::try_from(original)
                 .expect("matched physical UID binding control refusal")
                 .into(),
+        ),
+        OwnedPreparedDecodeError::Decode(
+            PreparedDecodeError::Scope(_)
+            | PreparedDecodeError::Destination(AssetUidBindingDecodeError::Invariant(_)),
+        ) => ExecutionAttemptError::Deferred(
+            ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
         ),
         error => {
             ExecutionAttemptError::Rejected(reject(format!("invalid asset UID state: {error}")))
@@ -57,17 +63,27 @@ pub(super) fn binding_uid_with_owner(
     let Some(owner) = owner else {
         return binding(world, definition, account).map(|value| value.map(|value| value.uid));
     };
-    let path = binding_key(definition, account);
-    let bytes = world.smart_contract_state().get(&path);
+    let binding = crate::state::canonical_text_digest::lookup(
+        world.smart_contract_state(),
+        BINDING_ROOT,
+        || super::super::asset_context_keys::uid_binding_text(definition, account),
+    );
     let budget = owner.sccp_committee_generations.allocation_budget();
     if let Some(original) = owner.uid_binding_execution.as_ref() {
+        // Every miss still occupies its read ordinal. Retry must detect a
+        // missing previously retained row even if the entire root disappeared.
         return original
-            .read(&path, bytes.map(Vec::as_slice), definition, account, budget)
+            .read(
+                binding.as_ref().map(|(path, row)| (path.as_ref(), *row)),
+                definition,
+                account,
+                budget,
+            )
             .map_err(|error| owner.attempt_error_to_instruction_error(error));
     }
     // Explicit standalone callers have no retained native execution job. Native
     // validation installs its original bank before opening any World transaction.
-    let Some(bytes) = bytes else {
+    let Some((_, bytes)) = binding else {
         return Ok(None);
     };
     // SPEC: §13.4 HC975 substitutes the binding's original graph/control pool.
@@ -81,9 +97,9 @@ pub(super) fn binding_uid_with_owner(
         budget,
     )
     .map_err(|error| owner.attempt_error_to_instruction_error(decode_attempt(error)))?;
-    // Only this fixed-size commitment escapes; the actual account drops while its
-    // original charges are still retained. Roster/key/map ownership remains open.
-    validate_binding(binding.canonical(), definition, account).map(Some)
+    // Only this fixed-size commitment escapes. The binding's account is a 50-byte
+    // ID that retains no allocation of its own.
+    validate_binding(&binding, definition, account).map(Some)
 }
 
 #[cfg(test)]

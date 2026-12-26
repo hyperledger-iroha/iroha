@@ -5,7 +5,7 @@
 //! block's state. A masterchain block is signed by the masterchain subset (config 34's first
 //! `main` validators, shuffled per catchain session when config 28 says so) of the epoch named
 //! by its `prev_key_block_seqno`, with more than two thirds of the subset weight. An epoch is
-//! fresh until `(utime_until + stake_held_for) · 1000 − margin` (the compiled profile's margin).
+//! fresh until the selected profile’s exclusive [deadline](TonChainProfileV1::stale_from_ms).
 //!
 //! **Advance:** at most `min(params.max_updates_per_advance, 16)` key-block hops, in order: each
 //! hop is a key block whose `prev_key_block_seqno` is the newest stored epoch, signed by that
@@ -15,8 +15,9 @@
 //! back-link from such a block to an older masterchain block; the shard block the masterchain
 //! block registers for the minter's shard; at most 32 predecessor links (both predecessors
 //! after a merge, the parent shard after a split) down to the event block; and in it the
-//! minter's successful transaction and its transfer, finalized-mint or void
-//! external-out message (§5.3.3). A transfer's payload must carry the event's amount, nonce and
+//! minter's successful transaction and its transfer, finalized-mint or void external-out
+//! message or adjacent checkpoint and rotation messages (§5.3.3).
+//! A transfer's payload must carry the event's amount, nonce and
 //! sender. Shard-link and transaction proofs may prune the block's `state_update`. TON keeps no
 //! checkpoints (stride or Parliament-installed): old masterchain blocks stay reachable through
 //! `OldMcBlocksInfo`.
@@ -246,7 +247,7 @@ pub struct TonShardLinkV1 {
     pub header_proof: Vec<u8>,
 }
 
-/// TON inbound, finalized-mint or void proof.
+/// TON inbound, finalized-mint, rotation or void proof.
 #[derive(
     Clone,
     Debug,
@@ -274,7 +275,8 @@ pub struct TonSourceProofV1 {
     /// Logical time of the transaction.
     #[norito(with = "crate::json_utils::u64_string")]
     pub transaction_lt: u64,
-    /// Index of the external-out message in the transaction.
+    /// Index of the external-out message in the transaction. A rotation also opens
+    /// the handoff checkpoint at the immediately preceding index.
     pub message_index: u16,
     /// The minter account (workchain 0).
     #[norito(with = "crate::json_utils::hex32")]
@@ -489,9 +491,7 @@ fn epoch_ref(epoch: &TonEpochV1) -> TonEpochRef<'_> {
 }
 
 fn stale_ref(profile: &TonChainProfileV1, epoch: &TonEpochRef<'_>) -> u64 {
-    (u64::from(epoch.validators.valid_until) + u64::from(epoch.stake_held_for))
-        .saturating_mul(1000)
-        .saturating_sub(profile.freshness_margin_ms)
+    profile.stale_from_ms(epoch.validators.valid_until, epoch.stake_held_for)
 }
 
 struct Ctx<'a, V: SccpLcStateView + ?Sized> {
@@ -562,7 +562,7 @@ impl<V: SccpLcStateView + ?Sized> Ctx<'_, V> {
     }
 }
 
-struct EpochOwner {
+pub(super) struct EpochOwner {
     key_block_seqno: u32,
     key_block_root_hash: [u8; 32],
     validators: TonValidatorConfigOwner,
@@ -669,6 +669,33 @@ pub(super) fn verify_bootstrap_into<D: DeltaWriter>(
 where
     D::Error: Into<SccpLcAttemptErrorV1>,
 {
+    let (header, owner) =
+        open_bootstrap_through(profile, bootstrap, taira_now_ms, taira_now_ms, memory)?;
+    let epoch = owner.as_ref();
+    let set_id = u64::from(epoch.key_block_seqno);
+    out.encode_set(
+        set_id,
+        set_id,
+        None,
+        &SetFrameRef::ton(profile.network(), &epoch),
+    )
+    .map_err(Into::into)?;
+    Ok(SccpLcHeadV1 {
+        latest_set_id: set_id,
+        latest_finalized: point(&header),
+        last_progress_taira_ms: taira_now_ms,
+    })
+}
+
+/// Open exactly the epoch committed by the proposed key block. The header has to be
+/// admissible now, even when the requested signing-set lifetime extends into the future.
+pub(super) fn open_bootstrap_through(
+    profile: &TonChainProfileV1,
+    bootstrap: &TonLcBootstrapV1,
+    taira_now_ms: u64,
+    through_ms: u64,
+    memory: &LcMemory<'_>,
+) -> Result<(TonMcHeaderV1, EpochOwner), SccpLcAttemptErrorV1> {
     let (header, _) = native_result(
         memory,
         ton_open_masterchain_block_with(
@@ -689,26 +716,14 @@ where
     let owner = open_epoch_with(profile.network(), &header, &bootstrap.config_proof, memory)?;
     let epoch = owner.as_ref();
     let stale_from = stale_ref(profile, &epoch);
-    if taira_now_ms >= stale_from {
+    if taira_now_ms.max(through_ms) >= stale_from {
         return Err(SccpLcError::StaleSigningSet {
             set_id: u64::from(epoch.key_block_seqno),
             stale_from_ms: stale_from,
         }
         .into());
     }
-    let set_id = u64::from(epoch.key_block_seqno);
-    out.encode_set(
-        set_id,
-        set_id,
-        None,
-        &SetFrameRef::ton(profile.network(), &epoch),
-    )
-    .map_err(Into::into)?;
-    Ok(SccpLcHeadV1 {
-        latest_set_id: set_id,
-        latest_finalized: point(&header),
-        last_progress_taira_ms: taira_now_ms,
-    })
+    Ok((header, owner))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -900,9 +915,9 @@ fn open_anchor<V: SccpLcStateView + ?Sized>(
 
 /// Check that a `sccp_transfer_to_taira` event's fields are the ones its payload carries: the
 /// minter burns `amount` from `sender` under `nonce` and builds the payload from them (§5.3.4),
-/// so a payload that disagrees with the event's own fields is refused.
+/// so a payload that disagrees with the event's own fields, or is another route's, is refused.
 fn check_event_payload(
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     payload: &[u8],
     nonce: u64,
     sender: SccpSourceSenderV1,
@@ -910,7 +925,7 @@ fn check_event_payload(
 ) -> Result<(), TonLcError> {
     let decoded =
         SccpTransferPayloadRefV1::decode(payload).map_err(|_| TonLcError::MalformedEvent)?;
-    if decoded.source() == Some(network)
+    if decoded.source() == Some(route)
         && decoded.amount == amount
         && decoded.nonce == nonce
         && decoded.sender.codec == sender.codec()
@@ -922,15 +937,23 @@ fn check_event_payload(
     }
 }
 
-/// Verify a TON inbound, finalized-mint or void proof.
+/// Verify a TON inbound, finalized-mint, rotation or void proof.
 pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     profile: &TonChainProfileV1,
     view: &V,
+    route: SccpNetworkV1,
     proof: &TonSourceProofV1,
     taira_now_ms: u64,
 ) -> Result<SccpVerifiedProofV1, SccpLcError> {
-    let event = verify_proof_native(profile, view, proof, taira_now_ms, &LcMemory::detached())
-        .map_err(|error| detached_error(&error))?;
+    let (event, _) = verify_proof_native(
+        profile,
+        view,
+        route,
+        proof,
+        taira_now_ms,
+        &LcMemory::detached(),
+    )
+    .map_err(|error| detached_error(&error))?;
     Ok(SccpVerifiedProofV1 {
         event: event.into_detached(),
         checkpoints: Vec::new(),
@@ -940,17 +963,18 @@ pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
 pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
     profile: &TonChainProfileV1,
     view: &V,
+    route: SccpNetworkV1,
     proof: &TonSourceProofV1,
     taira_now_ms: u64,
     memory: &LcMemory<'_>,
-) -> Result<SccpNativeEventV1, SccpLcAttemptErrorV1> {
+) -> Result<(SccpNativeEventV1, SccpLcPointV1), SccpLcAttemptErrorV1> {
     let ctx = Ctx {
         profile,
         view,
         now: taira_now_ms,
         memory,
     };
-    let (_, registered) = open_anchor(&ctx, &proof.masterchain, proof.minter)?;
+    let (master, registered) = open_anchor(&ctx, &proof.masterchain, proof.minter)?;
     let count = proof.shard_blocks.len();
     if count == 0 {
         return Err(SccpLcError::TooFewItems {
@@ -1008,6 +1032,23 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
         index_in_block: u32::from(proof.message_index),
     };
     let event = match event {
+        TonSccpEventV1::Rotation {
+            generation,
+            committee_root,
+            until_ms,
+            start_height,
+            checkpoint_id,
+            source_time_ms,
+        } => SccpNormalizedEventV1::Rotation {
+            emitter,
+            generation,
+            committee_root,
+            until_ms,
+            start_height,
+            checkpoint_id,
+            source_time_ms,
+            locator,
+        },
         TonSccpEventV1::Finalized { message_id, nonce } => SccpNormalizedEventV1::Finalized {
             emitter,
             message_id,
@@ -1025,7 +1066,7 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
             let mut sender_bytes = [0_u8; 36];
             sender_bytes[4..].copy_from_slice(&sender);
             let sender = SccpSourceSenderV1::Ton(sender_bytes);
-            check_event_payload(profile.network(), &payload, nonce, sender, amount)
+            check_event_payload(route, &payload, nonce, sender, amount)
                 .map_err(SccpLcError::from)?;
             SccpNormalizedEventV1::TransferToTaira {
                 emitter,
@@ -1058,7 +1099,9 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
             }
         }
     };
-    Ok(event)
+    // The light-client head advances on the masterchain. The shard sequence
+    // in the event locator is local to a shard and cannot order these proofs.
+    Ok((event, point(&master)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1125,41 +1168,20 @@ pub(super) fn verify_equivocation_native<V: SccpLcStateView + ?Sized>(
 // Freshness and work
 // ---------------------------------------------------------------------------------------------
 
-/// Taira time from which the newest epoch is stale (`(utime_until + stake_held_for) · 1000 −
-/// margin`), or `u64::MAX` when it is not stored.
-pub(super) fn weak_subjectivity_deadline_ms<V: SccpLcStateView + ?Sized>(
-    profile: &TonChainProfileV1,
-    view: &V,
-    light_client: &SccpLightClientV1,
-) -> u64 {
-    weak_subjectivity_deadline_ms_native(profile, view, light_client, &LcMemory::detached())
-        .unwrap_or(u64::MAX)
-}
-
 /// Decode the original stored epoch under the caller's pool; resource refusal is never age.
-pub(super) fn weak_subjectivity_deadline_ms_native<V: SccpLcStateView + ?Sized>(
+pub(super) fn weak_subjectivity_deadline_ms_native(
     profile: &TonChainProfileV1,
-    view: &V,
+    set: Option<SccpLcConsensusSetRefV1<'_>>,
     light_client: &SccpLightClientV1,
     memory: &LcMemory<'_>,
 ) -> Result<u64, SccpLcAttemptErrorV1> {
-    let Some(set) =
-        view.consensus_set(light_client.params.network, light_client.head.latest_set_id)
-    else {
-        return Ok(u64::MAX);
-    };
+    let set_id = light_client.head.latest_set_id;
+    let set = set.ok_or(SccpLcError::UnknownSigningSet { set_id })?;
+    if !set.is_current() || set.set_id != set_id {
+        return Err(SccpLcError::from(TonLcError::MalformedStoredSet { set_id }).into());
+    }
     let owner = decode_epoch_native(light_client.params.network, &set, memory)?;
     Ok(stale_ref(profile, &epoch_ref(epoch_data(&owner)?)))
-}
-
-/// Whether the newest epoch is stale.
-pub(super) fn is_aged<V: SccpLcStateView + ?Sized>(
-    profile: &TonChainProfileV1,
-    view: &V,
-    light_client: &SccpLightClientV1,
-    taira_now_ms: u64,
-) -> bool {
-    weak_subjectivity_deadline_ms(profile, view, light_client) <= taira_now_ms
 }
 
 /// Scalar optional supersession, retaining no copy of the stored validator graph.

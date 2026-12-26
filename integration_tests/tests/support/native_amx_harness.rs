@@ -8,7 +8,7 @@
 
 use eyre::{Result, ensure, eyre};
 use iroha::client::AccountTransactionDraft;
-use iroha_crypto::{Algorithm, KeyPair};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     account::{Account, AccountId},
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetDefinition, AssetDefinitionId, AssetId},
@@ -21,7 +21,7 @@ use iroha_data_model::{
     parameter::system::ConsensusMode,
     sumeragi_amx::{
         AmxDebitApprovalProofV1, AmxDebitApprovalV1, AmxLegV1, AmxOutcomeV1, AmxTransactionV1,
-        AmxTransferLegV1,
+        AmxTransferLegV1, AmxVoteV1,
     },
     sumeragi_finality::{
         SignedGenesisPinsV1, SumeragiFinalityVerifier, authenticate_signed_genesis_v1,
@@ -29,7 +29,7 @@ use iroha_data_model::{
     transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionEntrypoint},
 };
 use iroha_model_base::{
-    chain::ChainId, domain::DomainId, metadata::Metadata, topology::DataSpaceId,
+    chain::ChainId, domain::DomainId, metadata::Metadata, peer::PeerId, topology::DataSpaceId,
 };
 use iroha_primitives::numeric::Quantity;
 use iroha_test_network::{Network, NetworkBuilder};
@@ -43,6 +43,8 @@ use std::{
 pub mod fees;
 #[path = "../native_amx_network/fixture.rs"]
 pub mod fixture;
+#[path = "../native_amx_network/progress.rs"]
+pub(crate) mod progress;
 #[path = "../native_amx_network/proofs.rs"]
 pub mod proofs;
 use crate::status_poll;
@@ -56,6 +58,17 @@ pub mod owned_task;
 /// refusals. The SDK honours their Retry-After only for a deadline-bounded client, and the
 /// relays read the same bounded query capacity concurrently with the test.
 pub const FINALITY_READ_BOUND: Duration = Duration::from_secs(60);
+
+// Fixed principal terms shared by the successful intent and its independent bank audits.
+pub(crate) const LEG_AMOUNTS: [u32; 2] = [125, 250];
+
+/// Signed expiry, in seconds after the intent, for every case whose decision must
+/// come from the banks' votes rather than from `ExpireAmxV1`. It exceeds the sum of
+/// the phase deadlines that may run before Global consumes the deciding vote, so a
+/// slow host fails at the phase that overran. A shorter expiry could instead let
+/// signed time pass first, and Global would then correctly abort a case that expects
+/// Commit or a bank refusal. It stays inside the admitted Begin window.
+pub(crate) const VOTED_DECISION_EXPIRY_SECS: u64 = 3_600;
 
 /// Read one finality proof, backing off on the node's bounded query-capacity refusals.
 pub async fn finality_proof(
@@ -189,11 +202,88 @@ pub fn authenticated_parent_sources(
     Ok((genesis, successor))
 }
 
+// The transaction identifier excludes authorization proofs. Preserve the exact
+// signed wire digest independently to catch witness replacement after restart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CarrierReceipt {
+    pub(crate) height: u64,
+    pub(crate) hash: iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
+    pub(crate) wire: iroha_crypto::Hash,
+}
+
+// Bind the bank's write witness to the exact independently observed execution.
+// Input order matters even when Prepare and Settle share one certified block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrepareSource {
+    block_hash: [u8; 32],
+    result: [u8; 32],
+    after_delivery: bool,
+}
+
+impl PrepareSource {
+    fn check_late_vote(
+        self,
+        block_hash: [u8; 32],
+        result: [u8; 32],
+        vote: AmxVoteV1,
+        effects: [u8; 32],
+    ) -> Result<()> {
+        ensure!(
+            (block_hash, result) == (self.block_hash, self.result),
+            "late Prepared must prove the original bank Prepare block and result"
+        );
+        // This fixture has a funded leg and an unchanged direct owner grant.
+        let expected = if self.after_delivery {
+            AmxVoteV1::No
+        } else {
+            AmxVoteV1::Yes(effects)
+        };
+        ensure!(
+            vote == expected,
+            "late vote disagrees with bank execution order"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn late_vote_binds_the_bank_result_and_order_of_abort_and_prepare() {
+    let source = PrepareSource {
+        block_hash: [1; 32],
+        result: [2; 32],
+        after_delivery: true,
+    };
+    let effects = [3; 32];
+    let check =
+        |source: PrepareSource, vote| source.check_late_vote([1; 32], [2; 32], vote, effects);
+    assert!(check(source, AmxVoteV1::No).is_ok());
+    assert!(check(source, AmxVoteV1::Yes(effects)).is_err());
+    for changed in [
+        PrepareSource {
+            block_hash: [4; 32],
+            ..source
+        },
+        PrepareSource {
+            result: [4; 32],
+            ..source
+        },
+    ] {
+        assert!(check(changed, AmxVoteV1::No).is_err());
+    }
+    let first = PrepareSource {
+        after_delivery: false,
+        ..source
+    };
+    assert!(check(first, AmxVoteV1::Yes(effects)).is_ok());
+    assert!(check(first, AmxVoteV1::Yes([4; 32])).is_err());
+    assert!(check(first, AmxVoteV1::No).is_err());
+}
+
+#[derive(PartialEq, Eq)]
 pub struct ExchangeReceipt {
-    pub(crate) deliveries: [Option<(
-        u64,
-        iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
-    )>; 2],
+    pub(crate) preparations: [Option<CarrierReceipt>; 2],
+    pub(crate) prepare_sources: [Option<PrepareSource>; 2],
+    pub(crate) deliveries: [Option<CarrierReceipt>; 2],
     pub(crate) decisions: [Option<iroha_data_model::sumeragi_amx::AmxCertifiedBlockV1>; 2],
     pub(crate) results: [Option<
         iroha_crypto::HashOf<iroha_data_model::block::execution_output::ExecutionOutputV1>,
@@ -201,13 +291,323 @@ pub struct ExchangeReceipt {
     pub(crate) fees: [Option<iroha_data_model::block::consensus::NexusFeeReceipt>; 2],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum GlobalProgress<'a> {
+    FirstYes,
+    Refusal(&'a [u8]),
+    Expiry,
+    LateSecondVote(PrepareSource),
+}
+
+// Observer publishes a decision only after verifying a successful Settle for this
+// transaction. An opposite decision is final, even if the balance read is pending.
+fn settlement_decision_ready(
+    bank: usize,
+    expected: AmxOutcomeV1,
+    observed: Option<AmxOutcomeV1>,
+) -> Result<bool> {
+    let Some(actual) = observed else {
+        return Ok(false);
+    };
+    ensure!(
+        actual == expected,
+        "bank {bank} verified {actual:?}, expected {expected:?}"
+    );
+    Ok(true)
+}
+
+#[test]
+fn settlement_decision_waits_only_while_pending() -> Result<()> {
+    use AmxOutcomeV1::{Abort, Commit};
+
+    for (bank, (expected, opposite)) in [(Commit, Abort), (Abort, Commit)].into_iter().enumerate() {
+        assert!(!settlement_decision_ready(bank, expected, None)?);
+        assert!(settlement_decision_ready(bank, expected, Some(expected))?);
+        let error = settlement_decision_ready(bank, expected, Some(opposite))
+            .expect_err("an authenticated opposite settlement must fail immediately");
+        assert_eq!(
+            error.to_string(),
+            format!("bank {bank} verified {opposite:?}, expected {expected:?}")
+        );
+    }
+    Ok(())
+}
+
+// Each observer authenticates a separate bank. Invalidate its old balance proof
+// before trying a newer cut, even when the new proof read subsequently stalls.
+fn retain_settlement_at(proved: &mut Option<Hash>, context: Hash) -> bool {
+    if *proved != Some(context) {
+        *proved = None;
+    }
+    proved.is_some()
+}
+
+// A timer can become ready on the same tick as timeout_at. Check the
+// deadline before starting another status poll on either bank.
+fn check_settlement_poll(
+    deadline: tokio::time::Instant,
+    last_acquisition: &mut Option<eyre::Report>,
+) -> Result<()> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(proofs::approval_deadline_error(
+            last_acquisition.take(),
+            "independent settlement evidence deadline".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Check the original approval deadline after synchronous verification, receipt
+/// construction and custody writes, even when a ready future wins `timeout_at`.
+pub(crate) fn require_timely_approval(
+    deadline: tokio::time::Instant,
+    last_acquisition: Option<eyre::Report>,
+    context: &'static str,
+) -> Result<()> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(proofs::approval_deadline_error(
+            last_acquisition,
+            context.into(),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn late_settlement_receipt_preserves_the_last_typed_approval_refusal() -> Result<()> {
+    use iroha_torii_shared::amx_approval_read::{
+        AmxApprovalReadFailureV1, AmxApprovalReadReasonV1,
+    };
+
+    let refusal = AmxApprovalReadFailureV1 {
+        approval_hash: Hash::new(b"original approval"),
+        relay_header_hash: Hash::new(b"original relay"),
+        requested_height: 3,
+        reason: AmxApprovalReadReasonV1::Capacity,
+        observed_height: None,
+        retry_after_ms: Some(250),
+    };
+    let context = "independent settlement evidence deadline";
+    let mut pending = Some(refusal.into());
+    check_settlement_poll(
+        tokio::time::Instant::now() + Duration::from_secs(240),
+        &mut pending,
+    )?;
+    let late_poll = check_settlement_poll(tokio::time::Instant::now(), &mut pending).unwrap_err();
+    assert_eq!(late_poll.to_string(), context);
+    assert_eq!(
+        late_poll.downcast_ref::<AmxApprovalReadFailureV1>(),
+        Some(&refusal)
+    );
+    require_timely_approval(
+        tokio::time::Instant::now() + Duration::from_secs(240),
+        Some(refusal.into()),
+        context,
+    )?;
+    let late = require_timely_approval(tokio::time::Instant::now(), Some(refusal.into()), context)
+        .unwrap_err();
+    assert_eq!(late.to_string(), context);
+    assert_eq!(
+        late.downcast_ref::<AmxApprovalReadFailureV1>(),
+        Some(&refusal)
+    );
+    Ok(())
+}
+
+#[test]
+fn first_escrow_balance_must_finish_within_its_observation_deadline() -> Result<()> {
+    let context = "escrow acquisition deadline";
+    require_timely_approval(
+        tokio::time::Instant::now() + Duration::from_secs(90),
+        None,
+        context,
+    )?;
+    let late = require_timely_approval(tokio::time::Instant::now(), None, context).unwrap_err();
+    assert_eq!(late.to_string(), context);
+    Ok(())
+}
+
+#[test]
+fn voted_decision_expiry_outlasts_the_refusal_phases_within_the_admitted_window() -> Result<()> {
+    let window = iroha_data_model::sumeragi_amx::amx_max_time_window_ms(CADENCE_MS)
+        .map_err(|error| eyre!("{error:?}"))?;
+    ensure!(
+        VOTED_DECISION_EXPIRY_SECS * 1_000 < window,
+        "Global admission refuses a Begin whose expiry exceeds its time window"
+    );
+    // Before the deciding vote, bound three submissions, two escrow reads,
+    // two Global reads, three root restarts and the Global pause and B resume.
+    let common = 3 * 180 + 2 * 90 + 2 * 240 + 5 * 120;
+    // The longer interruption includes the byte-limited ingress restart,
+    // diagnostics, B startup, refusal, partition, B restart, idle reads and pause.
+    let refusal_phases = common + 7 * 120 + 10;
+    ensure!(
+        VOTED_DECISION_EXPIRY_SECS > refusal_phases,
+        "signed time must not expire inside the phase deadlines it is meant to outlast"
+    );
+    Ok(())
+}
+
+#[test]
+fn settlement_proof_is_reusable_only_for_the_same_authenticated_bank_cut() {
+    let first = Hash::new(b"bank A settlement");
+    let second = Hash::new(b"bank B settlement");
+    let next = Hash::new(b"bank A successor");
+    let mut proved = [Some(first), Some(second)];
+    assert!(retain_settlement_at(&mut proved[0], first));
+    assert!(!retain_settlement_at(&mut proved[0], next));
+    // A retryable refusal or a pending balance at the successor cannot leave
+    // bank A marked complete when bank B's proof arrives.
+    assert_eq!(proved, [None, Some(second)]);
+    assert!(!retain_settlement_at(&mut proved[0], next));
+    assert!(retain_settlement_at(&mut proved[1], second));
+    proved[0] = Some(next);
+    assert!(retain_settlement_at(&mut proved[0], next));
+}
+
+// The next diagnostic GET can hit the common deadline on an already settled
+// root. Report both authenticated prefixes, including the other bank's missing
+// carrier, without polling again or treating a height hint as a delivery.
+fn settlement_progress(
+    bank: usize,
+    tip: Option<u64>,
+    prepare: Option<u64>,
+    settle: Option<u64>,
+    decision: Option<AmxOutcomeV1>,
+    balance: Option<&str>,
+) -> String {
+    let stage = match (decision, prepare) {
+        (None, _) => "awaiting certified Settle",
+        (Some(_), None) => "awaiting authorized Prepare after held decision",
+        (Some(_), Some(_)) => balance.unwrap_or("awaiting authenticated balances"),
+    };
+    format!(
+        "bank {bank} tip={tip:?} Prepare={prepare:?} Settle={settle:?} decision={decision:?} {stage}"
+    )
+}
+
+#[test]
+fn settlement_deadline_identifies_the_missing_second_delivery_after_first_bank_commit() {
+    let first = settlement_progress(
+        0,
+        Some(7),
+        Some(3),
+        Some(4),
+        Some(AmxOutcomeV1::Commit),
+        Some("balances verified at height 7"),
+    );
+    let second = settlement_progress(1, Some(8), Some(4), None, None, None);
+    assert!(first.contains("Settle=Some(4) decision=Some(Commit) balances verified at height 7"));
+    assert!(!first.contains("awaiting"));
+    assert!(second.contains("bank 1 tip=Some(8) Prepare=Some(4) Settle=None"));
+    assert!(second.contains("awaiting certified Settle"));
+    let held = settlement_progress(1, Some(2), None, Some(2), Some(AmxOutcomeV1::Abort), None);
+    assert!(held.contains("awaiting authorized Prepare"));
+}
+
+/// Start only the services that may relay the first certified Begin.
+/// All routes and durable owners are provisioned regardless of launch order.
+pub(crate) enum InitialRelays {
+    All,
+    Banks,
+    Deferred,
+}
+
+impl InitialRelays {
+    fn owners(self) -> &'static [usize] {
+        match self {
+            Self::All => &[0, 1, 2],
+            Self::Banks => &[1, 2],
+            Self::Deferred => &[],
+        }
+    }
+}
+
+#[test]
+fn first_delivery_has_only_the_selected_service_owners() {
+    assert_eq!(InitialRelays::All.owners(), &[0, 1, 2]);
+    assert_eq!(InitialRelays::Banks.owners(), &[1, 2]);
+    assert!(InitialRelays::Deferred.owners().is_empty());
+}
+
+// Require two complete aligned rounds separated by the observation interval.
+// A slow read or a lagging validator cannot contribute time to that interval.
+fn stable_heights(
+    previous: &mut Option<([u64; 3], tokio::time::Instant)>,
+    aligned: bool,
+    heights: [u64; 3],
+    round_start: tokio::time::Instant,
+) -> bool {
+    if !aligned {
+        *previous = None;
+    } else if let Some((last, since)) = *previous
+        && last == heights
+    {
+        return round_start.saturating_duration_since(since) >= Duration::from_secs(3);
+    } else {
+        *previous = Some((heights, tokio::time::Instant::now()));
+    }
+    false
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_requires_two_aligned_rounds_and_a_full_quiet_interval() {
+    use tokio::time::{Instant, advance};
+    let mut previous = None;
+    let tip = [6, 3, 3];
+    let start = Instant::now();
+    assert!(!stable_heights(&mut previous, true, tip, start));
+    advance(Duration::from_secs(4)).await;
+    assert!(!stable_heights(&mut previous, true, tip, start));
+    assert!(!stable_heights(&mut previous, false, tip, Instant::now()));
+    advance(Duration::from_secs(4)).await;
+    assert!(!stable_heights(&mut previous, true, tip, Instant::now()));
+    advance(Duration::from_secs(3)).await;
+    assert!(stable_heights(&mut previous, true, tip, Instant::now()));
+    assert!(!stable_heights(
+        &mut previous,
+        true,
+        [7, 3, 3],
+        Instant::now()
+    ));
+}
+
 pub struct Exchange {
     pub(crate) roots: Vec<Root>,
     pub(crate) runtime: tokio::runtime::Runtime,
     pub(crate) custody: std::path::PathBuf,
 }
+
+// Candidate processes may also be running on Global. Only the four actual
+// genesis voters must match the authenticated roster, irrespective of launch order.
+fn check_genesis_voters(pinned: &[PeerId], mut launched: Vec<PeerId>) -> Result<()> {
+    launched.sort();
+    ensure!(
+        launched.len() == 4
+            && launched.windows(2).all(|pair| pair[0] != pair[1])
+            && launched == pinned,
+        "the four launched validators must be the root's exact signed genesis voters"
+    );
+    Ok(())
+}
+
+#[test]
+fn four_running_processes_cannot_substitute_a_candidate_for_a_genesis_voter() -> Result<()> {
+    let mut pinned = [1, 2, 3, 4].map(|seed| PeerId::new(key(seed).public_key().clone()));
+    pinned.sort();
+    let mut launched = pinned.to_vec();
+    launched.reverse();
+    check_genesis_voters(&pinned, launched.clone())?;
+    launched[0] = PeerId::new(key(5).public_key().clone());
+    assert!(check_genesis_voters(&pinned, launched).is_err());
+    assert!(check_genesis_voters(&pinned[..3], pinned[..3].to_vec()).is_err());
+    pinned[0] = pinned[1].clone();
+    assert!(check_genesis_voters(&pinned, pinned.to_vec()).is_err());
+    Ok(())
+}
+
 impl Exchange {
-    pub(crate) fn start() -> Result<Self> {
+    pub(crate) fn start(initial: InitialRelays) -> Result<Self> {
         let permits = std::env::var("IROHA_TEST_NETWORK_PARALLELISM")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -229,6 +629,7 @@ impl Exchange {
             &successor,
             [BankFeeProfile::Metered; 2],
             600_000,
+            initial,
         )
     }
     pub(crate) fn attach(
@@ -238,6 +639,7 @@ impl Exchange {
         successor: &[u8],
         fees: [BankFeeProfile; 2],
         relay_ttl_ms: i64,
+        initial: InitialRelays,
     ) -> Result<Self> {
         let first = Root::new_with_fee_profile(1, Some((&global, genesis, successor)), fees[0])?;
         let second = Root::new_with_fee_profile(2, Some((&global, genesis, successor)), fees[1])?;
@@ -265,16 +667,42 @@ impl Exchange {
         );
         roots[1].relay_layer = service(custody.as_path(), 1, vec![global_route.clone()]);
         roots[2].relay_layer = service(custody.as_path(), 2, vec![global_route]);
-        for root in &roots {
-            runtime.block_on(root.restart_service())?;
+        // A deferred service must never race the probe or load a journal
+        // before the test has established its first authorized source cut.
+        for &index in initial.owners() {
+            runtime.block_on(roots[index].restart_service())?;
         }
         for root in &roots {
-            ensure!(root.network.validators().len() == 4 && root.pins.roster.len() == 4);
+            check_genesis_voters(
+                &root.pins.roster,
+                root.network
+                    .validators()
+                    .iter()
+                    .map(|peer| peer.id())
+                    .collect(),
+            )?;
+            eprintln!(
+                "verified AMX root={} genesis={} network={} instance={} voters={:?}",
+                root.index,
+                root.pins.genesis_hash,
+                root.pins.network_id,
+                hex::encode(root.instance),
+                root.pins.roster
+            );
         }
-        ensure!(
-            roots[0].network.network_id() != roots[1].network.network_id()
-                && roots[1].network.network_id() != roots[2].network.network_id()
-        );
+        for (index, root) in roots.iter().enumerate() {
+            for other in &roots[..index] {
+                ensure!(root.network.network_id() != other.network.network_id());
+                ensure!(root.instance != other.instance);
+                ensure!(root.pins.genesis_hash != other.pins.genesis_hash);
+                ensure!(
+                    root.pins
+                        .roster
+                        .iter()
+                        .all(|peer| !other.pins.roster.contains(peer))
+                );
+            }
+        }
         ensure!(currency(0) != currency(1));
         ensure!(account(&payer(0)) != account(&payer(1)));
         ensure!((0..2).all(|bank| account(&payer(bank)) != account(&relay(bank + 1))));
@@ -310,7 +738,8 @@ impl Exchange {
                                 AssetBalanceScope::Dataspace(DATASPACES[bank]),
                             ),
                             destination: account(&payer(1 - bank)),
-                            amount: Quantity::from([125_u32, 250_u32][bank]),
+                            retail_assessment: None,
+                            amount: Quantity::from(LEG_AMOUNTS[bank]),
                         })?,
                     })
                 })
@@ -341,7 +770,22 @@ impl Exchange {
         stop_second_bank: bool,
     ) -> Result<(AmxTransactionV1, [AmxDebitApprovalV1; 2])> {
         let (transaction, approvals) = self.intent(seconds_until_expiry, nonce)?;
+        self.submit_begin(&transaction, &approvals, stop_second_bank)?;
+        Ok((transaction, approvals))
+    }
+    pub(crate) fn submit_begin(
+        &self,
+        transaction: &AmxTransactionV1,
+        approvals: &[AmxDebitApprovalV1; 2],
+        stop_second_bank: bool,
+    ) -> Result<()> {
         let global = &self.roots[0];
+        let tx = transaction.id()?;
+        ensure!(
+            approvals
+                .iter()
+                .all(|approval| approval.transaction_id == tx)
+        );
         // Independent bank roots approve the same immutable intent concurrently.
         // Each worker retains the ordinary successful-execution and authenticated
         // approval checks. Join both before stopping a bank or submitting Begin;
@@ -379,7 +823,7 @@ impl Exchange {
             // four validators disappear only after the original owner consent is durable.
             self.runtime.block_on(self.roots[2].network.shutdown());
         }
-        submit(
+        let begin = submit(
             global,
             &genesis_key(0),
             vec![
@@ -390,7 +834,14 @@ impl Exchange {
             ],
             &self.runtime,
         )?;
-        Ok((transaction, approvals))
+        eprintln!(
+            "verified Global Begin height={} time_ms={} deadline_height={} expires_at_ms={}",
+            begin.height(),
+            begin.header().creation_time_ms,
+            transaction.deadline,
+            transaction.expires_at_ms
+        );
+        Ok(())
     }
     pub(crate) fn observe(
         &self,
@@ -404,28 +855,51 @@ impl Exchange {
             Box::new(Observer::new(&self.roots[2], &self.roots[0])?),
         ];
         let tx = transaction.id()?;
-        let mut unavailable = [
-            "no successful authenticated decision carrier".to_owned(),
-            "no successful authenticated decision carrier".to_owned(),
-        ];
+        let mut balances: [Option<String>; 2] = [None, None];
         let mut last_acquisition = None;
         let result = self.runtime.block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
             tokio::time::timeout_at(deadline, async {
-                let mut heights = [0; 2];
+                let mut settled = [None; 2];
                 loop {
                     let mut retry_delay = Duration::from_millis(200);
                     for bank in 0..2 {
                         if !required_banks[bank] {
                             continue;
                         }
-                        observers[bank]
+                        check_settlement_poll(deadline, &mut last_acquisition)?;
+                        let observer = &mut observers[bank];
+                        observer
                             .refresh(&self.roots[bank + 1], tx, deadline)
-                            .await?;
-                        if observers[bank].decision != Some(outcome) {
+                            .await
+                            .map_err(|error| {
+                                error.wrap_err(format!("refreshing bank {bank} certified history"))
+                            })?;
+                        if !settlement_decision_ready(bank, outcome, observer.decision)? {
                             continue;
                         }
-                        let proof = match observers[bank]
+                        // All observed banks in this fixture have an authorized Begin
+                        // delivery. A held Abort alone can already have final balances
+                        // while the original Prepare is still in flight.
+                        if observer.preparation.is_none() {
+                            ensure!(
+                                outcome == AmxOutcomeV1::Abort,
+                                "Commit requires a successful original Prepare on this bank"
+                            );
+                            continue;
+                        }
+                        // Keep reading finality on both roots. Only an unchanged
+                        // certified header and result can reuse the World proof.
+                        let tip = observer
+                            .tip
+                            .as_ref()
+                            .ok_or_else(|| eyre!("missing certified bank settlement tip"))?;
+                        let context = tip.context_id();
+                        if retain_settlement_at(&mut settled[bank], context) {
+                            continue;
+                        }
+                        balances[bank] = None;
+                        let proof = match observer
                             .world(&self.roots[bank + 1], &approvals[bank], deadline)
                             .await
                         {
@@ -443,25 +917,24 @@ impl Exchange {
                                     return Err(error);
                                 }
                                 // Only a typed acquisition observation schedules another read.
-                                unavailable[bank] = format!("bank cut: {error:?}");
+                                balances[bank] = Some(format!("bank cut: {error:?}"));
                                 retry_delay = retry_delay.max(proofs::approval_retry_delay(&error));
                                 last_acquisition = Some(error);
                                 continue;
                             }
                         };
                         let moved = if outcome == AmxOutcomeV1::Commit {
-                            [125, 250][bank]
+                            LEG_AMOUNTS[bank]
                         } else {
                             0
                         };
-                        let escrowed = [125, 250][bank];
-                        if observers[bank].balance_observation(
+                        let escrowed = LEG_AMOUNTS[bank];
+                        if observer.balance_observation(
                             &proof,
                             bank,
                             [PRINCIPAL - moved, moved, 0],
                             &[[PRINCIPAL - escrowed, 0, escrowed]],
                         )? {
-                            heights[bank] = observers[bank].tip.as_ref().unwrap().height();
                             std::fs::write(
                                 self.custody
                                     .as_path()
@@ -472,25 +945,38 @@ impl Exchange {
                                 self.custody
                                     .as_path()
                                     .join(format!("bank-{bank}-finality.nrt")),
-                                norito::encode_canonical(observers[bank].proof.as_ref().unwrap())?,
+                                norito::encode_canonical(observer.proof.as_ref().unwrap())?,
                             )?;
+                            settled[bank] = Some(context);
+                            balances[bank] =
+                                Some(format!("balances verified at height {}", tip.height()));
                         } else {
-                            unavailable[bank] = "authenticated pre-settlement escrow cut".into();
+                            balances[bank] = Some("authenticated pre-settlement escrow cut".into());
                         }
                     }
-                    if heights
+                    if settled
                         .iter()
                         .enumerate()
-                        .all(|(bank, height)| !required_banks[bank] || *height > 0)
+                        .all(|(bank, context)| !required_banks[bank] || context.is_some())
                     {
-                        return Ok(ExchangeReceipt {
+                        let receipt = ExchangeReceipt {
+                            preparations: std::array::from_fn(|bank| observers[bank].preparation),
+                            prepare_sources: std::array::from_fn(|bank| {
+                                observers[bank].prepare_source
+                            }),
                             deliveries: std::array::from_fn(|bank| observers[bank].delivery),
                             decisions: std::array::from_fn(|bank| {
                                 observers[bank].decision_source.clone()
                             }),
                             results: std::array::from_fn(|bank| observers[bank].delivery_result),
                             fees: std::array::from_fn(|bank| observers[bank].delivery_fee.clone()),
-                        });
+                        };
+                        require_timely_approval(
+                            deadline,
+                            last_acquisition.take(),
+                            "independent settlement evidence deadline",
+                        )?;
+                        return Ok(receipt);
                     }
                     tokio::time::sleep_until(
                         tokio::time::Instant::now()
@@ -503,12 +989,46 @@ impl Exchange {
             })
             .await
         });
-        result.map_err(|error| {
-            proofs::approval_deadline_error(
-                last_acquisition,
-                format!("independent settlement evidence deadline: {error}; {unavailable:?}"),
-            )
-        })?
+        let observation = result
+            .unwrap_or_else(|error| {
+                Err(proofs::approval_deadline_error(
+                    last_acquisition,
+                    format!("independent settlement evidence deadline: {error}"),
+                ))
+            })
+            .map_err(|error| {
+                let progress = observers
+                    .iter()
+                    .enumerate()
+                    .filter(|(bank, _)| required_banks[*bank])
+                    .map(|(bank, observer)| {
+                        settlement_progress(
+                            bank,
+                            observer.tip.as_ref().map(|tip| tip.height()),
+                            observer.preparation.map(|receipt| receipt.height),
+                            observer.delivery.map(|receipt| receipt.height),
+                            observer.decision,
+                            balances[bank].as_deref(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                error.wrap_err(format!("settlement for {outcome:?} failed, {progress}"))
+            });
+        // An opposite Settle is terminal. Consult only the local, pinned prefix
+        // for diagnostics. Never issue another request or replace the failure.
+        if observation.is_err() && outcome == AmxOutcomeV1::Commit {
+            for observer in &observers {
+                if observer.decision == Some(AmxOutcomeV1::Abort)
+                    && let Some((height, time)) = observer.decision_at
+                    && let Some(source) = &observer.decision_source
+                {
+                    progress::report_abort(&self.roots[0], transaction, height, time, source);
+                    break;
+                }
+            }
+        }
+        observation
     }
     pub(crate) fn wait_for_first_escrow(
         &self,
@@ -531,10 +1051,14 @@ impl Exchange {
                             if observer.balance_observation(
                                 &proof,
                                 0,
-                                [PRINCIPAL - 125, 0, 125],
+                                [PRINCIPAL - LEG_AMOUNTS[0], 0, LEG_AMOUNTS[0]],
                                 &[[PRINCIPAL, 0, 0]],
                             )? {
-                                return Ok(());
+                                return require_timely_approval(
+                                    deadline,
+                                    last_acquisition.take(),
+                                    "escrow acquisition deadline",
+                                );
                             }
                             unavailable = "authenticated pre-Prepare principal cut".into();
                         }
@@ -579,11 +1103,12 @@ impl Exchange {
     pub(crate) fn global_progress(
         &self,
         transaction: &AmxTransactionV1,
-        expiry: bool,
+        progress: GlobalProgress<'_>,
     ) -> Result<iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock> {
         use iroha_data_model::{
             isi::sumeragi_amx::{ExpireAmxV1, RelayAmxPreparedV1},
-            sumeragi_amx::{AmxRecordV1, AmxVoteV1},
+            sumeragi_amx::{AmxForeignInstanceV1, AmxRecordV1, native_transfer_effects_hash},
+            sumeragi_finality::authenticated_genesis,
             transaction::Executable,
         };
         let root = &self.roots[0];
@@ -605,14 +1130,18 @@ impl Exchange {
                         let TransactionEntrypoint::External(signed) = entry else { continue; };
                         let Executable::Instructions(instructions) = signed.instructions() else { continue; };
                         let selected = instructions.iter().any(|instruction| {
-                            if expiry {
-                                instruction.as_any().downcast_ref::<ExpireAmxV1>().is_some_and(|value| value.tx == tx)
-                            } else {
-                                instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
-                                    AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[0] && matches!(&prepared.vote, AmxVoteV1::Yes(_))))
+                            match progress {
+                                GlobalProgress::Expiry => instruction.as_any().downcast_ref::<ExpireAmxV1>().is_some_and(|value| value.tx == tx),
+                                GlobalProgress::FirstYes => instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
+                                    AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[0] && matches!(&prepared.vote, AmxVoteV1::Yes(_)))),
+                                GlobalProgress::Refusal(_) => instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
+                                    AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[1] && matches!(&prepared.vote, AmxVoteV1::No))),
+                                GlobalProgress::LateSecondVote(_) => instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
+                                    AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[1])),
                             }
                         });
                         if !selected { continue; }
+                        ensure!(instructions.len() == 1, "Global progress must be a standalone carrier");
                         let carrier = proofs::evidence(block.block(), index.try_into()?)?;
                         block.verify_transaction_execution(&root.network.network_id(), &carrier)?;
                         if !carrier.output.result().is_ok() { continue; }
@@ -621,10 +1150,33 @@ impl Exchange {
                         ensure!(fee.debit_source == iroha_data_model::nexus::FeeDebitSource::Account(account(&relay(0))) && fee.fee_asset_id == fee_asset() && !fee.fee_amount.is_zero());
                         ensure!(fee.dataspace_id == DataSpaceId::UNIVERSAL && fee.block_height == block.height());
                         let time = block.header().creation_time_ms;
-                        if expiry {
-                            ensure!(time >= transaction.expires_at_ms && block.height() < transaction.deadline, "autonomous signed-time expiry must precede the height deadline");
+                        if let GlobalProgress::Refusal(original) = progress {
+                            ensure!(signed.encode_wire_v1()? == original, "bank refusal must recover the exact original signed carrier");
+                        }
+                        ensure!(block.height() < transaction.deadline, "Global progress must precede the height deadline");
+                        if let GlobalProgress::LateSecondVote(source) = progress {
+                            // Global ignores votes after a decision. A successful relay
+                            // alone therefore cannot authenticate this bank's vote.
+                            ensure!(time >= transaction.expires_at_ms, "late vote preceded expiry");
+                            signed.verify_signature()?;
+                            let relay = instructions[0].as_any().downcast_ref::<RelayAmxPreparedV1>()
+                                .ok_or_else(|| eyre!("missing late Prepared"))?;
+                            let AmxRecordV1::Prepared(prepared) = &relay.proof.record else {
+                                return Err(eyre!("missing late bank vote"));
+                            };
+                            let bank = &self.roots[2];
+                            let verified = AmxForeignInstanceV1::new(
+                                bank.instance,
+                                authenticated_genesis(&bank.network.genesis().0)?.into_parts().0,
+                                bank.scope.into(),
+                            )?.verify_record(&relay.proof)?;
+                            let leg = transaction.leg(DATASPACES[1]).ok_or_else(|| eyre!("missing bank B leg"))?;
+                            let effects = native_transfer_effects_hash(&norito::decode_canonical(&leg.payload)?)?;
+                            source.check_late_vote(verified.block_hash, verified.result, prepared.vote, effects)?;
+                        } else if matches!(progress, GlobalProgress::Expiry) {
+                            ensure!(time >= transaction.expires_at_ms, "autonomous Expire preceded the signed time boundary");
                         } else {
-                            ensure!(time < transaction.expires_at_ms, "first Yes must be consumed before signed-time expiry");
+                            ensure!(time < transaction.expires_at_ms, "the vote must be consumed before signed-time expiry");
                         }
                         progressed = true;
                         break;
@@ -649,12 +1201,14 @@ impl Exchange {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             Box::pin(tokio::time::timeout_at(deadline, async {
                 let mut previous = None;
-                let mut stable_since = tokio::time::Instant::now();
                 loop {
+                    let round_start = tokio::time::Instant::now();
                     let mut heights = [0; 3];
                     let mut aligned = true;
                     for (index, root) in self.roots.iter().enumerate() {
-                        for (peer_index, peer) in root.network.validators().iter().enumerate() {
+                        // A Global candidate can now vote, and a genesis voter
+                        // can have rotated out. Observe both sets at the same cut.
+                        for (peer_index, peer) in root.network.all_peers().enumerate() {
                             let height = status_poll::read_until(deadline, || peer.status())
                                 .await?
                                 .blocks;
@@ -665,10 +1219,7 @@ impl Exchange {
                             }
                         }
                     }
-                    if !aligned || previous != Some(heights) {
-                        stable_since = tokio::time::Instant::now();
-                        previous = Some(heights);
-                    } else if stable_since.elapsed() >= Duration::from_secs(3) {
+                    if stable_heights(&mut previous, aligned, heights, round_start) {
                         let mut advanced = false;
                         if audit_fees {
                             for (root, height) in self.roots.iter().zip(heights) {
@@ -690,7 +1241,7 @@ impl Exchange {
                             // is being audited. Status remains only a locator: any
                             // change schedules another fully authenticated audit.
                             for (index, root) in self.roots.iter().enumerate() {
-                                for peer in root.network.validators() {
+                                for peer in root.network.all_peers() {
                                     advanced |= status_poll::read_until(deadline, || peer.status())
                                         .await?
                                         .blocks != heights[index];
@@ -703,7 +1254,6 @@ impl Exchange {
                         // Retain the original phase deadline and wait for another
                         // aligned quiet candidate. No audit error is retried here.
                         previous = None;
-                        stable_since = tokio::time::Instant::now();
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
@@ -712,10 +1262,10 @@ impl Exchange {
         })?
     }
     pub(crate) fn resume_second_bank(&self) -> Result<()> {
-        self.runtime.block_on(async {
-            self.roots[2].network.start_all().await?;
-            self.roots[2].restart_service().await
-        })
+        // B stopped immediately after its independently certified H2 grant.
+        let bank = &self.roots[2];
+        self.runtime
+            .block_on(bank.restart_stopped_from(2, &bank.relay_layer))
     }
     pub(crate) fn audit_fees(&self, heights: [u64; 3]) -> Result<()> {
         self.runtime.block_on(async {
@@ -738,7 +1288,7 @@ impl Exchange {
                 loop {
                     let mut ready = true;
                     for (index, root) in self.roots.iter().enumerate() {
-                        for peer in root.network.validators() {
+                        for peer in root.network.all_peers() {
                             let status =
                                 status_poll::read_until(deadline, || peer.status()).await?;
                             ready &= status.blocks >= heights[index];
@@ -758,7 +1308,7 @@ impl Exchange {
                 Duration::from_secs(3),
                 |read_deadline| async move {
                     for (index, root) in self.roots.iter().enumerate() {
-                        for peer in root.network.validators() {
+                        for peer in root.network.all_peers() {
                             ensure!(
                                 status_poll::read_until(read_deadline, || peer.status())
                                     .await?

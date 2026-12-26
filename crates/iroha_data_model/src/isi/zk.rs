@@ -260,13 +260,10 @@ isi! {
     }
 }
 impl crate::seal::Instruction for FinalizeElection {}
-fn zk_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
 
 impl<'a> norito::core::DecodeFromSlice<'a> for VerifyProof {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = zk_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let attachment = super::decode_aos_slice_field::<crate::proof::ProofAttachment>(
             super::read_aos_field(bytes, &mut offset, flags)?,

@@ -3,6 +3,33 @@
 use super::*;
 
 #[test]
+fn observed_removal_identifies_the_original_even_when_the_barrier_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = OwnerDirectory::open(root.path()).unwrap();
+    directory
+        .write_atomic("body", b"original", PublishMode::CreateNew)
+        .unwrap();
+    let file = directory.open_regular_optional("body").unwrap().unwrap();
+    let original = FileIdentity::of(&file).unwrap();
+    drop(file);
+    let mut observed = None;
+    let error = directory
+        .remove_regular_observed("body", |removed| {
+            observed = Some(removed);
+            Err(io::Error::other("refused before sync"))
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "refused before sync");
+    assert_eq!(observed, Some(original));
+    assert!(directory.open_regular_optional("body").unwrap().is_none());
+    let retry = directory
+        .remove_regular_observed("body", |_| panic!("absence cannot identify a removal"))
+        .unwrap();
+    assert_eq!(retry, None);
+    directory.sync().unwrap();
+}
+
+#[test]
 fn observed_writer_retains_all_real_boundaries_and_exact_bytes() {
     let root = tempfile::tempdir().unwrap();
     let directory = OwnerDirectory::open(root.path()).unwrap();
@@ -384,9 +411,15 @@ fn original_owner_optional_child_existing_lock_and_regular_retirement_are_closed
             .unwrap(),
         child.identity().unwrap()
     );
-    assert!(child.remove_regular("body").unwrap());
-    assert!(!child.remove_regular("body").unwrap());
+    // An outstanding budget-limited body reader retains its file across pruning.
+    let mut reader = child.open_regular_optional("body").unwrap().unwrap();
+    let original = crate::FileIdentity::of(&reader).unwrap();
+    assert_eq!(child.remove_regular("body").unwrap(), Some(original));
+    assert_eq!(child.remove_regular("body").unwrap(), None);
     child.remove_empty().unwrap();
     assert!(directory.open_child_optional("height").unwrap().is_none());
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+    assert_eq!(bytes, b"original");
     directory.require_same_lock("lock", &lock).unwrap();
 }

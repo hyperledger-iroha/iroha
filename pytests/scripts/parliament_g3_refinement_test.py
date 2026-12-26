@@ -34,9 +34,47 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
     changes = g3.lower({**source, "world": missing})
     assert "let world := { world with terminal := tx.terminal }" not in changes
 
+    # Neither a nonempty transfer nor a second commit hidden in a scratch branch
+    # is a permitted, unprojected effect after table publication.
+    for mutation in ("self.event_scratch.internal = self.external_event_buf;",
+                     "self.parliament_anonymous_runtime_enactments.apply();"):
+        recycling = "self.event_scratch.internal = self.internal_event_buf;"
+        assert source["world"].count(recycling) == 1
+        with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+            g3.lower({**source, "world": source["world"].replace(recycling, mutation)})
+
+    missing_catalog = source["world"].replace("self.dataspace_catalog.apply();", "")
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, "world": missing_catalog})
+
     extra = source["physical"].replace(apply, f"unchecked_publish(); {apply}")
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, "physical": extra})
+
+    # Only the transaction's pre-reserved observations may move into the block before apply.
+    handoff = ".append(pending_public_lane_slash_observability);"
+    assert source["prepared"].count(handoff) == 1
+    substituted = source["prepared"].replace(handoff, ".append(other_observations);")
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, "prepared": substituted})
+
+
+@pytest.mark.parametrize(("item", "before", "after"), [
+    ("prepare", "sccp::authenticate(&mut tx, &attempt, id, at)?", "untrusted()"),
+    ("prepare", "approved.enact(&mut tx)?", "approved.enact(&mut other)?"),
+    ("store_pass", "put_governance_proposal", "put_other_proposal"),
+    ("sccp_proposal", "ParliamentBallotPurposeV1::Qualified(_)", "ParliamentBallotPurposeV1::CandidateTesting(_)"),
+    ("authenticate", "policy_opening(tx, attempt, certificate)?", "at"),
+    ("sccp_enact", "governance::require_parliament_attempt(tx)", "Ok(())"),
+    ("sccp_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
+])
+def test_sccp_branch_requires_exact_original_authority(monkeypatch, item, before, after):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    g3 = importlib.import_module("parliament_g3_refinement")
+    source = g3.source_items(g3.ROOT)
+    assert source[item].count(before) == 1
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, item: source[item].replace(before, after)})
 
 
 def test_compiled_publisher_replays_in_lean(monkeypatch):

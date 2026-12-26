@@ -1,30 +1,25 @@
 import Foundation
 
-private let multisigSignatoryMax = 0xFF
-
-/// Errors surfaced by ``MultisigSpecBuilder`` when the specification is invalid.
+/// Errors surfaced while constructing a registration or binding a policy to an account.
 public enum MultisigSpecBuilderError: Error, LocalizedError, Equatable {
-    case quorumNotSet
+    case thresholdNotSet
     case transactionTtlMissing
     case transactionTtlZero
-    case noSignatories
-    case signatoryLimitExceeded(Int)
-    case quorumExceedsTotalWeight(quorum: UInt16, totalWeight: UInt32)
+    case policyTooLarge
+    case accountMismatch
 
     public var errorDescription: String? {
         switch self {
-        case .quorumNotSet:
-            return "Multisig quorum must be configured before building a spec."
+        case .thresholdNotSet:
+            return "Multisig threshold must be configured before building a spec."
         case .transactionTtlMissing:
             return "Multisig specs require a transaction TTL."
         case .transactionTtlZero:
             return "Transaction TTL must be greater than zero."
-        case .noSignatories:
-            return "Multisig specs require at least one signatory."
-        case let .signatoryLimitExceeded(count):
-            return "Multisig specs support at most \(multisigSignatoryMax) signatories (found \(count))."
-        case let .quorumExceedsTotalWeight(quorum, totalWeight):
-            return "Quorum \(quorum) exceeds total signatory weight \(totalWeight)."
+        case .policyTooLarge:
+            return "Multisig policy exceeds the 262,144-byte encoded policy limit."
+        case .accountMismatch:
+            return "Multisig policy does not control the supplied account."
         }
     }
 }
@@ -41,64 +36,68 @@ public enum MultisigProposalTtlError: Error, LocalizedError, Equatable {
     }
 }
 
-/// Codable payload matching `iroha_executor_data_model::isi::multisig::MultisigSpec`.
-public struct MultisigSpecPayload: Codable, Sendable {
-    public let signatories: [String: UInt8]
-    public let quorum: UInt16
-    public let transactionTtlMs: UInt64
+extension MusubiSignerPolicyV1 {
+    /// MULTISIG_POLICY_MAX_ENCODED_BYTES_V1 counts the bare canonical Norito policy.
+    func requireStoredSize() throws {
+        let limit = 262_144
+        // Every key byte occupies two bytes. Reject large inputs before allocating the encoding.
+        var remaining = limit / 2
+        for member in members {
+            remaining -= member.publicKeyPayload.count
+            guard remaining >= 0 else { throw MultisigSpecBuilderError.policyTooLarge }
+        }
+        guard try musubiSignerPolicyBareV1(self).count <= limit else {
+            throw MultisigSpecBuilderError.policyTooLarge
+        }
+    }
+}
 
-    enum CodingKeys: String, CodingKey {
-        case signatories
-        case quorum
+/// The same V1 policy controls registration, the resolved account and the Torii spec response.
+public struct MultisigSpecPayload: Codable, Equatable, Sendable {
+    public let policy: MusubiSignerPolicyV1
+    public let transactionTtlMs: UInt64
+    private let accountBytes: Data
+
+    private enum CodingKeys: String, CodingKey {
+        case policy
         case transactionTtlMs = "transaction_ttl_ms"
     }
 
-    struct DynamicKey: CodingKey {
-        var stringValue: String
-        init?(stringValue: String) { self.stringValue = stringValue }
-        var intValue: Int? { nil }
-        init?(intValue _: Int) { nil }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        var map = container.nestedContainer(keyedBy: DynamicKey.self, forKey: .signatories)
-        for account in signatories.keys.sorted() {
-            let weight = signatories[account] ?? 0
-            guard let key = DynamicKey(stringValue: account) else {
-                continue
-            }
-            try map.encode(weight, forKey: key)
-        }
-        try container.encode(quorum, forKey: .quorum)
-        try container.encode(transactionTtlMs, forKey: .transactionTtlMs)
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let map = try container.nestedContainer(keyedBy: DynamicKey.self, forKey: .signatories)
-        var decoded: [String: UInt8] = [:]
-        for key in map.allKeys {
-            decoded[key.stringValue] = try map.decode(UInt8.self, forKey: key)
-        }
-        self.signatories = decoded
-        self.quorum = try container.decode(UInt16.self, forKey: .quorum)
-        self.transactionTtlMs = try container.decode(UInt64.self, forKey: .transactionTtlMs)
-    }
-
-    public init(signatories: [String: UInt8], quorum: UInt16, transactionTtlMs: UInt64) {
-        self.signatories = signatories
-        self.quorum = quorum
+    public init(policy: MusubiSignerPolicyV1, transactionTtlMs: UInt64) throws {
+        guard transactionTtlMs > 0 else { throw MultisigSpecBuilderError.transactionTtlZero }
+        try policy.requireStoredSize()
+        self.accountBytes = try policy.accountAddress().canonicalBytes()
+        self.policy = policy
         self.transactionTtlMs = transactionTtlMs
     }
 
-    /// Encode the payload into JSON for Torii multisig registration.
+    public init(from decoder: Decoder) throws {
+        try requireExactJSONFields(from: decoder,
+                                   required: ["policy", "transaction_ttl_ms"],
+                                   debugName: "MultisigSpec")
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            policy: container.decode(MusubiSignerPolicyV1.self, forKey: .policy),
+            transactionTtlMs: decodeExactJSONUInt64(container, forKey: .transactionTtlMs,
+                                                   userInfo: decoder.userInfo, field: "transaction_ttl_ms")
+        )
+    }
+
+    /// Derive the registration target from the policy independently of the TTL.
+    public func accountAddress() throws -> AccountAddress {
+        try AccountAddress.fromCanonicalBytes(accountBytes)
+    }
+
+    func requireAccount(_ literal: String) throws {
+        guard try exactCanonicalToriiAccountAddress(literal).address.canonicalBytes() == accountBytes else {
+            throw MultisigSpecBuilderError.accountMismatch
+        }
+    }
+
     public func encodeJSON(prettyPrinted: Bool = false) throws -> Data {
         let encoder = JSONEncoder()
-        if prettyPrinted {
-            encoder.outputFormatting.insert(.prettyPrinted)
-            encoder.outputFormatting.insert(.sortedKeys)
-        }
+        encoder.outputFormatting = [.sortedKeys]
+        if prettyPrinted { encoder.outputFormatting.insert(.prettyPrinted) }
         return try encoder.encode(self)
     }
 }
@@ -167,75 +166,53 @@ private func clampedUnixEpochMilliseconds(_ date: Date) -> UInt64 {
     return UInt64(exactly: milliseconds.rounded(.towardZero)) ?? UInt64.max
 }
 
-/// Builder for multisig registration specifications used by the IOS4 roadmap task.
-public final class MultisigSpecBuilder: @unchecked Sendable {
-    private var signatories: [String: UInt8] = [:]
-    private var quorum: UInt16?
+/// Build a registration from canonical public-key multihashes and UInt16 weights.
+public final class MultisigSpecBuilder {
+    private var members: [(publicKey: String, weight: UInt16)] = []
+    private var threshold: UInt16?
     private var transactionTtlMs: UInt64?
 
     public init() {}
 
     @discardableResult
-    public func setQuorum(_ quorum: UInt16) -> MultisigSpecBuilder {
-        self.quorum = quorum
+    public func setThreshold(_ threshold: UInt16) -> MultisigSpecBuilder {
+        self.threshold = threshold
         return self
     }
 
     @discardableResult
     public func setTransactionTtl(milliseconds ttl: UInt64) -> MultisigSpecBuilder {
-        self.transactionTtlMs = ttl
+        transactionTtlMs = ttl
+        return self
+    }
+
+    /// Duplicate public keys fail at build time, even if their weights differ.
+    @discardableResult
+    public func addMember(publicKey: String, weight: UInt16) -> MultisigSpecBuilder {
+        members.append((publicKey, weight))
         return self
     }
 
     @discardableResult
-    public func addSignatory(accountId: String, weight: UInt8) -> MultisigSpecBuilder {
-        signatories[accountId] = weight
-        return self
-    }
-
-    @discardableResult
-    public func removeSignatory(accountId: String) -> MultisigSpecBuilder {
-        signatories.removeValue(forKey: accountId)
+    public func removeMember(publicKey: String) -> MultisigSpecBuilder {
+        members.removeAll { $0.publicKey == publicKey }
         return self
     }
 
     public func build() throws -> MultisigSpecPayload {
-        guard let quorum else {
-            throw MultisigSpecBuilderError.quorumNotSet
-        }
-        guard let ttl = transactionTtlMs else {
-            throw MultisigSpecBuilderError.transactionTtlMissing
-        }
-        guard ttl > 0 else {
-            throw MultisigSpecBuilderError.transactionTtlZero
-        }
-        guard !signatories.isEmpty else {
-            throw MultisigSpecBuilderError.noSignatories
-        }
-        let count = signatories.count
-        guard count <= multisigSignatoryMax else {
-            throw MultisigSpecBuilderError.signatoryLimitExceeded(count)
-        }
-        let totalWeight = signatories.values.reduce(UInt32(0)) { partial, weight in
-            partial &+ UInt32(weight)
-        }
-        guard totalWeight >= UInt32(quorum) else {
-            throw MultisigSpecBuilderError.quorumExceedsTotalWeight(quorum: quorum,
-                                                                    totalWeight: totalWeight)
-        }
-
-        return MultisigSpecPayload(signatories: signatories,
-                                   quorum: quorum,
-                                   transactionTtlMs: ttl)
+        guard let threshold else { throw MultisigSpecBuilderError.thresholdNotSet }
+        guard let ttl = transactionTtlMs else { throw MultisigSpecBuilderError.transactionTtlMissing }
+        guard ttl > 0 else { throw MultisigSpecBuilderError.transactionTtlZero }
+        let canonical = try members.map {
+            try MusubiSignerPolicyMemberV1(publicKey: $0.publicKey, weight: $0.weight)
+        }.sorted { $0.canonicalOrderKey.lexicographicallyPrecedes($1.canonicalOrderKey) }
+        return try MultisigSpecPayload(
+            policy: MusubiSignerPolicyV1(threshold: threshold, members: canonical),
+            transactionTtlMs: ttl
+        )
     }
 
     public func encodeJSON(prettyPrinted: Bool = false) throws -> Data {
-        let payload = try build()
-        let encoder = JSONEncoder()
-        if prettyPrinted {
-            encoder.outputFormatting.insert(.prettyPrinted)
-            encoder.outputFormatting.insert(.sortedKeys)
-        }
-        return try encoder.encode(payload)
+        try build().encodeJSON(prettyPrinted: prettyPrinted)
     }
 }

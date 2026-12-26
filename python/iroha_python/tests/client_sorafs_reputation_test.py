@@ -165,6 +165,7 @@ def canonical_auth(
         account_id="reputation-reader@sora",
         signer=signer or (lambda _message: b"\x7c" * 64),
         nonce=nonce,
+        public_key=bytes(32),
     )
 
 
@@ -566,6 +567,7 @@ def test_sorafs_reputation_auth_honors_client_chain_discriminant() -> None:
             network_id=REPUTATION_NETWORK_ID.literal,
             account_id=testnet_account,
             signer=lambda _message: b"\x7c" * 64,
+            public_key=bytes(32),
         )
     )
 

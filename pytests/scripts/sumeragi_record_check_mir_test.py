@@ -102,10 +102,10 @@ def test_deleting_the_carried_view_conjunct_changes_the_program(gate, mir):
     # The kind of `prepare_qc_here` changed.
     (PROMOTED + r"check_consistency::\{closure#0\}::promoted\[0\]", "_1 = VoteKind::Prepare;", "_1 = VoteKind::Commit;"),
     # `decode` continuing past an `Err` from `check_consistency`.
-    (DECODE, "switchInt(move _46) -> [0: bb31, 1: bb32, otherwise: bb6];",
-     "switchInt(move _46) -> [0: bb31, 1: bb31, otherwise: bb6];"),
+    (DECODE, "switchInt(move _47) -> [0: bb32, 1: bb33, otherwise: bb6];",
+     "switchInt(move _47) -> [0: bb32, 1: bb32, otherwise: bb6];"),
     # `decode` skipping the proposal signature check.
-    (DECODE, "switchInt(move _50) -> [0: bb37, otherwise: bb36];", "switchInt(move _50) -> [0: bb36, otherwise: bb36];"),
+    (DECODE, "switchInt(move _51) -> [0: bb38, otherwise: bb37];", "switchInt(move _51) -> [0: bb37, otherwise: bb37];"),
 ])
 def test_semantic_mutations_change_the_program(gate, mir, header, before, after):
     original = gate.generate(mir)
@@ -118,15 +118,25 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
 
 @pytest.mark.parametrize("header,before,after", [
     # `decode` no longer calls `check_consistency`.
-    (DECODE, "_44 = SafetyRecord::check_consistency(move _45)", "_44 = SafetyRecord::check_other(move _45)"),
+    (DECODE, "_45 = SafetyRecord::check_consistency(move _46)", "_45 = SafetyRecord::check_other(move _46)"),
     # An `Ok` returned before the check.
-    (DECODE, "_0 = std::result::Result::<SafetyRecord, RecordError>::Err(move _5);",
-     "_0 = std::result::Result::<SafetyRecord, RecordError>::Ok(move _42);"),
+    (DECODE, "_0 = std::result::Result::<SafetyRecord, safety::RecordError>::Err(move _5);",
+     "_0 = std::result::Result::<SafetyRecord, safety::RecordError>::Ok(move _43);"),
     # A different envelope field checked.
-    (DECODE, "_42 = move (_24.2: safety::SafetyRecord);", "_42 = move (_24.3: safety::SafetyRecord);"),
-    # An unknown statement.
-    (CHECK, "_3 = {closure@crates/iroha_sumeragi/src/safety.rs:246:23: 246:41} { self: copy _1 };",
-     "_3 = {closure@crates/iroha_sumeragi/src/safety.rs:246:23: 246:41} { self: copy _1 };\n        _37 = Frobnicate(copy _1);"),
+    (DECODE, "_43 = move (_24.2: safety::SafetyRecord);", "_43 = move (_24.3: safety::SafetyRecord);"),
+    # The suite selected for an ML-DSA key cannot be replaced by the pairing suite.
+    (r"^fn signature_suite\(", "const safety::ML_DSA_SIGNATURE_SUITE;", "const safety::BLS_SIGNATURE_SUITE;"),
+    # A mismatched suite may never reach the record check.
+    (DECODE, "switchInt(move _31) -> [0: bb25, otherwise: bb28];",
+     "switchInt(move _31) -> [0: bb25, otherwise: bb25];"),
+    (DECODE, "_36 = &((_24.2: safety::SafetyRecord).2: types::PublicKey);",
+     "_36 = &((_24.2: safety::SafetyRecord).3: types::PublicKey);"),
+    # An unknown statement before the signature read, independent of source line numbers.
+    (CHECK, "_6 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);",
+     "_37 = Frobnicate(copy _1);\n        _6 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);"),
+    # The earlier vote is read by the signature verifier, outside this MIR fragment.
+    (CHECK, "_6 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);",
+     "_6 = &((*_1).12: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>);"),
     # An unknown call.
     (SAFETY + r"check_consistency::\{closure#4\}::\{closure#0\}\(", "<Hash32 as PartialEq>::eq", "<Hash32 as PartialEq>::ne"),
     # An unknown terminator.

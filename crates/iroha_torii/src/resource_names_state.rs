@@ -102,6 +102,8 @@ pub(crate) fn snapshot_refusal_reason(error: &WorldStateSnapshotError) -> &'stat
         WorldStateSnapshotError::Buffer(_) => "buffer",
         WorldStateSnapshotError::Allocator(_) => "allocator",
         WorldStateSnapshotError::DecodeControl(_) => "decode_control",
+        WorldStateSnapshotError::MultisigTerminalRead(_) => "multisig_terminal_read",
+        WorldStateSnapshotError::MultisigTerminalDecode => "multisig_terminal_decode",
         WorldStateSnapshotError::RootScopeRead(_) => "root_scope_read",
         WorldStateSnapshotError::Amx(_) => "amx_original",
         WorldStateSnapshotError::Catalog(_) => "catalog_original",
@@ -541,6 +543,10 @@ mod tests {
         .err()
         .expect("unfunded retained State refuses");
         for (error, reason) in [
+            (
+                WorldStateSnapshotError::MultisigTerminalDecode,
+                "multisig_terminal_decode",
+            ),
             (
                 WorldStateSnapshotError::Catalog(
                     iroha_data_model::nexus::NexusCatalogValidationError::EmptyTransition,

@@ -31,6 +31,28 @@ fn vm_for(syscall: u32, gas: u64) -> IVM {
     vm.set_host(DefaultHost::new());
     vm
 }
+
+#[test]
+fn numeric_scall_word_and_instruction_gas_match_abi_v1() {
+    let number = syscalls::SYSCALL_INT_FROM_I64;
+    assert_eq!(encoding::wide::encode_scall(number), 0x6001_0100);
+    for gas in [4, 1000] {
+        let mut vm = vm_for(number, gas);
+        vm.set_register(10, 42);
+        if gas < 5 {
+            assert!(matches!(vm.run(), Err(VMError::Trap(VmTrap::OutOfGas))));
+            assert_eq!(vm.remaining_gas(), gas);
+            assert!(vm.last_staged_syscall_context().is_none());
+        } else {
+            vm.run().unwrap();
+            assert_eq!(result_int(&vm), BigInt::from_i128(42));
+            let staged = vm.last_staged_syscall_context().unwrap();
+            assert_eq!(staged.syscall(), number);
+            assert_eq!(gas - vm.remaining_gas(), 5 + staged.charged());
+        }
+    }
+}
+
 fn zk_vm_for(syscall: u32, gas: u64) -> IVM {
     let mut metadata = ProgramMetadata::default_for(1, 1, 1);
     metadata.mode = ivm_mode::ZK;

@@ -188,7 +188,7 @@ func exactCanonicalToriiAccountAddress(
     }
     let chainDiscriminant = try AccountAddress
         .inspectI105NetworkPrefix(raw).chainDiscriminant
-    let address = try AccountAddress.parseCanonicalI105(
+    let address = try AccountAddress.fromI105(
         raw,
         expectedPrefix: chainDiscriminant
     )
@@ -201,8 +201,7 @@ func exactCanonicalToriiAccountAddress(
 
 /// Returns the universal account-controller identity without the I105 display discriminator.
 func exactToriiAccountIdentityPayload(_ raw: String) throws -> Data {
-    try exactCanonicalToriiAccountAddress(raw).address
-        .compactNoritoAccountControllerPayload()
+    try AccountIdCodec.encode(exactCanonicalToriiAccountAddress(raw).address)
 }
 
 /// Compares canonical I105 literals by universal account identity, not display discriminator.
@@ -1995,8 +1994,7 @@ enum ToriiIdentifierReceiptCanonicalEncoder {
                     "payload.accountId must be an exact canonical account identifier."
                 )
             }
-            return try exactCanonicalToriiAccountAddress(raw).address
-                .compactNoritoAccountControllerPayload()
+            return try AccountIdCodec.encode(exactCanonicalToriiAccountAddress(raw).address)
         } catch {
             throw ToriiClientError.invalidPayload(
                 "payload.accountId must be a canonical account identifier."
@@ -2662,14 +2660,16 @@ public struct ToriiRamLfeExecuteResponse: Decodable, Sendable {
             throw ToriiClientError.invalidPayload("Execute DATA differs from its original signed receipt or producer output commitments.")
         }
     }
-    /// Verifies the complete program-only receipt under the caller's independent current policy.
+    /// Verifies the complete program-only receipt under the caller's pinned ML-DSA-87 policy.
     /// Network authentication remains the independently selected canonical HTTP request domain.
     public func verifyExecutionResolverAttestation(using policy: ToriiRamLfeProgramPolicySummary) throws -> Bool {
         guard policy.active, policy.programId == programId, policy.backend == ToriiIdentifierOwnerContract.backend, policy.verificationMode == "signed", let signature = attestation.signature else { throw ToriiClientError.invalidPayload("Execute receipt differs from the independently selected current program policy.") }
         let key = try ToriiIdentifierReceiptVerifier.parsePublicKey(policy.resolverPublicKey)
         let bytes = try ToriiIdentifierReceiptCanonicalEncoder.encodeExecutionPayload(execution)
         guard let signatureBytes = Data(hexString: signature) else { throw ToriiClientError.invalidPayload("Invalid original execution signature.") }
-        return try ToriiIdentifierReceiptVerifier.verify(algorithm: key.algorithm, publicKey: key.publicKey, message: ToriiIdentifierReceiptVerifier.prehash(bytes), signature: signatureBytes)
+        return try ToriiIdentifierReceiptVerifier.verifyAttestation(
+            key: key, domain: .execution, payload: bytes, signature: signatureBytes
+        )
     }
 }
 
@@ -2756,19 +2756,31 @@ public extension ToriiIdentifierPolicySummary {
     }
     private func requireCurrentOwnerInput(_ input: String) throws {
         guard active, backend == ToriiIdentifierOwnerContract.backend, try normalization.normalize(input) == input else { throw ToriiClientError.invalidPayload("Current identifier input requires active HKDF policy and exact normalized input.") }
-        if policyId == "phone#retail" {
-            guard programId == "phone_retail", normalization == .phoneE164, let phoneRetailAttestorPublicKey else { throw ToriiClientError.invalidPayload("Exact phone policy requires an independent governed attestor.") }
-            let independent = try ToriiIdentifierReceiptVerifier.parsePublicKey(phoneRetailAttestorPublicKey)
-            for key in [resolverPublicKey, outputOpeningPublicKey] {
-                let other = try ToriiIdentifierReceiptVerifier.parsePublicKey(key)
-                guard independent.algorithm != other.algorithm || independent.publicKey != other.publicKey else { throw ToriiClientError.invalidPayload("Phone attestor must differ from resolver and opener keys.") }
-            }
+        guard try attestationResolver() != nil else {
+            throw ToriiClientError.invalidPayload("Current identifier policy requires ML-DSA-87 resolver and opening keys and an independent phone attestor for phone#retail.")
         }
+    }
+
+    fileprivate func attestationResolver() throws -> ToriiIdentifierReceiptVerifier.ParsedPublicKey? {
+        let resolver = try ToriiIdentifierReceiptVerifier.parsePublicKey(resolverPublicKey)
+        guard resolver.isAttestationKey else { return nil }
+        let opener = try ToriiIdentifierReceiptVerifier.parsePublicKey(outputOpeningPublicKey)
+        guard opener.isAttestationKey else { return nil }
+        if policyId.hasPrefix("phone#") || normalization == .phoneE164 || programId == "phone_retail" {
+            guard policyId == "phone#retail", programId == "phone_retail", normalization == .phoneE164,
+                  let phoneRetailAttestorPublicKey else { return nil }
+            let independent = try ToriiIdentifierReceiptVerifier.parsePublicKey(phoneRetailAttestorPublicKey)
+            guard independent.isAttestationKey, independent.publicKey != resolver.publicKey,
+                  independent.publicKey != opener.publicKey else { return nil }
+        } else if phoneRetailAttestorPublicKey != nil {
+            return nil
+        }
+        return resolver
     }
 }
 
 public extension ToriiIdentifierResolutionReceipt {
-    /// Verifies only the complete resolver attestation, not opening/phone/ledger admission.
+    /// Verifies the ML-DSA-87 resolver attestation. Opening, phone and ledger admission are separate checks.
     func verifyResolverAttestation(using policy: ToriiIdentifierPolicySummary, intendedNetworkId: NetworkId) throws -> Bool {
         guard payload.networkId == intendedNetworkId else { throw ToriiClientError.invalidPayload("Receipt network differs from independently selected NetworkId.") }
         let trimmedPolicyId = policy.policyId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2792,13 +2804,12 @@ public extension ToriiIdentifierResolutionReceipt {
         guard let signatureBytes = Data(hexString: try ToriiIdentifierOwnerContract.signature(signature, field: "attestation.signature")) else {
             throw ToriiClientError.invalidPayload("attestation.signature must be valid canonical hex.")
         }
-        let verifyingKey = try ToriiIdentifierReceiptVerifier.parsePublicKey(policy.resolverPublicKey)
-        let message = ToriiIdentifierReceiptVerifier.prehash(payloadBytes)
-        return try ToriiIdentifierReceiptVerifier.verify(
-            algorithm: verifyingKey.algorithm,
-            publicKey: verifyingKey.publicKey,
-            message: message,
-            signature: signatureBytes
+        guard let resolver = try policy.attestationResolver(),
+              policy.active, policy.backend == ToriiIdentifierOwnerContract.backend,
+              payload.execution.backend == policy.backend, payload.execution.verificationMode == "signed",
+              payload.execution.programId == policy.programId else { return false }
+        return try ToriiIdentifierReceiptVerifier.verifyAttestation(
+            key: resolver, domain: .resolution, payload: payloadBytes, signature: signatureBytes
         )
     }
     /// Required structural scope before current owner transport or native claim framing.
@@ -2816,14 +2827,33 @@ enum ToriiIdentifierReceiptVerifier {
     struct ParsedPublicKey {
         let algorithm: SigningAlgorithm
         let publicKey: Data
+
+        var isAttestationKey: Bool {
+            algorithm == .mlDsa87 && publicKey.count == MlDsaSuite.mlDsa87.parameters().publicKeyLength
+                && !publicKey.allSatisfy { $0 == 0 }
+        }
     }
 
-    static func prehash(_ payload: Data) -> Data {
-        var digest = Blake2b.hash256(payload)
-        if !digest.isEmpty {
-            digest[digest.count - 1] |= 0x01
+    /// The V1 domain fixes the bare Compact Norito layout of the complete payload.
+    enum AttestationDomain: String {
+        case execution = "iroha.ram_lfe.execution.v1"
+        case resolution = "iroha.identifier.resolution.v1"
+
+        func message(_ payload: Data) -> Data {
+            var transcript = Data(rawValue.utf8)
+            transcript.append(0)
+            transcript.append(payload)
+            return transcript
         }
-        return digest
+    }
+
+    static func verifyAttestation(key: ParsedPublicKey, domain: AttestationDomain,
+                                  payload: Data, signature: Data) throws -> Bool {
+        guard key.isAttestationKey, signature.count == MlDsaSuite.mlDsa87.parameters().signatureLength else {
+            return false
+        }
+        return try verify(algorithm: .mlDsa87, publicKey: key.publicKey,
+                          message: domain.message(payload), signature: signature)
     }
 
     static func parsePublicKey(_ literal: String) throws -> ParsedPublicKey {
@@ -2902,7 +2932,7 @@ enum ToriiIdentifierReceiptVerifier {
             throw ToriiClientError.invalidPayload("resolverPublicKey multihash is truncated.")
         }
         let payload = Data(raw[lengthEnd...])
-        guard payload.count == Int(length) else {
+        guard UInt64(payload.count) == length else {
             throw ToriiClientError.invalidPayload("resolverPublicKey multihash length does not match its payload.")
         }
         let algorithm: SigningAlgorithm
@@ -2954,12 +2984,15 @@ enum ToriiIdentifierReceiptVerifier {
         while index < bytes.count {
             let byte = bytes[index]
             let chunk = UInt64(byte & 0x7F)
-            if shift >= 64 {
+            if shift >= 64 || (shift == 63 && chunk > 1) {
                 throw ToriiClientError.invalidPayload("resolverPublicKey multihash varint overflowed.")
             }
             value |= chunk << shift
             index += 1
             if (byte & 0x80) == 0 {
+                guard index == startIndex + 1 || chunk != 0 else {
+                    throw ToriiClientError.invalidPayload("resolverPublicKey multihash varint is not canonical.")
+                }
                 return (value, index)
             }
             shift += 7
@@ -3452,16 +3485,28 @@ public struct ToriiAccountOnboardingPlanReceipt: Codable, Equatable, Sendable {
     public let body: ToriiAccountOnboardingPlanBody
     public let planHash: String
     public let signature: ToriiJSONValue
+    /// The onboarding authority's public key as its canonical multihash. It is outside the
+    /// signed bytes: ``ToriiAccountOnboardingReceiptVerifier`` requires the single-key account it
+    /// builds to be `body.authority` before it checks `signature` under it
+    /// (`specs/account_id_commitment.md` section 6.2).
+    public let authorityPublicKey: String
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case body, signature
         case planHash = "plan_hash"
+        case authorityPublicKey = "authority_public_key"
     }
 
-    public init(body: ToriiAccountOnboardingPlanBody, planHash: String, signature: ToriiJSONValue) {
+    public init(
+        body: ToriiAccountOnboardingPlanBody,
+        planHash: String,
+        signature: ToriiJSONValue,
+        authorityPublicKey: String
+    ) {
         self.body = body
         self.planHash = planHash
         self.signature = signature
+        self.authorityPublicKey = authorityPublicKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -3474,7 +3519,8 @@ public struct ToriiAccountOnboardingPlanReceipt: Codable, Equatable, Sendable {
         self.init(
             body: try container.decode(ToriiAccountOnboardingPlanBody.self, forKey: .body),
             planHash: try container.decode(String.self, forKey: .planHash),
-            signature: try container.decode(ToriiJSONValue.self, forKey: .signature)
+            signature: try container.decode(ToriiJSONValue.self, forKey: .signature),
+            authorityPublicKey: try container.decode(String.self, forKey: .authorityPublicKey)
         )
     }
 
@@ -3533,6 +3579,10 @@ public enum ToriiAccountOnboardingReceiptVerificationError: Error, Equatable, Se
     case invalidAuthority
     case authorityMismatch
     case networkIdMismatch
+    /// `authority_public_key` is not a supported public key in its canonical multihash spelling.
+    case invalidAuthorityPublicKey
+    /// `authority_public_key` builds an account other than `body.authority`.
+    case authorityPublicKeyMismatch
 }
 
 /// Production canonical encoder backed by the bundled Norito registry bridge.
@@ -3581,8 +3631,9 @@ public enum ToriiAccountOnboardingReceiptVerifier {
     /// Verifies body shape, canonical hash, and the returned authority's signature.
     ///
     /// The expected authority and exact NetworkId are mandatory local trust anchors.
-    /// The authority account ID carries the single-controller algorithm and
-    /// public key used for verification.
+    /// The receipt's `authority_public_key` must build the single-key account
+    /// `body.authority` before the signature is checked under it
+    /// (`specs/account_id_commitment.md` sections 5.1 and 6.2).
     public static func verify(
         _ receipt: ToriiAccountOnboardingPlanReceipt,
         for request: ToriiAccountOnboardingPlanRequest,
@@ -3629,7 +3680,7 @@ public enum ToriiAccountOnboardingReceiptVerifier {
         expectedAuthority: String,
         expectedNetworkId: NetworkId
     ) throws {
-        _ = try canonicalController(expectedAuthority)
+        _ = try canonicalAuthority(expectedAuthority)
         _ = expectedNetworkId
     }
 
@@ -3638,33 +3689,30 @@ public enum ToriiAccountOnboardingReceiptVerifier {
         for request: ToriiAccountOnboardingPlanRequest,
         expectedAuthority: String,
         expectedNetworkId: NetworkId
-    ) throws -> Controller {
+    ) throws -> AuthorityKey {
         try validateTrustPins(
             expectedAuthority: expectedAuthority,
             expectedNetworkId: expectedNetworkId
         )
         try receipt.validate(for: request)
 
-        let authority = try canonicalController(receipt.body.authority)
-        let expected = try canonicalController(expectedAuthority)
+        let authority = try canonicalAuthority(receipt.body.authority)
         guard try toriiAccountIdsHaveSameIdentity(
                   receipt.body.authority,
                   expectedAuthority
-              ),
-              expected.algorithm == authority.algorithm,
-              expected.publicKey == authority.publicKey else {
+              ) else {
             throw ToriiAccountOnboardingReceiptVerificationError.authorityMismatch
         }
         guard receipt.body.networkId == expectedNetworkId else {
             throw ToriiAccountOnboardingReceiptVerificationError.networkIdMismatch
         }
-        return authority
+        return try boundAuthorityKey(receipt.authorityPublicKey, authority: authority)
     }
 
     private static func verifyHashAndSignature(
         _ receipt: ToriiAccountOnboardingPlanReceipt,
         canonicalBodyNorito: Data,
-        authority: Controller
+        authority: AuthorityKey
     ) throws {
         let expectedHash = try canonicalHash(canonicalBodyNorito: canonicalBodyNorito)
         guard let carriedHash = decodeCanonicalHash(receipt.planHash) else {
@@ -3692,35 +3740,70 @@ public enum ToriiAccountOnboardingReceiptVerifier {
         }
     }
 
-    private struct Controller {
+    /// A public key already bound to the account it is used for.
+    struct AuthorityKey {
         let algorithm: SigningAlgorithm
         let publicKey: Data
         let sm2Distid: String?
     }
 
-    private static func canonicalController(_ literal: String) throws -> Controller {
+    private static func canonicalAuthority(_ literal: String) throws -> AccountAddress {
         do {
             guard literal == literal.trimmingCharacters(in: .whitespacesAndNewlines) else {
                 throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
             }
-            let canonical = try exactCanonicalToriiAccountAddress(literal)
-            guard let controller = canonical.address.singleControllerInfo() else {
-                throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
-            }
-            let keyMaterial = try splitControllerKey(
-                algorithm: controller.algorithm,
-                payload: controller.publicKey
-            )
-            return Controller(
-                algorithm: controller.algorithm,
-                publicKey: keyMaterial.publicKey,
-                sm2Distid: keyMaterial.sm2Distid
-            )
+            return try exactCanonicalToriiAccountAddress(literal).address
         } catch let error as ToriiAccountOnboardingReceiptVerificationError {
             throw error
         } catch {
             throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
         }
+    }
+
+    /// The key `literal` names, once the single-key account it builds equals `authority` byte
+    /// for byte (`specs/account_id_commitment.md` section 5.1). A key in another spelling, an
+    /// unsupported key and a key of another account are refused before any signature is read.
+    static func boundAuthorityKey(
+        _ literal: String,
+        authority: AccountAddress
+    ) throws -> AuthorityKey {
+        let built: Data
+        let named: Data
+        let key: AuthorityKey
+        do {
+            let parsed = try ToriiIdentifierReceiptVerifier.parsePublicKey(literal)
+            guard CanonicalNorito.publicKeyMultihash(
+                algorithm: parsed.algorithm,
+                payload: parsed.publicKey
+            ) == literal else {
+                throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthorityPublicKey
+            }
+            let keyMaterial = try splitControllerKey(
+                algorithm: parsed.algorithm,
+                payload: parsed.publicKey
+            )
+            key = AuthorityKey(
+                algorithm: parsed.algorithm,
+                publicKey: keyMaterial.publicKey,
+                sm2Distid: keyMaterial.sm2Distid
+            )
+            built = try AccountAddress.fromAccount(
+                publicKey: keyMaterial.publicKey,
+                algorithm: parsed.algorithm.wireName,
+                distid: keyMaterial.sm2Distid
+            ).canonicalBytes()
+        } catch {
+            throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthorityPublicKey
+        }
+        do {
+            named = try authority.canonicalBytes()
+        } catch {
+            throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
+        }
+        guard built == named else {
+            throw ToriiAccountOnboardingReceiptVerificationError.authorityPublicKeyMismatch
+        }
+        return key
     }
 
     private static func splitControllerKey(
@@ -3828,7 +3911,8 @@ extension ToriiClient {
     }
 }
 
-/// Share-ready QR payload returned by `/v1/explorer/accounts/{account_id}/qr`.
+/// Account QR metadata returned by `/v1/explorer/accounts/{account_id}/qr`.
+/// The SVG layout is checked here. Confirm the encoded address independently before sharing.
 public struct ToriiExplorerAccountQr: Decodable, Sendable {
     public let canonicalId: String
     public let literal: String
@@ -3838,7 +3922,7 @@ public struct ToriiExplorerAccountQr: Decodable, Sendable {
     public let qrVersion: UInt8
     public let svg: String
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case canonicalId = "canonical_id"
         case literal
         case networkPrefix = "network_prefix"
@@ -3846,6 +3930,71 @@ public struct ToriiExplorerAccountQr: Decodable, Sendable {
         case modules
         case qrVersion = "qr_version"
         case svg
+    }
+
+    public init(from decoder: Decoder) throws {
+        try requireExactJSONFields(
+            from: decoder, required: Set(CodingKeys.allCases.map(\.rawValue)),
+            debugName: "explorer account QR response"
+        )
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        canonicalId = try values.decode(String.self, forKey: .canonicalId)
+        literal = try values.decode(String.self, forKey: .literal)
+        networkPrefix = UInt16(try decodeExactJSONUInt64(
+            values, forKey: .networkPrefix, userInfo: decoder.userInfo, field: "network_prefix",
+            maximum: UInt64(UInt16.max)
+        ))
+        errorCorrection = try values.decode(String.self, forKey: .errorCorrection)
+        modules = UInt32(try decodeExactJSONUInt64(
+            values, forKey: .modules, userInfo: decoder.userInfo, field: "modules", maximum: 192
+        ))
+        qrVersion = UInt8(try decodeExactJSONUInt64(
+            values, forKey: .qrVersion, userInfo: decoder.userInfo, field: "qr_version", maximum: 10
+        ))
+        svg = try values.decode(String.self, forKey: .svg)
+
+        // Level M byte capacities after the UTF-8 ECI segment. Every canonical
+        // I105 literal fits versions 5 through 10, including numeric sentinels.
+        let capacities = [83, 105, 121, 151, 179, 212]
+        let length = literal.utf8.count
+        guard canonicalId.utf8.elementsEqual(literal.utf8),
+              (try? exactCanonicalToriiAccountAddress(literal).chainDiscriminant) == networkPrefix,
+              errorCorrection == "M", modules == 192,
+              let index = capacities.firstIndex(where: { length <= $0 }),
+              Int(qrVersion) == index + 5,
+              Self.matchesSVG(svg, version: Int(qrVersion)) else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath, debugDescription: "Invalid explorer account QR identity or parameters"
+            ))
+        }
+    }
+
+    private static func matchesSVG(_ svg: String, version: Int) -> Bool {
+        let width = 17 + 4 * version
+        let total = width + 8
+        let start = #"<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" "# +
+            #"viewBox="0 0 \#(total) \#(total)" shape-rendering="crispEdges">"# +
+            ##"<rect width="100%" height="100%" fill="#FFFFFF"/><path d=""##
+        let end = ##"" fill="#000000"/></svg>"##
+        let bytes = svg.utf8
+        guard bytes.starts(with: start.utf8),
+              bytes.suffix(end.utf8.count).elementsEqual(end.utf8) else { return false }
+        var path = bytes.dropFirst(start.utf8.count).dropLast(end.utf8.count)
+        guard !path.isEmpty else { return false }
+
+        // Walk Torii's grid in rendering order, skipping white modules. Each
+        // black square may occur once and the four-module border stays empty.
+        let interior = 4..<(4 + width)
+        for y in interior {
+            for x in interior {
+                let square = "M\(x),\(y)h1v1h-1z".utf8
+                if path.starts(with: square) {
+                    path = path.dropFirst(square.count)
+                    if path.isEmpty { return true }
+                }
+            }
+        }
+        return false
     }
 }
 
@@ -6307,7 +6456,7 @@ public struct ToriiConfidentialAssetPolicy: Decodable, Sendable {
 
 public struct ToriiNodeCapabilities: Decodable, Sendable {
     /// Must match `iroha_data_model::DATA_MODEL_VERSION` on the node.
-    public static let expectedDataModelVersion = 4
+    public static let expectedDataModelVersion = 5
     /// Must match `<SignedTransaction as NoritoSerialize>::schema_hash()` on the node.
     public static let expectedSignedTransactionSchemaHashHex = "7ab5ff9c572efb316deac478f19209c5"
     public let abiVersion: Int
@@ -6464,11 +6613,11 @@ public struct ToriiConfigurationSnapshot: Decodable, Sendable {
 
 /// Recorded runtime change sets by lifecycle status (`specs/live_runtime_upgrades.md` §6).
 public struct ToriiRuntimeUpgradeCounters: Decodable, Sendable, Equatable {
-    /// Approved and waiting for their effective height.
+    /// Approved and waiting for activation.
     public let scheduled: UInt64
     /// Took effect.
     public let activated: UInt64
-    /// Reached their effective height without taking effect.
+    /// Lapsed without taking effect.
     public let lapsed: UInt64
     /// Withdrawn by governance.
     public let canceled: UInt64
@@ -7350,7 +7499,7 @@ public struct ToriiRuntimeChangeSet: Decodable, Sendable, Equatable {
     public let predecessorHex: String
     /// Exact selection the change set produces, 32-byte lowercase hex.
     public let successorHex: String
-    /// First height executed under the successor; a first-release exact JSON integer
+    /// Earliest activation height, a first-release exact JSON integer
     /// (at most `2^53 - 1`).
     public let effectiveHeight: UInt64
     /// The complete `ChangeSetV1` JSON object.
@@ -7462,11 +7611,11 @@ public struct ToriiRuntimeChangeSetEndorsement: Decodable, Sendable, Equatable {
 
 /// Where a governed runtime change set stands (`ChangeSetStatusV1`).
 public enum ToriiRuntimeChangeSetStatus: Decodable, Sendable, Equatable {
-    /// Approved; it applies at its effective height once every validator supports it.
+    /// Approved and awaiting activation within its support window.
     case scheduled
     /// Applied at this height.
     case activated(height: UInt64)
-    /// Its effective height passed without complete, current support or notice; it never applies.
+    /// Permanently lapsed at this height.
     case lapsed(height: UInt64)
     /// Governance withdrew it at this height, before activation.
     case cancelled(height: UInt64)
@@ -7521,9 +7670,9 @@ public enum ToriiRuntimeChangeSetStatus: Decodable, Sendable, Equatable {
 
 /// A governed runtime change set and its progress (`ChangeSetRecordV1`).
 ///
-/// The change set, its status and the notice frozen at proposal are typed. `json` keeps the
-/// complete record, including the proposal and approval times and the latest support
-/// attestation of each validator.
+/// The typed fields include the notice frozen at proposal and the support window frozen at
+/// scheduling. `json` keeps the complete record, including the proposal and approval times
+/// and the latest support attestation of each validator.
 public struct ToriiRuntimeChangeSetRecord: Decodable, Sendable, Equatable {
     /// The change set.
     public let changeSet: ToriiRuntimeChangeSet
@@ -7531,18 +7680,21 @@ public struct ToriiRuntimeChangeSetRecord: Decodable, Sendable, Equatable {
     public let status: ToriiRuntimeChangeSetStatus
     /// The notice policy in force when its proposal was admitted.
     public let notice: ToriiRuntimeNotice
+    /// Positive number of candidate activation heights starting at the effective height.
+    public let supportWindowBlocks: UInt64
     /// The complete `ChangeSetRecordV1` JSON object.
     public let json: ToriiJSONValue
 
     private static let fields: Set<String> = [
         "change_set", "status", "proposed_ms", "approved_height", "approved_ms", "notice",
-        "attestations",
+        "support_window_blocks", "attestations",
     ]
 
     private enum CodingKeys: String, CodingKey {
         case changeSet = "change_set"
         case status
         case notice
+        case supportWindowBlocks = "support_window_blocks"
     }
 
     public init(from decoder: Decoder) throws {
@@ -7555,6 +7707,20 @@ public struct ToriiRuntimeChangeSetRecord: Decodable, Sendable, Equatable {
         changeSet = try container.decode(ToriiRuntimeChangeSet.self, forKey: .changeSet)
         status = try container.decode(ToriiRuntimeChangeSetStatus.self, forKey: .status)
         notice = try container.decode(ToriiRuntimeNotice.self, forKey: .notice)
+        let window = try decodeExactJSONUInt64(
+            container,
+            forKey: .supportWindowBlocks,
+            userInfo: decoder.userInfo,
+            field: "support_window_blocks"
+        )
+        guard window > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .supportWindowBlocks,
+                in: container,
+                debugDescription: "support_window_blocks must be positive"
+            )
+        }
+        supportWindowBlocks = window
         json = try ToriiJSONValue(from: decoder)
     }
 }
@@ -7564,7 +7730,7 @@ public struct ToriiRuntimeUpgradeListItem: Decodable, Sendable, Equatable {
     /// Change-set identity, 32-byte lowercase hex; `ToriiClient.cancelRuntimeUpgrade(idHex:)`
     /// takes it.
     public let idHex: String
-    /// The change set with its status and frozen notice.
+    /// The change set with its status, frozen notice and support window.
     public let record: ToriiRuntimeChangeSetRecord
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
@@ -7592,11 +7758,9 @@ public struct ToriiRuntimeUpgradesSnapshot: Decodable, Sendable, Equatable {
     public let selectionIdHex: String
     /// The committed `RootSelectionV1` object.
     public let selection: ToriiJSONValue
-    /// Public keys (multihash strings) of the current validator committee; every member
-    /// attests a change set before it activates.
+    /// Validator public keys (multihash strings) scheduled for the next block.
+    /// Membership can change before activation. Signed support follows the validator key.
     public let committee: [String]
-    /// Committee digest an attestation binds, 32-byte lowercase hex.
-    public let committeeDigestHex: String
     /// Recorded change sets by effective height, then identity.
     public let items: [ToriiRuntimeUpgradeListItem]
 
@@ -7604,7 +7768,6 @@ public struct ToriiRuntimeUpgradesSnapshot: Decodable, Sendable, Equatable {
         case selectionIdHex = "selection_id_hex"
         case selection
         case committee
-        case committeeDigestHex = "committee_digest_hex"
         case items
     }
 
@@ -7641,11 +7804,6 @@ public struct ToriiRuntimeUpgradesSnapshot: Decodable, Sendable, Equatable {
                 debugDescription: "committee keys must be exact non-empty multihash text"
             )
         }
-        committeeDigestHex = try decodeRuntimeHash32(
-            container,
-            forKey: .committeeDigestHex,
-            field: "committee_digest_hex"
-        )
         items = try container.decode([ToriiRuntimeUpgradeListItem].self, forKey: .items)
     }
 }
@@ -8722,8 +8880,7 @@ fileprivate enum ToriiVerifyingKeyDraftValidation {
         guard decodedNetworkId == expectedNetworkId else {
             throw invalid("verifying-key transaction draft changed the configured network")
         }
-        let expectedAuthority = try AccountAddress.parseEncoded(request.authority)
-            .compactNoritoAccountControllerPayload()
+        let expectedAuthority = try AccountIdCodec.encode(AccountAddress.parseEncoded(request.authority))
         guard authority == expectedAuthority else {
             throw invalid("verifying-key transaction draft changed the requested authority")
         }
@@ -13957,14 +14114,14 @@ fileprivate func normalizeDetachedAssetTransferDefinition(
     return normalized
 }
 
-fileprivate func normalizeDetachedAssetTransferScope(_ value: String) throws -> String {
+fileprivate func detachedAssetTransferDataSpaceId(_ value: String) throws -> UInt64? {
     guard !value.isEmpty, value.utf8.count <= 30 else {
         throw ToriiClientError.invalidPayload(
             "asset_balance_scope must be exactly global or dataspace:<u64>."
         )
     }
     if value == "global" {
-        return value
+        return nil
     }
     let prefix = "dataspace:"
     guard value.hasPrefix(prefix) else {
@@ -13982,7 +14139,7 @@ fileprivate func normalizeDetachedAssetTransferScope(_ value: String) throws -> 
             "asset_balance_scope must contain a canonical decimal u64 dataspace id."
         )
     }
-    return value
+    return parsed
 }
 
 fileprivate func normalizeDetachedAssetTransferAmount(_ value: String) throws -> String {
@@ -14194,7 +14351,7 @@ public struct ToriiAssetTransferRequest: Codable, Sendable, Equatable {
     ) throws -> Self {
         let authority = try normalizeDetachedAssetTransferAccount(authority, field: "authority")
         let assetDefinitionId = try normalizeDetachedAssetTransferDefinition(assetDefinitionId)
-        let assetBalanceScope = try normalizeDetachedAssetTransferScope(assetBalanceScope)
+        _ = try detachedAssetTransferDataSpaceId(assetBalanceScope)
         let amount = try normalizeDetachedAssetTransferAmount(amount)
         let destination = try normalizeDetachedAssetTransferAccount(destination, field: "destination")
         let memo = try normalizeDetachedAssetTransferMemo(memo)
@@ -14344,9 +14501,9 @@ public struct ToriiAssetTransferIntent: Decodable, Sendable, Equatable {
         assetDefinitionId = try normalizeDetachedAssetTransferDefinition(
             container.decode(String.self, forKey: .assetDefinitionId)
         )
-        assetBalanceScope = try normalizeDetachedAssetTransferScope(
-            container.decode(String.self, forKey: .assetBalanceScope)
-        )
+        let scope = try container.decode(String.self, forKey: .assetBalanceScope)
+        _ = try detachedAssetTransferDataSpaceId(scope)
+        assetBalanceScope = scope
         amount = try normalizeDetachedAssetTransferAmount(
             container.decode(String.self, forKey: .amount)
         )
@@ -14882,8 +15039,7 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
               body.isFinished,
               source == (try encodeExpectedSourceAsset(request)),
               quantity == (try CanonicalNorito.encodeCompactQuantity(request.amount)),
-              destination == (try AccountAddress.parseEncoded(request.destination)
-                  .compactNoritoAccountControllerPayload()) else {
+              destination == (try AccountIdCodec.encode(AccountAddress.parseEncoded(request.destination))) else {
             throw ToriiClientError.invalidPayload(
                 "asset transfer instruction differs from the exact source, amount, or destination."
             )
@@ -14898,26 +15054,13 @@ public struct ToriiAssetTransferDraft: Sendable, Equatable {
         }
         var source = CompactNoritoWriter()
         source.writeField(
-            try AccountAddress.parseEncoded(request.authority)
-                .compactNoritoAccountControllerPayload()
+            try AccountIdCodec.encode(AccountAddress.parseEncoded(request.authority))
         )
         var encodedDefinition = CompactNoritoWriter()
         encodedDefinition.writeByteFields(definition)
         source.writeField(encodedDefinition.data)
-        var scope = CompactNoritoWriter()
-        if request.assetBalanceScope == "global" {
-            scope.writeUInt32LE(0)
-        } else {
-            let literal = String(request.assetBalanceScope.dropFirst("dataspace:".count))
-            guard let dataspace = UInt64(literal) else {
-                throw ToriiClientError.invalidPayload("asset balance scope is not canonical.")
-            }
-            scope.writeUInt32LE(1)
-            var dataspacePayload = CompactNoritoWriter()
-            dataspacePayload.writeUInt64LE(dataspace)
-            scope.writeField(dataspacePayload.data)
-        }
-        source.writeField(scope.data)
+        let dataspaceId = try detachedAssetTransferDataSpaceId(request.assetBalanceScope)
+        source.writeField(CompactNorito.encodeAssetBalanceScope(dataspaceId))
         return source.data
     }
 
@@ -15183,9 +15326,8 @@ public struct ToriiDetachedAssetTransferSubmissionUncertainError: Error, Sendabl
     }
 }
 
-/// Durable evidence was absent from pipeline state after its authoritative
-/// transaction TTL elapsed. The exact transaction can no longer be admitted or
-/// applied, so callers may terminate recovery without risking a late duplicate.
+/// A fresh global lookup found no transfer after the network clock's
+/// conservative lower bound passed the signed expiry time.
 public struct ToriiDetachedAssetTransferRecoveryExpiredError: Error, Sendable {
     public let evidence: ToriiDetachedAssetTransferSubmissionEvidence
 
@@ -15882,7 +16024,7 @@ public struct ToriiMultisigSpecRequest: Encodable, Sendable {
 
 public struct ToriiMultisigSpecResponse: Decodable, Sendable, Equatable {
     public let resolvedMultisigAccountId: String
-    public let spec: ToriiJSONValue
+    public let spec: MultisigSpecPayload
 
     private enum CodingKeys: String, CodingKey {
         case resolvedMultisigAccountId = "resolved_multisig_account_id"
@@ -15890,13 +16032,17 @@ public struct ToriiMultisigSpecResponse: Decodable, Sendable, Equatable {
     }
 
     public init(from decoder: Decoder) throws {
+        try requireExactJSONFields(from: decoder,
+                                   required: ["resolved_multisig_account_id", "spec"],
+                                   debugName: "MultisigSpecResponse")
         let container = try decoder.container(keyedBy: CodingKeys.self)
         resolvedMultisigAccountId = try decodeExactToriiAccountId(
             from: container,
             forKey: .resolvedMultisigAccountId,
             debugName: "resolved_multisig_account_id"
         )
-        spec = try container.decode(ToriiJSONValue.self, forKey: .spec)
+        spec = try container.decode(MultisigSpecPayload.self, forKey: .spec)
+        try spec.requireAccount(resolvedMultisigAccountId)
     }
 }
 
@@ -16522,13 +16668,13 @@ public struct ToriiStatusSnapshot: Sendable, Equatable {
     public let metrics: ToriiStatusMetrics
 }
 
-/// Decode one served `u64` preflight field as a non-negative (with `positive`, nonzero) `Int`.
-fileprivate func decodePipelinePreflightUnsigned<Key: CodingKey>(
+/// Decode directly into the field's integer type, preserving the full range of IVM limits.
+fileprivate func decodePipelinePreflightUnsigned<Key: CodingKey, Value: FixedWidthInteger & Decodable>(
     _ container: KeyedDecodingContainer<Key>,
     _ key: Key,
     positive: Bool = false
-) throws -> Int {
-    let value = try container.decode(Int.self, forKey: key)
+) throws -> Value {
+    let value = try container.decode(Value.self, forKey: key)
     guard value >= (positive ? 1 : 0) else {
         throw DecodingError.dataCorruptedError(
             forKey: key,
@@ -16645,9 +16791,10 @@ public struct ToriiPipelinePreflightPipeline: Decodable, Sendable, Equatable {
     public let signatureBatchMaxPqc: Int
     public let signatureBatchMaxBls: Int
     public let overlayMaxInstructions: Int
-    public let ivmMaxCyclesUpperBound: Int
-    public let ivmAdmissionCycleLimit: Int
-    public let ivmMaxDecodedInstructions: Int
+    /// Nonzero upper bound on an artifact's ZK trace length.
+    public let ivmMaxCyclesUpperBound: UInt64
+    /// Maximum decoded instructions, with zero disabling the cap.
+    public let ivmMaxDecodedInstructions: UInt64
 
     private enum CodingKeys: String, CodingKey {
         case signatureBatchMaxEd25519 = "signature_batch_max_ed25519"
@@ -16656,7 +16803,6 @@ public struct ToriiPipelinePreflightPipeline: Decodable, Sendable, Equatable {
         case signatureBatchMaxBls = "signature_batch_max_bls"
         case overlayMaxInstructions = "overlay_max_instructions"
         case ivmMaxCyclesUpperBound = "ivm_max_cycles_upper_bound"
-        case ivmAdmissionCycleLimit = "ivm_admission_cycle_limit"
         case ivmMaxDecodedInstructions = "ivm_max_decoded_instructions"
     }
 
@@ -16670,7 +16816,6 @@ public struct ToriiPipelinePreflightPipeline: Decodable, Sendable, Equatable {
                 "signature_batch_max_bls",
                 "overlay_max_instructions",
                 "ivm_max_cycles_upper_bound",
-                "ivm_admission_cycle_limit",
                 "ivm_max_decoded_instructions",
             ],
             debugName: "pipeline preflight pipeline"
@@ -16693,11 +16838,6 @@ public struct ToriiPipelinePreflightPipeline: Decodable, Sendable, Equatable {
         ivmMaxCyclesUpperBound = try decodePipelinePreflightUnsigned(
             container,
             .ivmMaxCyclesUpperBound,
-            positive: true
-        )
-        ivmAdmissionCycleLimit = try decodePipelinePreflightUnsigned(
-            container,
-            .ivmAdmissionCycleLimit,
             positive: true
         )
         ivmMaxDecodedInstructions = try decodePipelinePreflightUnsigned(
@@ -17550,12 +17690,13 @@ public struct ToriiGovernanceUnlockStatsResponse: Decodable, Sendable {
 
 public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
     public struct Payload: Decodable, Sendable {
+        /// Lowercase hex digest of the submitted entrypoint.
         public let entrypointHash: String
+        /// Lowercase hex digest of the signed transaction, if the entrypoint carries one.
         public let signedTransactionHash: String?
         public let submittedAtMs: UInt64
         public let submittedAtHeight: UInt64
         public let signer: String
-        public let signerValue: ToriiJSONValue
 
         private enum CodingKeys: String, CodingKey {
             case entrypointHash = "entrypoint_hash"
@@ -17569,14 +17710,12 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
                     submittedAtMs: UInt64,
                     submittedAtHeight: UInt64,
                     signer: String,
-                    signedTransactionHash: String? = nil,
-                    signerValue: ToriiJSONValue? = nil) {
+                    signedTransactionHash: String? = nil) {
             self.entrypointHash = entrypointHash
             self.signedTransactionHash = signedTransactionHash
             self.submittedAtMs = submittedAtMs
             self.submittedAtHeight = submittedAtHeight
             self.signer = signer
-            self.signerValue = signerValue ?? .string(signer)
         }
 
         public init(from decoder: Decoder) throws {
@@ -17609,30 +17748,29 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
                 key: .submittedAtHeight,
                 field: "payload.submitted_at_height"
             )
-            signerValue = try container.decode(ToriiJSONValue.self, forKey: .signer)
-            signer = try ToriiSubmitTransactionResponse.receiptFieldString(
-                signerValue,
-                field: "payload.signer",
-                codingPath: container.codingPath + [CodingKeys.signer]
+            signer = try container.decode(String.self, forKey: .signer)
+            let key = try governancePublicKeyOrderV1(
+                signer, codingPath: container.codingPath + [CodingKeys.signer]
             )
+            guard key.payload.contains(where: { $0 != 0 }) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .signer, in: container, debugDescription: "Receipt signer cannot be all-zero."
+                )
+            }
         }
     }
 
     public let payload: Payload
     public let signature: String
-    public let signatureValue: ToriiJSONValue
 
     private enum CodingKeys: String, CodingKey {
         case payload
         case signature
     }
 
-    public init(payload: Payload,
-                signature: String,
-                signatureValue: ToriiJSONValue? = nil) {
+    public init(payload: Payload, signature: String) {
         self.payload = payload
         self.signature = signature
-        self.signatureValue = signatureValue ?? .string(signature)
     }
 
     public init(from decoder: Decoder) throws {
@@ -17643,15 +17781,21 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
         )
         let container = try decoder.container(keyedBy: CodingKeys.self)
         payload = try container.decode(Payload.self, forKey: .payload)
-        signatureValue = try container.decode(ToriiJSONValue.self, forKey: .signature)
-        signature = try Self.receiptFieldString(
-            signatureValue,
-            field: "signature",
-            codingPath: container.codingPath + [CodingKeys.signature]
-        )
+        signature = try container.decode(String.self, forKey: .signature)
+        // Rust Signature::try_from_hex rejects empty and all-zero payloads.
+        // These wire checks alone cannot authenticate the receipt's signer.
+        guard signature.utf8.count <= 2 * MlDsaSuite.mlDsa87.parameters().signatureLength,
+              signature.utf8.count.isMultiple(of: 2),
+              signature.utf8.contains(where: { $0 != 0x30 }),
+              signature.utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x46).contains($0) }) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .signature, in: container,
+                debugDescription: "Receipt signature must contain nonzero uppercase hexadecimal bytes."
+            )
+        }
     }
 
-    /// Convenience accessor for the canonical transaction entrypoint hash.
+    /// Lowercase entrypoint digest for pipeline status requests.
     public var hash: String { payload.entrypointHash }
 
     private static func decodeReceiptTransactionHash<K: CodingKey>(
@@ -17660,21 +17804,15 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
         field: String
     ) throws -> String {
         let value = try container.decode(String.self, forKey: key)
-        guard value.utf8.count == 64,
-              value.utf8.allSatisfy({ byte in
-                  (0x30 ... 0x39).contains(byte) || (0x61 ... 0x66).contains(byte)
-              }),
-              let marker = value.utf8.last,
-              [UInt8(ascii: "1"), UInt8(ascii: "3"), UInt8(ascii: "5"),
-               UInt8(ascii: "7"), UInt8(ascii: "9"), UInt8(ascii: "b"),
-               UInt8(ascii: "d"), UInt8(ascii: "f")].contains(marker) else {
+        // Torii JSON and NoritoBridge both encode HashOf as a checksummed literal.
+        guard let normalized = ToriiCanonicalHashLiteral.normalizedHex(from: value) else {
             throw DecodingError.dataCorruptedError(
                 forKey: key,
                 in: container,
-                debugDescription: "\(field) must be one canonical typed transaction hash"
+                debugDescription: "\(field) must be a canonical checksummed transaction hash"
             )
         }
-        return value
+        return normalized
     }
 
     private static func decodeOptionalReceiptTransactionHash<K: CodingKey>(
@@ -17710,38 +17848,6 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
                       debugDescription: "\(field) must be an unsigned integer")
             )
         }
-    }
-
-    private static func receiptFieldString(_ value: ToriiJSONValue,
-                                           field: String,
-                                           codingPath: [CodingKey]) throws -> String {
-        if case let .string(string) = value {
-            return string
-        }
-        guard value != .null else {
-            throw DecodingError.valueNotFound(
-                ToriiJSONValue.self,
-                .init(codingPath: codingPath,
-                      debugDescription: "\(field) must not be null")
-            )
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        do {
-            let data = try encoder.encode(value)
-            if let string = String(data: data, encoding: .utf8) {
-                return string
-            }
-        } catch {
-            throw DecodingError.dataCorrupted(
-                .init(codingPath: codingPath,
-                      debugDescription: "\(field) could not be encoded as JSON: \(error)")
-            )
-        }
-        throw DecodingError.dataCorrupted(
-            .init(codingPath: codingPath,
-                  debugDescription: "\(field) could not be encoded as UTF-8 JSON")
-        )
     }
 }
 
@@ -17870,8 +17976,9 @@ public struct ToriiPipelineTransactionStatus: Decodable, Sendable {
         status.state
     }
 
+    /// Local submission observations and queue or cache hints cannot settle a global wait.
     public var isTerminal: Bool {
-        guard resolvedFrom == "state" else { return false }
+        guard scope == "global", resolvedFrom == "state" else { return false }
         switch state {
         case .applied:
             return status.blockHeight.map { $0 > 0 } == true
@@ -17883,11 +17990,11 @@ public struct ToriiPipelineTransactionStatus: Decodable, Sendable {
     }
 
     public var isApplied: Bool {
-        state == .applied && resolvedFrom == "state" && status.blockHeight.map { $0 > 0 } == true
+        state == .applied && isTerminal
     }
 
     public var isRejected: Bool {
-        state == .rejected && resolvedFrom == "state"
+        state == .rejected && isTerminal
     }
 
 }
@@ -18061,8 +18168,6 @@ extension ToriiStreamError: LocalizedError {
 }
 
 public enum ToriiClientError: Error, Sendable {
-    /// No secure RAM-LFE input-encryption profile is currently available.
-    case ramLfeEncryptionUnavailable
     case invalidURL(String)
     case transport(Swift.Error)
     case invalidResponse
@@ -18112,8 +18217,6 @@ public extension ToriiClientError {
 extension ToriiClientError: LocalizedError {
     public var errorDescription: String? {
         switch self {
-        case .ramLfeEncryptionUnavailable:
-            return "ram_lfe_encryption_unavailable: No secure RAM-LFE input-encryption profile is available."
         case .invalidURL(let value):
             return "Failed to construct Torii URL from path '\(value)'."
         case .transport(let error):
@@ -18292,8 +18395,12 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     private var observedServerClock: ObservedServerClock?
     private static let feeQuoteResponseMaximumBytes = 64 * 1024
     private static let feeSponsorProgramResponseMaximumBytes = 64 * 1024
+    /// A call record holds at most 1 MiB of JSON, and its view adds a few short fields.
+    private static let kaigiCallResponseMaximumBytes = 2 * 1024 * 1024
+    private static let kaigiParticipationResponseMaximumBytes = 64 * 1024
     private static let contractCallResponseMaximumBytes = 32 * 1_024 * 1_024
     private static let assetTransferResponseMaximumBytes = 32 * 1_024 * 1_024
+    private static let timeNowResponseMaximumBytes = 64 * 1_024
     private static let accountOnboardingCurrentStateResponseMaximumBytes = 4 * 1_024
 
     public init(baseURL: URL,
@@ -19177,29 +19284,29 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     // MARK: - Governance (Completion)
 
     @discardableResult
-    public func submitGovernancePlainBallot(_ requestBody: ToriiGovernancePlainBallotRequest,
-                                            canonicalAuth: ToriiCanonicalRequestAuth,
-                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
-        runTask(completion) {
-            try await self.submitGovernancePlainBallot(requestBody, canonicalAuth: canonicalAuth)
-        }
-    }
-
-    @discardableResult
-    public func submitGovernanceZkBallotV1(_ requestBody: ToriiGovernanceZkBallotV1Request,
+    public func draftGovernancePlainBallot(_ requestBody: ToriiGovernancePlainBallotRequest,
                                            canonicalAuth: ToriiCanonicalRequestAuth,
                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
         runTask(completion) {
-            try await self.submitGovernanceZkBallotV1(requestBody, canonicalAuth: canonicalAuth)
+            try await self.draftGovernancePlainBallot(requestBody, canonicalAuth: canonicalAuth)
         }
     }
 
     @discardableResult
-    public func submitGovernanceZkBallotProofV1(_ requestBody: ToriiGovernanceZkBallotProofRequest,
-                                                canonicalAuth: ToriiCanonicalRequestAuth,
-                                                completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
+    public func draftGovernanceZkBallotV1(_ requestBody: ToriiGovernanceZkBallotV1Request,
+                                          canonicalAuth: ToriiCanonicalRequestAuth,
+                                          completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
         runTask(completion) {
-            try await self.submitGovernanceZkBallotProofV1(requestBody, canonicalAuth: canonicalAuth)
+            try await self.draftGovernanceZkBallotV1(requestBody, canonicalAuth: canonicalAuth)
+        }
+    }
+
+    @discardableResult
+    public func draftGovernanceZkBallotProofV1(_ requestBody: ToriiGovernanceZkBallotProofRequest,
+                                               canonicalAuth: ToriiCanonicalRequestAuth,
+                                               completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
+        runTask(completion) {
+            try await self.draftGovernanceZkBallotProofV1(requestBody, canonicalAuth: canonicalAuth)
         }
     }
 
@@ -19969,12 +20076,16 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     }
 
     public func getExplorerAccountQr(accountId: String) async throws -> ToriiExplorerAccountQr {
-        let encodedAccountId = try encodeAccountIdPath(accountId)
+        let canonical = try canonicalAccountIdLiteral(accountId, field: "accountId")
         let request = try makeDataspaceVisibleRequest(
-            path: "/v1/explorer/accounts/\(encodedAccountId)/qr"
+            path: "/v1/explorer/accounts/\(encodePathComponent(canonical))/qr"
         )
         let data = try await data(for: request)
-        return try decodeJSON(ToriiExplorerAccountQr.self, from: data)
+        let qr = try decodeJSON(ToriiExplorerAccountQr.self, from: data)
+        guard qr.canonicalId.utf8.elementsEqual(canonical.utf8) else {
+            throw ToriiClientError.invalidPayload("QR response does not match the requested account.")
+        }
+        return qr
     }
 
     public func getExplorerRwaDetail(rwaId: String) async throws -> ToriiExplorerRwaRecord {
@@ -20409,6 +20520,69 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         return try decodeJSON(ToriiVpnReceiptListResponse.self, from: data)
     }
 
+    /// Read one Kaigi call as the ledger shows it to everyone. The read is not signed.
+    ///
+    /// A missing call fails with `ToriiClientError.api` status 404 and an answer for another call
+    /// with `KaigiProofErrorV1`.
+    public func getKaigiCall(callID: KaigiIdV1) async throws -> KaigiCallViewV1 {
+        guard let networkID = localSigningContext?.networkId else {
+            throw ToriiClientError.invalidPayload("Kaigi reads require ToriiLocalSigningContext.")
+        }
+        let request = try makeRequest(
+            path: kaigiCallPath(callID),
+            headers: ["Accept": "application/json"]
+        )
+        let data = try await exactJSONResponse(
+            request,
+            context: "kaigi call",
+            maximumBytes: Self.kaigiCallResponseMaximumBytes
+        )
+        return try KaigiCallViewV1(networkID: networkID, callID: callID, response: data)
+    }
+
+    private func kaigiCallPath(_ callID: KaigiIdV1) -> String {
+        "/v1/kaigi/calls/\(encodePathComponent("\(callID.domainID):\(callID.callName)"))"
+    }
+
+    /// Read the signing account's own standing in one Kaigi call.
+    ///
+    /// A missing call fails with `ToriiClientError.api` status 404 and a refused signature with
+    /// status 401 or 403. An answer for another call or account fails with `KaigiProofErrorV1`.
+    /// `originalAccountID` is the identity that the ledger keeps across rekeys: pass it when the
+    /// signing account was rekeyed. The error for another account names it as `namedAccountID`:
+    /// pass that one if it is a former ID of yours.
+    public func getKaigiCallParticipation(
+        callID: KaigiIdV1,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+        originalAccountID: String? = nil
+    ) async throws -> KaigiParticipationV1 {
+        guard let networkID = localSigningContext?.networkId else {
+            throw ToriiClientError.invalidPayload(
+                "Canonical request authentication requires ToriiLocalSigningContext."
+            )
+        }
+        let account = try kaigiCanonicalAccountID(
+            originalAccountID ?? canonicalAuth.accountId,
+            field: "original account"
+        )
+        let request = try makeCanonicalAccountRequest(
+            path: "\(kaigiCallPath(callID))/participation",
+            headers: ["Accept": "application/json"],
+            canonicalAuth: canonicalAuth
+        )
+        let data = try await exactJSONResponse(
+            request,
+            context: "kaigi call participation",
+            maximumBytes: Self.kaigiParticipationResponseMaximumBytes
+        )
+        return try KaigiParticipationV1(
+            networkID: networkID,
+            callID: callID,
+            originalAccountID: account,
+            response: data
+        )
+    }
+
     func validatePipelineStatusObservation(
         _ status: ToriiPipelineTransactionStatus,
         expectedHash: String
@@ -20429,6 +20603,13 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 "pipeline status has unsupported kind \(kind)."
             )
         }
+        // Raw reads and polling require the same evidence for a state result.
+        // Cache and queue observations may still be heightless hints.
+        if status.resolvedFrom == "state", status.state == .applied, (status.status.blockHeight ?? 0) == 0 {
+            throw ToriiClientError.invalidPayload(
+                "state-resolved Applied pipeline status must include a positive block height."
+            )
+        }
     }
 
     func classifyAuthoritativePipelineStatus(
@@ -20441,11 +20622,6 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         switch status.state {
         case .applied:
-            guard let blockHeight = status.status.blockHeight, blockHeight > 0 else {
-                throw ToriiClientError.invalidPayload(
-                    "state-resolved Applied pipeline status must include a positive block height."
-                )
-            }
             return .applied
         case .rejected, .expired:
             return .failed(status.status.kind)
@@ -20465,12 +20641,38 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             hashHex,
             field: "hashHex"
         )
-        var attempts = 0
-        let deadline = pollOptions.timeout > 0 ? Date().addingTimeInterval(pollOptions.timeout) : nil
-        while true {
+        let deadline = pollOptions.timeout > 0 ? DispatchTime.now() + pollOptions.timeout : .distantFuture
+        let interval = StrictJSONNumber.saturatingNanoseconds(from: pollOptions.pollInterval)
+        @Sendable func remainingTime(attempts: Int) throws -> UInt64 {
             try Task.checkCancellation()
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline.uptimeNanoseconds else {
+                throw PipelineStatusError.timeout(hash: expectedHash, attempts: attempts)
+            }
+            return deadline.uptimeNanoseconds - now
+        }
+
+        var attempts = 0
+        while true {
+            _ = try remainingTime(attempts: attempts)
             attempts += 1
-            if let status = try await getTransactionStatus(hashHex: expectedHash) {
+            let observation: ToriiPipelineTransactionStatus?
+            if deadline == .distantFuture {
+                observation = try await getTransactionStatus(hashHex: expectedHash)
+            } else {
+                // Cancel the URLSession read if it outlives the total polling budget.
+                observation = try await withThrowingTaskGroup(of: ToriiPipelineTransactionStatus?.self) { group in
+                    group.addTask { try await self.getTransactionStatus(hashHex: expectedHash) }
+                    group.addTask { [attempts] in
+                        try await Task.sleep(nanoseconds: remainingTime(attempts: attempts))
+                        throw PipelineStatusError.timeout(hash: expectedHash, attempts: attempts)
+                    }
+                    defer { group.cancelAll() }
+                    return try await group.next() ?? nil
+                }
+            }
+            let remaining = try remainingTime(attempts: attempts)
+            if let status = observation {
                 switch try classifyAuthoritativePipelineStatus(status, expectedHash: expectedHash) {
                 case .applied:
                     return status
@@ -20483,14 +20685,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             if let maxAttempts = pollOptions.maxAttempts, attempts >= maxAttempts {
                 throw PipelineStatusError.timeout(hash: hashHex, attempts: attempts)
             }
-            if let deadline, Date() >= deadline {
-                throw PipelineStatusError.timeout(hash: hashHex, attempts: attempts)
-            }
-            let interval = pollOptions.pollInterval
             if interval > 0 {
-                try await Task.sleep(
-                    nanoseconds: StrictJSONNumber.saturatingNanoseconds(from: interval)
-                )
+                try await Task.sleep(nanoseconds: min(interval, remaining))
             } else {
                 await Task.yield()
             }
@@ -20816,6 +21012,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         proofSummaryGenerator: DaProofSummaryGenerating = NativeDaProofSummaryGenerator.shared,
         cancellationHandler: (@Sendable () -> Void)? = nil
     ) async throws -> ToriiDaGatewayFetchResult {
+        try options?.validateDirectGatewayTransport()
         guard !providers.isEmpty else {
             throw ToriiClientError.invalidPayload("at least one gateway provider must be supplied")
         }
@@ -20875,6 +21072,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         proofSummaryGenerator: DaProofSummaryGenerating = NativeDaProofSummaryGenerator.shared,
         fileManager: FileManager = .default
     ) async throws -> (ToriiDaGatewayFetchResult, ToriiDaAvailabilityPersistedPaths) {
+        try options?.validateDirectGatewayTransport()
         guard !providers.isEmpty else {
             throw ToriiClientError.invalidPayload("at least one gateway provider must be supplied")
         }
@@ -20984,10 +21182,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let payload = try decodeJSON(ToriiDaIngestSubmitPayload.self, from: data)
         let hasPinWitness = submission.pinScopeSignature != nil
-        switch payload.status {
-        case "pending_pin_authorization" where !hasPinWitness, "accepted" where hasPinWitness || payload.duplicate:
-            break
-        default:
+        let finalStatus = submission.blobClass == .taikaiSegment ? "published" : "accepted"
+        let validStatus = payload.status == "pending_pin_authorization"
+            ? !hasPinWitness
+            : payload.status == finalStatus && (hasPinWitness || payload.duplicate)
+        guard validStatus else {
             throw ToriiClientError.invalidPayload("DA acknowledgement status does not match the submitted pin authorization")
         }
         guard let scope = payload.pinScope, let receipt = payload.receipt,
@@ -21021,7 +21220,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     // MARK: Governance (Async)
 
-    public func submitGovernanceDeployContractProposal(
+    public func draftGovernanceDeployContractProposal(
         _ requestBody: ToriiGovernanceDeployContractProposalRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceProposalResponse {
@@ -21047,6 +21246,33 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             canonicalAuth: canonicalAuth,
             responseType: ToriiGovernanceProposalResponse.self
         )
+    }
+
+    /// Check a public instruction draft against the trusted wallet frame before local signing.
+    /// For a credential, pass the public enrollment instruction JSON and registration.nrt.
+    public func draftAnonymousParliamentInstructionV1(
+        _ kind: ToriiParliamentAPIV1.AnonymousDraft,
+        instructionJSON: Data,
+        expectedFrame: Data,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiParliamentInstructionDraftV1 {
+        let context = "anonymous Parliament draft"
+        try rejectDuplicateJSONKeys(instructionJSON, context: context, requireAllNumbersInteger: true)
+        let expected = try ToriiParliamentAPIV1.checkAnonymousDraft(
+            kind, instruction: instructionJSON, expectedFrame: expectedFrame
+        )
+        let request = try makeCanonicalAccountRequest(
+            path: kind.path, method: .post, body: instructionJSON,
+            headers: ["Content-Type": "application/json", "Accept": "application/json"],
+            canonicalAuth: canonicalAuth
+        )
+        let (data, response) = try await sendBoundedResponse(
+            request, context: context, maximumBytes: expected.payloadHex.utf8.count + 4096
+        )
+        try ensureStatus(response, in: 200..<201, responseBody: data)
+        try ensureResponseMediaType(response, equals: "application/json")
+        try rejectDuplicateJSONKeys(data, context: context)
+        return try ToriiParliamentAPIV1.verifyAnonymousDraftResponse(data, expected: expected)
     }
 
     /// Draft one canonical Parliament attempt-create instruction for local signing.
@@ -21138,7 +21364,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernancePlainBallot(
+    public func draftGovernancePlainBallot(
         _ requestBody: ToriiGovernancePlainBallotRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -21152,7 +21378,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernanceZkBallotV1(
+    public func draftGovernanceZkBallotV1(
         _ requestBody: ToriiGovernanceZkBallotV1Request,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -21166,7 +21392,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernanceZkBallotProofV1(
+    public func draftGovernanceZkBallotProofV1(
         _ requestBody: ToriiGovernanceZkBallotProofRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -21471,7 +21697,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let (data, response) = try await sendBoundedResponse(
             request,
             context: "contract call",
-            maximumBytes: Self.contractCallResponseMaximumBytes
+            maximumBytes: Self.contractCallResponseMaximumBytes,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/json")
@@ -21786,7 +22013,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         _ evidence: ToriiDetachedAssetTransferSubmissionEvidence,
         validationTimeMs: UInt64
     ) async throws -> ToriiAssetTransferResponse {
-        try evidence.validateIntrinsicBindings()
+        try validateDetachedAssetTransferEvidence(evidence)
         let currentRequest = try evidence.submittedRequest.revalidatedSignedSubmission(
             nowMilliseconds: validationTimeMs
         )
@@ -21797,6 +22024,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let request = try makeDetachedAssetTransferRequest(evidence.submittedRequest)
         try validateDetachedAssetTransferTransport(request)
+        // Before dispatch, cancellation does not imply an ambiguous delivery.
+        try Task.checkCancellation()
         do {
             var response = try await sendDetachedAssetTransferRequest(request)
             do {
@@ -21823,12 +22052,23 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
     }
 
+    private func validateDetachedAssetTransferEvidence(
+        _ evidence: ToriiDetachedAssetTransferSubmissionEvidence
+    ) throws {
+        if let localSigningContext, localSigningContext.networkId != evidence.networkId {
+            throw ToriiClientError.invalidPayload(
+                "detached asset-transfer evidence belongs to a different network."
+            )
+        }
+        try evidence.validateIntrinsicBindings()
+    }
+
     /// Reconcile durable evidence without rebuilding or resubmitting a payment.
     public func reconcileDetachedAssetTransferSubmission(
         _ evidence: ToriiDetachedAssetTransferSubmissionEvidence,
         pollOptions: PipelineStatusPollOptions = .default
     ) async throws -> ToriiPipelineTransactionStatus {
-        try evidence.validateIntrinsicBindings()
+        try validateDetachedAssetTransferEvidence(evidence)
         return try await reconcileValidatedDetachedAssetTransferEvidence(
             evidence,
             pollOptions: pollOptions
@@ -21841,12 +22081,15 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// signed request only when the hash is absent and Torii's authoritative
     /// clock says the request is still within every admission window. A replay
     /// conflict or ambiguous response is reconciled by hash and never causes a
-    /// replacement payment.
+    /// replacement payment. Expiry requires a fresh global absence observation
+    /// after the clock's entire confidence interval has passed the signed TTL.
     public func recoverDetachedAssetTransferSubmission(
         _ evidence: ToriiDetachedAssetTransferSubmissionEvidence,
         pollOptions: PipelineStatusPollOptions = .default
     ) async throws -> ToriiPipelineTransactionStatus {
-        try evidence.validateIntrinsicBindings()
+        try pollOptions.validate()
+        try validateDetachedAssetTransferEvidence(evidence)
+        try Task.checkCancellation()
         if let status = try await getTransactionStatus(hashHex: evidence.transactionHashHex) {
             return try await resolveDetachedAssetTransferRecoveryStatus(
                 status,
@@ -21855,15 +22098,38 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             )
         }
 
-        let authoritativeNowMs = try await getTimeNow().now
-        if evidence.expiresAtMs <= authoritativeNowMs {
+        let clock = try await getTimeNow()
+        if let earliest = clock.healthyLowerBoundMs, earliest > evidence.expiresAtMs {
+            // The transfer may have committed between the first lookup and the
+            // clock read. Only an absence observed after expiry can end recovery.
+            if let status = try await getTransactionStatus(hashHex: evidence.transactionHashHex) {
+                return try await resolveDetachedAssetTransferRecoveryStatus(
+                    status,
+                    evidence: evidence,
+                    pollOptions: pollOptions
+                )
+            }
             throw ToriiDetachedAssetTransferRecoveryExpiredError(evidence: evidence)
         }
 
-        do {
-            _ = try evidence.submittedRequest.revalidatedSignedSubmission(
-                nowMilliseconds: authoritativeNowMs
+        // At the TTL boundary the clock cannot establish either outcome.
+        // Continue polling without replaying the signed request.
+        let authoritativeNowMs = clock.now
+        guard authoritativeNowMs < evidence.expiresAtMs,
+              clock.confidence_ms < evidence.expiresAtMs - authoritativeNowMs else {
+            return try await reconcileValidatedDetachedAssetTransferEvidence(
+                evidence,
+                pollOptions: pollOptions
             )
+        }
+
+        do {
+            // Both inclusive creation windows must hold throughout the clock
+            // interval. The health and expiry checks bound both operations.
+            for boundary in [authoritativeNowMs - clock.confidence_ms,
+                             authoritativeNowMs + clock.confidence_ms] {
+                _ = try evidence.submittedRequest.revalidatedSignedSubmission(nowMilliseconds: boundary)
+            }
         } catch {
             // The exact request may have been admitted elsewhere and can still
             // finalize until its TTL elapses. Poll only; never replace or alter it.
@@ -21878,6 +22144,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 evidence,
                 validationTimeMs: authoritativeNowMs
             )
+        } catch is CancellationError {
+            // The pre-dispatch cancellation check ran before the replay POST.
+            throw CancellationError()
         } catch is ToriiDetachedAssetTransferSubmissionUncertainError {
             return try await reconcileValidatedDetachedAssetTransferEvidence(
                 evidence,
@@ -21932,27 +22201,19 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         evidence: ToriiDetachedAssetTransferSubmissionEvidence,
         pollOptions: PipelineStatusPollOptions
     ) async throws -> ToriiPipelineTransactionStatus {
-        switch status.state {
+        switch try classifyAuthoritativePipelineStatus(status, expectedHash: evidence.transactionHashHex) {
         case .applied:
-            try ToriiAssetTransferDraft.validateAuthoritativeFinality(
-                status,
-                expectedTransactionHashHex: evidence.transactionHashHex
-            )
             return status
-        case .rejected, .expired:
+        case .failed(let kind):
             throw PipelineStatusError.failure(
                 hash: evidence.transactionHashHex,
-                status: status.status.kind,
+                status: kind,
                 payload: status
             )
-        case .queued, .approved, .committed:
+        case .pending:
             return try await reconcileValidatedDetachedAssetTransferEvidence(
                 evidence,
                 pollOptions: pollOptions
-            )
-        case .other(let kind):
-            throw ToriiClientError.invalidPayload(
-                "pipeline status has unsupported kind \(kind)."
             )
         }
     }
@@ -22044,7 +22305,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let (data, response) = try await sendBoundedResponse(
             request,
             context: "asset transfer",
-            maximumBytes: Self.assetTransferResponseMaximumBytes
+            maximumBytes: Self.assetTransferResponseMaximumBytes,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/json")
@@ -22063,10 +22325,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         case .transport, .invalidResponse, .emptyBody, .decoding, .invalidPayload:
             return error
         case let .api(apiError)
-            where apiError.status == 408 || apiError.status == 409 || apiError.status == 425
-                || apiError.status == 429 || (500...599).contains(apiError.status):
+            where !(400...499).contains(apiError.status)
+                || [408, 409, 425, 429].contains(apiError.status):
+            // An unexpected success or redirect may follow admission, too.
             return error
-        case .ramLfeEncryptionUnavailable, .invalidURL, .api, .invalidQuery, .stream,
+        case .invalidURL, .api, .invalidQuery, .stream,
              .dataModelMismatch, .transactionSchemaMismatch:
             return nil
         }
@@ -22161,6 +22424,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                       body: body,
                                       canonicalAuth: canonicalAuth)
         let data = try await data(for: request)
+        try rejectDuplicateJSONKeys(data, context: "multisig spec response", requireAllNumbersInteger: true)
         let response = try decodeJSON(ToriiMultisigSpecResponse.self, from: data)
         if let account = try requestBody.selector.normalizedPayload(field: "multisig spec selector").multisigAccountId,
            response.resolvedMultisigAccountId != account {
@@ -22203,8 +22467,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     }
 
     /// Quote one exact unsigned transaction payload using canonical account authentication.
+    /// Supply the witness that will accompany the transaction, even when an off-chain
+    /// signing key authenticates the HTTP request.
     public func quoteFees(
         unsignedPayload: [String: ToriiJSONValue],
+        authorityWitness: AuthorityWitness,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> FeeQuoteResponse {
         for retiredIdentity in ["chain", "chainId", "chain_id"]
@@ -22254,7 +22521,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             )
         }
         guard case let .string(authority)? = unsignedPayload["authority"],
-              (try? exactCanonicalToriiAccountAddress(authority)) != nil else {
+              let authorityAddress = try? exactCanonicalToriiAccountAddress(authority).address else {
             throw ToriiClientError.invalidPayload(
                 "unsignedPayload.authority must be an exact canonical I105 account id."
             )
@@ -22325,6 +22592,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let body = try ToriiJSONValue.object([
             "payload": .object(unsignedPayload),
+            "authority_witness": try authorityWitness.feeQuoteJSON(binding: authorityAddress),
         ]).encodedData()
         let request = try makeVpnRequest(
             path: "/v1/fees/quote",
@@ -22335,7 +22603,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let (data, response) = try await sendBoundedResponse(
             request,
             context: "fee quote",
-            maximumBytes: Self.feeQuoteResponseMaximumBytes
+            maximumBytes: Self.feeQuoteResponseMaximumBytes,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/json")
@@ -22351,6 +22620,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// Quote and replace only `fee_payment`, rejecting payer, revision, or gas substitution.
     public func quoteAndApplyFees(
         unsignedPayload: [String: ToriiJSONValue],
+        authorityWitness: AuthorityWitness,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> (payload: [String: ToriiJSONValue], quote: FeeQuoteResponse) {
         guard let draftValue = unsignedPayload["fee_payment"] else {
@@ -22362,6 +22632,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let quote = try await quoteFees(
             unsignedPayload: unsignedPayload,
+            authorityWitness: authorityWitness,
             canonicalAuth: canonicalAuth
         )
         let quotedIntent = try quote.applying(
@@ -22394,7 +22665,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let (data, response) = try await sendBoundedResponse(
             request,
             context: "fee sponsor program",
-            maximumBytes: Self.feeSponsorProgramResponseMaximumBytes
+            maximumBytes: Self.feeSponsorProgramResponseMaximumBytes,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/json")
@@ -22549,9 +22821,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// the SORA Parliament proposal that schedules `changeSet`. A root without a committed
     /// `runtime_provenance_policy_v1` takes no endorsements.
     ///
-    /// Nothing activates a change set by request. Once enacted it is `Scheduled`; at the start
-    /// of its effective height it activates if every committee member attested it, its notice
-    /// elapsed and it still applies to the committed selection, and lapses otherwise.
+    /// At block start, a scheduled change can activate within its support window after
+    /// notice elapses and every member of that height's committee has attested support.
+    /// The change must still apply to the committed selection.
     public func proposeRuntimeUpgrade(
         changeSet: ToriiRuntimeChangeSet,
         provenance: [ToriiRuntimeChangeSetEndorsement] = []
@@ -23251,14 +23523,6 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     public func submitTransaction(data: Data,
                                   idempotencyKey: String? = nil) async throws -> ToriiSubmitTransactionResponse? {
-        try Self.requireCanonicalV1SignedTransaction(data)
-        return try await submitNoritoTransactionPayload(path: "/v1/pipeline/transactions",
-                                                        data: data,
-                                                        idempotencyKey: idempotencyKey,
-                                                        exactSuccessStatus: 202)
-    }
-
-    private static func requireCanonicalV1SignedTransaction(_ data: Data) throws {
         guard !data.isEmpty,
               data.first == 1,
               NoritoNativeBridge.shared.decodeSignedTransaction(data) != nil else {
@@ -23266,6 +23530,20 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 "pipeline transaction submission must be one exact canonical V1 versioned signed transaction."
             )
         }
+        return try await submitTransactionPayload(path: "/v1/pipeline/transactions",
+                                                  data: data,
+                                                  contentType: "application/x-norito",
+                                                  idempotencyKey: idempotencyKey,
+                                                  expectedHash: Self.externalIntentHash(canonicalV1: data))
+    }
+
+    /// Project the payload identity used by the external entrypoint. This can detect a stale
+    /// envelope hash before submission. The binary submitter still validates the complete wire.
+    static func externalIntentHash(canonicalV1 data: Data) throws -> String {
+        var reader = CanonicalNoritoReader(data: data.dropFirst())
+        _ = try reader.readCompactField() // TransactionSignature
+        let payload = try reader.readCompactField()
+        return IrohaHash.hash(SingleInstructionSwiftNoritoEncoder.encodeTransactionEntrypoint(payload)).hexLowercased()
     }
 
     public func submitTransaction(jsonData: Data,
@@ -23273,16 +23551,15 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try await submitTransactionPayload(path: "/v1/pipeline/transactions",
                                            data: jsonData,
                                            contentType: "application/json",
-                                           idempotencyKey: idempotencyKey,
-                                           exactSuccessStatus: 202)
+                                           idempotencyKey: idempotencyKey)
     }
 
     public func submitTransactionEntrypoint(data: Data,
                                             idempotencyKey: String? = nil) async throws -> ToriiSubmitTransactionResponse? {
-        try await submitNoritoTransactionPayload(path: "/v1/pipeline/transaction-entrypoints",
-                                                 data: data,
-                                                 idempotencyKey: idempotencyKey,
-                                                 exactSuccessStatus: 202)
+        try await submitTransactionPayload(path: "/v1/pipeline/transaction-entrypoints",
+                                           data: data,
+                                           contentType: "application/x-norito",
+                                           idempotencyKey: idempotencyKey)
     }
 
     public func submitTransactionEntrypoint(jsonData: Data,
@@ -23290,8 +23567,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try await submitTransactionPayload(path: "/v1/pipeline/transaction-entrypoints",
                                            data: jsonData,
                                            contentType: "application/json",
-                                           idempotencyKey: idempotencyKey,
-                                           exactSuccessStatus: 202)
+                                           idempotencyKey: idempotencyKey)
     }
 
     /// Send exactly one enrollment action with fresh explicit account authentication.
@@ -23361,8 +23637,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let address = try exactCanonicalToriiAccountAddress(canonicalAuth.accountId).address
         let signer = try SigningKey.ed25519(privateKey: canonicalAuth.privateKey)
-        guard let controller = address.singleControllerInfo(), controller.algorithm == .ed25519,
-              controller.publicKey == (try signer.publicKey()) else {
+        guard AccountIdCodec.binds(.single(algorithm: .ed25519, publicKey: try signer.publicKey()), account: address) else {
             throw ToriiClientError.invalidPayload("enrollment requires the direct account signer")
         }
         var request = try makeCanonicalAccountRequest(path: "/v1/kagemusha/enrollment", method: .post,
@@ -23453,7 +23728,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try Task.checkCancellation()
         try await requireCurrentOwner()
         let request = try makeKagemushaWalletLoadFinalityRequestV1(selection: selection, canonicalAuth: canonicalAuth)
-        return try await readKagemushaLedgerOriginal(request, maximum: 256 * 1024,
+        return try await readKagemushaLedgerOriginal(request,
+            maximum: ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes,
             requireCurrentOwner: requireCurrentOwner)
     }
 
@@ -23469,7 +23745,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try await requireCurrentOwner()
         let request = try makeKagemushaWalletLoadEpochRequestV1(
             selection: selection, boundaryHeight: boundaryHeight, canonicalAuth: canonicalAuth)
-        return try await readKagemushaLedgerOriginal(request, maximum: 256 * 1024,
+        return try await readKagemushaLedgerOriginal(request,
+            maximum: ToriiKagemushaWalletLedgerSelectionV1.epochMaximumBytes,
             requireCurrentOwner: requireCurrentOwner)
     }
 
@@ -23619,7 +23896,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// canonical Norito bytes selected by the server.
     ///
     /// This authority-bearing route is deliberately unavailable over HTTP,
-    /// JSON, redirects, mock catalogs, or without the loaded exact ABI33
+    /// JSON, redirects, mock catalogs, or without the loaded exact-ABI
     /// artifact. The returned model retains the response bytes and binds every
     /// compiled row to that artifact's natively validated local catalog and the
     /// expected network from `localSigningContext`.
@@ -23639,7 +23916,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             )
         }
         // Fail before network I/O when the bridge is absent, stale, or missing
-        // any of the exact six privacy ABI33 symbols.
+        // any of the seven required privacy bridge symbols.
         _ = try PrivacyNativeBridge.compiledProfileCatalogV1()
         let request = try makePrivacyExact12CapabilityRequestV1(canonicalAuth: canonicalAuth)
         let (data, response) = try await sendBoundedResponse(
@@ -23721,7 +23998,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     private func sendBoundedResponse(
         _ request: URLRequest,
         context: String,
-        maximumBytes: Int
+        maximumBytes: Int,
+        requireDirectTransactionResponse: Bool = false,
+        observeHTTPDate: Bool = true
     ) async throws -> (Data, HTTPURLResponse) {
         precondition(maximumBytes > 0)
         if let url = request.url,
@@ -23746,10 +24025,22 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 bytes.task.cancel()
                 throw ToriiClientError.invalidResponse
             }
-            recordObservedServerClock(from: http, observedAtLocalMs: observedAtLocalMs)
-
             let declaredLength: Int?
             do {
+                // A custom session can report a different destination even
+                // when the URLSession delegate refused every redirect.
+                if requireDirectTransactionResponse {
+                    guard let expected = request.url, http.url?.absoluteString == expected.absoluteString else {
+                        throw ToriiClientError.invalidPayload("\(context) response URL does not match the request")
+                    }
+                    if (200..<300).contains(http.statusCode),
+                       http.value(forHTTPHeaderField: "x-iroha-reject-code") != nil {
+                        throw ToriiClientError.invalidPayload("\(context) success carries a rejection header")
+                    }
+                }
+                if observeHTTPDate {
+                    recordObservedServerClock(from: http, observedAtLocalMs: observedAtLocalMs)
+                }
                 declaredLength = try Self.validatedContentLength(
                     http,
                     context: context,
@@ -23840,22 +24131,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         return data
     }
 
-    private func submitNoritoTransactionPayload(path: String,
-                                                data: Data,
-                                                idempotencyKey: String?,
-                                                exactSuccessStatus: Int? = nil) async throws -> ToriiSubmitTransactionResponse? {
-        try await submitTransactionPayload(path: path,
-                                           data: data,
-                                           contentType: "application/x-norito",
-                                           idempotencyKey: idempotencyKey,
-                                           exactSuccessStatus: exactSuccessStatus)
-    }
-
     private func submitTransactionPayload(path: String,
                                           data: Data,
                                           contentType: String,
                                           idempotencyKey: String?,
-                                          exactSuccessStatus: Int? = nil) async throws -> ToriiSubmitTransactionResponse? {
+                                          expectedHash: String? = nil) async throws -> ToriiSubmitTransactionResponse? {
         try await ensureDataModelValidation()
         var headers: [String: String] = [
             "Content-Type": contentType,
@@ -23868,32 +24148,41 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                       method: .post,
                                       body: data,
                                       headers: headers)
-        let (responseData, response) = try await send(request, rejectRedirects: true)
-        if let exactSuccessStatus {
-            try ensureStatus(response, equals: exactSuccessStatus, responseBody: responseData)
-        } else {
-            try ensureStatus(response, in: 200..<300, responseBody: responseData)
+        let (responseData, response) = try await sendBoundedResponse(
+            request, context: "transaction submission", maximumBytes: 1_048_576,
+            requireDirectTransactionResponse: true
+        )
+        try ensureStatus(response, equals: 202, responseBody: responseData)
+        let entrypoint = try ToriiRequestValidation.exactTransactionHashHex(
+            response.value(forHTTPHeaderField: "x-iroha-entrypoint-hash") ?? "",
+            field: "x-iroha-entrypoint-hash"
+        )
+        let signed = try response.value(forHTTPHeaderField: "x-iroha-signed-transaction-hash").map {
+            try ToriiRequestValidation.exactTransactionHashHex($0, field: "x-iroha-signed-transaction-hash")
+        }
+        // Sealed entrypoints may carry a different signed identity or none at all.
+        guard path != "/v1/pipeline/transactions" || signed == entrypoint,
+              expectedHash == nil || expectedHash == entrypoint else {
+            throw ToriiClientError.invalidPayload("transaction acknowledgement contradicts the submission")
         }
         guard !responseData.isEmpty else { return nil }
-        let contentType = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        if contentType.contains("application/x-norito") {
-            guard let jsonString = NoritoNativeBridge.shared.decodeTransactionReceipt(responseData),
-                  let jsonData = jsonString.data(using: .utf8) else {
+        let jsonData: Data
+        if response.value(forHTTPHeaderField: "Content-Type") == "application/x-norito" {
+            guard let jsonString = NoritoNativeBridge.shared.decodeTransactionReceipt(responseData) else {
                 throw ToriiClientError.invalidPayload("failed to decode Norito receipt")
             }
-            do {
-                return try decodeJSON(ToriiSubmitTransactionResponse.self, from: jsonData)
-            } catch let error as ToriiClientError {
-                if case let .decoding(underlying) = error {
-                    throw ToriiClientError.invalidPayload(
-                        "transaction receipt decode failed; \(responseBodyDescriptor(jsonData)); reason=\(ToriiClientError.describeDecodingError(underlying))"
-                    )
-                }
-                throw error
-            }
+            jsonData = Data(jsonString.utf8)
+        } else {
+            try ensureResponseMediaType(response, equals: "application/json")
+            jsonData = responseData
         }
+        try rejectDuplicateJSONKeys(jsonData, context: "transaction receipt", requireAllNumbersInteger: true)
         do {
-            return try decodeJSON(ToriiSubmitTransactionResponse.self, from: responseData)
+            let receipt = try decodeJSON(ToriiSubmitTransactionResponse.self, from: jsonData)
+            guard receipt.hash == entrypoint, receipt.payload.signedTransactionHash == signed else {
+                throw ToriiClientError.invalidPayload("transaction receipt does not match the acknowledgement")
+            }
+            return receipt
         } catch let error as ToriiClientError {
             if case let .decoding(underlying) = error {
                 throw ToriiClientError.invalidPayload(
@@ -23904,27 +24193,61 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
     }
 
+    /// Returns nil only for an explicit absence at this exact hash and global scope.
     public func getTransactionStatus(hashHex: String) async throws -> ToriiPipelineTransactionStatus? {
         let normalizedHash = try ToriiRequestValidation.exactTransactionHashHex(
             hashHex,
             field: "hashHex"
         )
-        let request = try makeRequest(
+        var request = try makeRequest(
             path: "/v1/pipeline/transactions/status",
             queryItems: [
                 URLQueryItem(name: "hash", value: normalizedHash),
                 URLQueryItem(name: "scope", value: "global"),
             ],
-            headers: ["Accept": "application/json"]
+            headers: ["Accept": "application/json", "Cache-Control": "no-cache, no-store"]
         )
-        let (data, response) = try await send(request)
-        if response.statusCode == 404 { return nil }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        // Match iroha_torii_shared::PIPELINE_TRANSACTION_STATUS_NOT_FOUND_MAX_BYTES.
+        let (data, response) = try await sendBoundedResponse(
+            request, context: "pipeline transaction status", maximumBytes: 4096,
+            requireDirectTransactionResponse: true
+        )
+        if response.statusCode == 404 {
+            try validatePipelineStatusAbsence(data, response: response, expectedHash: normalizedHash)
+            return nil
+        }
         try ensureStatus(response, equals: 200, responseBody: data)
+        try ensureResponseMediaType(response, equals: "application/json")
         guard !data.isEmpty else { throw ToriiClientError.emptyBody }
-        try rejectDuplicateJSONKeys(data, context: "pipeline transaction status response")
+        try rejectDuplicateJSONKeys(
+            data, context: "pipeline transaction status response", requireAllNumbersInteger: true
+        )
         let status = try decodeJSON(ToriiPipelineTransactionStatus.self, from: data)
         try validatePipelineStatusObservation(status, expectedHash: normalizedHash)
         return status
+    }
+
+    private func validatePipelineStatusAbsence(
+        _ data: Data, response: HTTPURLResponse, expectedHash: String
+    ) throws {
+        // A route failure must never be treated as permission to replay a persisted request.
+        let code = "pipeline_transaction_status_not_found"
+        // Check the raw field so empty and comma-folded values cannot count as absent.
+        if let reject = response.value(forHTTPHeaderField: "x-iroha-reject-code"), reject != code {
+            throw ToriiClientError.invalidPayload("pipeline status HTTP 404 has a conflicting x-iroha-reject-code.")
+        }
+        try ensureResponseMediaType(response, equals: "application/json")
+        try rejectDuplicateJSONKeys(data, context: "pipeline transaction status absence")
+        guard let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              envelope.count == 3, envelope["code"] as? String == code, envelope["message"] is String,
+              let details = envelope["details"] as? [String: Any], details.count == 1,
+              let lookup = details[code] as? [String: String], lookup.count == 2,
+              lookup["hash"] == expectedHash, lookup["scope"] == "global" else {
+            throw ToriiClientError.invalidPayload(
+                "pipeline status HTTP 404 must identify the requested transaction hash and global scope."
+            )
+        }
     }
 
     /// Pipeline status events of one transaction, filtered on Torii with
@@ -23981,9 +24304,23 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// Return a healthy sampled network clock. Fallback, incomplete or unhealthy
     /// snapshots are rejected before they can influence transaction timestamps.
     public func getTimeNow() async throws -> ToriiTimeSnapshot {
-        let request = try makeRequest(path: "/v1/time/now")
-        let (data, response) = try await send(request)
-        try ensureStatus(response, in: 200..<300, responseBody: data)
+        var request = try makeRequest(
+            path: "/v1/time/now",
+            headers: ["Accept": "application/json", "Cache-Control": "no-cache, no-store"]
+        )
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        // Only the accepted sample below can update the client clock. An HTTP
+        // Date header on an invalid or unhealthy sample is not a time source.
+        let (data, response) = try await sendBoundedResponse(
+            request,
+            context: "time/now",
+            maximumBytes: Self.timeNowResponseMaximumBytes,
+            requireDirectTransactionResponse: true,
+            observeHTTPDate: false
+        )
+        try ensureStatus(response, equals: 200, responseBody: data)
+        try ensureResponseMediaType(response, equals: "application/json")
+        try rejectDuplicateJSONKeys(data, context: "time/now response", requireAllNumbersInteger: true)
         let snapshot = try decodeJSON(ToriiTimeSnapshot.self, from: data)
         guard snapshot.healthyLowerBoundMs != nil else {
             throw ToriiClientError.invalidPayload(
@@ -24241,6 +24578,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             "X-Iroha-Signature",
             "X-Iroha-Timestamp-Ms",
             "X-Iroha-Nonce",
+            "X-Iroha-Public-Key",
             "X-Iroha-Witness",
             "X-Iroha-Operator-Public-Key",
             "X-Iroha-Operator-Timestamp-Ms",
@@ -24310,7 +24648,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             ToriiCanonicalRequest.headerAccount,
             ToriiCanonicalRequest.headerSignature,
             ToriiCanonicalRequest.headerTimestampMs,
-            ToriiCanonicalRequest.headerNonce
+            ToriiCanonicalRequest.headerNonce,
+            ToriiCanonicalRequest.headerPublicKey
         ]
         guard !(Array(defaultHeaders.keys) + Array(headers.keys)).contains(where: { candidate in
             managedHeaders.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }

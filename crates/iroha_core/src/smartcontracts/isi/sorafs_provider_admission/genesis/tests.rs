@@ -157,7 +157,7 @@ fn finalized_genesis_admission_expiry_rejects_a_lagging_local_clock() {
             assert!(result.unwrap().is_some());
         } else {
             assert!(
-                result.is_err(),
+                matches!(result, Err(native::ProviderAdmissionErrorV1::Rejected)),
                 "signed-genesis material cannot outlive finalized expiry"
             );
         }
@@ -182,7 +182,10 @@ fn applied_genesis_without_its_durable_frame_cannot_admit() {
         .kura()
         .corrupt_canonical_body_for_testing(std::num::NonZeroUsize::MIN)
         .unwrap();
-    assert!(native::read_finalized_provider_admission_v1(&state.view(), provider, NOW).is_err());
+    assert!(matches!(
+        native::read_finalized_provider_admission_v1(&state.view(), provider, NOW),
+        Err(native::ProviderAdmissionErrorV1::Deferred)
+    ));
 }
 
 #[test]
@@ -468,11 +471,12 @@ fn source_bound_current_admission_preserves_signed_genesis_material_expiry_and_c
         let tiny =
             norito::DecodeLimits::new(64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024, 0, 128);
         assert!(
-            norito::with_decode_limits_scope(
-                tiny,
-                || read_provider_admission_at_native_current_v1(&view, &current, provider, NOW + 1)
-            )
-            .is_err(),
+            matches!(
+                norito::with_decode_limits_scope(tiny, || {
+                    read_provider_admission_at_native_current_v1(&view, &current, provider, NOW + 1)
+                }),
+                Err(native::ProviderAdmissionErrorV1::Deferred)
+            ),
             "retained current receipt does not waive original admission decode/source charge"
         );
     });

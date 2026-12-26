@@ -115,7 +115,7 @@ test("current smart-contract deployment instructions round-trip through Norito",
     buildCancelSmartContractCodeUploadInstruction(universalArtifactInput({ codeHash: codeHashHex })),
     buildCommitContractDeploymentInstruction({
       expectedDeployNonce: 7,
-      contractAddress: "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp",
+      contractAddress: "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72",
       codeHash: codeHashHex,
       contractAlias: "demo::universal",
       leaseExpiryMs: 123_456,
@@ -178,7 +178,7 @@ test("contract-address derivation matches the pinned current-Rust V1 vector", ()
       deployNonce: 7,
       dataspaceId: 0,
     }),
-    "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp",
+    "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72",
   );
 });
 
@@ -311,6 +311,12 @@ test("deployment instruction transactions are locally signed and verified", asyn
 test("browser deployment retains the existing key locally and commits every step", async () => {
   const fixture = deploymentFixture();
   const submissions = [];
+  const sharedStatus = {
+    hash: "",
+    status: { kind: "Applied", block_height: 10 },
+    scope: "global",
+    resolved_from: "state",
+  };
   let stateReads = 0;
   const result = await deploySmartContractBrowser({
     artifactBytes: fixture.artifactBytes,
@@ -320,6 +326,7 @@ test("browser deployment retains the existing key locally and commits every step
     networkId: NETWORK_ID,
     chainDiscriminant: 753,
     authority: AUTHORITY,
+    signerPublicKey: PUBLIC_KEY,
     feePayment: AUTHORITY_FEE_PAYMENT,
     contractAlias: "demo::universal",
     clock: () => 123_456,
@@ -331,7 +338,7 @@ test("browser deployment retains the existing key locally and commits every step
       });
       return {
         abi_version: 1,
-        data_model_version: 4,
+        data_model_version: 5,
         signed_transaction_schema_hash_hex:
           "7ab5ff9c572efb316deac478f19209c5",
       };
@@ -349,12 +356,9 @@ test("browser deployment retains the existing key locally and commits every step
       assert.equal(Object.hasOwn(input, "privateKey"), false);
       assert.equal(input.signedTransaction[0], 1);
       submissions.push(input);
-      return {
-        hash: input.hashHex,
-        status: { kind: "Applied", block_height: 11 },
-        scope: "global",
-        resolved_from: "state",
-      };
+      sharedStatus.hash = input.hashHex;
+      sharedStatus.status.block_height += 1;
+      return sharedStatus;
     },
     readDeploymentState(input) {
       stateReads += 1;
@@ -380,7 +384,7 @@ test("browser deployment retains the existing key locally and commits every step
   assert.match(registeredManifest.provenance.signature, /^[0-9A-F]{128}$/u);
   assert.equal(
     result.contractAddress,
-    "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp",
+    "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72",
   );
   assert.equal(result.observedBlockHeight, "10");
   assert.equal(result.observedBlockHash, hashLiteral("ab".repeat(32)));
@@ -388,6 +392,13 @@ test("browser deployment retains the existing key locally and commits every step
   assert.equal(result.ledgerTimeMs, "123456");
   assert.equal(Object.hasOwn(result, "artifactAdmission"), false);
   assert.equal(result.transactions.length, 4);
+  sharedStatus.status.block_height = 99;
+  for (const [index, transaction] of result.transactions.entries()) {
+    assert.equal(transaction.status.hash, submissions[index].hashHex);
+    assert.equal(transaction.status.status.block_height, 11 + index);
+    assert.ok(Object.isFrozen(transaction.status));
+    assert.ok(Object.isFrozen(transaction.status.status));
+  }
 });
 
 test("browser deployment rejects retired pre-release options before callbacks", async () => {
@@ -401,6 +412,7 @@ test("browser deployment rejects retired pre-release options before callbacks", 
     networkId: NETWORK_ID,
     chainDiscriminant: 753,
     authority: AUTHORITY,
+    signerPublicKey: PUBLIC_KEY,
     feePayment: AUTHORITY_FEE_PAYMENT,
     contractAlias: "demo::universal",
     readNodeCapabilities() {
@@ -435,8 +447,13 @@ test("browser deployment rejects retired pre-release options before callbacks", 
   assert.equal(externalCalls, 0);
 });
 
-test("browser deployment stops without exact persisted Applied finality and authoritative state", async () => {
+test("browser deployment refuses a signer key that does not bind the authority before callbacks", async () => {
   const fixture = deploymentFixture();
+  let callbackCalls = 0;
+  const unexpectedCallback = () => {
+    callbackCalls += 1;
+    assert.fail("a signer key that does not bind the authority must reject before callbacks");
+  };
   const base = {
     artifactBytes: fixture.artifactBytes,
     manifest: fixture.manifest,
@@ -447,11 +464,50 @@ test("browser deployment stops without exact persisted Applied finality and auth
     authority: AUTHORITY,
     feePayment: AUTHORITY_FEE_PAYMENT,
     contractAlias: "demo::universal",
+    sign: unexpectedCallback,
+    signManifest: unexpectedCallback,
+    submitAndWait: unexpectedCallback,
+    readNodeCapabilities: unexpectedCallback,
+    readDeploymentState: unexpectedCallback,
+  };
+  // Forgery: the options name AUTHORITY but carry the forger's own Ed25519 key,
+  // whose account is another one. Only the binding refuses it.
+  const forgerKey = Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x42)));
+  assert.notEqual(
+    AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: forgerKey }).toI105(753),
+    AUTHORITY,
+  );
+  for (const [signerPublicKey, message] of [
+    [forgerKey, "deployment options.signerPublicKey does not match the authority"],
+    [PUBLIC_KEY.subarray(0, 31), "deployment options.signerPublicKey must be a 32-byte Ed25519 public key"],
+    [undefined, "deployment options.signerPublicKey is required"],
+  ]) {
+    await assert.rejects(
+      deploySmartContractBrowser({ ...base, signerPublicKey }),
+      { name: "TypeError", message },
+    );
+  }
+  assert.equal(callbackCalls, 0);
+});
+
+test("browser deployment stops without exact persisted Applied finality and authoritative state", async () => {
+  const fixture = deploymentFixture();
+  const base = {
+    artifactBytes: fixture.artifactBytes,
+    manifest: fixture.manifest,
+    compilerCodeHash: fixture.codeHashHex,
+    compilerAbiHash: ABI_HASH,
+    networkId: NETWORK_ID,
+    chainDiscriminant: 753,
+    authority: AUTHORITY,
+    signerPublicKey: PUBLIC_KEY,
+    feePayment: AUTHORITY_FEE_PAYMENT,
+    contractAlias: "demo::universal",
     clock: () => 123_456,
     nonceForStep: (_step, sequence) => sequence + 1,
     readNodeCapabilities: () => ({
       abi_version: 1,
-      data_model_version: 4,
+      data_model_version: 5,
       signed_transaction_schema_hash_hex:
         "7ab5ff9c572efb316deac478f19209c5",
     }),
@@ -506,6 +562,7 @@ test("deployment rejects incompatible node bytes and invalid manifest provenance
     networkId: NETWORK_ID,
     chainDiscriminant: 753,
     authority: AUTHORITY,
+    signerPublicKey: PUBLIC_KEY,
     feePayment: AUTHORITY_FEE_PAYMENT,
     contractAlias: "demo::universal",
     sign: ({ payloadHashBytes }) => ed25519.sign(payloadHashBytes, PRIVATE_KEY),
@@ -520,7 +577,7 @@ test("deployment rejects incompatible node bytes and invalid manifest provenance
       ...base,
       readNodeCapabilities: () => ({
         abi_version: 1,
-        data_model_version: 4,
+        data_model_version: 5,
         signed_transaction_schema_hash_hex: "00".repeat(16),
       }),
       signManifest() {
@@ -537,7 +594,7 @@ test("deployment rejects incompatible node bytes and invalid manifest provenance
       ...base,
       readNodeCapabilities: () => ({
         abi_version: 1,
-        data_model_version: 4,
+        data_model_version: 5,
         signed_transaction_schema_hash_hex:
           "7ab5ff9c572efb316deac478f19209c5",
       }),
@@ -558,10 +615,11 @@ test("deployment rejects non-Rust aliases and state/address disagreement before 
     networkId: NETWORK_ID,
     chainDiscriminant: 753,
     authority: AUTHORITY,
+    signerPublicKey: PUBLIC_KEY,
     feePayment: AUTHORITY_FEE_PAYMENT,
     readNodeCapabilities: () => ({
       abi_version: 1,
-      data_model_version: 4,
+      data_model_version: 5,
       signed_transaction_schema_hash_hex:
         "7ab5ff9c572efb316deac478f19209c5",
     }),
@@ -689,6 +747,7 @@ test("browser deployment rejects valid multisig and non-Ed25519 authorities befo
         networkId: NETWORK_ID,
         chainDiscriminant: 753,
         authority: accountId,
+        signerPublicKey: PUBLIC_KEY,
         feePayment: AUTHORITY_FEE_PAYMENT,
         contractAlias: "demo::universal",
         sign: unexpectedCallback,

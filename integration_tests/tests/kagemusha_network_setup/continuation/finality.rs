@@ -31,11 +31,9 @@ pub(super) fn same_four_validator_decision(
 
 #[test]
 fn campaign_accepts_alternate_exact_quorum_and_rejects_changed_header_or_result() {
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
     use iroha_crypto::bls::consensus;
-    use iroha_data_model::{
-        block::{CommitCertificate, decode_framed_signed_block},
-        testing::native_finality::NativeFinalityFixture,
-    };
+    use iroha_data_model::block::{CommitCertificate, decode_framed_signed_block};
     use iroha_sumeragi::{
         message::Qc,
         types::{AggregateSignature, Bitmap},

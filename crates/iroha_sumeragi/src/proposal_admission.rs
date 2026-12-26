@@ -73,6 +73,13 @@ impl ProposalSigningRequest {
 
 /// Trusted nonblocking application check for the exact original fresh proposal source.
 pub trait ProposalAdmissionOwner: Send + Sync + core::fmt::Debug {
+    /// Should Core wait for the builder before reserving a fresh view?
+    /// This nonblocking observation cannot authorize a signature. A busy
+    /// builder keeps the original paid selection for its next attempt.
+    fn defer_reservation(&self) -> bool {
+        false
+    }
+
     /// Check source binding and current local publication admission immediately before signing.
     ///
     /// # Errors
@@ -90,6 +97,12 @@ impl ProposalAdmission {
     ) -> Self {
         Self(owner)
     }
+
+    /// Ask the original owner whether a fresh reservation must wait.
+    pub fn defer_reservation(&self) -> bool {
+        self.0.defer_reservation()
+    }
+
     /// Recheck the exact fresh source at the actual first-signing boundary.
     ///
     /// # Errors

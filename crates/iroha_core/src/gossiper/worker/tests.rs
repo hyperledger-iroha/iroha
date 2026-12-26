@@ -22,6 +22,12 @@ where
     fn tick(&mut self) {
         (self.0)(Work::Tick);
     }
+    fn forward(&mut self) -> FreshBacklog {
+        FreshBacklog::Idle
+    }
+    fn fresh_backlog(&self) -> FreshBacklog {
+        FreshBacklog::Idle
+    }
     fn incoming(
         &mut self,
         message: &RetainedGossip<Arc<TransactionGossip>>,
@@ -39,7 +45,21 @@ fn start<F>(
 where
     F: for<'a> FnMut(Work<'a>) + Send + 'static,
 {
-    super::start(period, messages, shutdown, CompletedHandler(handle))
+    super::start(
+        schedule(period),
+        messages,
+        shutdown,
+        CompletedHandler(handle),
+    )
+}
+
+/// The production schedule shape with an admission wake nobody notifies.
+fn schedule(period: Duration) -> Schedule {
+    Schedule {
+        period,
+        linger: Duration::from_millis(5),
+        fresh: Arc::new(Notify::new()),
+    }
 }
 
 // Every physical executor control invokes the production worker directly.
@@ -390,6 +410,66 @@ fn assert_original_admission_after_pressure(
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn restricted_gossip_preserves_original_on_authority_refusal_and_rechecks_membership() {
+    use crate::gossiper::{
+        GossipTransaction,
+        tests::{build_transaction, payload_for, restricted_gossip_fixture},
+    };
+    use crate::queue::{RoutingDecision, RoutingPlan};
+
+    for replace in [false, true] {
+        let (mut gossiper, route) = restricted_gossip_fixture();
+        let (signed, _) = build_transaction(&format!("restricted retry {replace}"));
+        let hash = signed.hash_as_entrypoint();
+        let frame = payload_for(&signed);
+        let plan = RoutingPlan::single(RoutingDecision::new(route.lane_id, route.dataspace_id));
+        let (message, credit) = RetainedGossip::with_count_for_test(Arc::new(TransactionGossip {
+            txs: vec![GossipTransaction::undecoded_frame(Arc::clone(&frame))],
+            routes: vec![route],
+            plans: vec![plan.clone()],
+            plane: GossipPlane::Restricted,
+        }));
+        let source = Arc::downgrade(message.payload());
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        let PendingIncoming { message, original } =
+            norito::with_decode_limits_scope(limits, || attempt(message, &mut gossiper))
+                .expect("restricted root read refusal must retain the inbound owner");
+        assert_eq!(
+            original.decode_refusal().unwrap().kind(),
+            norito::core::DecodeLocalRefusalKind::EnclosingLimit
+        );
+        assert_eq!(credit.available_permits(), 0);
+        assert!(Arc::ptr_eq(message.payload(), &source.upgrade().unwrap()));
+        assert_eq!(gossiper.queue.queued_len(), 0);
+        if replace {
+            let world = &gossiper.state.world;
+            let replacements = crate::gossiper::restricted::tests::install_members(world, 41, true);
+            let mut block = world.block();
+            let record = block
+                .sumeragi_lanes
+                .get_mut()
+                .lane_mut(route.lane_id)
+                .unwrap();
+            record.incarnation = [42; 32];
+            record.committee = replacements;
+            block.commit();
+        }
+        drop(original);
+        assert!(attempt(message, &mut gossiper).is_none());
+        assert_eq!(credit.available_permits(), 1);
+        assert!(source.upgrade().is_none());
+        assert_eq!(gossiper.queue.queued_len(), usize::from(!replace));
+        if !replace {
+            let batch = gossiper.queue.gossip_batch_with_state(1, &gossiper.state);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].hash, hash);
+            assert_eq!(batch[0].routing_plan, plan);
+            assert!(Arc::ptr_eq(&batch[0].payload, &frame));
+        }
+    }
+}
+
 #[test]
 fn actual_gossip_reader_refusal_retains_frame_credit_and_original_until_retry() {
     for (with_attachment, lazy) in [(true, false), (true, true), (false, true)] {
@@ -531,6 +611,12 @@ async fn shutdown_cancels_actual_refused_source_without_retry_or_rejection() {
     }
     impl Handler for RefuseAndStop {
         fn tick(&mut self) {}
+        fn forward(&mut self) -> FreshBacklog {
+            FreshBacklog::Idle
+        }
+        fn fresh_backlog(&self) -> FreshBacklog {
+            FreshBacklog::Idle
+        }
         fn incoming(
             &mut self,
             message: &RetainedGossip<Arc<TransactionGossip>>,
@@ -562,7 +648,7 @@ async fn shutdown_cancels_actual_refused_source_without_retry_or_rejection() {
     sender.send(message).await.unwrap();
     supervisor.monitor(
         super::start(
-            Duration::from_secs(60),
+            schedule(Duration::from_secs(60)),
             receiver,
             stop.clone(),
             RefuseAndStop {
@@ -609,6 +695,18 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
     }
     impl Handler for RetryOriginal {
         fn tick(&mut self) {}
+        fn forward(&mut self) -> FreshBacklog {
+            self.fresh_backlog()
+        }
+        fn fresh_backlog(&self) -> FreshBacklog {
+            // Even continuously ready forwards must yield to the periodic retry
+            // before the waiting envelope can enter the inbound slot.
+            if self.calls.load(Ordering::SeqCst) == 1 {
+                FreshBacklog::Ready
+            } else {
+                FreshBacklog::Idle
+            }
+        }
         fn incoming(
             &mut self,
             message: &RetainedGossip<Arc<TransactionGossip>>,
@@ -685,7 +783,7 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
     sender.send(message).await.unwrap();
     supervisor.monitor(
         super::start(
-            Duration::from_millis(250),
+            schedule(Duration::from_millis(250)),
             receiver,
             stop.clone(),
             RetryOriginal {
@@ -726,21 +824,40 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
     assert!(waiting_source.upgrade().is_none());
 }
 
-#[test]
-fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
-    use crate::gossiper::{GossipRoute, GossipTransaction};
-    use crate::queue::{RoutingDecision, RoutingPlan};
-    use iroha_crypto::{Algorithm, CryptoOperation};
-    use iroha_data_model::transaction::TransactionEntrypoint;
+/// Encode the same registration with a known and an unknown controller key tag.
+fn registration_parser_frames(algorithm: iroha_crypto::Algorithm) -> (Vec<u8>, Vec<u8>) {
+    use crate::gossiper::GossipTransaction;
+    use iroha_data_model::{
+        account::{Account, AccountController},
+        isi::{Register, RegisterBox},
+        transaction::{FeePaymentIntent, TransactionBuilder, TransactionEntrypoint},
+    };
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
     use norito::{codec::Encode as _, core as ncore};
 
-    let (signed, _) = crate::gossiper::tests::build_transaction("unavailable gossip key parser");
+    // The authority is a commitment and its witness carries unparsed bytes.
+    // A revealed registration controller actually invokes the key decoder.
+    let key = BOB_KEYPAIR.public_key();
+    let register = RegisterBox::Account(Register::account(
+        Account::new((*BOB_ID).clone())
+            .with_controller(Some(AccountController::single(key.clone()))),
+    ));
+    let registered = norito::encode_canonical(&register).unwrap();
+    let inner = ncore::from_bytes_view(&registered).unwrap();
+    let signed = TransactionBuilder::new(
+        crate::gossiper::tests::test_network_id(),
+        (*ALICE_ID).clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([register])
+    .sign(ALICE_KEYPAIR.private_key());
     let item = GossipTransaction::from(signed);
     let original_frame = item.payload();
+    norito::decode_canonical::<TransactionEntrypoint>(&original_frame).unwrap();
     let view = ncore::from_bytes_view(&original_frame).unwrap();
     let flags = view.flags();
     assert_eq!(flags, ncore::default_encode_flags());
-    let key = iroha_test_samples::ALICE_KEYPAIR.public_key();
+    assert_eq!(inner.flags(), flags);
     let encoded_key = key.encode();
     let (_, key_payload) = key.try_to_bytes().unwrap();
     let mut algorithm_offset = None;
@@ -750,33 +867,55 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
     })
     .unwrap();
     let algorithm_offset = algorithm_offset.unwrap();
-    let matches = view
-        .as_bytes()
-        .windows(encoded_key.len())
-        .enumerate()
-        .filter_map(|(offset, bytes)| (bytes == encoded_key).then_some(offset))
-        .collect::<Vec<_>>();
-    assert!(
-        !matches.is_empty(),
-        "fixture must reach the actual authority key decoder"
-    );
+    let unique_offset = |bytes: &[u8], field: &[u8]| {
+        let mut offsets = bytes
+            .windows(field.len())
+            .enumerate()
+            .filter_map(|(offset, value)| (value == field).then_some(offset));
+        let offset = offsets
+            .next()
+            .expect("fixture must contain the encoded field");
+        assert!(offsets.next().is_none(), "fixture field must be unique");
+        offset
+    };
+    let registration_offset = unique_offset(view.as_bytes(), &registered);
+    let key_offset = unique_offset(inner.as_bytes(), &encoded_key);
     let reframe = |tag| {
+        let mut instruction = inner.as_bytes().to_vec();
+        instruction[key_offset + algorithm_offset] = tag;
+        let frame = ncore::frame_bare_with_header_flags::<RegisterBox>(&instruction, inner.flags())
+            .unwrap();
+        assert_eq!(frame.len(), registered.len());
         let mut payload = view.as_bytes().to_vec();
-        for &offset in &matches {
-            payload[offset + algorithm_offset] = tag;
-        }
+        payload[registration_offset..registration_offset + frame.len()].copy_from_slice(&frame);
         ncore::frame_bare_with_header_flags::<TransactionEntrypoint>(&payload, flags).unwrap()
     };
-    // The unchanged lengths and fresh checksum form an actual canonical codec input.
+    // Both declared frames retain their original layout and get fresh checksums.
     // Parser availability precedes cryptographic key validation; no validity of the
     // deliberately retagged key or its signature is claimed by this readiness test.
-    let frame = reframe(Algorithm::Gost3410_2012_256ParamSetA as u8);
+    (reframe(algorithm as u8), reframe(u8::MAX))
+}
+
+#[test]
+fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
+    use crate::gossiper::{GossipRoute, GossipTransaction};
+    use crate::queue::{RoutingDecision, RoutingPlan};
+    use iroha_crypto::{Algorithm, CryptoOperation};
+    use iroha_data_model::transaction::TransactionEntrypoint;
+
     let algorithm = Algorithm::Gost3410_2012_256ParamSetA;
+    let (frame, unknown) = registration_parser_frames(algorithm);
     let capability = algorithm.require_implementation(CryptoOperation::ParsePublicKey);
     let decoded = norito::decode_canonical::<TransactionEntrypoint>(&frame);
     let error = decoded.expect_err("retagged 32-byte Ed25519 key is not a valid GOST key");
     match capability {
         Ok(()) => {
+            assert!(matches!(
+                error,
+                norito::Error::InvalidValue {
+                    context: "public key"
+                }
+            ));
             assert!(crate::execution_attempt::crypto_public_key_decode_deferred(&error).is_none())
         }
         Err(original) => assert_eq!(
@@ -844,7 +983,191 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
             );
         }
     }
-    let unknown = reframe(u8::MAX);
     let error = norito::decode_canonical::<TransactionEntrypoint>(&unknown).unwrap_err();
     assert!(crate::execution_attempt::crypto_public_key_decode_deferred(&error).is_none());
+}
+
+#[test]
+fn a_stream_of_admissions_cannot_postpone_an_armed_forward() {
+    let linger = Duration::from_millis(5);
+    let first = Instant::now();
+    let armed = forward_deadline(None, FreshBacklog::Linger, first, linger);
+    assert_eq!(armed, Some(first + linger));
+    let later = first + Duration::from_millis(3);
+    assert_eq!(
+        forward_deadline(armed, FreshBacklog::Linger, later, linger),
+        armed,
+        "a stream of admissions cannot postpone an armed forward"
+    );
+    assert_eq!(
+        forward_deadline(armed, FreshBacklog::Ready, later, linger),
+        Some(later),
+        "a full wire batch leaves without lingering"
+    );
+    assert_eq!(
+        forward_deadline(armed, FreshBacklog::Idle, later, linger),
+        None
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn full_forward_batches_and_queued_messages_both_advance() {
+    struct Busy {
+        sender: mpsc::Sender<RetainedGossip<Arc<TransactionGossip>>>,
+        stop: ShutdownSignal,
+        turn: usize,
+    }
+    impl Handler for Busy {
+        fn tick(&mut self) {}
+        fn forward(&mut self) -> FreshBacklog {
+            assert!(matches!(self.turn, 0 | 2), "skipped a waiting message");
+            if self.turn == 0 {
+                self.sender.try_send(message()).unwrap();
+                self.sender.try_send(message()).unwrap();
+            }
+            self.turn += 1;
+            FreshBacklog::Ready
+        }
+        fn fresh_backlog(&self) -> FreshBacklog {
+            FreshBacklog::Ready
+        }
+        fn incoming(
+            &mut self,
+            _message: &RetainedGossip<Arc<TransactionGossip>>,
+        ) -> Result<(), ExecutionDeferred> {
+            assert!(matches!(self.turn, 1 | 3), "skipped a ready forward");
+            self.turn += 1;
+            if self.turn == 4 {
+                self.stop.send();
+            }
+            Ok(())
+        }
+    }
+    // Run the production loop on the test thread so the exact failing turn
+    // remains visible to the mutation gate. The timeout only guards against a hang.
+    let stop = ShutdownSignal::new();
+    let (sender, receiver) = mpsc::channel(2);
+    let worker = super::run(
+        schedule(Duration::from_secs(60)),
+        receiver,
+        stop.clone(),
+        Busy {
+            sender,
+            stop,
+            turn: 0,
+        },
+    );
+    timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker stopped after two forwards and two incoming messages");
+}
+
+/// Admissions whose backlog the test sets; every forward clears it and reports its time.
+struct FreshHandler {
+    backlog: Arc<std::sync::Mutex<FreshBacklog>>,
+    ticks: Arc<AtomicUsize>,
+    forwards: mpsc::UnboundedSender<Instant>,
+}
+impl Handler for FreshHandler {
+    fn tick(&mut self) {
+        self.ticks.fetch_add(1, Ordering::SeqCst);
+    }
+    fn forward(&mut self) -> FreshBacklog {
+        *self.backlog.lock().unwrap() = FreshBacklog::Idle;
+        let _ = self.forwards.send(Instant::now());
+        FreshBacklog::Idle
+    }
+    fn fresh_backlog(&self) -> FreshBacklog {
+        *self.backlog.lock().unwrap()
+    }
+    fn incoming(
+        &mut self,
+        _message: &RetainedGossip<Arc<TransactionGossip>>,
+    ) -> Result<(), ExecutionDeferred> {
+        Ok(())
+    }
+}
+
+/// Run a worker with a one-minute tick, wake it once with `backlog` waiting, and return
+/// how long after the wake the forward pass ran and how many ticks ran by then.
+async fn forward_after_wake(linger: Duration, backlog: FreshBacklog) -> (Option<Duration>, usize) {
+    let mut supervisor = Supervisor::new();
+    let shutdown = supervisor.shutdown_signal();
+    let (_sender, receiver) = mpsc::channel(1);
+    let waiting = Arc::new(std::sync::Mutex::new(FreshBacklog::Idle));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let (forwards, mut forwarded) = mpsc::unbounded_channel();
+    let wake = Arc::new(Notify::new());
+    supervisor.monitor(
+        super::start(
+            Schedule {
+                period: Duration::from_secs(60),
+                linger,
+                fresh: Arc::clone(&wake),
+            },
+            receiver,
+            shutdown.clone(),
+            FreshHandler {
+                backlog: Arc::clone(&waiting),
+                ticks: Arc::clone(&ticks),
+                forwards,
+            },
+        )
+        .expect("valid multithreaded gossip worker"),
+    );
+    let running = tokio::spawn(supervisor.start());
+    // The interval's first tick fires at start; the wake, not a tick, must forward.
+    timeout(Duration::from_secs(5), async {
+        while ticks.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first tick runs at start");
+    *waiting.lock().unwrap() = backlog;
+    let woke = Instant::now();
+    wake.notify_one();
+    let delay = timeout(Duration::from_secs(10), forwarded.recv())
+        .await
+        .ok()
+        .flatten()
+        .map(|at| at.duration_since(woke));
+    let ticked = ticks.load(Ordering::SeqCst);
+    shutdown.send();
+    timeout(Duration::from_secs(5), running)
+        .await
+        .expect("worker stops")
+        .expect("supervisor task")
+        .expect("clean shutdown");
+    (delay, ticked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_wake_forwards_before_the_next_tick() {
+    let (delay, ticks) = forward_after_wake(Duration::from_millis(5), FreshBacklog::Linger).await;
+    assert!(
+        delay.is_some(),
+        "an admission wake forwards before the next tick"
+    );
+    assert_eq!(ticks, 1, "the forward is not a periodic tick");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_wire_batch_forwards_without_lingering() {
+    let (delay, _) = forward_after_wake(Duration::from_secs(60), FreshBacklog::Ready).await;
+    assert!(
+        delay.is_some(),
+        "a full wire batch leaves without lingering"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lingering_admissions_wait_for_companions() {
+    let linger = Duration::from_millis(200);
+    let (delay, _) = forward_after_wake(linger, FreshBacklog::Linger).await;
+    let delay = delay.expect("a lingering admission still forwards");
+    assert!(
+        delay >= linger,
+        "an admission below one wire batch waits {linger:?} for companions, left after {delay:?}"
+    );
 }

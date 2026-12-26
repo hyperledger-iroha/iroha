@@ -15,8 +15,11 @@ impl AvailabilitySchedule for Schedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, _height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
-        Ok(self.config.lock().clone())
+    fn height_config(
+        &self,
+        _height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
+        Ok(self.config.lock().clone().map(Into::into))
     }
 }
 struct Fixture {
@@ -427,11 +430,23 @@ fn invalid_full_qc_or_staged_certificate_never_reaches_kura() {
 fn borrowed_comparison_covers_complete_executed_projection_and_canonical_helpers() {
     let f = fixture();
     let bytes = f.body.payload().as_slice();
-    assert!(publication::matches_payload(&f.executed, bytes).unwrap());
-    assert!(!publication::matches_payload(&f.executed, &bytes[..bytes.len() - 1]).unwrap());
+    assert!(
+        publication::matches_payload(&f.executed, bytes)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        publication::matches_payload(&f.executed, &bytes[..bytes.len() - 1])
+            .unwrap()
+            .is_none()
+    );
     let mut bad = bytes.to_vec();
     bad[0] ^= 1;
-    assert!(!publication::matches_payload(&f.executed, &bad).unwrap());
+    assert!(
+        publication::matches_payload(&f.executed, &bad)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         f.executed
             .canonical_resultless_proposal()
@@ -673,7 +688,11 @@ fn untrusted_certificate_and_mismatching_staged_payload_are_never_written() {
     other.certify(different);
     let mut mismatching = decode_framed_signed_block(&other.latest().block_wire).unwrap();
     assert_eq!(mismatching.header().height().get(), 2);
-    assert!(!publication::matches_payload(&mismatching, f.body.payload().as_slice()).unwrap());
+    assert!(
+        publication::matches_payload(&mismatching, f.body.payload().as_slice())
+            .unwrap()
+            .is_none()
+    );
     // Keep the original valid certificate but provide another executed frame: it must fail
     // before publication even though the certificate and pool themselves are admitted.
     mismatching.set_commit_certificate(Some(c.clone()));
@@ -732,7 +751,11 @@ fn review_changed_executed_result_must_not_publish_under_original_certificate() 
         f.executed.commit_certificate()
     );
     assert!(changed.has_results());
-    assert!(publication::matches_payload(&changed, f.body.payload().as_slice()).unwrap());
+    assert!(
+        publication::matches_payload(&changed, f.body.payload().as_slice())
+            .unwrap()
+            .is_some()
+    );
     let commitment = iroha_data_model::sumeragi_finality::CertifiedResultV1::decode(
         changed.commit_certificate().unwrap().result_preimage(),
         f.store.root_scope.into(),
@@ -788,7 +811,11 @@ fn review_changed_executed_result_must_not_be_served_from_committed_storage() {
         f.executed.commit_certificate()
     );
     assert!(changed.has_results());
-    assert!(publication::matches_payload(&changed, f.body.payload().as_slice()).unwrap());
+    assert!(
+        publication::matches_payload(&changed, f.body.payload().as_slice())
+            .unwrap()
+            .is_some()
+    );
     let commitment = iroha_data_model::sumeragi_finality::CertifiedResultV1::decode(
         changed.commit_certificate().unwrap().result_preimage(),
         f.store.root_scope.into(),
@@ -1057,7 +1084,11 @@ fn changed_merged_execution_suffix_cannot_use_the_original_result_certificate() 
         changed.executed_block_wire_identity().unwrap(),
         f.executed.executed_block_wire_identity().unwrap(),
     );
-    assert!(publication::matches_payload(&changed, f.body.payload().as_slice()).unwrap());
+    assert!(
+        publication::matches_payload(&changed, f.body.payload().as_slice())
+            .unwrap()
+            .is_some()
+    );
     assert!(execution::validate(&changed, f.store.root_scope).is_err());
     let changed = iroha_data_model::block::SharedSignedBlock::reserve(&f.store.execution_budget)
         .unwrap()

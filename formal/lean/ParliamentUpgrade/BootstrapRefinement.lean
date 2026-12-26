@@ -72,10 +72,10 @@ private theorem model_active {h s c cert} :
   simp only [modelState, modelCrypto, if_pos, Bool.and_eq_true, beq_iff_eq, erased_input, erased_scope, erased_verify]
   cases row : s.records cert.changeSet.id <;> simp [matchesRow, and_assoc]
   constructor
-  · rintro ⟨frame, chain, network, scope, verify, ch, net, due, change, notice, status⟩
-    exact ⟨chain, network, frame, verify, ch, net, scope, due, status, change, notice⟩
-  · rintro ⟨chain, network, frame, verify, ch, net, scope, due, status, change, notice⟩
-    exact ⟨frame, chain, network, scope, verify, ch, net, due, change, notice, status⟩
+  · rintro ⟨frame, chain, network, scope, verify, ch, net, due, change, notice, width, status⟩
+    exact ⟨chain, network, frame, verify, ch, net, scope, due, status, change, notice, width⟩
+  · rintro ⟨chain, network, frame, verify, ch, net, scope, due, status, change, notice, width⟩
+    exact ⟨frame, chain, network, scope, verify, ch, net, due, change, notice, width, status⟩
 
 /-- Exact authority correspondence. Encoding the change-set ID is the extra observation
 between the model's total identity and a successful production read. -/

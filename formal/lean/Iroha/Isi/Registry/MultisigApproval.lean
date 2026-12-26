@@ -67,6 +67,7 @@ def outcomeKey (c : Codec) (hash : Nat) (p : Proposal) : Multisig.ExecutionKey :
   (hash,c.proposal.accountHash p.account,c.proposal.idText p.id)
 
 def outcomeChecks (c : Codec) (dec : Inputs) (s : State) (p : Proposal) : Guards :=
+  (Multisig.unreserved c.proposal s.proposals.base p.id,.verification) ::
   match s.proposals.base.callHash with
   | none => []
   | some h =>

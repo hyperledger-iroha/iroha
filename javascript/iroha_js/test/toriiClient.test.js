@@ -1,5 +1,6 @@
+import { accountQrResponse } from "./fixtures/explorerAccountQr.js";
 import { computeDaIngestSigningDigest } from "../src/dataAvailability.js";
-import { ISO_PAYMENT_INTENT } from "./fixtures/isoNativePayment.js";
+import { ISO_SUBMISSION_FIELDS } from "./fixtures/isoNativePayment.js";
 import { withArtifactResponseIdentity } from "./contractArtifactReadTestHelpers.js";
 import { buildRegisterSmartContractCodeInstruction } from "../src/instructionBuilders.js";
 import { canonicalHashLiteral } from "../src/instructionBuilderPrimitives.js";
@@ -221,8 +222,21 @@ function assertRequestSignal(actual, caller, label = "request signal") {
   assert.equal(actual.aborted, caller.aborted, `${label} preserves caller state`);
 }
 
+const submissionVector = JSON.parse(readFileSync(
+  new URL("../../../fixtures/sdk/transaction_submission_receipt_v1.json", import.meta.url),
+  "utf8",
+));
+const receiptHeaders = {
+  "x-iroha-entrypoint-hash": submissionVector.signed_transaction_hash_hex,
+  "x-iroha-signed-transaction-hash": submissionVector.signed_transaction_hash_hex,
+};
+function fixtureTransactionHash() {
+  return Buffer.from(submissionVector.signed_transaction_hash_hex, "hex");
+}
+
 function canonicalTransactionCodecNative(overrides = {}) {
   return {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (payload) => {
       const bytes = Buffer.from(payload);
       if (bytes.length === 0 || bytes[0] !== 1) {
@@ -481,122 +495,6 @@ const FIXTURE_ASSET_ID_A = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 const FIXTURE_ASSET_ID_B = "61CtjvNd9T3THAR65GsMVHr82Bjc";
 const FIXTURE_ASSET_ID_C = "5Pz9SwdN9eXPbiXPX9HRCpzCcE3o";
 const FIXTURE_ASSET_ID_D = "7EAD8EFYUx1aVKZPUU1fyKvr8dF1";
-
-function fixtureMultisigAccountId() {
-  const members = ["multisig-a", "multisig-b", "multisig-c"].map((label) => {
-    const controller = fixtureAccountAddress(label).controllerInfo();
-    return {
-      curve: controller.curve,
-      publicKey: controller.publicKey,
-      weight: 1,
-    };
-  });
-  const address = new AccountAddress(
-    { version: 0, classId: 1, normVersion: 1, extFlag: false },
-    {
-      tag: 1,
-      version: 1,
-      threshold: 2,
-      members,
-    },
-  );
-  return address.toI105(SORA_I105_DISCRIMINANT);
-}
-
-function assertConcreteMultisigAccountUsesNativeLengths(body, label) {
-  const { flags, payload } = noritoFramePayload(body, label);
-  const compactLength = (flags & 0x02) !== 0;
-  assert.equal(compactLength, true);
-
-  const selector = readNoritoFieldPayload(
-    payload,
-    0,
-    `${label}.multisig_account_id`,
-    compactLength,
-  );
-  assert.equal(selector.payload[0], 1);
-  const accountId = readNoritoFieldPayload(
-    selector.payload,
-    1,
-    `${label}.multisig_account_id.some`,
-    compactLength,
-  );
-  assert.equal(accountId.payload.readUInt32LE(0), 1);
-
-  const policy = readNoritoFieldPayload(
-    accountId.payload,
-    4,
-    `${label}.multisig_account_id.policy`,
-    compactLength,
-  );
-  let policyOffset = 0;
-  const version = readNoritoFieldPayload(
-    policy.payload,
-    policyOffset,
-    `${label}.policy.version`,
-    compactLength,
-  );
-  policyOffset = version.offset;
-  assert.deepEqual([...version.payload], [1]);
-  const threshold = readNoritoFieldPayload(
-    policy.payload,
-    policyOffset,
-    `${label}.policy.threshold`,
-    compactLength,
-  );
-  policyOffset = threshold.offset;
-  assert.equal(threshold.payload.readUInt16LE(0), 2);
-  const members = readNoritoFieldPayload(
-    policy.payload,
-    policyOffset,
-    `${label}.policy.members`,
-    compactLength,
-  );
-  assert.equal(members.offset, policy.payload.length);
-
-  const memberCount = readU64Length(members.payload, 0, `${label}.policy.members.count`);
-  assert.equal(memberCount.length, 3);
-  const firstMemberLength = readCompactLength(
-    members.payload,
-    memberCount.bytes,
-    `${label}.policy.members[0]`,
-  );
-  assert.equal(firstMemberLength.bytes, 1);
-  const firstMember = readNoritoFieldPayload(
-    members.payload,
-    memberCount.bytes,
-    `${label}.policy.members[0]`,
-    compactLength,
-  );
-
-  const publicKey = readNoritoFieldPayload(
-    firstMember.payload,
-    0,
-    `${label}.policy.members[0].public_key`,
-    compactLength,
-  );
-  const publicKeyCount = readU64Length(
-    publicKey.payload,
-    0,
-    `${label}.policy.members[0].public_key.count`,
-  );
-  assert.equal(publicKeyCount.length, 33);
-  const algorithm = readNoritoFieldPayload(
-    publicKey.payload,
-    publicKeyCount.bytes,
-    `${label}.policy.members[0].public_key[0]`,
-    compactLength,
-  );
-  assert.equal(algorithm.payload.length, 1);
-  assert.equal(algorithm.payload[0], 0);
-  const firstKeyByte = readNoritoFieldPayload(
-    publicKey.payload,
-    algorithm.offset,
-    `${label}.policy.members[0].public_key[1]`,
-    compactLength,
-  );
-  assert.equal(firstKeyByte.payload.length, 1);
-}
 
 function expectValidationErrorFixture(error, key) {
   assert(error instanceof ValidationError);
@@ -1365,6 +1263,8 @@ function createIsoSubmissionPayload(overrides = {}) {
     pinned_profile_id: "generic-iso20022",
     pinned_signature_policy: "record_only",
     status_history: [],
+    native_payment: null,
+    reported_return: null,
     hold_reason_code: null,
     change_reason_codes: [],
     rejection_reason_code: null,
@@ -2283,7 +2183,7 @@ test("getIsoMessageStatus rejects unknown ISO status values and pacs002 codes", 
   });
   await assert.rejects(
     () => badStatusClient.getIsoMessageStatus("iso-bad-status"),
-    /must be one of Pending, Accepted, Rejected, Committed/,
+    /must be one of Pending, Accepted, Rejected$/,
   );
 
   const badPacsClient = new ToriiClient(BASE_URL, {
@@ -2411,10 +2311,10 @@ test("getSorafsPinManifestTyped rejects and cancels unread 404 bodies", async ()
 });
 
 test("registerSorafsPinManifest posts only an exact canonical V1 transaction", async () => {
-  const signedTransaction = Buffer.from([0x01, 0xde, 0xad, 0xbe, 0xef]);
+  const signedTransaction = Buffer.from(submissionVector.signed_transaction_versioned_hex, "hex");
   const admission = {
     status: "submitted",
-    tx_hash_hex: "d".repeat(64),
+    tx_hash_hex: submissionVector.signed_transaction_hash_hex,
     manifest_digest_hex: "b".repeat(64),
   };
   let captured = null;
@@ -6556,14 +6456,28 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
   returnedOwner = AccountAddress.fromI105(SEED_11_OWNER).toI105(369);
   await assert.rejects(client.submitDaBlob(submission), /differs from the original signed request/u);
   returnedOwner = SEED_11_OWNER;
-  returnedStatus = "accepted";
+  returnedStatus = "published";
   await assert.rejects(client.submitDaBlob(submission), /acknowledgement status/u);
   returnedDuplicate = true;
-  assert.equal((await client.submitDaBlob(submission)).status, "accepted");
+  assert.equal((await client.submitDaBlob(submission)).status, "published");
+  returnedDuplicate = false;
   const authorized = { ...submission, pinScopeSignatureHex: "31".repeat(64) };
-  assert.equal((await client.submitDaBlob(authorized)).status, "accepted");
+  assert.equal((await client.submitDaBlob(authorized)).status, "published");
+  returnedOwner = AccountAddress.fromI105(SEED_11_OWNER).toI105(369);
+  await assert.rejects(client.submitDaBlob(authorized), /differs from the original signed request/u);
+  returnedOwner = SEED_11_OWNER;
+  const sidecar = { ...submission, blobClass: "NexusLaneSidecar" };
+  const authorizedSidecar = { ...sidecar, pinScopeSignatureHex: authorized.pinScopeSignatureHex };
+  await assert.rejects(client.submitDaBlob(authorizedSidecar), /acknowledgement status/u);
+  returnedStatus = "accepted";
+  await assert.rejects(client.submitDaBlob(authorized), /acknowledgement status/u);
+  await assert.rejects(client.submitDaBlob(sidecar), /acknowledgement status/u);
+  assert.equal((await client.submitDaBlob(authorizedSidecar)).status, "accepted");
+  returnedDuplicate = true;
+  assert.equal((await client.submitDaBlob(sidecar)).status, "accepted");
   returnedStatus = "pending_pin_authorization";
   await assert.rejects(client.submitDaBlob(authorized), /acknowledgement status/u);
+  await assert.rejects(client.submitDaBlob(authorizedSidecar), /acknowledgement status/u);
 });
 
 nativeTest("submitDaBlob writes artefacts when artifactDir is set", async () => {
@@ -7262,6 +7176,40 @@ test("submitIsoPacs009 posts XML payload", async () => {
   assert.deepEqual(response, payload);
 });
 
+test("structured ISO submissions bind acknowledgements to the exact group-header identifier", async () => {
+  for (const kind of ["pacs.008", "pacs.009"]) {
+    const fields = {
+      ...ISO_SUBMISSION_FIELDS,
+      creationDateTime: "2026-02-01T00:00:00Z",
+      instructionId: "instr",
+      ...(kind === "pacs.008" ? { messageId: " transfer " } : {}),
+      amount: { currency: "USD", value: "1.50" },
+      instigatingAgent: { bic: "DEUTDEFF" },
+      instructedAgent: { bic: "MARKDEFF" },
+    };
+    const expected = kind === "pacs.008" ? "transfer" : "instr";
+    let id = "other";
+    let reads = 0;
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async (_url, { method, body }) => {
+        if (method === "GET") reads += 1;
+        else assert.ok(body.toString().includes(`<MsgId>${expected}</MsgId>`));
+        return createResponse({
+          status: method === "GET" ? 200 : 202,
+          jsonData: { message_id: id, status: "Accepted", pacs002_code: "ACSC" },
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    for (const wait of [undefined, { maxAttempts: 1 }]) {
+      await assert.rejects(client.submitIsoMessage(fields, { kind, wait }), /message_id.*match/u);
+    }
+    assert.equal(reads, 0);
+    id = expected;
+    assert.equal((await client.submitIsoMessage(fields, { kind })).message_id, id);
+  }
+});
+
 test("submitIsoMessage builds pacs.008 XML and posts with defaults", async () => {
   const calls = [];
   const payload = createIsoSubmissionPayload({ message_id: "built-iso" });
@@ -7275,7 +7223,7 @@ test("submitIsoMessage builds pacs.008 XML and posts with defaults", async () =>
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   const response = await client.submitIsoMessage({
-    ...ISO_PAYMENT_INTENT,
+    ...ISO_SUBMISSION_FIELDS,
     messageId: "built-iso",
     instructionId: "instr-iso",
     creationDateTime: "2026-02-01T00:00:00Z",
@@ -7309,7 +7257,7 @@ test("submitIsoMessage requires explicit creationDateTime", async () => {
   await assert.rejects(
     () =>
       client.submitIsoMessage({
-        ...ISO_PAYMENT_INTENT,
+        ...ISO_SUBMISSION_FIELDS,
         messageId: "built-iso",
         instructionId: "instr-iso",
         amount: { currency: "EUR", value: "5.00" },
@@ -7331,7 +7279,7 @@ test("submitIsoMessage rejects unsupported option fields", async () => {
     () =>
       client.submitIsoMessage(
         {
-          ...ISO_PAYMENT_INTENT,
+          ...ISO_SUBMISSION_FIELDS,
           messageId: "built-iso",
           instructionId: "instr-iso",
           amount: { currency: "EUR", value: "5.00" },
@@ -7360,7 +7308,7 @@ test("submitIsoMessage rejects mismatched kind aliases", async () => {
     () =>
       client.submitIsoMessage(
         {
-          ...ISO_PAYMENT_INTENT,
+          ...ISO_SUBMISSION_FIELDS,
           messageId: "iso-mismatch",
           instructionId: "instr-iso",
           amount: { currency: "EUR", value: "5.00" },
@@ -7388,7 +7336,7 @@ test("submitIsoMessage rejects unsupported ISO message kinds", async () => {
     },
   });
   const messageFields = {
-    ...ISO_PAYMENT_INTENT,
+    ...ISO_SUBMISSION_FIELDS,
     messageId: "iso-invalid-kind",
     instructionId: "instr-invalid-kind",
     amount: { currency: "EUR", value: "1.23" },
@@ -7440,6 +7388,7 @@ test("submitIsoMessage supports pacs.009 wait flow and reuses signals", async ()
         jsonData: createIsoStatusPayload({
           message_id: "flow-009",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "h-1",
         }),
         headers: { "content-type": "application/json" },
@@ -7449,7 +7398,7 @@ test("submitIsoMessage supports pacs.009 wait flow and reuses signals", async ()
   };
   const status = await client.submitIsoMessage(
     {
-      ...ISO_PAYMENT_INTENT,
+      ...ISO_SUBMISSION_FIELDS,
       instructionId: "flow-009",
       amount: { currency: "USD", value: "12.5" },
       instigatingAgent: { bic: "BOFAUS3N" },
@@ -7508,7 +7457,7 @@ test("submitIsoMessage resolves accepted status without transaction hash when re
 
   const status = await client.submitIsoMessage(
     {
-      ...ISO_PAYMENT_INTENT,
+      ...ISO_SUBMISSION_FIELDS,
       messageId: "accept-no-tx",
       instructionId: "instr-accept-no-tx",
       creationDateTime: "2026-02-01T00:00:00Z",
@@ -7556,6 +7505,7 @@ test("submitIsoPacs008AndWait reuses signal and retryProfile for polling", async
         jsonData: createIsoStatusPayload({
           message_id: "reuse-008",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "0xiso008",
         }),
         headers: { "content-type": "application/json" },
@@ -7606,7 +7556,8 @@ test("getIsoMessageStatus fetches status payload", async () => {
 test("getIsoMessageStatus preserves schema-V3 settlement and plan provenance", async () => {
   const payload = createIsoStatusPayload({
     message_id: "msg-v3",
-    status: "Committed",
+    status: "Accepted",
+    pacs002_code: "ACSC",
     settlement_amount: "1250.00",
     settlement_currency: "USD",
     settlement_date: "2026-09-02",
@@ -7652,7 +7603,8 @@ test("getIsoMessageStatus forwards retryProfile to _request", async () => {
       status: 200,
       jsonData: createIsoStatusPayload({
         message_id: "rp",
-        status: "Committed",
+        status: "Accepted",
+        pacs002_code: "ACSC",
         transaction_hash: "0xabc",
       }),
       headers: { "content-type": "application/json" },
@@ -7686,13 +7638,14 @@ test("getIsoMessageStatus rejects invalid retryProfile overrides", async () => {
   );
 });
 
-test("waitForIsoMessageStatus polls until a transaction hash arrives", async () => {
+test("waitForIsoMessageStatus polls until Torii reports settlement", async () => {
   const responses = [
     createIsoStatusPayload({ message_id: "msg-2", status: "Pending", transaction_hash: null }),
-    createIsoStatusPayload({ message_id: "msg-2", status: "Accepted", transaction_hash: null }),
+    createIsoStatusPayload({ message_id: "msg-2", status: "Accepted", transaction_hash: "HASH-1" }),
     createIsoStatusPayload({
       message_id: "msg-2",
       status: "Accepted",
+      pacs002_code: "ACSC",
       transaction_hash: "HASH-1",
       detail: "settled",
     }),
@@ -7808,7 +7761,8 @@ test("waitForIsoMessageStatus forwards retryProfile to status polls", async () =
           })
         : createIsoStatusPayload({
             message_id: "msg-retry",
-            status: "Committed",
+            status: "Accepted",
+            pacs002_code: "ACSC",
             transaction_hash: "HASH-2",
           });
     return createResponse({
@@ -7822,7 +7776,8 @@ test("waitForIsoMessageStatus forwards retryProfile to status polls", async () =
     maxAttempts: 2,
     retryProfile: "iso-wait",
   });
-  assert.equal(status.status, "Committed");
+  assert.equal(status.status, "Accepted");
+  assert.equal(status.pacs002_code, "ACSC");
   assert.deepEqual(retryProfiles, ["iso-wait", "iso-wait"]);
 });
 
@@ -7974,6 +7929,7 @@ test("waitForIsoMessageStatus forwards AbortSignal to status fetches", async () 
       jsonData: createIsoStatusPayload({
         message_id: "msg-forward",
         status: "Accepted",
+        pacs002_code: "ACSC",
         transaction_hash: "tx-1",
       }),
       headers: { "content-type": "application/json" },
@@ -8007,6 +7963,7 @@ test("submitIsoPacs008AndWait submits payload then waits for completion", async 
         jsonData: {
           message_id: "msg-submit",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "hash-final",
         },
         headers: { "content-type": "application/json" },
@@ -8103,8 +8060,9 @@ test("submitIsoPacs009AndWait submits payload then waits for completion", async 
         jsonData: {
           message_id: "msg-pacs009",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "hash-009",
-          detail: "queued",
+          detail: "settled",
         },
         headers: { "content-type": "application/json" },
       });
@@ -8167,23 +8125,14 @@ test("submitIsoPacs009AndWait rejects when submission omits message_id", async (
 
 test("submitTransaction posts norito payload and decodes receipt response", async () => {
   const payload = new Uint8Array([0x01, 0xde, 0xad]);
-  const receiptJson = JSON.stringify({
-    payload: {
-      entrypoint_hash: "aa".repeat(32),
-      signed_transaction_hash: "aa".repeat(32),
-      submitted_at_ms: 1,
-      submitted_at_height: 2,
-      signer: "ed0120" + "bb".repeat(32),
-    },
-    signature: "ed25519:" + "cc".repeat(64),
-  });
+  const receiptJson = JSON.stringify(submissionVector.receipt);
   const fetchImpl = async (url, init) => {
     if (url === `${BASE_URL}/v1/node/capabilities`) {
       return createResponse({
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8215,19 +8164,37 @@ test("submitTransaction posts norito payload and decodes receipt response", asyn
     assert.deepEqual([...init.body.values()], [0x01, 0xde, 0xad]);
     return createResponse({
       status: 202,
-      arrayData: new Uint8Array([0x01, 0x02, 0x03]),
-      headers: { "content-type": "application/x-norito" },
+      arrayData: Buffer.from(submissionVector.receipt_norito_base64, "base64"),
+      headers: { ...receiptHeaders, "content-type": "application/x-norito" },
     });
   };
   const nativeBinding = canonicalTransactionCodecNative({
     decodeTransactionReceiptJson: (buffer) => {
       assert.ok(Buffer.isBuffer(buffer));
+      assert.equal(buffer.toString("base64"), submissionVector.receipt_norito_base64);
       return receiptJson;
     },
   });
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const result = await client.submitTransaction(payload);
   assert.deepEqual(result, JSON.parse(receiptJson));
+});
+
+nativeTest("native submission binds the Rust receipt to its witnessed transaction", async () => {
+  const signed = Buffer.from(submissionVector.signed_transaction_versioned_hex, "hex");
+  const client = new SourceToriiClient(BASE_URL, {
+    fetchImpl: async (url, init) => {
+      if (url === `${BASE_URL}/v1/node/capabilities`) return createBatchCapabilitiesResponse();
+      assert.equal(url, `${BASE_URL}/v1/pipeline/transactions`);
+      assert.equal(init.method, "POST");
+      assert.deepEqual(init.body, signed);
+      return new Response(Buffer.from(submissionVector.receipt_norito_base64, "base64"), {
+        status: 202,
+        headers: { ...receiptHeaders, "content-type": "application/x-norito" },
+      });
+    },
+  });
+  assert.deepEqual(await client.submitTransaction(signed), submissionVector.receipt);
 });
 
 test("non-empty Norito transaction receipts fail closed", async (t) => {
@@ -8285,7 +8252,7 @@ test("submitTransactionBatch posts a Norito transaction payload vector", async (
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8335,6 +8302,7 @@ test("submitTransactionBatch posts a Norito transaction payload vector", async (
     assert.equal(offset, body.length);
     return createResponse({
       status: 202,
+      textBody: "",
       headers: {
         "x-iroha-transactions-accepted": "2",
         "x-iroha-route-lane-id": "7",
@@ -8378,7 +8346,7 @@ test("submitTransactionBatch uses native framed Norito batch encoder when availa
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8410,6 +8378,7 @@ test("submitTransactionBatch uses native framed Norito batch encoder when availa
     assert.deepEqual(Buffer.from(init.body), framedBody);
     return createResponse({
       status: 202,
+      textBody: "",
       headers: {
         "x-iroha-transactions-accepted": "2",
       },
@@ -8500,7 +8469,7 @@ test("submitTransactionBatch rejects native batch encoder failures without posti
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8550,7 +8519,7 @@ test("submitTransactionBatch rejects malformed accepted-count admission headers"
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8878,6 +8847,7 @@ test("submitTransaction rejects unavailable pipeline submit", async () => {
   const seenUrls = [];
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -8892,7 +8862,7 @@ test("submitTransaction rejects unavailable pipeline submit", async () => {
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8937,6 +8907,7 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
   const controller = new AbortController();
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -8950,7 +8921,7 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8981,15 +8952,15 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
     assert.deepEqual([...Buffer.from(init.body).values()], [...payload]);
     return createResponse({
       status: 202,
-      jsonData: { ok: true },
-      headers: { "content-type": "application/json" },
+      jsonData: submissionVector.receipt,
+      headers: { ...receiptHeaders, "content-type": "application/json" },
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const response = await client.submitTransaction(payload, {
     signal: controller.signal,
   });
-  assert.deepEqual(response, { ok: true });
+  assert.deepEqual(response, submissionVector.receipt);
   assert.equal(nativeEncodeCalls, 1);
 });
 
@@ -9016,6 +8987,7 @@ test("submitTransaction rejects an aborted signal before any fetch", async () =>
 test("submitTransaction rejects a native encoder result that changes the input", async () => {
   const payload = new Uint8Array([0x01, 0x8a, 0x01, 0x88, 0x01]);
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       assert.ok(Buffer.isBuffer(buffer));
       assert.deepEqual([...buffer.values()], [...payload]);
@@ -9039,6 +9011,7 @@ test("submitTransaction validates canonical versioned transaction payload exactl
   const payload = new Uint8Array([0x01, 0xba, 0xdc]);
   let versionedEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       versionedEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -9052,7 +9025,7 @@ test("submitTransaction validates canonical versioned transaction payload exactl
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -9081,13 +9054,13 @@ test("submitTransaction validates canonical versioned transaction payload exactl
     assert.deepEqual([...Buffer.from(init.body).values()], [0x01, 0xba, 0xdc]);
     return createResponse({
       status: 202,
-      jsonData: { ok: true },
-      headers: { "content-type": "application/json" },
+      jsonData: submissionVector.receipt,
+      headers: { ...receiptHeaders, "content-type": "application/json" },
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const response = await client.submitTransaction(payload);
-  assert.deepEqual(response, { ok: true });
+  assert.deepEqual(response, submissionVector.receipt);
   assert.equal(versionedEncodeCalls, 1);
 });
 
@@ -9095,6 +9068,7 @@ test("submitTransaction propagates canonical encoder rejection before any reques
   const payload = new Uint8Array([0x01, 0xf0, 0x0d]);
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -9118,6 +9092,7 @@ test("submitTransaction does not fall back to removed public submit route", asyn
   const seenUrls = [];
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -9132,7 +9107,7 @@ test("submitTransaction does not fall back to removed public submit route", asyn
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -9245,7 +9220,7 @@ test("submitTransaction rejects mismatched data model version", async () => {
     () => client.submitTransaction(payload),
     (error) => {
       assert(error instanceof ToriiDataModelMismatchError);
-      assert.equal(error.expected, 4);
+      assert.equal(error.expected, 5);
       assert.equal(error.actual, 9);
       return true;
     },
@@ -9332,6 +9307,33 @@ test("pipeline status APIs require exact lowercase full transaction hashes", asy
     );
   }
   assert.equal(fetchCalls, 0);
+});
+
+test("getTransactionStatus binds finality to the requested pipeline URL", async () => {
+  const hash = "59".repeat(32);
+  const payload = {
+    hash,
+    status: { kind: "Applied", block_height: 1 },
+    scope: "global",
+    resolved_from: "state",
+  };
+  for (const [metadata, expected] of [
+    [{ redirected: true }, /redirected/u],
+    [{ url: `${BASE_URL}/different` }, /status URL/u],
+    [{}, null],
+  ]) {
+    let redirect;
+    const client = new ToriiClient(`${BASE_URL}/gateway`, {
+      fetchImpl: async (url, init) => {
+        redirect = init.redirect;
+        return { ...createResponse({ status: 200, jsonData: payload }), url, ...metadata };
+      },
+    });
+    const result = client.waitForTransactionStatus(hash, { maxAttempts: 1 });
+    if (expected) await assert.rejects(result, expected);
+    else assert.deepEqual(await result, payload);
+    assert.equal(redirect, "error");
+  }
 });
 
 test("getTransactionStatus rejects a noncanonical response hash", async () => {
@@ -9482,13 +9484,21 @@ test("getTransactionStatus preserves Torii status provenance", async () => {
   assert.equal(payload?.resolved_from, "cache");
 });
 
+function missingPipelineStatus(hash, scope = "global") {
+  const code = "pipeline_transaction_status_not_found";
+  return createResponse({
+    status: 404,
+    jsonData: { code, message: "No status", details: { [code]: { hash, scope } } },
+  });
+}
+
 test("getTransactionStatus supports raw local reads", async () => {
   const hashHex = "01".repeat(32);
   const seenUrls = [];
   const fetchImpl = async (url) => {
     seenUrls.push(url);
     if (url === `${BASE_URL}/v1/pipeline/transactions/status?hash=${hashHex}&scope=local`) {
-      return createResponse({ status: 404 });
+      return missingPipelineStatus(hashHex, "local");
     }
     throw new Error(`Unexpected URL ${url}`);
   };
@@ -9506,7 +9516,7 @@ test("getTransactionStatus forwards signal to fetch", async () => {
   let capturedSignal = null;
   const fetchImpl = async (_url, init = {}) => {
     capturedSignal = init.signal ?? null;
-    return createResponse({ status: 404 });
+    return missingPipelineStatus(hashHex);
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   await client.getTransactionStatus(hashHex, { signal: controller.signal });
@@ -9615,14 +9625,14 @@ test("getTransactionStatus rejects an empty HTTP 200 payload", async () => {
   );
 });
 
-test("getTransactionStatus returns null when Torii responds with 404", async () => {
+test("getTransactionStatus returns null for a matching scoped 404", async () => {
   const hashHex = "ab".repeat(32);
   const fetchImpl = async (url) => {
     assert.equal(
       url,
       `${BASE_URL}/v1/pipeline/transactions/status?hash=${hashHex}&scope=global`,
     );
-    return createResponse({ status: 404 });
+    return missingPipelineStatus(hashHex);
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   const result = await client.getTransactionStatus(hashHex);
@@ -10350,7 +10360,8 @@ test("waitForTransactionStatus keeps queue and cache Applied pending", async () 
       observed.push({ status, payload, attempt }),
   });
 
-  assert.strictEqual(result, resolved);
+  assert.deepEqual(result, resolved);
+  assert.notStrictEqual(result.status, resolved.status);
   assert.deepEqual(
     observed.map(({ status, attempt, payload }) => ({
       status,
@@ -10382,13 +10393,16 @@ test("waitForTransactionStatus retains cached Applied as timeout context", async
         intervalMs: 0,
         maxAttempts: 1,
       }),
-    (error) =>
-      error instanceof TransactionTimeoutError &&
-      error.payload === cached,
+    (error) => {
+      assert.ok(error instanceof TransactionTimeoutError);
+      assert.deepEqual(error.payload, cached);
+      assert.notStrictEqual(error.payload.status, cached.status);
+      return true;
+    },
   );
 });
 
-test("waitForTransactionStatus treats Rejected and Expired as fixed failures", async () => {
+test("waitForTransactionStatus requires state resolution for Rejected and Expired", async () => {
   for (const failureKind of ["Rejected", "Expired"]) {
     const requestHash = failureKind === "Rejected" ? "d9".repeat(32) : "d7".repeat(32);
     const cachedFailure = authoritativePipelineStatus(requestHash, failureKind, {
@@ -10398,7 +10412,9 @@ test("waitForTransactionStatus treats Rejected and Expired as fixed failures", a
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => createResponse({ status: 200 }),
     });
-    client.getTransactionStatus = async () => cachedFailure;
+    client.getTransactionStatus = async () => observed.length === 0
+      ? cachedFailure
+      : authoritativePipelineStatus(requestHash, failureKind);
 
     await assert.rejects(
       () => client.waitForTransactionStatus(requestHash, {
@@ -10418,6 +10434,7 @@ test("waitForTransactionStatus treats Rejected and Expired as fixed failures", a
       })),
       [
         { status: failureKind, resolvedFrom: "cache", attempt: 1 },
+        { status: failureKind, resolvedFrom: "state", attempt: 2 },
       ],
     );
   }
@@ -10497,7 +10514,7 @@ test("getTransactionStatus uses a fresh header bag on each retry", async () => {
       if (attempts < 3) {
         throw new TypeError("fetch failed");
       }
-      return createResponse({ status: 404 });
+      return missingPipelineStatus("ab".repeat(32));
     },
   });
 
@@ -10586,10 +10603,7 @@ test("submitTransactionAndWait delegates to submitTransaction + waitForTransacti
   const payload = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
   let submittedPayload = null;
   let waitArgs = null;
-  const expectedResult = {
-    kind: "Transaction",
-    content: { hash: finalHash, status: { kind: "Applied", content: null } },
-  };
+  const expectedResult = authoritativePipelineStatus(finalHash, "Applied");
 
   client.submitTransaction = async (body) => {
     submittedPayload = body;
@@ -10601,14 +10615,14 @@ test("submitTransactionAndWait delegates to submitTransaction + waitForTransacti
 
   const result = await client.submitTransactionAndWait(payload, { timeoutMs: 500 });
 
-  assert.strictEqual(submittedPayload, payload);
-  assert.deepEqual(waitArgs, {
-    hashHex: finalHash,
-    pollOptions: {
-      timeoutMs: 500,
-    },
-  });
-  assert.strictEqual(result, expectedResult);
+  assert.deepEqual(submittedPayload, payload);
+  assert.notStrictEqual(submittedPayload, payload);
+  assert.equal(waitArgs.hashHex, finalHash);
+  assert.equal(waitArgs.pollOptions.timeoutMs, 500);
+  assert.equal(waitArgs.pollOptions.intervalMs, 1_000);
+  assert.ok(waitArgs.pollOptions.signal instanceof AbortSignal);
+  assert.deepEqual(result, expectedResult);
+  assert.notStrictEqual(result.status, expectedResult.status);
   await client.submitTransactionAndWait(payload, { hashHex: finalHash });
   assert.equal(waitArgs.hashHex, finalHash, "an asserted hash that matches the bytes is accepted");
 });
@@ -10650,7 +10664,8 @@ test("submitTransactionAndWait captures a rejection after opening the event subs
   client.submitTransaction = async () => { assert.equal(opened, true); release(); };
   client.waitForTransactionStatus = async () => {
     throw new TransactionStatusError(finalHash, "Rejected", {
-      hash: finalHash, status: { kind: "Rejected", block_height: 27 },
+      hash: finalHash, scope: "global", resolved_from: "state",
+      status: { kind: "Rejected", block_height: 27 },
     });
   };
   await assert.rejects(client.submitTransactionAndWait(Buffer.from([1]), { captureRejection: true }),
@@ -10683,10 +10698,7 @@ test("submitTransactionAndWait treats already committed or enqueued resubmission
       hashSignedTransaction: () => Buffer.from(finalHash, "hex"),
     }),
   });
-  const applied = {
-    kind: "Transaction",
-    content: { hash: finalHash, status: { kind: "Applied", content: null } },
-  };
+  const applied = authoritativePipelineStatus(finalHash, "Applied");
   const queueRejection = (status, code, rejectCode) =>
     client._buildHttpError(
       createResponse({
@@ -10711,13 +10723,13 @@ test("submitTransactionAndWait treats already committed or enqueued resubmission
   ]) {
     rejection = await queueRejection(409, code, rejectCode);
     assert.equal(rejection.rejectCode, rejectCode);
-    assert.strictEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
+    assert.deepEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
     // A proxy that strips the details still forwards the envelope code.
     rejection = await client._buildHttpError(
       createResponse({ status: 409, jsonData: { code, message: code } }),
       [200, 201, 202, 204],
     );
-    assert.strictEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
+    assert.deepEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
   }
   assert.equal(waited, 4);
 
@@ -11688,7 +11700,7 @@ test("getNodeCapabilities normalizes runtime advert", async () => {
       status: 200,
       jsonData: {
         abi_version: 1,
-        data_model_version: 4,
+        data_model_version: 5,
         crypto: {
           sm: {
             enabled: true,
@@ -11716,7 +11728,7 @@ test("getNodeCapabilities normalizes runtime advert", async () => {
   const result = await client.getNodeCapabilities();
   assert.deepEqual(result, {
     abiVersion: 1,
-    dataModelVersion: 4,
+    dataModelVersion: 5,
     crypto: {
       sm: {
         enabled: true,
@@ -11746,7 +11758,7 @@ test("getNodeCapabilities rejects non-integer ABI version", async () => {
       status: 200,
       jsonData: {
         abi_version: 1.5,
-        data_model_version: 4,
+        data_model_version: 5,
         crypto: {
           sm: {
             enabled: true,
@@ -11875,6 +11887,7 @@ function runtimeChangeSetRecordFixture(changeSet, status, overrides = {}) {
     approved_height: 10,
     approved_ms: 1_700_000_600_000,
     notice: { blocks: 100, ms: 86_400_000, approval_cushion_ms: 3_600_000 },
+    support_window_blocks: 10_800,
     attestations: [],
     ...overrides,
   };
@@ -11894,7 +11907,6 @@ function runtimeUpgradesSnapshotFixture(items) {
       completion_closures: [],
     },
     committee: [SAMPLE_ACCOUNT_SIGNATORY],
-    committee_digest_hex: "6b".repeat(32),
     items,
   };
 }
@@ -11992,7 +12004,7 @@ test("listRuntimeUpgrades signs the operator read and types the change-set snaps
       record: runtimeChangeSetRecordFixture(
         activated,
         { kind: "Activated", content: 12 },
-        { attestations: [attestation] },
+        { support_window_blocks: (1n << 63n) + 1n, attestations: [attestation] },
       ),
     },
     {
@@ -12034,7 +12046,7 @@ test("listRuntimeUpgrades signs the operator read and types the change-set snaps
   assert.equal(result.selectionIdHex, "5a".repeat(32));
   assert.deepEqual(result.selection, snapshot.selection);
   assert.deepEqual(result.committee, [SAMPLE_ACCOUNT_SIGNATORY]);
-  assert.equal(result.committeeDigestHex, "6b".repeat(32));
+  assert.equal(Object.hasOwn(result, "committeeDigestHex"), false);
   assert.deepEqual(
     result.items.map((item) => item.status),
     [
@@ -12055,6 +12067,9 @@ test("listRuntimeUpgrades signs the operator read and types the change-set snaps
     ms: 86_400_000,
     approvalCushionMs: 3_600_000,
   });
+  assert.equal(first.supportWindowBlocks, (1n << 63n) + 1n);
+  assert.equal(first.record.support_window_blocks, first.supportWindowBlocks);
+  assert.equal(result.items[1].supportWindowBlocks, 10_800);
   assert.deepEqual(first.record.change_set, activated);
   assert.equal(first.record.approved_height, 10);
   assert.equal(first.record.attestations[0].valid_until, (1n << 64n) - 1n);
@@ -12062,6 +12077,24 @@ test("listRuntimeUpgrades signs the operator read and types the change-set snaps
   assert.deepEqual(result.items[3].record.status, { kind: "Scheduled" });
   assert.deepEqual(result.items[3].record.change_set, scheduledWithoutContent);
   assert.equal(Object.getPrototypeOf(first.record), Object.prototype);
+});
+
+test("listRuntimeUpgrades retains the last activation height of a long support window", async () => {
+  const width = 1n << 63n;
+  const lastHeight = 12n + width - 1n;
+  const snapshot = runtimeUpgradesSnapshotFixture([{
+    id_hex: "aa".repeat(32),
+    record: runtimeChangeSetRecordFixture(
+      runtimeChangeSetFixture({ effective_height: 12 }),
+      { kind: "Activated", content: lastHeight },
+      { support_window_blocks: width },
+    ),
+  }]);
+  const client = new ToriiClient(BASE_URL, { fetchImpl: async () => runtimeSnapshotResponse(snapshot) });
+  const [item] = (await client.listRuntimeUpgrades()).items;
+  assert.equal(item.effectiveHeight, 12);
+  assert.equal(item.supportWindowBlocks, width);
+  assert.deepEqual(item.status, { kind: "Activated", height: lastHeight });
 });
 
 test("listRuntimeUpgrades rejects retired, unsorted and inexact snapshots", async () => {
@@ -12105,10 +12138,25 @@ test("listRuntimeUpgrades rejects retired, unsorted and inexact snapshots", asyn
     }, /status\.content must be null for a Scheduled change set/u],
     ["Cancelled without a height", (snapshot) => {
       snapshot.items[1].record.status = { kind: "Cancelled", content: null };
-    }, /status\.content must be a positive JSON safe integer/u],
+    }, /status\.content must be an unsigned 64-bit JSON integer token/u],
+    ["zero transition height", (snapshot) => {
+      snapshot.items[1].record.status = { kind: "Activated", content: 0 };
+    }, /status\.content must be positive and at most 18446744073709551615/u],
     ["unsafe effective height", (snapshot) => {
       snapshot.items[1].record.change_set.effective_height = 1n << 53n;
     }, /effective_height must be a positive JSON safe integer/u],
+    ["missing support window", (snapshot) => {
+      delete snapshot.items[0].record.support_window_blocks;
+    }, /support_window_blocks must be an unsigned 64-bit JSON integer token/u],
+    ["quoted support window", (snapshot) => {
+      snapshot.items[0].record.support_window_blocks = "1";
+    }, /support_window_blocks must be an unsigned 64-bit JSON integer token/u],
+    ["empty support window", (snapshot) => {
+      snapshot.items[0].record.support_window_blocks = 0;
+    }, /support_window_blocks must be positive and at most 18446744073709551615/u],
+    ["oversized support window", (snapshot) => {
+      snapshot.items[0].record.support_window_blocks = 1n << 64n;
+    }, /support_window_blocks must be positive and at most 18446744073709551615/u],
     ["incomplete notice", (snapshot) => {
       delete snapshot.items[0].record.notice.approval_cushion_ms;
     }, /notice is missing required fields: approval_cushion_ms/u],
@@ -12121,9 +12169,9 @@ test("listRuntimeUpgrades rejects retired, unsorted and inexact snapshots", asyn
     ["uppercase identity", (snapshot) => {
       snapshot.items[0].id_hex = "AA".repeat(32);
     }, /id_hex must be an exact lowercase 32-byte hex string/u],
-    ["missing committee digest", (snapshot) => {
-      delete snapshot.committee_digest_hex;
-    }, /missing required fields: committee_digest_hex/u],
+    ["retired committee digest", (snapshot) => {
+      snapshot.committee_digest_hex = "6b".repeat(32);
+    }, /contains unsupported fields: committee_digest_hex/u],
     ["malformed committee key", (snapshot) => {
       snapshot.committee = ["validator-a"];
     }, /committee\[0\]/u],
@@ -12538,6 +12586,16 @@ test("retired runtime upgrade manifest and activation surface is absent", () => 
     "lapsed",
     "scheduled",
   ]);
+  assert.deepEqual(interfaceFields("ToriiRuntimeChangeSetListItem"), [
+    "effectiveHeight",
+    "idHex",
+    "notice",
+    "predecessorHex",
+    "record",
+    "status",
+    "successorHex",
+    "supportWindowBlocks",
+  ]);
   assert.deepEqual(interfaceFields("ToriiRuntimeChangeSet"), [
     "effective_height",
     "network",
@@ -12727,6 +12785,51 @@ test("getBlock preserves the canonical hashes in a raw Torii genesis response", 
   });
 });
 
+// The row that Torii's test `block_dto_from_hash_only_reports_verified_hash_fields` expects.
+const UNKNOWN_TIME_BLOCK = `{
+  "hash": "hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF",
+  "height": 2,
+  "created_at": "",
+  "prev_block_hash": "hash:1111111111111111111111111111111111111111111111111111111111111111#4667",
+  "transactions_hash": null,
+  "transactions_rejected": 0,
+  "transactions_total": 0
+}`;
+
+test("getBlock reports a block whose time Torii does not know with a null time", async () => {
+  const client = new ToriiClient(BASE_URL, { fetchImpl: async () => createResponse({
+    status: 200, textBody: UNKNOWN_TIME_BLOCK, headers: { "content-type": "application/json" },
+  }) });
+  assert.deepEqual(await client.getBlock(2), {
+    hash: "hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF",
+    height: 2,
+    createdAt: null,
+    prevBlockHash: "hash:1111111111111111111111111111111111111111111111111111111111111111#4667",
+    transactionsHash: null,
+    transactionsRejected: 0,
+    transactionsTotal: 0,
+  });
+});
+
+test("getBlock accepts exact UTC times and refuses every other nonempty time", async () => {
+  const read = (createdAt) => new ToriiClient(BASE_URL, { fetchImpl: async () => createResponse({
+    status: 200,
+    jsonData: { ...JSON.parse(UNKNOWN_TIME_BLOCK), created_at: createdAt },
+    headers: { "content-type": "application/json" },
+  }) }).getBlock(2);
+  for (const time of ["2023-11-14T22:13:20Z", "2023-11-14T22:13:20.123456789Z", "2024-02-29T23:59:59.5Z"]) {
+    assert.equal((await read(time)).createdAt, time);
+  }
+  for (const time of [" ", "now", "2023-11-14", "2023-11-14T22:13:20", "2023-11-14T22:13:20+00:00",
+    "2023-11-14T22:13:20.Z", "2023-11-14T22:13:20.1234567890Z", "2023-02-30T00:00:00Z",
+    "2023-11-14T24:00:00Z", " 2023-11-14T22:13:20Z", null, undefined, 0, 1_700_000_000]) {
+    await assert.rejects(() => read(time), {
+      name: "TypeError",
+      message: "explorer block response.created_at must be an RFC 3339 UTC time, or empty when the time is unknown",
+    }, String(time));
+  }
+});
+
 test("getBlock rejects noncanonical, corrupt, and unmarked hash fields", async () => {
   const valid = canonicalHashLiteral(Buffer.alloc(32, 0xab));
   const unmarkedBody = "00".repeat(32);
@@ -12875,7 +12978,7 @@ test("getBlock forwards AbortSignal", async () => {
       jsonData: {
         hash: canonicalHashLiteral(Buffer.alloc(32, 0xab)),
         height: 7,
-        created_at: "now",
+        created_at: "2026-01-01T00:00:00Z",
         prev_block_hash: null,
         transactions_hash: null,
         transactions_rejected: 0,
@@ -13647,7 +13750,7 @@ test("ToriiClient composes request timeouts with caller cancellation", async () 
         ...canonicalReadOptions(),
         signal: liveCaller.signal,
       }),
-    /AbortError|aborted/i,
+    /Torii request timed out after 10 ms/u,
   );
 
   const callerAbort = new AbortController();
@@ -13662,7 +13765,7 @@ test("ToriiClient composes request timeouts with caller cancellation", async () 
     signal: callerAbort.signal,
   });
   callerAbort.abort(callerReason);
-  await assert.rejects(pending, /AbortError|aborted/i);
+  await assert.rejects(pending, (error) => error === callerReason);
 });
 
 test("streamEvents signs the exact final path and query with the default identity", async () => {
@@ -13978,6 +14081,7 @@ test("getKaigiCall returns null on 404 and normalizes call views", async () => {
         usage_commitment_count: 0,
         status: "active",
         created_at_ms: 1699999999000,
+        expires_at_ms: 1700000002000,
         total_duration_ms: 0,
         total_billed_gas: 0,
         segments_recorded: 0,
@@ -13990,6 +14094,7 @@ test("getKaigiCall returns null on 404 and normalizes call views", async () => {
   assert.equal(requested, `${BASE_URL}/v1/kaigi/calls/${encodeURIComponent(callId)}`);
   assert.equal(call?.call_id, callId);
   assert.equal(call?.privacy_mode, "private");
+  assert.equal(call?.expires_at_ms, 1700000002000);
   assert.equal(call?.participant_count, undefined);
   assert.equal(call?.host_account_id, undefined);
   assert.equal(call?.relay_manifest?.expiryMs, 1700000001000);
@@ -14214,6 +14319,7 @@ test("getKaigiCallParticipation signs its request and returns one state's provin
   let requested;
   let requestInit;
   const client = new ToriiClient(BASE_URL, {
+    canonicalRequestAuth: { ...APPLICATION_CANONICAL_AUTH, accountId: FIXTURE_ALICE_ID },
     fetchImpl: async (url, init) => {
       requested = url;
       requestInit = init;
@@ -14223,8 +14329,10 @@ test("getKaigiCallParticipation signs its request and returns one state's provin
           call_id: callId,
           privacy_mode: "private",
           status: "active",
+          expires_at_ms: 1700000002000,
           is_host: false,
           active: true,
+          admission_granted: false,
           original_account_id: FIXTURE_ALICE_ID,
           host_account_id: FIXTURE_ALICE_ID,
           sequence: 3,
@@ -14244,6 +14352,8 @@ test("getKaigiCallParticipation signs its request and returns one state's provin
   assert.ok(requestInit?.headers?.["X-Iroha-Signature"]);
   assert.equal(standing?.sequence, 3);
   assert.equal(standing?.active, true);
+  assert.equal(standing?.admission_granted, false);
+  assert.equal(standing?.expires_at_ms, 1700000002000);
   assert.equal(standing?.original_account_id, FIXTURE_ALICE_ID);
   assert.equal(standing?.active_commitment_hex, "11".repeat(32));
   assert.equal(standing?.segments_recorded, 2);
@@ -14262,22 +14372,34 @@ test("getKaigiCallParticipation rejects inconsistent responses and missing signe
     call_id: callId,
     privacy_mode: "private",
     status: "active",
+    expires_at_ms: 1700000002000,
     is_host: false,
     active: false,
+    admission_granted: false,
     original_account_id: FIXTURE_ALICE_ID,
     sequence: 1,
     roster_root_hex: KAIGI_HPKE_FINGERPRINT_HEX,
     segments_recorded: 0,
   };
   const respondWith = (jsonData) => new ToriiClient(BASE_URL, {
+    canonicalRequestAuth: { ...APPLICATION_CANONICAL_AUTH, accountId: FIXTURE_ALICE_ID },
     fetchImpl: async () => createResponse({
       status: 200,
       jsonData,
       headers: { "content-type": "application/json" },
     }),
   });
+  const expired = await respondWith({ ...valid, status: "expired" }).getKaigiCallParticipation(callId);
+  assert.equal(expired.status, "expired");
+  assert.equal(expired.active, false);
+  assert.equal(expired.expires_at_ms, valid.expires_at_ms);
+  const { expires_at_ms: _expires, ...withoutExpiry } = valid;
   const { sequence: _sequence, ...withoutSequence } = valid;
   for (const [jsonData, message] of [
+    [withoutExpiry, /fields are not canonical/u],
+    [{ ...valid, status: "expired", active: true }, /after expiry/u],
+    [{ ...valid, status: "ended", active: true }, /after expiry or end/u],
+    [{ ...valid, status: "expired", active_commitment_hex: "11".repeat(32) }, /after expiry/u],
     [withoutSequence, /sequence must be present exactly for a private call/u],
     [{ ...valid, privacy_mode: "transparent" }, /sequence must be present exactly/u],
     [{ ...valid, call_id: "kaigi.universal:other" }, /must match the requested call/u],
@@ -14389,6 +14511,7 @@ test("listKaigiRelays normalizes summary payloads", async () => {
             domain: "kaigi",
             bandwidth_class: 255,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
             status: "healthy",
             reported_at_ms: 42,
           },
@@ -14413,6 +14536,7 @@ test("listKaigiRelays rejects invalid bandwidth classes", async () => {
       relay_id: FIXTURE_ALICE_ID,
       domain: "kaigi",
       hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+      lease_expires_at_ms: 3_600_042,
     };
     if (bandwidthClass !== undefined) {
       relay.bandwidth_class = bandwidthClass;
@@ -14445,6 +14569,7 @@ test("listKaigiRelays rejects non-string health status", async () => {
               domain: "kaigi",
               bandwidth_class: 1,
               hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+              lease_expires_at_ms: 3_600_042,
               status: ["healthy"],
               reported_at_ms: 1,
             },
@@ -14465,6 +14590,7 @@ test("listKaigiRelays rejects malformed and oversized envelopes", async () => {
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   for (const payload of [
     { total: 0, items: false },
@@ -14524,6 +14650,7 @@ test("getKaigiRelay returns null on 404 and normalizes detail response", async (
           domain: "kaigi",
           bandwidth_class: 7,
           hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+          lease_expires_at_ms: 3_600_042,
           status: "degraded",
           reported_at_ms: 99,
         },
@@ -14573,6 +14700,7 @@ test("getKaigiRelay rejects non-string health notes", async () => {
             domain: "kaigi",
             bandwidth_class: 1,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
             status: "healthy",
             reported_at_ms: 1,
           },
@@ -14599,6 +14727,7 @@ test("getKaigiRelay rejects non-string health notes", async () => {
             domain: "kaigi",
             bandwidth_class: 1,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
           },
           hpke_public_key_b64: "not-base64",
         },
@@ -14625,6 +14754,7 @@ test("getKaigiRelay forwards AbortSignal", async () => {
           domain: "kaigi",
           bandwidth_class: 1,
           hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+          lease_expires_at_ms: 3_600_042,
         },
         hpke_public_key_b64: KAIGI_HPKE_PUBLIC_KEY_B64,
       },
@@ -14838,7 +14968,7 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
   const responses = [
     createResponse({
       status: 200,
-      textBody: `{"call_id":"${callId}","domain":"kaigi","call_name":"full-u64","gas_rate_per_minute":${u64Max},"metadata":{},"scheduled_start_ms":${u64Max},"privacy_mode":"private","room_policy":"authenticated","relay_manifest":{"expiry_ms":${u64Max}},"roster_root_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","commitment_count":0,"nullifier_count":0,"usage_commitment_count":0,"status":"active","created_at_ms":${u64Max},"total_duration_ms":${u64Max},"total_billed_gas":${u64Max},"segments_recorded":0}`,
+      textBody: `{"call_id":"${callId}","domain":"kaigi","call_name":"full-u64","gas_rate_per_minute":${u64Max},"metadata":{},"scheduled_start_ms":${u64Max},"privacy_mode":"private","room_policy":"authenticated","relay_manifest":{"expiry_ms":${u64Max}},"roster_root_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","commitment_count":0,"nullifier_count":0,"usage_commitment_count":0,"status":"expired","created_at_ms":${u64Max},"expires_at_ms":${u64Max},"total_duration_ms":${u64Max},"total_billed_gas":${u64Max},"segments_recorded":0}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
@@ -14848,12 +14978,12 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
     }),
     createResponse({
       status: 200,
-      textBody: `{"total":1,"items":[{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","status":"healthy","reported_at_ms":${u64Max}}]}`,
+      textBody: `{"total":1,"items":[{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"lease_expires_at_ms":${u64Max},"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","status":"healthy","reported_at_ms":${u64Max}}]}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
       status: 200,
-      textBody: `{"relay":{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}"},"hpke_public_key_b64":"${KAIGI_HPKE_PUBLIC_KEY_B64}","metrics":{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}}`,
+      textBody: `{"relay":{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"lease_expires_at_ms":${u64Max},"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}"},"hpke_public_key_b64":"${KAIGI_HPKE_PUBLIC_KEY_B64}","metrics":{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
@@ -14869,15 +14999,19 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
 
   const call = await client.getKaigiCall(callId);
   assert.equal(call.gas_rate_per_minute, expected);
+  assert.equal(call.expires_at_ms, expected);
+  assert.equal(call.status, "expired");
   assert.equal(call.relay_manifest.expiry_ms, expected);
   const signals = await client.listKaigiCallSignals(callId);
   assert.equal(signals.has_more, false);
   assert.equal(signals.items[0].created_at_ms, expected);
   const relays = await client.listKaigiRelays();
   assert.equal(relays.items[0].reported_at_ms, expected);
+  assert.equal(relays.items[0].lease_expires_at_ms, expected);
   const detail = await client.getKaigiRelay(FIXTURE_ALICE_ID);
   assert.equal(detail.metrics.registrations_total, expected);
   assert.equal(detail.relay.hpke_fingerprint_hex, KAIGI_HPKE_FINGERPRINT_HEX);
+  assert.equal(detail.relay.lease_expires_at_ms, relays.items[0].lease_expires_at_ms);
   const health = await client.getKaigiRelaysHealth();
   assert.equal(health.reports_total, expected);
   assert.equal(health.domains[0].health_reports_total, expected);
@@ -14925,6 +15059,7 @@ test("Kaigi call views enforce exact variants, privacy fields, and requested ide
     usage_commitment_count: 0,
     status: "active",
     created_at_ms: 1,
+    expires_at_ms: 100,
     total_duration_ms: 0,
     total_billed_gas: 0,
     segments_recorded: 0,
@@ -14935,6 +15070,8 @@ test("Kaigi call views enforce exact variants, privacy fields, and requested ide
     [{ ...base, privacy_mode: "Private" }, /supported exact lowercase/u],
     [{ ...base, room_policy: "Authenticated" }, /supported exact lowercase/u],
     [{ ...base, status: "Active" }, /supported exact lowercase/u],
+    [{ ...base, expires_at_ms: 0 }, /must not precede created_at_ms/u],
+    [{ ...base, status: "expired", ended_at_ms: 2 }, /present exactly when status is ended/u],
     [{ ...base, ended_at_ms: 2 }, /present exactly when status is ended/u],
     [{ ...base, status: "ended" }, /present exactly when status is ended/u],
     [{ ...base, max_participants: 0 }, /max_participants must be between 1/u],
@@ -15153,6 +15290,7 @@ test("Kaigi relay lists reject noncanonical status, pairs, totals, IDs, and dupl
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   const cases = [
     [{ total: 1, items: [{ ...relay, status: "Healthy", reported_at_ms: 1 }] }, /exact lowercase/u],
@@ -15184,6 +15322,7 @@ test("Kaigi relay details bind the marked Blake2b-32 HPKE fingerprint and feedba
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   const base = {
     relay,
@@ -17146,7 +17285,7 @@ test("local manifest builder rejects forged branded manifest declarations before
 
 });
 
-test("setContractAlias posts payload and returns response", async () => {
+test("draftContractAlias posts payload and returns response", async () => {
   let captured;
   const responsePayload = verifyingKeyDraftForPayload(Buffer.from([4, 5]), {
     contract_alias: "router::universal",
@@ -17162,7 +17301,7 @@ test("setContractAlias posts payload and returns response", async () => {
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const result = await client.setContractAlias({
+  const result = await client.draftContractAlias({
     authority: FIXTURE_ALICE_ID,
     contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
     contractAlias: "router::universal",
@@ -17179,7 +17318,7 @@ test("setContractAlias posts payload and returns response", async () => {
   assert.deepEqual(result, responsePayload);
 });
 
-test("setContractAlias supports clear requests and rejects lease expiry without an alias", async () => {
+test("draftContractAlias supports clear requests and rejects lease expiry without an alias", async () => {
   let captured;
   const fetchImpl = async (url, init) => {
     captured = { url, init };
@@ -17193,7 +17332,7 @@ test("setContractAlias supports clear requests and rejects lease expiry without 
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const result = await client.setContractAlias({
+  const result = await client.draftContractAlias({
     authority: FIXTURE_ALICE_ID,
     contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
   });
@@ -17207,12 +17346,12 @@ test("setContractAlias supports clear requests and rejects lease expiry without 
 
   await assert.rejects(
     () =>
-      client.setContractAlias({
+      client.draftContractAlias({
         authority: FIXTURE_ALICE_ID,
         contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
         leaseExpiryMs: 1234,
       }),
-    /setContractAlias\.leaseExpiryMs requires contractAlias/,
+    /draftContractAlias\.leaseExpiryMs requires contractAlias/,
   );
 });
 
@@ -17224,7 +17363,7 @@ test("contract mutation drafts reject retired inline private-key fields", async 
   });
   await assert.rejects(
     () =>
-      client.setContractAlias({
+      client.draftContractAlias({
         authority: FIXTURE_ALICE_ID,
         privateKey: "secret",
         contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
@@ -18288,6 +18427,19 @@ test("proposeMultisig rejects malformed success responses", async () => {
   );
 });
 
+/** A `/v1/multisig/spec` `spec`: the controller record's policy and the TTL (spec section 7.3). */
+const MULTISIG_SPEC = Object.freeze({
+  policy: {
+    version: 1,
+    threshold: 2,
+    members: [
+      { public_key: `ed0120${"A1".repeat(32)}`, weight: 1 },
+      { public_key: `ed0120${"B2".repeat(32)}`, weight: 1 },
+    ],
+  },
+  transaction_ttl_ms: 60000,
+});
+
 test("multisig response decoders reject non-exact resolved account ids", async () => {
   const paddedAccountId = `${FIXTURE_ALICE_ID} `;
   const clientWithResponse = (jsonData) =>
@@ -18323,7 +18475,7 @@ test("multisig response decoders reject non-exact resolved account ids", async (
     () =>
       clientWithResponse({
         resolved_multisig_account_id: paddedAccountId,
-        spec: { quorum: 2 },
+        spec: MULTISIG_SPEC,
       }).getMultisigSpec(selector, canonicalReadOptions()),
     pattern,
   );
@@ -18581,15 +18733,11 @@ test("getMinistryAgendaProposal rejects an unmarked transaction hash", async () 
   );
 });
 
-test("getMultisigSpec posts selector and returns raw spec payload", async () => {
+test("getMultisigSpec posts selector and returns the exact policy spec", async () => {
   let captured;
   const responsePayload = {
     resolved_multisig_account_id: FIXTURE_ALICE_ID,
-    spec: {
-      signatories: [FIXTURE_ALICE_ID, FIXTURE_BOB_ID],
-      quorum: 2,
-      transaction_ttl_ms: 60000,
-    },
+    spec: MULTISIG_SPEC,
   };
   const fetchImpl = async (url, init) => {
     captured = { url, init };
@@ -18611,6 +18759,35 @@ test("getMultisigSpec posts selector and returns raw spec payload", async () => 
     multisig_account_alias: "cbdc@bankb",
   });
   assert.deepEqual(result, responsePayload);
+});
+
+test("getMultisigSpec refuses the retired signatories/quorum shape and malformed policies", async () => {
+  const policy = MULTISIG_SPEC.policy;
+  for (const spec of [
+    { signatories: [FIXTURE_ALICE_ID], quorum: 1, transaction_ttl_ms: 60000 },
+    { ...MULTISIG_SPEC, extra: true },
+    { policy, transaction_ttl_ms: 0 },
+    { policy: { ...policy, version: 2 } , transaction_ttl_ms: 1 },
+    { policy: { ...policy, threshold: 0 }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, threshold: 3 }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ ...policy.members[0], weight: 0x1_0000 }] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ account_id: FIXTURE_ALICE_ID, weight: 1 }] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ public_key: "", weight: 1 }] }, transaction_ttl_ms: 1 },
+  ]) {
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async () => createResponse({
+        status: 200,
+        jsonData: { resolved_multisig_account_id: FIXTURE_ALICE_ID, spec },
+        headers: { "content-type": "application/json" },
+      }),
+    });
+    await assert.rejects(
+      client.getMultisigSpec({ multisig_account_alias: "cbdc@bankb" }, canonicalReadOptions()),
+      /multisig spec response\.spec/u,
+      JSON.stringify(spec),
+    );
+  }
 });
 
 test("ToriiClient source and dist use only first-release multisig proposal routes", () => {
@@ -18654,7 +18831,7 @@ test("TypeScript declarations expose only first-release multisig proposal names"
 test("multisig read selectors reject another exact account and duplicated occurrence IDs", async () => {
   const entry = {proposal_id: "ab".repeat(32), instructions_hash: "cd".repeat(32), operation_type: "MINT",
     intent: null, proposal: {}, status: "COLLECTING_SIGNATURES", terminal_at_ms: null};
-  let payload = {resolved_multisig_account_id: FIXTURE_BOB_ID, spec: {quorum: 2}, proposals: [entry], next_cursor: null};
+  let payload = {resolved_multisig_account_id: FIXTURE_BOB_ID, spec: MULTISIG_SPEC, proposals: [entry], next_cursor: null};
   const client = new ToriiClient(BASE_URL, {fetchImpl: async () => createResponse({status: 200,
     jsonData: payload, headers: {"content-type": "application/json"}})});
   const request = {multisigAccountId: FIXTURE_ALICE_ID};
@@ -18932,7 +19109,7 @@ test("getMultisigSpec accepts domain-scoped aliases and rejects unsupported alia
         status: 200,
         jsonData: {
           resolved_multisig_account_id: FIXTURE_ALICE_ID,
-          spec: { quorum: 2, transaction_ttl_ms: 60000 },
+          spec: MULTISIG_SPEC,
         },
         headers: { "content-type": "application/json" },
       });
@@ -19832,37 +20009,41 @@ test("bounded readers close reentrant abort and hostile signal cleanup races", a
     assert.equal(releaseCalls, 1, abortPoint);
   }
 
-  const shadowedController = new AbortController();
-  const shadowedReason = new Error("intrinsic aborted state wins");
-  shadowedController.abort(shadowedReason);
-  Object.defineProperties(shadowedController.signal, {
-    aborted: { value: false },
-    reason: { value: undefined },
-    addEventListener: { value() {} },
-    removeEventListener: { value() {} },
-    throwIfAborted: { value() {} },
-  });
-  let shadowBodyCancels = 0;
-  const shadowClient = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => ({
-      status: 200,
-      headers: new Headers({ "content-type": "application/json" }),
-      body: {
-        cancel() {
-          shadowBodyCancels += 1;
-        },
+  for (const beforeDispatch of [true, false]) {
+    const shadowedController = new AbortController();
+    const shadowedReason = new Error("intrinsic aborted state wins");
+    if (beforeDispatch) shadowedController.abort(shadowedReason);
+    Object.defineProperties(shadowedController.signal, {
+      aborted: { value: false },
+      reason: { value: undefined },
+      addEventListener: { value() {} },
+      removeEventListener: { value() {} },
+      throwIfAborted: { value() {} },
+    });
+    let dispatches = 0;
+    let shadowBodyCancels = 0;
+    const shadowClient = new ToriiClient(BASE_URL, {
+      fetchImpl: async () => {
+        dispatches += 1;
+        shadowedController.abort(shadowedReason);
+        return {
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          body: { cancel() { shadowBodyCancels += 1; } },
+        };
       },
-    }),
-  });
-  await assert.rejects(
-    () =>
-      shadowClient.getContractCodeBytes(
-        { dataspaceId: "0", codeHash: ARTIFACT_READ_HASH },
-        canonicalReadOptions({ signal: shadowedController.signal }),
-      ),
-    /intrinsic aborted state wins/,
-  );
-  assert.equal(shadowBodyCancels, 1);
+    });
+    await assert.rejects(
+      () =>
+        shadowClient.getContractCodeBytes(
+          { dataspaceId: "0", codeHash: ARTIFACT_READ_HASH },
+          canonicalReadOptions({ signal: shadowedController.signal }),
+        ),
+      (error) => error === shadowedReason,
+    );
+    assert.equal(dispatches, beforeDispatch ? 0 : 1);
+    assert.equal(shadowBodyCancels, dispatches);
+  }
 
   for (const mode of ["add throws", "remove throws"]) {
     let readerCancels = 0;
@@ -20757,12 +20938,9 @@ test("getExplorerMetrics rejects unsupported option fields", async () => {
 });
 
 test("getExplorerAccountQr reads the QR for the requested canonical account", async () => {
-  const account = FIXTURE_ALICE_ID;
+  const account = accountQrResponse.literal;
   const signal = new AbortController().signal;
-  const record = {
-    canonical_id: account, literal: account, network_prefix: 753,
-    error_correction: "M", modules: 192, qr_version: 5, svg: "<svg />",
-  };
+  const record = { ...accountQrResponse };
   const client = new ToriiClient(BASE_URL, {
     fetchImpl: async (url, init) => {
       assert.equal(new URL(url).pathname, `/v1/explorer/accounts/${encodeURIComponent(account)}/qr`);
@@ -20776,7 +20954,7 @@ test("getExplorerAccountQr reads the QR for the requested canonical account", as
   });
   const expected = {
     canonicalId: account, literal: account, networkPrefix: 753,
-    errorCorrection: "M", modules: 192, qrVersion: 5, svg: "<svg />",
+    errorCorrection: "M", modules: 192, qrVersion: record.qr_version, svg: record.svg,
   };
   assert.deepEqual(await client.getExplorerAccountQr(account, { signal }), expected);
   assert.deepEqual(await client.getExplorerAccountQr(account), expected);
@@ -21140,6 +21318,7 @@ test("submitTransaction bounds JSON and Norito success receipts after one submit
           return {
             status: 202,
             headers: new Headers({
+              ...receiptHeaders,
               "content-type": contentType,
               ...(mode === "declared oversized"
                 ? { "content-length": String(1024 * 1024 + 1) }
@@ -21159,9 +21338,9 @@ test("submitTransaction bounds JSON and Norito success receipts after one submit
   }
 });
 
-test("transaction status bodies are bounded and 404 bodies are cancelled", async () => {
+test("transaction status reads cancel oversized and stalled success and absence bodies", async () => {
   const hash = "11".repeat(32);
-  for (const mode of ["not found", "declared oversized", "stalled"]) {
+  for (const mode of ["oversized absence", "declared oversized", "stalled"]) {
     let cancelCalls = 0;
     const body =
       mode === "stalled"
@@ -21186,25 +21365,20 @@ test("transaction status bodies are bounded and 404 bodies are cancelled", async
     const client = new ToriiClient(BASE_URL, {
       timeoutMs: 10,
       fetchImpl: async () => ({
-        status: mode === "not found" ? 404 : 200,
+        status: mode === "oversized absence" ? 404 : 200,
         headers: new Headers({
           "content-type": "application/json",
-          ...(mode === "declared oversized"
-            ? { "content-length": String(1024 * 1024 + 1) }
-            : {}),
+          ...(mode === "stalled"
+            ? {}
+            : { "content-length": String(mode === "oversized absence" ? 4097 : 1024 * 1024 + 1) }),
         }),
         body,
       }),
     });
-    const operation = client.getTransactionStatus(hash);
-    if (mode === "not found") {
-      assert.equal(await operation, null);
-    } else {
-      await assert.rejects(
-        operation,
-        mode === "stalled" ? /body read timed out after 10ms/ : /response limit/,
-      );
-    }
+    await assert.rejects(
+      client.getTransactionStatus(hash),
+      mode === "stalled" ? /body read timed out after 10ms/ : /response limit/,
+    );
     assert.equal(cancelCalls, 1, mode);
   }
 });
@@ -21331,7 +21505,7 @@ test("http errors surface reject header codes", async () => {
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -21407,7 +21581,7 @@ function requireSorafsNative() {
 function validNodeCapabilitiesPayload() {
   return {
     abi_version: 1,
-    data_model_version: 4,
+    data_model_version: 5,
     crypto: {
       sm: {
         enabled: false,

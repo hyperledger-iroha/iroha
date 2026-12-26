@@ -523,8 +523,10 @@ fn canonical_asset(value: &str, field: &str) -> Result<AssetDefinitionId, String
 
 /// Decode a committed canonical receiver without consulting node address prefixes.
 pub fn receiver_id(value: &str) -> Result<AccountId, norito::Error> {
-    let decode = || AccountAddress::parse_encoded(value, None)?.to_account_id();
-    decode().map_err(receiver_error)
+    // AccountAddress charges I105 conversion scratch to the active scope.
+    AccountAddress::parse_encoded(value, None)
+        .and_then(|address| address.to_account_id())
+        .map_err(receiver_error)
 }
 
 fn receiver_error(error: AccountAddressError) -> norito::Error {
@@ -876,7 +878,7 @@ mod crypto_policy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_data_model::parameter::Parameter;
+    use iroha_data_model::{account::reserve_account_literal_decode, parameter::Parameter};
     use iroha_test_samples::ALICE_ID;
 
     fn parameter(name: &str, payload: Json) -> CustomParameter {
@@ -1119,13 +1121,30 @@ mod tests {
             .to_i105_for_discriminant(427)
             .unwrap();
         let custom = parameter(TECH_ACCOUNT, Json::new(literal.clone()));
-        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-        norito::with_decode_limits_scope(limits, || {
+        let limits = |bytes| {
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
+        };
+        norito::with_decode_limits_scope(limits(0), || {
             let original = receiver_id(&literal).unwrap_err();
             assert!(norito::core::decode_error_matches_active_limits(&original));
             let original = validate_parameter(&custom).unwrap_err();
             assert!(norito::core::decode_error_matches_active_limits(&original));
         });
+        let (reserved, usage) =
+            norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+                reserve_account_literal_decode(&literal)
+            });
+        reserved.unwrap();
+        let bytes = usage.total_allocated_bytes();
+        assert!(bytes > 0);
+        norito::with_decode_limits_scope(limits(bytes - 1), || {
+            let error = receiver_id(&literal).unwrap_err();
+            assert!(norito::core::decode_error_matches_active_limits(&error));
+        });
+        let (receiver, charged) =
+            norito::core::with_decode_limits_measured(limits(bytes), || receiver_id(&literal));
+        assert_eq!(receiver.unwrap(), *ALICE_ID);
+        assert_eq!(charged.total_allocated_bytes(), bytes);
         assert_eq!(receiver_id(&literal).unwrap(), *ALICE_ID);
         assert!(validate_parameter(&custom).unwrap());
         assert!(matches!(

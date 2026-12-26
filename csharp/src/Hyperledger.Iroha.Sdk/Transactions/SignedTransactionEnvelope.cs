@@ -69,12 +69,24 @@ public sealed class SignedTransactionEnvelope
         if (wire.Length is < 2 or > 10 * 1024 * 1024 || wire[0] != SupportedSignedTransactionVersion)
             throw new ArgumentException("Invalid current native signed transaction.", nameof(wire));
         var signed = wire.AsSpan(1).ToArray();
-        var reader = new CanonicalNoritoReader(signed, "Native signed transaction", nameof(wire));
-        _ = reader.ReadField("signature");
-        var payload = reader.ReadField("payload").ToArray();
-        _ = reader.ReadField("multisig_signatures");
-        reader.RequireEnd();
+        var payload = ReadPayloadField(signed, nameof(wire)).ToArray();
         return new SignedTransactionEnvelope(wire, signed, payload, ComputeTransactionHash(payload));
+    }
+
+    // The intent hash covers the payload. Reading it does not impose the managed
+    // envelope's single-key witness policy on callers submitting an opaque V1 wire.
+    internal static string ComputeSignedTransactionHashHex(ReadOnlySpan<byte> signed, string parameterName) =>
+        Convert.ToHexStringLower(ComputeTransactionHash(ReadPayloadField(signed, parameterName)));
+
+    private static ReadOnlySpan<byte> ReadPayloadField(ReadOnlySpan<byte> signed, string parameterName)
+    {
+        var reader = new CanonicalNoritoReader(signed, "Signed transaction", parameterName);
+        _ = reader.ReadField("signature");
+        var payload = reader.ReadField("payload");
+        _ = reader.ReadField("multisig_signatures");
+        _ = reader.ReadField("authority_witness");
+        reader.RequireEnd();
+        return payload;
     }
 
     public byte[] VersionedNoritoBytes => versionedNoritoBytes.ToArray();
@@ -114,6 +126,7 @@ public sealed class SignedTransactionEnvelope
         var transactionSignature = transaction.ReadField("signature");
         var payloadField = transaction.ReadField("payload");
         var multisigField = transaction.ReadField("multisig_signatures");
+        var witnessField = transaction.ReadField("authority_witness");
         transaction.RequireEnd();
 
         var signatureWrapper = new CanonicalNoritoReader(
@@ -134,6 +147,14 @@ public sealed class SignedTransactionEnvelope
                 "Signed transaction bytes must use an empty multisig field in the single-signature wire format.",
                 SignedTransactionBytesParameterName);
         }
+
+        // specs/account_id_commitment.md section 5.2: the witness builds the authority.
+        _ = AuthorityWitnessCodec.RequireSingleKeyBinding(
+            witnessField,
+            TransactionWireCodec.PayloadAuthorityField(payloadField, SignedTransactionBytesParameterName, NoritoWireLayout.Compact),
+            "SignedTransaction.authority_witness",
+            SignedTransactionBytesParameterName,
+            NoritoWireLayout.Compact);
     }
 
     private static void ValidateSignatureConstVec(ReadOnlySpan<byte> bytes)

@@ -29,11 +29,16 @@ public final class AccountOnboardingJsonParser {
   /** Parses the stateless receipt returned by {@code /v1/accounts/onboard/plan}. */
   public static AccountOnboardingPlanReceiptV1 parseReceipt(final byte[] payload) {
     final Map<String, Object> root = root(payload, "account onboarding receipt");
-    exactKeys(root, set("body", "plan_hash", "signature"), "account onboarding receipt");
+    exactKeys(
+        root,
+        set("body", "plan_hash", "signature", "authority_public_key"),
+        "account onboarding receipt");
     return new AccountOnboardingPlanReceiptV1(
         parseBody(objectField(root, "body", "account onboarding receipt.body")),
         stringField(root, "plan_hash", "account onboarding receipt.plan_hash"),
-        stringField(root, "signature", "account onboarding receipt.signature"));
+        stringField(root, "signature", "account onboarding receipt.signature"),
+        stringField(
+            root, "authority_public_key", "account onboarding receipt.authority_public_key"));
   }
 
   /** Parses the closed prepared-or-authenticated-proof-required response. */
@@ -292,11 +297,16 @@ public final class AccountOnboardingJsonParser {
 
   private static AccountOnboardingPlanReceiptV1 parseReceiptValue(
       final Map<String, Object> root) {
-    exactKeys(root, set("body", "plan_hash", "signature"), "account onboarding receipt");
+    exactKeys(
+        root,
+        set("body", "plan_hash", "signature", "authority_public_key"),
+        "account onboarding receipt");
     return new AccountOnboardingPlanReceiptV1(
         parseBody(objectField(root, "body", "account onboarding receipt.body")),
         stringField(root, "plan_hash", "account onboarding receipt.plan_hash"),
-        stringField(root, "signature", "account onboarding receipt.signature"));
+        stringField(root, "signature", "account onboarding receipt.signature"),
+        stringField(
+            root, "authority_public_key", "account onboarding receipt.authority_public_key"));
   }
 
   private static PreparedOperationBindingV1 parseBinding(

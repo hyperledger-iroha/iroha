@@ -154,8 +154,9 @@ public enum ToriiTransactionRejectionCode: Hashable, Sendable, CustomStringConve
     case limitCheck
     case validation
     case instructionExecution
-    case ivmExecution
+    case ivmFault
     case triggerExecution
+    case anonymousBallot
     /// A code this SDK does not know.
     case other(String)
 
@@ -165,8 +166,9 @@ public enum ToriiTransactionRejectionCode: Hashable, Sendable, CustomStringConve
         case "limit_check": self = .limitCheck
         case "validation": self = .validation
         case "instruction_execution": self = .instructionExecution
-        case "ivm_execution": self = .ivmExecution
+        case "ivm_fault": self = .ivmFault
         case "trigger_execution": self = .triggerExecution
+        case "anonymous_ballot": self = .anonymousBallot
         default: self = .other(rawValue)
         }
     }
@@ -178,8 +180,9 @@ public enum ToriiTransactionRejectionCode: Hashable, Sendable, CustomStringConve
         case .limitCheck: return "limit_check"
         case .validation: return "validation"
         case .instructionExecution: return "instruction_execution"
-        case .ivmExecution: return "ivm_execution"
+        case .ivmFault: return "ivm_fault"
         case .triggerExecution: return "trigger_execution"
+        case .anonymousBallot: return "anonymous_ballot"
         case let .other(code): return code
         }
     }

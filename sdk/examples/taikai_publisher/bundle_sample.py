@@ -37,6 +37,7 @@ class SampleConfig:
     wallclock_unix_ms: int
     manifest_hash: str
     storage_ticket: str
+    da_chunk_size: Optional[int]
     ingest_latency_ms: Optional[int]
     live_edge_drift_ms: Optional[int]
     ingest_node_id: Optional[str]
@@ -85,6 +86,7 @@ def load_config(path: Path) -> SampleConfig:
         wallclock_unix_ms=int(segment["wallclock_unix_ms"]),
         manifest_hash=ingest["manifest_hash"],
         storage_ticket=ingest["storage_ticket"],
+        da_chunk_size=_optional_int(ingest.get("da_chunk_size")),
         ingest_latency_ms=_optional_int(ingest.get("ingest_latency_ms")),
         live_edge_drift_ms=_optional_int(ingest.get("live_edge_drift_ms")),
         ingest_node_id=ingest.get("ingest_node_id"),
@@ -103,6 +105,7 @@ def default_outputs(out_dir: Path, payload: Path) -> Dict[str, Path]:
         "envelope": out_dir / f"{stem}.norito",
         "indexes": out_dir / f"{stem}.indexes.json",
         "ingest_metadata": out_dir / f"{stem}.ingest.json",
+        "summary": out_dir / f"{stem}.summary.json",
     }
 
 
@@ -241,6 +244,8 @@ def build_command(
         str(outputs["indexes"]),
         "--ingest-metadata-out",
         str(outputs["ingest_metadata"]),
+        "--summary-out",
+        str(outputs["summary"]),
         "--event-id",
         config.event_id,
         "--stream-id",
@@ -267,6 +272,8 @@ def build_command(
         config.storage_ticket,
     ]
 
+    if config.da_chunk_size is not None:
+        cmd.extend(["--da-chunk-size", str(config.da_chunk_size)])
     if config.track_kind == "video" and config.resolution:
         cmd.extend(["--resolution", config.resolution])
     if config.track_kind == "audio":
@@ -283,19 +290,6 @@ def build_command(
         cmd.extend(["--ingest-node-id", config.ingest_node_id])
 
     return cmd
-
-
-def summarise_ingest_metadata(path: Path) -> Dict[str, object]:
-    data = json.loads(path.read_text())
-    return {
-        "manifest_hash": data.get("taikai.manifest_hash"),
-        "storage_ticket": data.get("taikai.storage_ticket"),
-        "event_id": data.get("taikai.event_id"),
-        "stream_id": data.get("taikai.stream_id"),
-        "rendition_id": data.get("taikai.rendition_id"),
-        "chunk_count": data.get("taikai.chunk_count"),
-        "car_size_bytes": data.get("taikai.car_size_bytes"),
-    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -361,16 +355,12 @@ def main() -> None:
             sys.stderr.write(result.stderr)
             raise SystemExit(result.returncode)
 
-        summary = summarise_ingest_metadata(outputs["ingest_metadata"])
-        summaries.append(
-            {
-                "config": str(path),
-                "outputs": {key: str(value) for key, value in outputs.items()},
-                "ingest": summary,
-            }
-        )
+        # Only the bundler's completed summary has the archive digest, DA
+        # geometry and track fields needed for deterministic rehydration.
+        summary = json.loads(outputs["summary"].read_text(encoding="utf-8"))
+        summaries.append({"config": str(path), **summary})
         print(f"Taikai sample bundle complete for {path}:")
-        print(json.dumps(summary, indent=2))
+        print(json.dumps(summary["ingest"], indent=2))
 
     if summary_json is not None:
         write_summary_json(summary_json, summaries)

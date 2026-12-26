@@ -56,8 +56,8 @@ pub const NUMERIC_FAILURE_MODE_REGISTER: usize = 14;
 /// Numeric fault tag the C10 engine assigns to a signed 64-bit register overflow
 /// ([`crate::error::VmTrap::RegisterIntegerOverflow`]).
 ///
-/// It is not a [`NumericFaultV1`] value: the wire enum is the baseline's (tags 1–13), numeric
-/// syscalls never return this tag, and the C10 ABI descriptor binds it on its own.
+/// Numeric syscalls use [`NumericFaultV1`] tags 1–13. The ABI descriptor
+/// binds this separate register fault directly.
 pub const C10_REGISTER_INTEGER_OVERFLOW_TAG: u64 = 14;
 /// Trap on an arithmetic-domain failure.
 pub const NUMERIC_FAILURE_TRAP: u64 = 0;

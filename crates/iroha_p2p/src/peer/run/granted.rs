@@ -2,6 +2,18 @@
 use super::super::receive_credit::{negotiation, stream::CreditStream};
 use super::*;
 use crate::TransportAdmissionClass as Class;
+use std::task::Poll;
+
+/// A pending FIFO already registered this task's waker. Only its first rank
+/// matters in this poll, but the next poll must start at the full weighted cursor.
+fn post_poll_ranks(cursor: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut seen = [false; Class::COUNT];
+    (0..Class::SCHEDULE.len()).filter_map(move |offset| {
+        let rank = (cursor + offset) % Class::SCHEDULE.len();
+        let i = Class::SCHEDULE[rank].index();
+        (!std::mem::replace(&mut seen[i], true)).then_some((rank, i))
+    })
+}
 
 /// Poll ready semantic FIFOs in rotating order, without removing a post whose
 /// class cannot yet enter the writer. Every removed post transfers its owner.
@@ -12,22 +24,25 @@ pub(super) async fn next_post<T>(
 ) -> Option<RetainedPost<T>> {
     std::future::poll_fn(|cx| {
         let mut open = false;
-        for offset in 0..Class::SCHEDULE.len() {
-            let rank = (*cursor + offset) % Class::SCHEDULE.len();
-            let i = Class::SCHEDULE[rank].index();
-            open |= !receivers[i].is_closed() || !receivers[i].is_empty();
+        for (rank, i) in post_poll_ranks(*cursor) {
             if !eligible[i] {
+                // Even a closed FIFO can own a post waiting for writer space.
+                open = open || !receivers[i].is_closed() || !receivers[i].is_empty();
                 continue;
             }
-            if let std::task::Poll::Ready(Some(post)) = receivers[i].poll_recv(cx) {
-                *cursor = (rank + 1) % Class::SCHEDULE.len();
-                return std::task::Poll::Ready(Some(post));
+            match receivers[i].poll_recv(cx) {
+                Poll::Ready(Some(post)) => {
+                    *cursor = (rank + 1) % Class::SCHEDULE.len();
+                    return Poll::Ready(Some(post));
+                }
+                Poll::Pending => open = true,
+                Poll::Ready(None) => {}
             }
         }
         if open {
-            std::task::Poll::Pending
+            Poll::Pending
         } else {
-            std::task::Poll::Ready(None)
+            Poll::Ready(None)
         }
     })
     .await
@@ -115,6 +130,19 @@ async fn dispatch<T: Pload + ClassifyTopic>(
         Class::Low => &senders.low,
     };
     dispatch_or_queue(actor, &mut overflow[class.index()], workers, message)
+}
+
+/// Keep a single wait armed throughout the established stream. The owner
+/// only publishes true. Closing without a stop request leaves the peer live.
+async fn wait_for_termination(mut receiver: watch::Receiver<bool>) {
+    // A stop request must still win the biased select when I/O has exhausted
+    // its cooperative budget. Only the stop check is exempt from that budget.
+    if tokio::task::unconstrained(receiver.wait_for(|stop| *stop))
+        .await
+        .is_err()
+    {
+        std::future::pending::<()>().await;
+    }
 }
 
 pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
@@ -292,17 +320,14 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
         let mut cursor = 0;
         let mut post_burst = 0;
         let mut posts_open = true;
-        let mut termination_open = true;
+        let termination = wait_for_termination(termination_receiver);
+        tokio::pin!(termination);
         loop {
-            if *termination_receiver.borrow_and_update() { break; }
             let eligible = Class::ALL.map(|class| stream.can_enqueue(class));
             let authenticated_before = stream.authenticated_records();
             tokio::select! {
                 biased;
-                changed = termination_receiver.changed(), if termination_open => {
-                    if changed.is_err() { termination_open = false; }
-                    else if *termination_receiver.borrow_and_update() { break; }
-                }
+                () = &mut termination => break,
                 () = &mut idle => { iroha_logger::debug!("Authenticated credit peer idle timeout"); break; }
                 _ = ping.tick() => { if stream.request_ping().is_err() { break; } }
                 post = next_post(&mut post_receivers, eligible, &mut cursor), if posts_open && post_burst < Class::COUNT => {
@@ -351,6 +376,24 @@ mod tests {
     use super::*;
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
     #[tokio::test]
+    async fn established_stream_waits_for_a_stop_even_when_the_watch_closes() {
+        use futures::FutureExt as _;
+
+        let (_tx, rx) = watch::channel(true);
+        assert!(wait_for_termination(rx).now_or_never().is_some());
+        for stop in [false, true] {
+            let (tx, rx) = watch::channel(false);
+            let termination = wait_for_termination(rx);
+            tokio::pin!(termination);
+            assert!(termination.as_mut().now_or_never().is_none());
+            tx.send(false).unwrap();
+            assert!(termination.as_mut().now_or_never().is_none());
+            tx.send(stop).unwrap();
+            drop(tx);
+            assert_eq!(termination.now_or_never().is_some(), stop);
+        }
+    }
+    #[tokio::test]
     async fn overflow_is_lazy_and_preserves_fifo_while_other_classes_progress() {
         let (actor, mut inbox) = mpsc::channel(1);
         let (other, mut other_inbox) = mpsc::channel(1);
@@ -396,8 +439,82 @@ mod tests {
             OutboundPostOwnership::new(bytes.try_reserve(2048, false).unwrap(), None),
         )
     }
+
+    #[test]
+    fn idle_post_poll_visits_each_fifo_once_at_its_first_weighted_rank() {
+        for cursor in 0..Class::SCHEDULE.len() {
+            let ranks: Vec<_> = post_poll_ranks(cursor).collect();
+            assert_eq!(ranks.len(), Class::COUNT);
+            for class in Class::ALL {
+                let first = (cursor..Class::SCHEDULE.len())
+                    .chain(0..cursor)
+                    .find(|&rank| Class::SCHEDULE[rank] == class)
+                    .unwrap();
+                assert!(ranks.contains(&(first, class.index())));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_post_poll_preserves_every_weighted_rank() {
+        let (senders, mut receivers) = handles::class_channels(2);
+        for class in Class::SCHEDULE {
+            let i = class.index();
+            assert!(
+                senders.classes[i]
+                    .try_send(post(Fixture::all()[i].clone()))
+                    .is_ok()
+            );
+        }
+        drop(senders);
+        let mut cursor = 0;
+        for class in Class::SCHEDULE {
+            let next = next_post(&mut receivers, [true; Class::COUNT], &mut cursor)
+                .await
+                .unwrap();
+            assert_eq!(next.message.as_ref().unwrap().admission_class(), class);
+        }
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn idle_post_poll_wakes_and_rechecks_the_ready_class() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            task::{Context, Wake, Waker},
+        };
+
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let (senders, mut receivers) = handles::class_channels(1);
+        let mut cursor = 1;
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiting =
+            std::pin::pin!(next_post(&mut receivers, [true; Class::COUNT], &mut cursor));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        let sender = &senders.classes[Class::Safety.index()];
+        assert!(sender.try_send(post(Fixture::Safety(1))).is_ok());
+        assert!(woken.0.load(Ordering::Relaxed));
+        assert!(matches!(
+            waiting.as_mut().poll(&mut cx),
+            Poll::Ready(Some(_))
+        ));
+    }
+
     #[tokio::test]
     async fn semantic_post_poll_skips_ungranted_bulk_and_preserves_fifo_and_eventual_service() {
+        use futures::FutureExt as _;
+
         let (senders, mut receivers) = handles::class_channels(2);
         for value in Fixture::all() {
             assert!(
@@ -413,6 +530,7 @@ mod tests {
                 .is_ok(),
             "second bounded fixture post"
         );
+        drop(senders);
         let mut eligible = [true; Class::COUNT];
         eligible[Class::Payload.index()] = false;
         let mut cursor = Class::Payload.index();
@@ -435,6 +553,12 @@ mod tests {
             2,
             "ungranted FIFO was never popped"
         );
+        assert!(
+            next_post(&mut receivers, eligible, &mut cursor)
+                .now_or_never()
+                .is_none(),
+            "closed FIFO still owns posts waiting for writer space"
+        );
         eligible[Class::Payload.index()] = true;
         for ordinal in [3, 19] {
             let value = next_post(&mut receivers, eligible, &mut cursor)
@@ -444,7 +568,6 @@ mod tests {
                 matches!(value.message.as_ref(), Some(Fixture::Payload(actual)) if *actual == ordinal)
             );
         }
-        drop(senders);
         assert!(
             next_post(&mut receivers, eligible, &mut cursor)
                 .await

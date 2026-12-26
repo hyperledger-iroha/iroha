@@ -24,22 +24,23 @@ fn main() {
 }
 ```
 
-- In tests: `cargo test -p ivm --test kotodama` exercises many of these patterns.
+- In tests: `cargo test -p ivm --test ivm_group_04 kotodama::` exercises many of these patterns.
 
 - Using the CLI bin (writes `.to`):
 
 ```
-cargo run -p kotodama_toolchain --bin koto -- build crates/ivm/docs/examples/10_meta_header.ko --out /tmp/meta.to --manifest-out /tmp/meta.manifest.json
+cargo run -p kotodama_toolchain --bin koto -- build --zk --zk-trace-cycles 2000 crates/ivm/docs/examples/10_meta_header.ko --out /tmp/meta.to --manifest-out /tmp/meta.manifest.json
 ```
 
 Build options include `--profile`, `--target-dir`, `--out`,
-`--manifest-out`, `--max-cycles`, the explicit `--zk` build capability, and
+`--manifest-out`, `--zk`, `--zk-trace-cycles`, and
 `--verify` for read-only generated-output validation.
 Use `--manifest-out -` to print the manifest JSON to stdout instead of writing a file.
-ABI v1 and the ZK execution capability are selected by release policy and
-compiler analysis; source files cannot override header metadata.
+The compiler targets C10 ABI v1. Standard execution leaves the trace bound
+at zero. ZK mode uses the specified nonzero bound or defaults to 1,000,000
+cycles. Source files cannot override the header metadata.
 
-After building fresh `target/debug/koto` and `target/debug/iroha` binaries,
+After building fresh `target/debug/koto` and `target/debug/ivm_artifact_admit` binaries,
 verify every tracked source and checked-in `.to` golden with:
 
 ```
@@ -65,21 +66,22 @@ Contents
 - `01_hajimari.ko`: Minimal `始まり` declaration inside an `誓約`.
 - `02_view_public_fn.ko`: Explicitly open public `view fn` form.
 - `03_kaizen_permission.ko`: `改善` lifecycle hook.
-- `04_foreach_map.ko`: For-each syntax (unbounded form is rejected by semantics).
-- `05_range_for.ko`: Range sugar lowered to C-style loop.
+- `04_foreach_map.ko`: Read two `StateMap` keys with `get` and default missing values to zero.
+- `05_range_for.ko`: Sum a bounded range with an early `break`.
 - `06_map_ops.ko`: Durable `StateMap` operations.
 - `07_set_detail_authority.ko`: Write account metadata for `context::authority()` with `ledger::account::set_metadata`.
 - `08_call_transfer_asset.ko`: Namespaced asset transfer from a seiyaku kotoage.
-- `09_struct_and_state.ko`: Parsed-only examples for struct/state declarations.
-- `10_meta_header.ko`: Compiler-derived ZK capability metadata and build-selected cycle ceiling.
+- `09_struct_and_state.ko`: Initialize and update a durable `Pair` value.
+- `10_meta_header.ko`: C10 execution metadata and an optional ZK trace bound.
 - `11_detail_and_transfer.ko`: Pointer-ABI typed calls for metadata write and asset transfer.
-- `12_nft_flow.ko`: Create an NFT and transfer it to another account.
+- `12_nft_flow.ko`: Mint and transfer an NFT, write metadata, then burn it.
 - `13_register_and_mint.ko`: Register a new asset and mint to an account.
 - `14_map_sum_take2.ko`: Deterministic two-iteration map sum via `.take(2)` on a state map.
 - `15_modulo.ko`: `%` modulo operator, returns `a % b`.
+- `16_register_domain.ko`: Register a domain in the `hajimari` hook.
 - `18_ternary.ko`: Ternary conditional `cond ? then : else` expression.
-- `19_contract_flow.ko` and `.test.ko`: Typed calls, scoped permissions and lifecycle fixtures.
-- `20_commit_reveal.ko` and `.test.ko`: Schema-bound commitments, separate commit/reveal deadlines,
+- `19_contract_flow_test.ko` and `19_contract_flow_test.test.ko`: Typed calls, scoped permissions and lifecycle fixtures.
+- `20_commit_reveal.ko` and `20_commit_reveal.test.ko`: Schema-bound commitments, separate commit/reveal deadlines,
   participant binding and replay rejection. See the [determinism and randomness tutorial](https://docs.iroha.tech/guide/tutorials/randomness).
 
 Notes
@@ -88,7 +90,7 @@ Notes
   the host through the validated pointer ABI. Raw pointers and direct syscall
   variants are not source APIs.
 - ABI v1 is unconditional. The compiler derives the `ZK` capability bit, the
-  only header mode bit, and uses the configured/default cycle ceiling.
+  only header mode bit. Only ZK mode carries a nonzero trace bound.
 - Durable `StateMap<K, V>` iteration uses `.take(n)` with a compiler-proven
   constant limit of at most 64 items. Use the map's typed `page` method and
   opaque cursor for pagination; `.range(start, end)` is not a map method.

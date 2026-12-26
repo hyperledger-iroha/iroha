@@ -1,4 +1,5 @@
 import { Buffer } from "buffer";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   canonicalAuthAccountHeaderValue,
   requireCanonicalAuthAccount,
@@ -16,6 +17,10 @@ import {
   CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1,
   CANONICAL_REQUEST_MAX_WITNESS_BYTES_V1,
 } from "./canonicalLimits.js";
+import {
+  CANONICAL_REQUEST_PUBLIC_KEY_HEADER,
+  canonicalRequestPublicKeyHeaderValue,
+} from "./canonicalPublicKeyHeader.js";
 import { preparedTransportQuery } from "./canonicalTransport.js";
 import { randomBytes } from "./cryptoHash.js";
 import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
@@ -110,8 +115,20 @@ export function canonicalRequestSignatureMessage({
  * `accountId` is an exact canonical I105 account or active canonical ASCII
  * alias. I105 is rendered as lowercase canonical hex in `X-Iroha-Account`;
  * ASCII aliases are carried unchanged.
- * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, timestampMs?: number, nonce?: string}} params
- * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string }}
+ *
+ * `includePublicKeyHeader: true` also sends `X-Iroha-Public-Key`, the signing
+ * key's canonical bytes (`specs/account_id_commitment.md` section 6.3). The
+ * header names the key and is not signed; every other header and the signature
+ * are the same with and without it. It is off by default.
+ *
+ * TODO(account-id cutover): browser entry points leave the switch off. The
+ * deployed Taira edge's CORS allow-list (`configs/soranexus/taira/config.toml`,
+ * `configs/soranexus/taira/taira-explorer.nginx.conf`,
+ * `scripts/render_taira_edge_nginx_conf.py`) does not name the header yet, so a
+ * browser preflight would refuse the request. Once that allow-list is deployed,
+ * the header is sent unconditionally and the switch is removed.
+ * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, includePublicKeyHeader?: boolean, timestampMs?: number, nonce?: string}} params
+ * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string, "X-Iroha-Public-Key"?: string }}
  */
 export function buildCanonicalRequestHeaders({
   accountId,
@@ -121,6 +138,7 @@ export function buildCanonicalRequestHeaders({
   query,
   body,
   privateKey,
+  includePublicKeyHeader = false,
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
@@ -130,6 +148,9 @@ export function buildCanonicalRequestHeaders({
   );
   if (!privateKey) {
     throw new Error("privateKey is required for canonical headers");
+  }
+  if (typeof includePublicKeyHeader !== "boolean") {
+    throw new TypeError("includePublicKeyHeader must be a boolean");
   }
   const checkedNonce = requireExactNonBlankString(nonce, "nonce", "canonical headers");
   const signatureInput = {
@@ -142,12 +163,34 @@ export function buildCanonicalRequestHeaders({
   };
   const message = canonicalRequestSignatureMessage({ networkId, ...signatureInput });
   const signature = signEd25519(message, privateKey);
-  return {
+  const headers = {
     "X-Iroha-Account": canonicalAuthAccountHeaderValue(checkedAccount),
     "X-Iroha-Signature": Buffer.from(signature).toString("base64"),
     "X-Iroha-Timestamp-Ms": String(timestampMs),
     "X-Iroha-Nonce": checkedNonce,
   };
+  if (includePublicKeyHeader) {
+    headers[CANONICAL_REQUEST_PUBLIC_KEY_HEADER] = canonicalRequestPublicKeyHeaderValue(
+      ed25519SigningPublicKey(privateKey),
+    );
+  }
+  return headers;
+}
+
+/**
+ * The public key of an Ed25519 private key that `signEd25519` has just used:
+ * a 32-byte seed, or a 64-byte seed and public key whose halves it checked.
+ */
+function ed25519SigningPublicKey(privateKey) {
+  let bytes;
+  if (typeof privateKey === "string") {
+    bytes = Buffer.from(privateKey, "utf8");
+  } else if (ArrayBuffer.isView(privateKey)) {
+    bytes = Buffer.from(privateKey.buffer, privateKey.byteOffset, privateKey.byteLength);
+  } else {
+    bytes = Buffer.from(privateKey);
+  }
+  return ed25519.getPublicKey(Uint8Array.from(bytes.subarray(0, 32)));
 }
 
 function normalizeHeadersInit(headers) {
@@ -289,10 +332,18 @@ function canonicalTargetFromPath({ path, query, baseUrl }) {
  * The returned body string is the exact JSON payload covered by the signature.
  * Callers with private key bytes can pass `privateKey`; browser keystores can
  * pass an async `sign` callback and keep private keys out of application code.
+ * A `sign` callback needs `publicKey` beside it, the canonical bytes of the key
+ * it signs with: Torii never derives the key from the account
+ * (`specs/account_id_commitment.md` sections 6.3 and 6.7, item 2). The
+ * `privateKey` path derives it; a `publicKey` given with it must match.
  * `accountId` must be the exact canonical I105 account or active canonical
  * ASCII alias used as the auth header.
  *
- * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method?: string, path: string, baseUrl?: string, query?: string | URLSearchParams, body?: unknown, headers?: Headers | Array<[string, string]> | Record<string, string>, privateKey?: Buffer | ArrayBuffer | ArrayBufferView, sign?: (input: {message: Buffer, messageBase64: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body: string, timestampMs: number, nonce: string}) => Promise<Buffer | ArrayBuffer | ArrayBufferView | string> | Buffer | ArrayBuffer | ArrayBufferView | string, timestampMs?: number, nonce?: string}} params
+ * TODO(account-id cutover, section 6.7 item 3): send the key as
+ * `X-Iroha-Public-Key` once Taira's Torii and edge CORS allow-lists name the
+ * header and are deployed.
+ *
+ * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method?: string, path: string, baseUrl?: string, query?: string | URLSearchParams, body?: unknown, headers?: Headers | Array<[string, string]> | Record<string, string>, privateKey?: Buffer | ArrayBuffer | ArrayBufferView, sign?: (input: {message: Buffer, messageBase64: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body: string, timestampMs: number, nonce: string}) => Promise<Buffer | ArrayBuffer | ArrayBufferView | string> | Buffer | ArrayBuffer | ArrayBufferView | string, publicKey?: Buffer | ArrayBuffer | ArrayBufferView, timestampMs?: number, nonce?: string}} params
  * @returns {Promise<{method: string, headers: Record<string, string>, body: string}>}
  */
 export async function buildCanonicalJsonRequest({
@@ -308,6 +359,7 @@ export async function buildCanonicalJsonRequest({
   headers,
   privateKey,
   sign,
+  publicKey,
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
@@ -326,6 +378,12 @@ export async function buildCanonicalJsonRequest({
   if (!privateKey && typeof sign !== "function") {
     throw new Error("privateKey or sign is required for canonical JSON requests");
   }
+  if (!privateKey && (publicKey === undefined || publicKey === null)) {
+    throw new Error("publicKey is required with sign for canonical JSON requests");
+  }
+  const signerPublicKey = publicKey === undefined || publicKey === null
+    ? null
+    : Buffer.from(canonicalRequestPublicKeyHeaderValue(publicKey), "base64");
   const methodUpper = String(method).toUpperCase();
   const canonicalTarget = canonicalTargetFromPath({ path, query, baseUrl });
   canonicalTarget.query = preparedTransportQuery(canonicalTarget.query);
@@ -357,6 +415,13 @@ export async function buildCanonicalJsonRequest({
           nonce: checkedNonce,
         }),
       );
+  if (
+    privateKey &&
+    signerPublicKey !== null &&
+    !signerPublicKey.equals(Buffer.from(ed25519SigningPublicKey(privateKey)))
+  ) {
+    throw new Error("publicKey does not match privateKey for canonical JSON requests");
+  }
   return {
     method: methodUpper,
     headers: {

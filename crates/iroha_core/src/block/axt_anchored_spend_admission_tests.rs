@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     block::valid::{
-        axt_fastpq_proof_verification_count, map_axt_fastpq_error,
+        axt_fastpq_proof_verification_count, map_axt_fastpq_error, map_axt_proof_envelope_error,
         reset_axt_fastpq_proof_verification_count, validate_axt_envelopes,
     },
     kura::Kura,
@@ -57,7 +57,7 @@ fn signed_spend(binding: AxtBinding) -> AxtAnchoredSpendV1 {
         asset_definition_id: asset.clone(),
         scope: vec!["transfer".into()],
         subject: HandleSubject {
-            account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
+            account: iroha_test_samples::ALICE_ID.to_string(),
             origin_dsid: Some(dsid),
         },
         budget: HandleBudget {
@@ -84,7 +84,7 @@ fn signed_spend(binding: AxtBinding) -> AxtAnchoredSpendV1 {
             asset_definition_id: asset,
             kind: "transfer".into(),
             from: handle.subject.account.clone(),
-            to: "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76".into(),
+            to: iroha_test_samples::BOB_ID.to_string(),
             amount: Some(Quantity::from(5_u64)),
         },
     };
@@ -108,8 +108,8 @@ fn signed_spend(binding: AxtBinding) -> AxtAnchoredSpendV1 {
         )),
         quorum_certificate_digest: Hash::new(b"source QC"),
         committee_digest: Hash::new(b"source committee"),
-        pre_state_root: Hash::new(b"source prestate"),
-        post_state_root: Hash::new(b"source poststate"),
+        pre_state_root: Hash::new(b"source prestate").into(),
+        post_state_root: Hash::new(b"source poststate").into(),
         transaction_set_digest: Hash::new(b"source transaction set"),
         da_manifest_digest: Hash::new(b"source DA"),
     };
@@ -255,6 +255,122 @@ fn local_fastpq_allocation_refusal_defers_without_axt_reject_reason() {
         BlockValidationError::AxtEnvelopeValidationFailed(details)
             if details.reason == AxtRejectReason::Proof
     ));
+}
+
+#[test]
+fn local_axt_envelope_decode_refusal_defers_and_malformed_envelope_rejects() {
+    let envelope = AxtProofEnvelope {
+        dsid: DataSpaceId::new(7),
+        manifest_root: [7; 32],
+        da_commitment: None,
+        proof: vec![7; 64],
+        fastpq_binding: None,
+        committed_amount: None,
+        amount_commitment: None,
+    };
+    let bytes = norito::to_bytes(&envelope).expect("encode fixture envelope");
+    let refused = norito::core::with_decode_limits_scope(
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || {
+            ivm::codec::decode_canonical_norito::<AxtProofEnvelope>(&bytes)
+                .err()
+                .expect("a zero-allocation scope refuses the decode")
+        },
+    );
+    assert!(matches!(refused, ivm::VMError::Deferred(_)));
+    assert!(matches!(
+        map_axt_proof_envelope_error(refused, 1, DataSpaceId::new(7), LaneId::new(0)),
+        BlockValidationError::ExecutionDeferred(_)
+    ));
+    let malformed = ivm::codec::decode_canonical_norito::<AxtProofEnvelope>(b"not a norito frame")
+        .err()
+        .expect("malformed envelope bytes");
+    assert!(matches!(
+        map_axt_proof_envelope_error(malformed, 1, DataSpaceId::new(7), LaneId::new(0)),
+        BlockValidationError::AxtEnvelopeValidationFailed(details)
+            if details.reason == AxtRejectReason::Proof
+                && details.snapshot_version == Some(1)
+    ));
+}
+
+/// A validator whose decoder capacity is exhausted defers block validation; it
+/// never rejects a block as carrying a malformed AXT proof envelope.
+#[test]
+fn proof_envelope_decode_refusal_defers_instead_of_rejecting_block() {
+    let dsid = DataSpaceId::UNIVERSAL;
+    let lane = LaneId::SINGLE;
+    let manifest_root = [0x5A; 32];
+    let descriptor = AxtDescriptor {
+        dsids: vec![dsid],
+        touches: Vec::new(),
+    };
+    let proof = AxtProofEnvelope {
+        dsid,
+        manifest_root,
+        da_commitment: None,
+        proof: vec![0xA5, 0x5A],
+        fastpq_binding: None,
+        committed_amount: None,
+        amount_commitment: None,
+    };
+    let envelope = AxtEnvelopeRecord {
+        binding: descriptor.binding().expect("descriptor binding"),
+        lane,
+        descriptor,
+        touches: Vec::new(),
+        proofs: vec![iroha_data_model::nexus::AxtProofFragment {
+            dsid,
+            proof: ProofBlob {
+                payload: norito::to_bytes(&proof).expect("proof envelope"),
+                expiry_slot: None,
+            },
+        }],
+        spends: Vec::new(),
+        commit_height: 1,
+    };
+    // Install the policy before block start so validation sees it even when
+    // this fresh State has no authenticated ledger time for a query snapshot.
+    let mut state = test_state();
+    state.set_axt_policy(
+        dsid,
+        AxtPolicyEntry {
+            manifest_root,
+            target_lane: lane,
+            active_handle_era: 1,
+            next_handle_counter: 1,
+            current_slot: 1,
+        },
+    );
+    let mut block = test_block(vec![envelope], AxtPolicySnapshot::default());
+    let state_block = state.block(block.header());
+    let snapshot = state_block.axt_block_start_snapshot().policy_snapshot();
+    assert_eq!(snapshot.entries.len(), 1, "the fixture policy is installed");
+    assert_eq!(snapshot.entries[0].dsid, dsid);
+    block
+        .replace_axt_policy_snapshot_for_testing(snapshot.clone())
+        .expect("test block has outputs");
+    let exhausted =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refused = norito::core::with_decode_limits_scope(exhausted, || {
+        validate_axt_envelopes(&block, &state_block)
+    });
+    assert!(
+        matches!(
+            &refused,
+            Err(BlockValidationError::ExecutionDeferred(owner)) if owner.decode_refusal().is_some()
+        ),
+        "local decoder capacity cannot reject a block: {refused:?}"
+    );
+    let decoded = validate_axt_envelopes(&block, &state_block);
+    assert!(
+        matches!(
+            &decoded,
+            Err(BlockValidationError::AxtEnvelopeValidationFailed(details))
+                if details.reason == AxtRejectReason::Proof
+                    && details.message == "FASTPQ proof envelope is missing fastpq_binding"
+        ),
+        "with capacity the same envelope decodes: {decoded:?}"
+    );
 }
 
 fn empty_envelope(commit_height: u64) -> AxtEnvelopeRecord {

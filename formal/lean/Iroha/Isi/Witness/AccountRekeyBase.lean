@@ -140,7 +140,7 @@ def base : Whole.State :=
     fastpq := ⟨reservation, reservation, []⟩
     roles := Iroha.Isi.Witness.Registry.permState
     dir := {blank.dir with slotLength := 1}
-    signers := {blank.signers with beforePolicy := some [1], controller := fun _ => [some 1]}}
+    signers := {blank.signers with beforePolicy := some [1], accountClass := fun _ => .singleKey (some 1)}}
 
 /-- Alice, bob and any account in `more` exist; alice holds 50 units of definition 10. -/
 def ledgerOf (more : List AccountId) (holder : AccountId) : Ledger where

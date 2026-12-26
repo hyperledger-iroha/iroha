@@ -11,9 +11,9 @@ fn expansion(input: DeriveInput) -> TokenStream2 {
         &input.ident,
         &input.generics,
         &record.fields,
-        &input.attrs,
         &ContainerAttr::parse(&input.attrs).unwrap(),
     )
+    .unwrap_or_else(syn::Error::into_compile_error)
 }
 
 #[test]
@@ -137,9 +137,9 @@ fn enum_expansion(input: DeriveInput) -> TokenStream2 {
         &input.ident,
         &input.generics,
         data,
-        &input.attrs,
         &ContainerAttr::parse(&input.attrs).unwrap(),
     )
+    .unwrap_or_else(syn::Error::into_compile_error)
 }
 
 #[test]

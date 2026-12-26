@@ -1,30 +1,24 @@
 //! A signed registration and its independently observed state on the activated child root.
 
-use std::{
-    collections::BTreeMap,
-    num::{NonZeroU16, NonZeroU64},
-};
+use std::num::NonZeroU64;
 
 use eyre::{Result, ensure};
 use iroha::{blocking::Client, client::MultisigSpecRequest};
 use iroha_data_model::{
     account::{AccountId, MultisigMember, MultisigPolicy},
-    prelude::FindAccountById,
+    prelude::{FindAccountById, Identifiable as _},
 };
 use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
 use iroha_test_network::Network;
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+use iroha_test_samples::ALICE_KEYPAIR;
 
 /// Register Alice's single-member policy and return the block height all four validators applied.
 pub(super) fn exercise(network: &Network, client: &Client) -> Result<u64> {
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(ALICE_ID.clone(), 1)]),
-        NonZeroU16::MIN,
-        NonZeroU64::new(60_000).unwrap(),
-    );
     let member = MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1)?;
-    let expected = AccountId::new_multisig(MultisigPolicy::new(1, vec![member])?);
-    let registration = MultisigRegister::from_spec(None, spec.clone())?;
+    let policy = MultisigPolicy::new(1, vec![member])?;
+    let expected = AccountId::new_multisig(policy.clone());
+    let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).unwrap());
+    let registration = MultisigRegister::from_spec(None, spec.clone());
     ensure!(
         registration.account == expected,
         "registration names another controller"
@@ -51,7 +45,7 @@ pub(super) fn exercise(network: &Network, client: &Client) -> Result<u64> {
             .client()
             .query_single(FindAccountById::new(expected.clone()))?;
         ensure!(
-            account.controller() == expected.controller(),
+            account.id() == &expected,
             "validator {index} returned another account controller"
         );
         let observed = reader.client().post_multisig_spec(&request)?;

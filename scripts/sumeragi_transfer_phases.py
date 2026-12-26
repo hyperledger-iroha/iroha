@@ -5,13 +5,33 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from sumeragi_soak_logs import parse_signed, parse_timestamp_ms, split_event
 
+_BUILD_STAGES = ("demand", "merge", "parent", "selection", "assembly", "encoding")
+_BUILD_TIMINGS = tuple(stage + "_us" for stage in _BUILD_STAGES)
+_HASH = re.compile("[0-9a-f]{64}")
 
-def candidate_events(log: Path) -> list[dict[str, Any]]:
+
+def _attempt_counts(log: Path, fields: Mapping[str, Any], *keys: str) -> dict[str, int]:
+    """Read the driver's unsigned counters without rounding or supplying missing values."""
+    counts = {}
+    for key in keys:
+        value = fields.get(key)
+        if type(value) is not int or not 0 <= value < 2**64:
+            raise ValueError(f"invalid {key} for {fields['message']} in {log}")
+        counts[key] = value
+    return counts
+
+
+def candidate_events(
+    log: Path, packing: list[dict[str, Any]], persistence: list[dict[str, Any]],
+    builds: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Collect candidate observations from a validator's JSON stdout for one boot."""
     candidates: dict[tuple[str, int, str], dict] = {}
 
@@ -21,7 +41,7 @@ def candidate_events(log: Path) -> list[dict[str, Any]]:
             candidates[key] = {
                 "peer": log.parent.name, "boot": log.name,
                 "instance": instance, "height": height, "block": block,
-                "custody_ms": [], "worker": [], "votes": [], "queued": [], "applied": [],
+                "custody": [], "worker": [], "proposals": [], "votes": [], "queued": [], "applied": [],
             }
         return candidates[key]
 
@@ -34,15 +54,74 @@ def candidate_events(log: Path) -> list[dict[str, Any]]:
             if name not in (
                 "sumeragi block applied", "sumeragi block worker completed",
                 "sumeragi certified block queued", "sumeragi payload custody verified",
-                "sumeragi record durable",
+                "sumeragi record durable", "sumeragi fresh proposal packed",
+                "sumeragi persistence attempt", "sumeragi global proposal attempt",
             ):
                 continue
             if not timestamp:
                 raise ValueError(f"missing timestamp for {name} in {log}")
             when = parse_timestamp_ms(timestamp)
+            if name == "sumeragi global proposal attempt":
+                # Retried or retained work can share a height and view. Keep
+                # every call independent of packing and signed observations.
+                counts = _attempt_counts(
+                    log, fields, "height", "view", "elapsed_us", *_BUILD_TIMINGS,
+                    "merge_walks", "merge_opens",
+                )
+                stage, outcome = fields.get("stage"), fields.get("outcome")
+                durations = [counts[key] for key in _BUILD_TIMINGS]
+                if (
+                    stage not in _BUILD_STAGES
+                    or outcome not in ("ready", "empty", "retry", "deferred", "recovery_required")
+                    or sum(durations) > counts["elapsed_us"]
+                    or any(durations[_BUILD_STAGES.index(stage) + 1:])
+                    or (stage == "demand" and (counts["merge_walks"] or counts["merge_opens"]))
+                ):
+                    raise ValueError(f"invalid global proposal attempt in {log}")
+                builds.append({
+                    "peer": log.parent.name, "boot": log.name, "end_ms": when,
+                    "stage": stage, "outcome": outcome, **counts,
+                })
+                continue
+            if name == "sumeragi persistence attempt":
+                # A record can cover multiple statements at this height. Never
+                # infer its candidate from a neighbouring body or durable event.
+                phase, outcome = fields.get("phase"), fields.get("outcome")
+                instance, block = fields.get("instance"), fields.get("block")
+                counts = _attempt_counts(log, fields, "height", "elapsed_us")
+                if (
+                    phase not in ("body", "record") or outcome not in ("ok", "retry")
+                    or not isinstance(instance, str) or not _HASH.fullmatch(instance)
+                    or (phase == "body" and (not isinstance(block, str) or not _HASH.fullmatch(block)))
+                    or (phase == "record" and "block" in fields)
+                ):
+                    raise ValueError(f"invalid persistence attempt in {log}")
+                persistence.append({
+                    "peer": log.parent.name, "boot": log.name, "end_ms": when,
+                    "instance": instance, "phase": phase, "outcome": outcome, **counts,
+                    **({"block": block} if phase == "body" else {}),
+                })
+                continue
+            if name == "sumeragi fresh proposal packed":
+                # The builder has no authenticated block hash yet. A retry or
+                # superseded build can share a height and view with a later one.
+                packing.append({
+                    "peer": log.parent.name, "boot": log.name, "at_ms": when,
+                    **{key: int(fields[key]) for key in (
+                        "height", "view", "exec_budget_ms", "input_limit", "pending_before",
+                        "slots", "candidates", "inspected", "byte_skips", "selected_bytes",
+                        "initially_selected", "included", "merged", "wire_bytes", "max_bytes",
+                    )},
+                })
+                continue
             instance, height = fields["instance"], int(fields["height"])
             if name == "sumeragi record durable":
                 signed = parse_signed(fields["signed"])
+                # The proposal can be a reservation. The record does not
+                # establish a signature, dispatch, or any execution result.
+                if signed.proposal is not None:
+                    view, block = signed.proposal
+                    entry(instance, height, block)["proposals"].append({"view": view, "at_ms": when})
                 for kind, vote in (("prepare", signed.prepare), ("lock", signed.lock)):
                     if vote:
                         view, block, result = vote
@@ -52,7 +131,10 @@ def candidate_events(log: Path) -> list[dict[str, Any]]:
                 continue
             candidate = entry(instance, height, fields["block"])
             if name == "sumeragi payload custody verified":
-                candidate["custody_ms"].append(when)
+                candidate["custody"].append({
+                    "at_ms": when, "origin": fields["origin"], "proposer": int(fields["proposer"]),
+                    "payload_bytes": int(fields["payload_bytes"]),
+                })
             elif name == "sumeragi block worker completed":
                 candidate["worker"].append({
                     "phase": fields["phase"], "outcome": fields["outcome"],
@@ -77,7 +159,10 @@ def applied_intervals(candidate: dict, applied: dict) -> dict:
             return None
         return round(end - start, 3)
 
-    custody = min(candidate["custody_ms"], default=None)
+    custody = min((e["at_ms"] for e in candidate["custody"]), default=None)
+    proposal = min((
+        e["at_ms"] for e in candidate["proposals"] if e["view"] == applied["view"]
+    ), default=None)
     queued = min((e["at_ms"] for e in candidate["queued"] if same_certificate(e)), default=None)
     votes = [e for e in candidate["votes"] if same_certificate(e)]
     prepare = min((e["at_ms"] for e in votes if e["kind"] == "prepare"), default=None)
@@ -93,6 +178,9 @@ def applied_intervals(candidate: dict, applied: dict) -> dict:
         "custody_to_apply_ms": difference(applied["at_ms"], custody),
         "custody_to_commit_queued_ms": difference(queued, custody),
         "custody_to_execution_end_ms": difference(executed, custody),
+        "custody_to_durable_proposal_record_ms": difference(proposal, custody),
+        "execution_end_to_durable_proposal_record_ms": difference(proposal, executed),
+        "durable_proposal_record_to_durable_prepare_vote_ms": difference(prepare, proposal),
         "execution_end_to_durable_prepare_vote_ms": difference(prepare, executed),
         "durable_prepare_vote_to_durable_lock_ms": difference(lock, prepare),
         "durable_lock_to_commit_queued_ms": difference(queued, lock),
@@ -103,19 +191,30 @@ def applied_intervals(candidate: dict, applied: dict) -> dict:
 def report(directory: Path) -> dict:
     """Read each validator boot independently, retaining retries and unfinished candidates."""
     logs = sorted(directory.glob("*/run-*-stdout.log"))
-    rows = [row for log in logs for row in candidate_events(log)]
+    packing = []
+    persistence = []
+    builds = []
+    rows = [row for log in logs for row in candidate_events(log, packing, persistence, builds)]
     if not any(row["worker"] for row in rows):
         raise ValueError(f"no per-block worker audit events under {directory}")
     for row in rows:
         row["intervals"] = [applied_intervals(row, applied) for applied in row["applied"]]
     return {
         "logs": [str(log.relative_to(directory)) for log in logs],
-        "clock": "Local event timestamps in Unix milliseconds. Worker service uses monotonic microseconds.",
+        "clock": "Local event timestamps in Unix milliseconds. Service times use monotonic microseconds.",
         "attribution": (
             "Worker and custody observations identify a block. Votes and certificates also "
             "identify their view and result. The execution endpoint is the last successful "
-            "local execution of that block before the matching durable prepare vote."
+            "local execution of that block before the matching durable prepare vote. "
+            "The first durable proposal record for the applied view may be a reservation. "
+            "It has no result or proof of dispatch. Packing attempts are local and may be "
+            "superseded before signing. Global builds are separate calls, including retries "
+            "and retained paths. Persistence attempts measure storage service only. "
+            "Only body attempts identify a block. Record attempts supply no signing evidence."
         ),
+        "packing": packing,
+        "builds": builds,
+        "persistence": persistence,
         "candidates": rows,
     }
 

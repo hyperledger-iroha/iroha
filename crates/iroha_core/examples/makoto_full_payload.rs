@@ -163,17 +163,18 @@ fn inconsistent_table(
             message.extend(size.to_be_bytes());
             message.extend(hash);
         }
-        signer.sign(&message).unwrap().0
+        signer.sign(&message).unwrap()
     };
     let mut bytes = content.clone();
-    bytes.extend(sign(None));
+    bytes.extend_from_slice(sign(None).as_bytes());
     for (index, hash) in content[4..].chunks_exact(32).enumerate() {
         let size = shape.chunk_range(index).unwrap().len();
-        bytes.extend(sign(Some((
+        let signature = sign(Some((
             index.try_into().unwrap(),
             size.try_into().unwrap(),
             hash,
-        ))));
+        )));
+        bytes.extend_from_slice(signature.as_bytes());
     }
     let frame = AvailabilityFrame::from_untrusted(bytes).unwrap();
     let authenticated =

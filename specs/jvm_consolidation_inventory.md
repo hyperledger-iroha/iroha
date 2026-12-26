@@ -69,9 +69,11 @@ API enforcement retained and 678 qualification inputs unchanged during each run.
 The wider 19-test selection passes nine and fails ten while requiring the missing
 ABI-23 `connect_norito_bridge` address validator. Those native-dependent controls
 remain unverified; no address-validation fallback or test bypass is introduced.
-The duplicate Java codec and its conflicting older fixture are still pending
-capability/consumer retirement. This focused correction does not establish full
-JVM, JNI, Android or publication qualification. Frozen patch, original failures,
+The duplicate Java codec wrote the same redundant prefix until 2026-12-23. It now
+writes the canonical field, its two instruction-vector goldens come from the Rust
+codec, and its test reads the shared fixture and refuses the rejected frame. The
+duplicate is still pending capability/consumer retirement. This focused correction
+does not establish full JVM, JNI, Android or publication qualification. Frozen patch, original failures,
 source seals and runtime reports are retained under ignored
 `target/architecture-redesign/norito-identity-cutover/multisig-custom-json-correction-v1/`.
 
@@ -233,6 +235,11 @@ cover the complete Java publication, resource or JNI inventory.
 
 ## Subsequent implementation and qualification
 
+- Kotlin `HttpClientTransport.getExplorerAccountQr` reads the seven-field
+  account QR response for Kotlin and Java. Both use the same strict address,
+  version and SVG checks. `ExplorerAccountQrJavaConsumerTest` reads a shared
+  ML-DSA symbol with network prefix zero and rejects aliases and the retired
+  `address_format` field. The duplicate Android Java snapshot is removed.
 - Kotlin auth now accepts the canonical `RequestSigner` interface. Software uses
   `RequestSigner.ed25519`; no auth constructor or request builder accepts a raw
   private key. All request consumers and 55 test calls migrated.
@@ -298,8 +305,8 @@ cover the complete Java publication, resource or JNI inventory.
   `PrivacyExact12FixtureJavaConsumerTest`. JVM CI runs that consumer alongside
   the six Kotlin fixture tests; all 13 pass with the unchanged Rust-derived
   archive. This is codec/fixture execution evidence, not JNI or native packaging
-  qualification. The privacy source guard takes its exact six C exports from
-  the manifest parity auditor's single approved inventory.
+  qualification. The privacy source guard requires exactly the seven C exports
+  in the manifest parity auditor's approved inventory.
 
 
 The standalone Java privacy bridge assertions now belong to the Kotlin test
@@ -423,7 +430,7 @@ automatic-outcome lists follow `fixtures/governance/parliament_api_v1.json`, and
 certificate that contains a private-jury body is rejected until the anonymous-ballot
 result binding has a Kotlin-owned parser. The replacement anonymous ballot gets new
 Kotlin-owned paths later; Java consumers will call them directly, and no facade,
-alias or fallback remains. Both SDKs pin native bridge ABI 33.
+alias or fallback remains. Both SDKs pin native bridge ABI 34.
 
 ## Java attempt-draft, identifier and OMAPI ownership (2026-09-30)
 
@@ -543,3 +550,59 @@ The Java Android duplicate and its harness entry are retired. The Kotlin
 `DaToriiClientTest` and Java-source `DaToriiClientJavaConsumerTest` exercise the
 shared proof model, cursor and error handling, transport bounds and the signed
 pin-intent fixture.
+
+## Verifier label ownership (2026-12-23)
+
+The Java-only `model/zk/VerifyingKeyBackendTag` is removed. It still named the
+retired `halo2/...` registry labels and refused every current `pipa-r/pasta`
+label. Java callers use K `core/model/zk/VerifyingKeyBackendTag.kt` and
+`VerifyingKeyBackendCatalogTag` directly; Rust's
+`ZK_VERIFIER_BACKEND_REGISTRY_LABELS_V1` is the source of both. The Java-source
+`VerifyingKeyInstructionUtilsTests` runs against the Kotlin class and refuses each
+of the six retired registry labels and the retired engine name `halo2-ipa-pasta`.
+A null label passed directly to Kotlin's `parse` is a `NullPointerException`; the
+Java request and instruction builders still report a missing backend as an
+`IllegalArgumentException`. `VerifyingKeyRecordDescription` and
+`VerifyingKeyStatus` remain duplicates awaiting retirement.
+
+## Subscription and UAID manifest list reads (2026-12-23)
+
+Java's `SubscriptionToriiClient.listSubscriptionPlans` and `listSubscriptions` and
+`HttpClientTransport.getUaidManifests` are removed with their query and page types.
+They parsed pages that Torii no longer sends: rows with a nested `plan` or
+`subscription`, and a manifest page without `items`. Every non-empty subscription
+page and every manifest page was refused. Java callers use K
+`HttpClientTransport.subscriptionPlans()`, `subscriptions()` and
+`uaidManifests(uaid)`, which own the shared list query. `getSubscription` stays and
+returns K `subscriptions/SubscriptionRecord`. `CollectionQueryJavaConsumerTest`
+reads all three collections from Java source, and `UaidJsonParserQuantityTest` and
+`ToriiCollectionTest` keep the manifest quantity, scope and retired-page refusals.
+
+## Identifier and RAM-LFE ownership (2026-12-23)
+
+The Java-only identifier policy, resolution, claim and receipt classes, the RAM-LFE
+program, execution and receipt classes and the seven `HttpClientTransport` methods
+that used them are removed. Three of their contracts had diverged from Rust and
+Kotlin:
+
+- the receipt encoder omitted `network_id`, so it refused every current resolver
+  receipt, and it verified an Ed25519 resolver signature;
+- resolve, claim and execute requests carried `encrypted_input`, which Torii refuses;
+- a claim-receipt request refused a path account other than the signer, although Torii
+  takes the beneficiary from the path and requires the policy owner's signature.
+
+Java callers use `org.hyperledger.iroha.sdk.client`. `HttpClientTransport` lists
+policies and programs, resolves an identifier, prepares and issues a claim receipt,
+reads a claim by receipt hash, and executes and verifies a RAM-LFE receipt.
+`IdentifierReceiptVerifier` takes the caller's independently selected `NetworkId`.
+No facade, alias or fallback remains.
+
+`IdentifierJavaConsumerTest` is the Java-source consumer. It drives each transport
+method, verifies a genuine ML-DSA-87 receipt, and refuses another network, policy and
+resolver. Its list-copy cases replace the ones in `Java8CompatibilitySurfaceTests`.
+`HttpClientTransportTest`, `CurrentIdentifierOwnerContractTest`,
+`JsonParserStringTypeTest`, `RamFheProfileTest`, `RamLfeWireTagsTest` and
+`ClaimIdentifierWirePayloadEncoderParityTest` own the exact-field, wire-tag, retired
+profile and encoding refusals. Kotlin's test-only `DiagnosticIdentifierBfvEnvelopeBuilder`
+keeps the shared BFV vectors; the Java copy is removed. Java's three plaintext-encryption
+helpers, which only refused, have no successor because Kotlin has no such method.

@@ -5,6 +5,8 @@ result rows, retained certificate rows and execution. Future pulses of pending e
 are permitted. The height ceiling concerns the block component of governance anchors. -/
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_height_v1(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn latest_sccp_attempts(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_successor(
 
 namespace ParliamentUpgrade.SnapshotHeight
 open RestoreRust (Row)
@@ -123,8 +125,59 @@ theorem world_attempt {A : Type} {cut network heights structural} {w : WorldChec
     validate cut (heights a).facts (heights a).results (heights a).certificate = true ∧
     structural network a = true := by
   simp only [validateWorldCut, Bool.and_eq_true] at pass
-  have checked := List.all_eq_true.mp pass.1.1.1.1.1.2 (key, a) mem
+  have checked := List.all_eq_true.mp pass.1.1.1.1.1.1.2 (key, a) mem
   simp only [Bool.and_eq_true, beq_iff_eq] at checked
-  exact ⟨checked.1, checked.2, structural_all _ _ _ w attempts _ _ pass.2 key a mem⟩
+  have both : (structural network a && w.retry attempts a) = true :=
+    structural_all _ _ _ w attempts _ _ pass.2 key a mem
+  simp only [Bool.and_eq_true] at both
+  exact ⟨checked.1, checked.2, both.1⟩
+
+/-- The due index fits the V1 ceiling and every registration names a distinct
+representable input position. Authenticating its original is a history obligation. -/
+theorem world_bounds {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts} (pass : validateWorldCut cut network heights structural w attempts = true) :
+    w.due.length ≤ 16 ∧ (registrationSources w).Nodup ∧
+    ∀ slot ∈ registrationSources w, slot.2 < 2^32 := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  constructor
+  · exact of_decide_eq_true pass.1.1.1.1.1.1.1.2
+  · simpa only [sourcePositionsAdmitted, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+      using pass.1.1.2
+
+/-- A production row has a G3 owner. While pending, it also requires the
+selected service and its handlers on the very cut being restored. -/
+theorem world_production_support {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts key a}
+    (pass : validateWorldCut cut network heights structural w attempts = true)
+    (mem : (key, a) ∈ attempts) (prod : w.production a = true) :
+    w.supportedKind a = true ∧ (w.terminal a = true ∨ w.productionSupport = true) := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  have checked := List.all_eq_true.mp pass.1.1.1.1.1.1.1.1.2 (key, a) mem
+  simpa [prod] using checked
+
+/-- Successful restoration checks the obligations of the installed family, the SCCP
+proposal join and enactment receipts against exactly the attempts admitted at this cut.
+Their native predicates are observations outside the height projection. -/
+theorem world_owners {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts} (pass : validateWorldCut cut network heights structural w attempts = true) :
+    (∀ has, w.installed = some has → has 0 = true → w.capacity attempts w.due = true) ∧
+      w.sccpProposals network attempts = true ∧ w.enactments cut attempts w.receipts = true := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  obtain ⟨⟨capacity, proposals⟩, receipts⟩ := pass.1.1.1.1.2
+  refine ⟨?_, proposals, receipts⟩
+  intro has selected active
+  simpa [selected, active] using capacity
+
+/-- Successful restoration runs the retry check against this same cut. The native
+lineage predicate itself is an observation outside the height projection. -/
+theorem world_retry {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts key a}
+    (pass : validateWorldCut cut network heights structural w attempts = true)
+    (mem : (key, a) ∈ attempts) : w.retry attempts a = true := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  have both : (structural network a && w.retry attempts a) = true :=
+    structural_all _ _ _ w attempts _ _ pass.2 key a mem
+  simp only [Bool.and_eq_true] at both
+  exact both.2
 
 end ParliamentUpgrade.SnapshotHeight

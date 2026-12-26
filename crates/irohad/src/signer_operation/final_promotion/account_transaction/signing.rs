@@ -148,7 +148,11 @@ impl AuthorizedFinalPromotionAccountTransactionV1 {
         signature
             .verify(&self.prepared.binding.public_key, &message)
             .map_err(|_| Error::Provider)?;
-        let signed = builder.build_with_signature(signature);
+        // Preparation pinned the payload authority to the binding's key, so a
+        // refusal here is the same payload refusal.
+        let signed = builder
+            .try_build_with_signature(signature, &self.prepared.binding.public_key)
+            .map_err(|_| Error::Payload)?;
         validate_native_frame(&TransactionEntrypoint::External(signed.clone()))?;
         if signed.payload() != &self.prepared.payload {
             return Err(Error::Payload);
@@ -426,7 +430,8 @@ mod frame_tests {
         assert_eq!(validate_native_frame(&entry), Ok(()));
         let forged = TransactionBuilder::from_payload(signed.payload().clone())
             .unwrap()
-            .build_with_signature(Signature::from_bytes(&[1; 64]));
+            .try_build_with_signature(Signature::from_bytes(&[1; 64]), key.public_key())
+            .unwrap();
         assert_eq!(
             validate_native_frame(&TransactionEntrypoint::External(forged)),
             Err(Error::Payload)
@@ -435,7 +440,9 @@ mod frame_tests {
         missing_ttl.set_ttl(Duration::ZERO);
         let signature =
             Signature::try_new(key.private_key(), &missing_ttl.payload_hash_bytes()).unwrap();
-        let missing_ttl = missing_ttl.build_with_signature(signature);
+        let missing_ttl = missing_ttl
+            .try_build_with_signature(signature, key.public_key())
+            .unwrap();
         missing_ttl.verify_signature().unwrap();
         assert_eq!(
             validate_native_frame(&TransactionEntrypoint::External(missing_ttl)),

@@ -19,6 +19,8 @@
 //! published and activated by a change set, and a changed World type, gas schedule or ABI is a new
 //! storage or host-profile definition. Every identity depends only on declared schemas and fixed
 //! labels, never on the build, so every build of the same source produces the same catalog.
+//! The initial bytes of `iroha.parameters.v1` bind the founding consensus key list. The
+//! signed genesis and committed policy determine which keys a network actually admits.
 //!
 //! Its second part is what the release adds after the baseline (`additions`): instructions and
 //! World fields compiled into this release but not into the baseline, each addition published as
@@ -26,12 +28,24 @@
 //! until a governed change set ([`ReleaseCatalog::activation`]) moves the root to them.
 
 pub(crate) mod additions;
+mod build_memo;
 mod child_admin;
+pub(crate) mod citizen_referenda;
 mod contract_lifecycle;
 mod deferred_consent;
 pub(crate) mod generic_carriers;
+mod global_foundation;
+pub(crate) use global_foundation::{
+    GlobalFoundation, has_foundation_form, names_global_foundation,
+};
+pub use global_foundation::{
+    citizen_referenda_genesis_parameter_v1, npos_election_genesis_parameter_v1,
+    private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
+    sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
+};
 pub(crate) mod ivm_c10;
 mod kagemusha_spartan;
+pub(crate) mod kaigi_sessions;
 mod kernel_lifecycle;
 pub mod migrations;
 mod native_amx_capture;
@@ -39,8 +53,12 @@ mod native_escrow_capture;
 mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
+pub(crate) mod private_settlement_padding;
 mod retirement;
+pub(crate) mod sccp;
 mod service_addition;
+pub(crate) mod single_rebind;
+mod stock_replay;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,7 +70,7 @@ use iroha_data_model::{
     runtime::{
         definition::{
             BindingV1, CommitmentProfileDescriptorV1, DefinitionDescriptorV1, DefinitionError,
-            DefinitionId, DefinitionLookup, EntrypointV1, EventDescriptorV1,
+            DefinitionId, DefinitionIds, DefinitionLookup, EntrypointV1, EventDescriptorV1,
             HostProfileDescriptorV1, ImplementationCodeV1, ImplementationDescriptorV1,
             InterfaceDescriptorV1, KernelDescriptorV1, MigrationDescriptorV1,
             ParameterDescriptorV1, PermissionDescriptorV1, ProjectionV1, ResourceLimitsV1,
@@ -98,18 +116,15 @@ pub(crate) fn lifecycle_implementation_code() -> ImplementationCodeV1 {
 pub(crate) const BASELINE_COMMITMENT_SCHEME: &str = "iroha.world.lthash16.v1";
 /// Metering class of every baseline interface: the engine's native gas schedule.
 const BASELINE_METERING: &str = "native.baseline";
-/// ABI descriptor hash of the installed baseline host profile `abi.v1`: the frozen baseline
-/// engine's descriptor (`ivm::syscalls::compute_baseline_abi_hash`), captured at the anchor
-/// `77600a4840` (`specs/runtime/ivm_baseline_and_c10_profiles.md`).
-pub(crate) const BASELINE_HOST_PROFILE_ABI_HASH: [u8; 32] = [
-    0x75, 0x31, 0xb4, 0x5d, 0xd9, 0xd7, 0x9a, 0xab, 0xc3, 0xa0, 0xf6, 0x4a, 0xb3, 0x0a, 0x05, 0x3a,
-    0xf8, 0x47, 0xdf, 0xe2, 0x48, 0x07, 0x8c, 0xff, 0x83, 0x9a, 0xb2, 0xe1, 0x4e, 0x32, 0x61, 0xa7,
+/// ABI V1 identity of the ordinary IVM host in the initial selection.
+const INITIAL_HOST_ABI_HASH: [u8; 32] = [
+    0x53, 0x70, 0x4f, 0x53, 0xd8, 0xca, 0x5e, 0xef, 0x21, 0x07, 0x7f, 0x3f, 0x67, 0x8b, 0x89, 0xdc,
+    0xd3, 0xd2, 0x48, 0xa7, 0xad, 0x25, 0xeb, 0x5e, 0x33, 0x51, 0x47, 0x43, 0xdc, 0xd7, 0x2c, 0xa5,
 ];
-/// Gas-schedule hash of the installed baseline host profile `abi.v1`: the frozen baseline
-/// engine's schedule (`ivm::gas::baseline::schedule_hash`), captured at the anchor.
-pub(crate) const BASELINE_HOST_PROFILE_METERING: [u8; 32] = [
-    0xaf, 0x5a, 0x27, 0xf5, 0xfc, 0x57, 0xeb, 0xfb, 0x9e, 0xae, 0x3c, 0x4f, 0x8a, 0x25, 0x09, 0x1c,
-    0xe7, 0x8d, 0x97, 0xff, 0x77, 0x97, 0xdb, 0xc3, 0xb3, 0x04, 0xa0, 0x09, 0x10, 0x69, 0x73, 0x1f,
+/// Metering schedule of the same immutable host definition.
+const INITIAL_HOST_METERING: [u8; 32] = [
+    0x46, 0xaa, 0x31, 0xd8, 0x28, 0xba, 0x8b, 0x2d, 0xbc, 0x61, 0x01, 0x75, 0x55, 0xb3, 0x68, 0x17,
+    0x39, 0x8b, 0xca, 0xed, 0x9f, 0x41, 0x7a, 0x54, 0xb5, 0x55, 0xb9, 0x27, 0xcc, 0xe6, 0xe4, 0xcf,
 ];
 /// Root-wide services of the baseline engine, sorted.
 const BASELINE_SERVICES: &[&str] = &[
@@ -121,6 +136,31 @@ const BASELINE_SERVICES: &[&str] = &[
     "queries",
     "recursion",
 ];
+
+/// The immutable selection and definitions for a fresh universal root using keyed State.
+/// The recipe is independent of the genesis block hash.
+#[derive(Clone, Debug)]
+pub struct KeyedGenesisFoundation {
+    /// The complete keyed State schema and the original application bindings.
+    pub selection: RootSelectionV1,
+    /// Canonical identity of the selection, computed while compiling this catalog.
+    pub selection_id: SelectionId,
+    /// Sorted identities to publish from the catalog for this selection.
+    pub definition_ids: Vec<DefinitionId>,
+}
+
+/// Borrow exactly the published part of the catalog while checking a genesis selection.
+struct GenesisDefinitionLookup<'a> {
+    catalog: &'a ReleaseCatalog,
+    ids: &'a [DefinitionId],
+}
+
+impl DefinitionLookup for GenesisDefinitionLookup<'_> {
+    fn definition(&self, id: &DefinitionId) -> Option<&DefinitionDescriptorV1> {
+        self.ids.binary_search(id).ok()?;
+        self.catalog.definitions.get(id)
+    }
+}
 
 /// The definitions of this release and the baseline selection.
 #[derive(Clone, Debug)]
@@ -142,6 +182,8 @@ pub struct ReleaseCatalog {
     pub world_storage: BTreeMap<&'static str, DefinitionId>,
     /// Existing State-level authority owners available to the keyed commitment profile.
     pub(crate) keyed_storage: Vec<DefinitionId>,
+    /// Fresh keyed State recipe, prepared when its descriptors have all been published.
+    keyed_genesis: Option<KeyedGenesisFoundation>,
     /// What the release adds after the baseline, in activation order.
     pub additions: Vec<AdditionDefinitions>,
     /// How each cell an addition adds is installed, by storage definition.
@@ -149,10 +191,23 @@ pub struct ReleaseCatalog {
     /// The native code of every migration definition this release compiles: one definition per
     /// migration and execution services profile.
     migrations: BTreeMap<DefinitionId, MigrationAddition>,
+    stock: stock_replay::StockReplay,
     /// Exact compiled predecessor implementations and their restricted-read successors.
     pub(super) restricted_read_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Native bundles that answer `iroha.custom` and their multisig registration successors.
     pub(super) multisig_registration_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Compiled predecessor bundles with all SoraFS reliability entrypoints.
+    pub(super) sorafs_reliability_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Compiled SCCP accounting owners keyed by the exact monetary predecessor bundle.
+    sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
+    kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Single-interface successors by native module and predecessor bundle.
+    single_rebinds: BTreeMap<(&'static str, DefinitionId), AdditionDefinitions>,
+    /// Citizen referendum owners keyed by the predecessor bundle that answers the public ballots.
+    citizen_referendum_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Pool policy successors keyed by the exact preceding native bundle.
+    padding_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
     pub(crate) spartan_predecessors: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// The kernel lifecycle addition composed over each compiled predecessor family, by the
@@ -162,7 +217,7 @@ pub struct ReleaseCatalog {
     deferred_consent_compositions: BTreeMap<DefinitionId, deferred_consent::Composition>,
     contract_lifecycle_compositions: BTreeMap<DefinitionId, contract_lifecycle::Composition>,
     native_escrow_capture_compositions: BTreeMap<DefinitionId, native_escrow_capture::Composition>,
-    native_amx_capture_compositions: BTreeMap<DefinitionId, native_amx_capture::Composition>,
+    native_amx_capture_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     native_game_capture_compositions: BTreeMap<DefinitionId, native_game_capture::Composition>,
     retirement_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     c10_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
@@ -170,6 +225,8 @@ pub struct ReleaseCatalog {
     /// The anonymous Parliament family with its G3 result service, by predecessor services
     /// profile (`parliament_runtime_enactment`).
     parliament_anonymous_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    /// Optional signed-genesis selections of a new universal root (`global_foundation`).
+    global_foundations: Vec<GlobalFoundation>,
     /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
     child_foundation: Option<(
         RootSelectionV1,
@@ -182,6 +239,8 @@ pub struct ReleaseCatalog {
     parameter_additions: parameters::ParameterAdditions,
     /// Additive Ironwood definitions and the governed successor.
     pub ironwood: Option<super::ironwood::IronwoodCatalog>,
+    /// Present only while building the release. Later drafts must not retain a cache.
+    memo: Option<build_memo::BuildMemo>,
 }
 
 /// The definitions one addition after the baseline publishes (`additions`).
@@ -221,6 +280,7 @@ impl AdditionDefinitions {
 /// Whether a wire ID belongs to the immutable foundation roster.
 pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     use iroha_data_model::isi::{
+        parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
         privacy::{
             BootstrapPrivacyIronwoodPoolV1, SchedulePrivacyIronwoodLimitsUpdateV1,
             SubmitPrivacyIronwoodProofV1,
@@ -232,12 +292,15 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     };
     !matches!(
         wire_id,
-        BootstrapPrivacyIronwoodPoolV1::WIRE_ID
+        iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID
+            | iroha_data_model::isi::game::SettleStockSessionV1::WIRE_ID
+            | BootstrapPrivacyIronwoodPoolV1::WIRE_ID
             | SubmitPrivacyIronwoodProofV1::WIRE_ID
             | SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID
             | ScheduleTairaTimeIronwoodV1::WIRE_ID
             | ScheduleTairaKeyedStateV1::WIRE_ID
             | ScheduleTairaReadScopeV1::WIRE_ID
+            | ScheduleParliamentCandidateActivationV1::WIRE_ID
             | ScheduleTairaParliamentBootstrapV1::WIRE_ID
     )
 }
@@ -351,7 +414,7 @@ fn baseline_digest(subject: &[&[u8]]) -> [u8; 32] {
 
 /// `H(ADDITION_LABEL ‖ module ‖ 0 ‖ subject)`: the fixed digest a descriptor of the addition
 /// `module` binds for `subject`.
-fn addition_digest(module: &str, subject: &[&[u8]]) -> [u8; 32] {
+pub(super) fn addition_digest(module: &str, subject: &[&[u8]]) -> [u8; 32] {
     let mut chunks = Vec::with_capacity(subject.len() + 3);
     chunks.push(ADDITION_LABEL);
     chunks.push(module.as_bytes());
@@ -483,10 +546,29 @@ fn flatten(fields: &'static [Field], out: &mut Vec<&'static Field>) {
     }
 }
 
-fn sorted(mut ids: Vec<DefinitionId>) -> Vec<DefinitionId> {
+/// Initial bytes are part of the immutable foundation parameter ID and
+/// therefore also the native bundle IDs. Keep its original consensus key
+/// list here. Genesis and live validator policy use their own parameters.
+fn baseline_parameters() -> iroha_data_model::parameter::system::Parameters {
+    let mut parameters = iroha_data_model::parameter::system::Parameters::default();
+    parameters.sumeragi.key_allowed_algorithms = vec![iroha_crypto::Algorithm::BlsNormal];
+    parameters
+}
+
+fn sorted<List: From<Vec<DefinitionId>>>(mut ids: Vec<DefinitionId>) -> List {
     ids.sort_unstable();
     ids.dedup();
-    ids
+    ids.into()
+}
+
+/// Add `added` to the sorted list `ids`. A list that already names them all is left as it is,
+/// so it keeps sharing its storage.
+fn declare(ids: &mut DefinitionIds, added: impl IntoIterator<Item = DefinitionId>) {
+    for id in added {
+        if let Err(position) = ids.binary_search(&id) {
+            ids.insert(position, id);
+        }
+    }
 }
 
 /// Baseline definitions every addition shares: like the baseline bundle, an addition emits the
@@ -495,7 +577,7 @@ fn sorted(mut ids: Vec<DefinitionId>) -> Vec<DefinitionId> {
 struct Shared {
     event: DefinitionId,
     parameter: DefinitionId,
-    permissions: Vec<DefinitionId>,
+    permissions: DefinitionIds,
     services_profile: DefinitionId,
     layout: String,
 }
@@ -549,9 +631,12 @@ impl Claimed {
 impl ReleaseCatalog {
     pub(super) fn publish(
         &mut self,
-        descriptor: DefinitionDescriptorV1,
+        mut descriptor: DefinitionDescriptorV1,
     ) -> Result<DefinitionId, CatalogError> {
-        let id = descriptor.id()?;
+        let id = match &mut self.memo {
+            Some(memo) => memo.identify(&mut descriptor)?,
+            None => descriptor.id()?,
+        };
         self.definitions.insert(id, descriptor);
         Ok(id)
     }
@@ -581,6 +666,12 @@ impl ReleaseCatalog {
         additions: &[Addition],
         migrations: &[MigrationAddition],
     ) -> Result<Self, CatalogError> {
+        crate::governance::parliament_anonymous::qualification::validate_release().map_err(
+            |reason| CatalogError::Addition {
+                module: additions::PARLIAMENT_ANONYMOUS.module.into(),
+                reason: reason.into(),
+            },
+        )?;
         let claimed = Claimed::of(additions)?;
         let mut catalog = Self {
             definitions: BTreeMap::new(),
@@ -609,11 +700,19 @@ impl ReleaseCatalog {
             lifecycle_id: SelectionId([0; 32]),
             world_storage: BTreeMap::new(),
             keyed_storage: Vec::new(),
+            keyed_genesis: None,
             additions: Vec::new(),
             cell_installers: BTreeMap::new(),
             migrations: BTreeMap::new(),
+            stock: stock_replay::StockReplay::default(),
             restricted_read_compositions: BTreeMap::new(),
             multisig_registration_compositions: BTreeMap::new(),
+            sorafs_reliability_compositions: BTreeMap::new(),
+            sccp_risk_compositions: BTreeMap::new(),
+            kaigi_session_compositions: BTreeMap::new(),
+            single_rebinds: BTreeMap::new(),
+            citizen_referendum_compositions: BTreeMap::new(),
+            padding_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
             deferred_consent_compositions: BTreeMap::new(),
@@ -626,9 +725,11 @@ impl ReleaseCatalog {
             child_admin_compositions: BTreeMap::new(),
             parliament_anonymous_compositions: BTreeMap::new(),
             child_foundation: None,
+            global_foundations: Vec::new(),
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
             ironwood: None,
+            memo: Some(build_memo::BuildMemo::default()),
         };
 
         let kernel = catalog.publish(DefinitionDescriptorV1::Kernel(KernelDescriptorV1 {
@@ -652,13 +753,13 @@ impl ReleaseCatalog {
                     .collect(),
             },
         ))?;
-        // Frozen constants, never the hashes of whatever engine this build compiles: an installed
-        // definition never changes meaning (`specs/live_runtime_upgrades.md` §3.1).
+        // Pin the initial host independently of future additions to the release.
+        // Catalog tests recompute both digests with the canonical ABI and gas owners.
         let host_profile = catalog.publish(DefinitionDescriptorV1::HostProfile(
             HostProfileDescriptorV1 {
                 abi_version: 1,
-                abi_hash: BASELINE_HOST_PROFILE_ABI_HASH,
-                metering: BASELINE_HOST_PROFILE_METERING,
+                abi_hash: INITIAL_HOST_ABI_HASH,
+                metering: INITIAL_HOST_METERING,
             },
         ))?;
 
@@ -677,7 +778,7 @@ impl ReleaseCatalog {
                 installed.push(id);
             }
         }
-        let installed = sorted(installed);
+        let installed: DefinitionIds = sorted(installed);
 
         let layout = layout_suffix(crate::state::authority_registry::V1_LAYOUT);
         let event = catalog.publish(DefinitionDescriptorV1::Event(EventDescriptorV1 {
@@ -701,7 +802,7 @@ impl ReleaseCatalog {
                 },
             ))?);
         }
-        let permissions = sorted(permissions);
+        let permissions: DefinitionIds = sorted(permissions);
         let parameter =
             catalog.publish(DefinitionDescriptorV1::Parameter(ParameterDescriptorV1 {
                 name: "iroha.parameters.v1".into(),
@@ -711,10 +812,8 @@ impl ReleaseCatalog {
                         iroha_data_model::parameter::system::Parameters,
                     >()
                 )),
-                initial: norito::encode_canonical(
-                    &iroha_data_model::parameter::system::Parameters::default(),
-                )
-                .map_err(|error| CatalogError::Parameters(error.to_string()))?,
+                initial: norito::encode_canonical(&baseline_parameters())
+                    .map_err(|error| CatalogError::Parameters(error.to_string()))?,
             }))?;
 
         let mut interfaces = BTreeMap::new();
@@ -734,7 +833,7 @@ impl ReleaseCatalog {
                         (instruction.payload)()
                     )),
                     rejection_codes: Vec::new(),
-                    events: vec![event],
+                    events: vec![event].into(),
                     metering_class: BASELINE_METERING.into(),
                     contract_statement: baseline_digest(&[
                         b"interface",
@@ -743,7 +842,7 @@ impl ReleaseCatalog {
                 }))?;
             interfaces.insert(instruction.wire_id, interface);
         }
-        let interface_ids = sorted(interfaces.values().copied().collect());
+        let interface_ids: DefinitionIds = sorted(interfaces.values().copied().collect());
 
         let bundle = catalog.publish(DefinitionDescriptorV1::Implementation(
             ImplementationDescriptorV1 {
@@ -758,9 +857,9 @@ impl ReleaseCatalog {
                 reads: installed.clone(),
                 writes: installed.clone(),
                 scans: installed.clone(),
-                events: vec![event],
+                events: vec![event].into(),
                 permissions: permissions.clone(),
-                parameters: vec![parameter],
+                parameters: vec![parameter].into(),
                 invokes: interface_ids.clone(),
                 host_profile: None,
                 services_profile,
@@ -779,7 +878,7 @@ impl ReleaseCatalog {
             kernel,
             commitment_profile,
             services_profile,
-            installed_storage: installed,
+            installed_storage: installed.into_vec(),
             active: sorted(active),
             bindings: interfaces
                 .iter()
@@ -823,9 +922,19 @@ impl ReleaseCatalog {
                 || addition.module == additions::RUNTIME_RETIREMENT.module
                 || addition.module == additions::IVM_C10.module
                 || addition.module == additions::KAGEMUSHA_SPARTAN.module
+                || addition.module == additions::STOCK_REPLAY.module
+                || addition.module == additions::KAGEMUSHA_REDEMPTION.module
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
+                || addition.module == additions::SCCP_RISK.module
+                || addition.module == additions::KAIGI_SESSIONS.module
+                || addition.module == additions::NPOS_ELECTION.module
+                || addition.module == additions::INROU_WATERMARKS.module
+                || addition.module == additions::CITIZEN_REFERENDA.module
+                || addition.module == additions::PRIVATE_SWAP.module
+                || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
+                || addition.module == additions::SORAFS_RELIABILITY.module
                 || addition.module == additions::CONTRACT_LIFECYCLE.module;
             let (storage_dependencies, interface_dependencies) = if addition.module
                 == additions::NATIVE_GAME_CAPTURE.module
@@ -900,6 +1009,13 @@ impl ReleaseCatalog {
         super::restricted_dataspace_read::compile(&mut catalog)?;
         // Before the services additions, which compose every native implementation of a family.
         super::multisig_registration::compile(&mut catalog)?;
+        super::sorafs_reliability::compile(&mut catalog)?;
+        catalog.compile_sccp_risk()?;
+        catalog.compile_kaigi_sessions()?;
+        catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
+        catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
+        catalog.compile_citizen_referenda()?;
+        catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
         flatten(
@@ -918,9 +1034,11 @@ impl ReleaseCatalog {
         catalog.publish(iroha_data_model::runtime::keyed_state::adoption_kernel(
             &catalog.keyed_storage,
         ))?;
-        catalog.publish(super::keyed_state::descriptor())?;
-        catalog.publish(super::state_row_permission::descriptor())?;
+        let profile = catalog.publish(super::keyed_state::descriptor())?;
+        let permission = catalog.publish(super::state_row_permission::descriptor())?;
+        catalog.keyed_genesis = Some(catalog.compile_keyed_genesis(profile, permission)?);
         catalog.publish(super::state_scope_permission::descriptor())?;
+        catalog.publish(super::soracloud_service_permission::descriptor())?;
         catalog.publish(super::content_publish_permission::descriptor())?;
         catalog.compile_deferred_consent()?;
         catalog.compile_runtime_lifecycle_after_deferred()?;
@@ -929,7 +1047,10 @@ impl ReleaseCatalog {
         catalog.compile_deferred_consent()?;
         catalog.compile_runtime_lifecycle_after_native_escrow()?;
         catalog.compile_native_amx_capture()?;
-        catalog.compile_runtime_lifecycle_after_native_amx()?;
+        // AMX is independent of consent and escrow. Compile their reverse
+        // transitions too, before the game and contract profiles inherit them.
+        catalog.compile_deferred_consent()?;
+        catalog.compile_native_escrow_capture()?;
         catalog.compile_native_game_capture()?;
         catalog.compile_runtime_lifecycle_after_native_game()?;
         catalog.compile_contract_lifecycle()?;
@@ -938,6 +1059,7 @@ impl ReleaseCatalog {
         // Before Spartan, which composes every native ledger owner: a root that activated the
         // anonymous Parliament family can still draft the Spartan addition.
         catalog.compile_parliament_anonymous()?;
+        catalog.compose_c10_after_parliament()?;
         catalog.compile_kagemusha_spartan()?;
         catalog.compile_child_admin()?;
         // A signed child foundation must be able to add retirement after its
@@ -946,9 +1068,74 @@ impl ReleaseCatalog {
         catalog.compile_generic_carriers()?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
+        super::sorafs_reliability::compile(&mut catalog)?;
+        catalog.compile_sccp_risk()?;
+        catalog.compile_kaigi_sessions()?;
+        catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
+        catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
+        catalog.compile_citizen_referenda()?;
+        catalog.compile_private_settlement_padding()?;
+        // A signed child starts with its own administrator service. Index AMX
+        // over those and all other compiled owners before Stock projects them
+        // onto migrated storage. This does not change either founding recipe.
+        catalog.compile_native_amx_capture()?;
+        catalog.compile_stock_replay()?;
         catalog.publish_migrations(migrations)?;
+        catalog.publish_sccp_profiles(
+            &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
+        )?;
+        catalog.compile_global_foundations()?;
+        catalog.memo = None;
 
         Ok(catalog)
+    }
+
+    /// A closed, compiled recipe for a fresh keyed universal root. Selecting it at
+    /// genesis requires separately authenticated founding authority.
+    ///
+    /// # Errors
+    /// The catalog has no compiled keyed foundation.
+    pub fn keyed_genesis_foundation(&self) -> Result<&KeyedGenesisFoundation, CatalogError> {
+        self.keyed_genesis
+            .as_ref()
+            .ok_or_else(|| CatalogError::Addition {
+                module: iroha_data_model::runtime::keyed_state::PROFILE_NAME.to_owned(),
+                reason: "missing compiled keyed genesis foundation".into(),
+            })
+    }
+
+    fn compile_keyed_genesis(
+        &self,
+        profile: DefinitionId,
+        permission: DefinitionId,
+    ) -> Result<KeyedGenesisFoundation, CatalogError> {
+        let mut selection = self.baseline.clone();
+        super::keyed_state::select_genesis_owners(
+            &mut selection,
+            profile,
+            permission,
+            &self.keyed_storage,
+        );
+        let definition_ids: Vec<DefinitionId> = sorted(
+            [
+                selection.kernel,
+                selection.services_profile,
+                selection.commitment_profile,
+            ]
+            .into_iter()
+            .chain(selection.active.iter().copied())
+            .chain(selection.installed_storage.iter().copied())
+            .collect(),
+        );
+        selection.check_closure(&GenesisDefinitionLookup {
+            catalog: self,
+            ids: &definition_ids,
+        })?;
+        Ok(KeyedGenesisFoundation {
+            selection_id: selection.id()?,
+            selection,
+            definition_ids,
+        })
     }
 
     /// Publish one migration definition per migration of `migrations` and execution services
@@ -988,7 +1175,7 @@ impl ReleaseCatalog {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()
-                    .map(sorted)
+                    .map(sorted::<DefinitionIds>)
             };
             let (from, to) = (storage(migration.from)?, storage(migration.to)?);
             if from.len() != migration.from.len()
@@ -1017,7 +1204,7 @@ impl ReleaseCatalog {
                         code: ImplementationCodeV1::Native {
                             module: module.into(),
                             // This first access contract belongs to new native migration
-                            // definitions only; no production migration is installed or compiled.
+                            // definitions only. Publishing one installs no storage.
                             reference_closure: addition_digest(
                                 module,
                                 &[b"migration", migration.code.access_contract()],
@@ -1107,6 +1294,21 @@ impl ReleaseCatalog {
             reason,
         };
         let (migration, descriptor) = self.migration_definition(module, current)?;
+        if module == super::stock_replay::MIGRATION
+            && (!self.stock.owners.contains_key(&current.services_profile)
+                || !additions::RUNTIME_LIFECYCLE.storage.iter().all(|field| {
+                    self.world_storage
+                        .get(field.field())
+                        .is_some_and(|id| current.installed_storage.binary_search(id).is_ok())
+                }))
+        {
+            return Err(fail("Stock migration requires the selected lifecycle tables and a compiled cutover owner".into()));
+        }
+        if matches!(step, MigrationStep::CutOver | MigrationStep::Retire)
+            && current.active.binary_search(&migration).is_err()
+        {
+            return Err(fail("the migration is not active on this root".to_owned()));
+        }
         let mut successor = current.clone();
         let mut publish = Vec::new();
         let mut transitions = Vec::new();
@@ -1118,7 +1320,7 @@ impl ReleaseCatalog {
                     .copied()
                     .filter(|storage| current.installed_storage.binary_search(storage).is_err())
                     .collect();
-                publish = sorted(
+                publish = sorted::<Vec<DefinitionId>>(
                     install
                         .iter()
                         .copied()
@@ -1153,6 +1355,9 @@ impl ReleaseCatalog {
                     restriction: RestrictionKindV1::CompletionOnly.at(effective_height),
                 });
                 successor.restrictions.sort_by_key(|entry| entry.definition);
+                if module == super::stock_replay::MIGRATION {
+                    publish = self.stock_cutover(&mut successor, &mut transitions, published)?;
+                }
             }
             MigrationStep::Retire => {
                 transitions.extend(
@@ -1253,7 +1458,7 @@ impl ReleaseCatalog {
                     wire_id: (*wire_id).to_owned(),
                     payload: SchemaV1::Codec(format!("norito:{payload}@{}", shared.layout)),
                     rejection_codes: Vec::new(),
-                    events: vec![shared.event],
+                    events: vec![shared.event].into(),
                     metering_class: BASELINE_METERING.into(),
                     contract_statement: addition_digest(
                         module,
@@ -1272,7 +1477,7 @@ impl ReleaseCatalog {
             rebinds.insert(*wire_id, *interface);
         }
 
-        let touched = sorted(
+        let touched: DefinitionIds = sorted(
             storage_so_far
                 .iter()
                 .chain(storage.values())
@@ -1295,9 +1500,9 @@ impl ReleaseCatalog {
                 reads: touched.clone(),
                 writes: touched.clone(),
                 scans: touched,
-                events: vec![shared.event],
+                events: vec![shared.event].into(),
                 permissions: shared.permissions.clone(),
-                parameters: vec![shared.parameter],
+                parameters: vec![shared.parameter].into(),
                 invokes: sorted(
                     interfaces_so_far
                         .values()
@@ -1364,6 +1569,27 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module.starts_with(sccp::PREFIX) {
+            return self.sccp_activation(
+                module,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
+        if module == additions::STOCK_REPLAY.module {
+            return self.migration_step(
+                super::stock_replay::MIGRATION,
+                MigrationStep::CutOver,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module == additions::PARLIAMENT_ANONYMOUS.module {
             return self.draft_parliament_anonymous(
                 current,
@@ -1476,6 +1702,21 @@ impl ReleaseCatalog {
             .ok_or_else(|| fail("not an addition of this release".to_owned()))?;
         let addition = if module == additions::KAGEMUSHA_SPARTAN.module {
             self.spartan_for_selection(current)?
+        } else if module == additions::SCCP_RISK.module {
+            self.sccp_risk_for(current)?
+        } else if module == additions::KAIGI_SESSIONS.module {
+            self.kaigi_sessions_for(current)?
+        } else if module == additions::NPOS_ELECTION.module {
+            self.single_rebind_for(current, additions::NPOS_ELECTION)?
+        } else if module == additions::INROU_WATERMARKS.module {
+            self.single_rebind_for(current, additions::INROU_WATERMARKS)?
+        } else if module == additions::CITIZEN_REFERENDA.module {
+            self.citizen_referenda_for(current)?
+        } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
+            self.padding_for(current)?
+        } else if module == additions::SORAFS_RELIABILITY.module {
+            selected_addition = super::sorafs_reliability::for_selection(self, current)?;
+            &selected_addition
         } else if module == additions::RESTRICTED_DATASPACE_READ.module {
             selected_addition = super::restricted_dataspace_read::for_selection(self, current)?;
             &selected_addition
@@ -1545,7 +1786,23 @@ impl ReleaseCatalog {
 
         let predecessor_wire = if module == additions::RESTRICTED_DATASPACE_READ.module {
             Some("iroha.grant")
-        } else if module == additions::KAGEMUSHA_SPARTAN.module {
+        } else if module == additions::SCCP_RISK.module {
+            Some(additions::SCCP_RISK.rebinds[0])
+        } else if module == additions::KAIGI_SESSIONS.module {
+            Some(additions::KAIGI_SESSIONS.rebinds[0])
+        } else if module == additions::NPOS_ELECTION.module {
+            Some(additions::NPOS_ELECTION.rebinds[0])
+        } else if module == additions::INROU_WATERMARKS.module {
+            Some(additions::INROU_WATERMARKS.rebinds[0])
+        } else if module == additions::CITIZEN_REFERENDA.module {
+            Some(additions::CITIZEN_REFERENDA.rebinds[0])
+        } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
+            Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
+        } else if module == additions::SORAFS_RELIABILITY.module {
+            Some(additions::SORAFS_RELIABILITY.rebinds[0])
+        } else if module == additions::KAGEMUSHA_SPARTAN.module
+            || module == additions::KAGEMUSHA_REDEMPTION.module
+        {
             Some(iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID)
         } else if module == additions::MULTISIG_REGISTRATION.module {
             Some(iroha_data_model::isi::CustomInstruction::WIRE_ID)
@@ -1728,6 +1985,27 @@ impl ReleaseCatalog {
             let id = self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
             replacements.insert(binding.implementation, id);
         }
+        // The SCCP verifier is an active hook with no instruction binding.
+        for id in self.selected_sccp_verifiers(current) {
+            if current
+                .restrictions
+                .iter()
+                .any(|entry| entry.definition == id)
+            {
+                return Err(CatalogError::UnsupportedServices(id));
+            }
+            let Some(DefinitionDescriptorV1::Implementation(mut hook)) =
+                self.definitions.get(&id).cloned()
+            else {
+                return Err(CatalogError::UnsupportedServices(id));
+            };
+            hook.services_profile = services;
+            let replacement = DefinitionDescriptorV1::Implementation(hook).id()?;
+            if !self.definitions.contains_key(&replacement) {
+                return Err(CatalogError::UnsupportedServices(replacement));
+            }
+            replacements.insert(id, replacement);
+        }
         for active in &mut successor.active {
             if let Some(replacement) = replacements.get(active) {
                 *active = *replacement;
@@ -1798,6 +2076,7 @@ impl ReleaseCatalog {
         .chain(selection.installed_storage.iter().copied())
         .chain(selection.active.iter().copied())
         .find(|id| !self.executes_definition(id))
+        .or_else(|| self.unsupported_stock(selection))
     }
 }
 

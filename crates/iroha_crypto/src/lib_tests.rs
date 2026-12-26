@@ -94,7 +94,8 @@ mod tests {
     fn seeded_ml_dsa_secret(seed: &[u8]) -> (PublicKey, MlDsaSecretKey) {
         let (public, private) =
             mldsa_seed::derivation::keypair_from_seed(MlDsaParameters::Dsa65, seed)
-                .expect("seeded ML-DSA keypair");
+                .expect("seeded ML-DSA keypair")
+                .into_parts();
         let raw_secret = <[u8; 4032]>::try_from(private.to_bytes().1.as_slice())
             .expect("valid ML-DSA secret bytes");
         (
@@ -900,7 +901,8 @@ mod tests {
         use crate::mldsa_seed::derivation as seeded;
         let (public, private) =
             seeded::keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa:strong-count")
-                .expect("seeded ML-DSA keypair");
+                .expect("seeded ML-DSA keypair")
+                .into_parts();
         let raw_secret = <[u8; 4032]>::try_from(private.to_bytes().1.as_slice())
             .expect("valid ML-DSA secret bytes");
         let key = MlDsaSecretKey::from_bytes(MlDsaParameters::Dsa65, &raw_secret).unwrap();
@@ -926,7 +928,8 @@ mod tests {
             MlDsaParameters::Dsa65,
             b"iroha:ml-dsa:volatile-secret-zeroization",
         )
-        .expect("seeded ML-DSA keypair");
+        .expect("seeded ML-DSA keypair")
+        .into_parts();
         let mut raw_secret = <[u8; 4032]>::try_from(private.to_bytes().1.as_slice())
             .expect("valid ML-DSA secret bytes");
         assert!(raw_secret.as_slice().iter().any(|byte| *byte != 0));
@@ -980,7 +983,8 @@ mod tests {
         use crate::mldsa_seed::derivation as seeded;
         let (public, private) =
             seeded::keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa:from-bytes-scrub")
-                .expect("seeded ML-DSA keypair");
+                .expect("seeded ML-DSA keypair")
+                .into_parts();
         let private_bytes = Zeroizing::new(private.to_bytes().1);
         let parsed = PrivateKey::from_bytes(Algorithm::MlDsa, private_bytes.as_slice())
             .expect("parse ML-DSA private key");
@@ -989,6 +993,111 @@ mod tests {
         signature
             .verify(&public, message)
             .expect("parsed ML-DSA private key signs");
+    }
+    #[test]
+    #[cfg(feature = "pqc")]
+    fn ml_dsa_generated_and_imported_keys_share_the_checked_signing_path() {
+        let context = b"iroha:ml-dsa:adapter";
+        let message = b"bound message";
+        let coins = || {
+            soranet_pq::deterministic_chacha20_rng(
+                soranet_pq::HedgedRngSeed::from_entropy([0x64; 32]),
+                context,
+            )
+        };
+        for parameters in [MlDsaParameters::Dsa65, MlDsaParameters::Dsa87] {
+            let algorithm = parameters.algorithm();
+            reset_public_key_validation_call_count();
+            let generated = checked_seed_keypair(&[0x56; 32], algorithm);
+            assert_eq!(public_key_validation_call_count(), 1);
+
+            let secret = Zeroizing::new(generated.private_key().to_bytes().1);
+            reset_public_key_validation_call_count();
+            let imported = PrivateKey::from_bytes(algorithm, &secret).expect("import");
+            assert_eq!(public_key_validation_call_count(), 1);
+            assert_eq!(&imported, generated.private_key());
+
+            reset_public_key_validation_call_count();
+            let signature = Signature::try_new_mldsa_with_context_and_hedged_rng(
+                &imported,
+                context,
+                message,
+                &mut coins(),
+            )
+            .expect("sign with imported key");
+            let _fresh = checked_signature(generated.private_key(), message);
+            assert_eq!(
+                public_key_validation_call_count(),
+                0,
+                "signing reparsed the key"
+            );
+            let expected = soranet_pq::sign_mldsa(
+                parameters.backend(),
+                &secret,
+                context,
+                message,
+                &mut coins(),
+            )
+            .expect("backend signature");
+            assert_eq!(signature.payload(), expected.as_bytes());
+
+            let other = checked_seed_keypair(&[0x57; 32], algorithm);
+            assert_eq!(
+                KeyPair::new(other.public_key().clone(), imported.clone()),
+                Err(Error::KeyGen("Key pair mismatch".to_owned()))
+            );
+            assert_eq!(
+                KeyPair::new(generated.public_key().clone(), imported),
+                Ok(generated)
+            );
+        }
+    }
+    #[test]
+    #[cfg(feature = "pqc")]
+    fn ml_dsa_rejects_consistent_secret_with_all_zero_public_key() {
+        // With rho, s1 and s2 zero, both halves of t are zero. ML-DSA-65
+        // encodes zero as 4 in each eta nibble and 4096 in each 13-bit t0.
+        let mut secret = Zeroizing::new(vec![0u8; ML_DSA_65_SECRET_KEY_BYTES]);
+        let public = [0u8; ML_DSA_65_PUBLIC_KEY_BYTES];
+        xof::shake256_into(&[&public], &mut secret[64..128]);
+        let (eta, t0) = secret[128..].split_at_mut((5 + 6) * 128);
+        eta.fill(0x44);
+        for bit in (12..t0.len() * 8).step_by(13) {
+            t0[bit / 8] |= 1 << (bit % 8);
+        }
+        let parameters = MlDsaParameters::Dsa65;
+        let recovered = soranet_pq::mldsa_public_key_from_secret_key(parameters.backend(), &secret)
+            .expect("internally consistent encoding");
+        assert_eq!(recovered, public);
+        let expected = "Key generation failed. invalid ML-DSA public key: all-zero material";
+        assert_eq!(
+            PrivateKey::from_bytes(parameters.algorithm(), &secret),
+            Err(ParseError::Invalid(expected.to_owned()))
+        );
+        let invalid = MlDsaSecretKey::copy_validated(parameters, &secret).expect("fixed length");
+        assert_eq!(
+            invalid.try_sign_with_rng(b"test", &mut FailingTryRng),
+            Err(Error::Signing(expected.to_owned()))
+        );
+    }
+    #[test]
+    #[cfg(feature = "pqc")]
+    fn ml_dsa_internal_key_errors_precede_context_and_entropy_errors() {
+        let parameters = MlDsaParameters::Dsa87;
+        let pair = checked_seed_keypair(&[0x43; 32], parameters.algorithm());
+        let mut bytes = Zeroizing::new(pair.private_key().to_bytes().1);
+        bytes[64] ^= 1; // Corrupt the hash of the public key.
+        let invalid = MlDsaSecretKey::copy_validated(parameters, &bytes).expect("fixed length");
+        let expected = invalid
+            .public_key()
+            .expect_err("invalid public hash")
+            .to_string();
+        for context in [&[][..], &[0; 256][..]] {
+            assert_eq!(
+                invalid.try_sign_with_context_and_rng(context, b"test", &mut FailingTryRng),
+                Err(Error::Signing(expected.clone()))
+            );
+        }
     }
     #[test]
     #[cfg(feature = "pqc")]
@@ -1008,7 +1117,8 @@ mod tests {
         use crate::mldsa_seed::derivation as seeded;
         let (_, private) =
             seeded::keypair_from_seed(MlDsaParameters::Dsa65, b"iroha:ml-dsa:strict-secret-parse")
-                .expect("seeded ML-DSA keypair");
+                .expect("seeded ML-DSA keypair")
+                .into_parts();
         let mut private_bytes = private.to_bytes().1;
         let last = private_bytes
             .last_mut()
@@ -1742,6 +1852,30 @@ mod tests {
                 validate_public_key_structural_envelope(Algorithm::Sm2, &wrong_sec1_tag).is_err()
             );
         }
+    }
+    #[test]
+    fn public_structure_check_is_the_structural_envelope_and_decodes_nothing() {
+        let mut secp_uncompressed = vec![1; 33];
+        secp_uncompressed[0] = 0x04;
+        let cases: [(Algorithm, Vec<u8>); 6] = [
+            (Algorithm::Ed25519, vec![1; 32]),
+            (Algorithm::Ed25519, vec![0; 32]),
+            (Algorithm::Ed25519, vec![1; 31]),
+            (Algorithm::Secp256k1, secp_uncompressed),
+            (Algorithm::BlsNormal, vec![1; 48]),
+            (Algorithm::MlDsa87, vec![1; ML_DSA_87_PUBLIC_KEY_BYTES]),
+        ];
+        for (algorithm, payload) in cases {
+            assert_eq!(
+                validate_public_key_structure(algorithm, &payload),
+                validate_public_key_structural_envelope(algorithm, &payload),
+                "{algorithm:?} with {} bytes",
+                payload.len()
+            );
+        }
+        // No point is decoded: any 32 non-zero bytes have the Ed25519 structure.
+        assert!(validate_public_key_structure(Algorithm::Ed25519, &[1; 32]).is_ok());
+        assert!(validate_public_key_structure(Algorithm::Ed25519, &[0; 32]).is_err());
     }
     #[test]
     fn public_key_compact_to_full_rejects_malformed_state_without_panic() {

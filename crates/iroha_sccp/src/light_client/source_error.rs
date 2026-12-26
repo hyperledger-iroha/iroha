@@ -21,6 +21,7 @@ impl SccpLcError {
             | Self::UnexpectedLightClientState { .. }
             | Self::Frozen(_)
             | Self::InvalidParams(_)
+            | Self::CheckpointStrideChangeRequiresFreeze
             | Self::UnknownSigningSet { .. }
             | Self::StaleSigningSet { .. }
             | Self::ForkBeyondSupported { .. }
@@ -164,6 +165,7 @@ mod tests {
         }
         let negative = [
             SccpLcError::Frozen(SccpNetworkV1::TonMainnet),
+            SccpLcError::CheckpointStrideChangeRequiresFreeze,
             SccpLcError::UnknownCheckpoint { source_height: 7 },
             SccpLcError::UnknownSigningSet { set_id: 7 },
             SccpLcError::StaleSigningSet {

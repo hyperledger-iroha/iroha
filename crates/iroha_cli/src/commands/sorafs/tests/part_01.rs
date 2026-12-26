@@ -1,5 +1,54 @@
 include!("../../sorafs_nonce_rng_tests.rs");
 test_items! {
+    fn strict_fetch_refuses_before_resolving_a_storage_ticket() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser, Debug)]
+        struct Parser {
+            #[command(flatten)]
+            fetch: FetchArgs,
+        }
+
+        let mut context = TestContext::new();
+        let ticket = "ab".repeat(32);
+        let fixture: Value = norito::json::from_str(include_str!(
+            "../../../../../../fixtures/sdk/sorafs_transport_admission_v1.json"
+        ))
+        .expect("shared transport admission fixture");
+        let refused: Vec<_> = fixture["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .filter(|case| case["admitted"].as_bool() == Some(false))
+            .collect();
+        assert!(!refused.is_empty());
+        for case in refused {
+            let mut arguments = vec![
+                "sorafs-fetch-test".to_owned(),
+                "--storage-ticket".to_owned(),
+                ticket.clone(),
+                "--torii-url=invalid-url".to_owned(),
+                "--gateway-provider=name=relay".to_owned(),
+            ];
+            for (name, flag) in [
+                ("transport_policy", "--transport-policy"),
+                ("transport_policy_override", "--transport-policy-override"),
+                ("write_mode", "--write-mode"),
+            ] {
+                if let Some(value) = case.get(name).and_then(Value::as_str) {
+                    arguments.push(format!("{flag}={value}"));
+                }
+            }
+            let parsed = Parser::try_parse_from(arguments).expect("strict fetch flags");
+            let error = parsed.fetch.run(&mut context).expect_err("strict transport unavailable");
+            assert!(matches!(
+                error.downcast_ref::<sorafs_orchestrator::OrchestratorError>(),
+                Some(sorafs_orchestrator::OrchestratorError::EstablishedRouteRequired)
+            ));
+        }
+        assert!(context.printed.is_empty());
+    }
+
     fn persisted_guard_cache_requires_a_key_and_enforces_the_file_bound() {
         let temporary = TempDir::new().expect("temporary directory");
         let cache = temporary.path().join("guards.norito");
@@ -806,7 +855,7 @@ fn sample_guard_directory_snapshot_bytes() -> Vec<u8> {
             tls_server_name: "pq.guard".to_string(),
             tls_spki_sha256: [0xA5; 32],
             priority: 0,
-            tags: vec![EndpointTag::NoritoStream.as_label().to_string()],
+            tags: vec![iroha_crypto::soranet::certificate::PRIVATE_READ_ENDPOINT_TAG.to_owned()],
         }],
         capability_flags: RelayCapabilityFlagsV1::new(
             CapabilityToggle::Enabled,
@@ -894,6 +943,9 @@ impl TestContext {
     }
     pub(super) fn outputs(&self) -> &[String] {
         &self.printed
+    }
+    pub(super) fn config_mut(&mut self) -> &mut Config {
+        &mut self.cfg
     }
 }
 #[test]
@@ -985,58 +1037,29 @@ fn log_daemon_summary_emits_json_in_json_mode() {
     assert_eq!(ctx.printed, vec!["json"]);
 }
 }
-fn sample_reward_config_json() -> norito::json::Value {
-    let mut policy = norito::json::Map::new();
-    policy.insert(
-        "minimum_exit_bond".to_string(),
-        norito::json::Value::String("1000".to_string()),
-    );
-    policy.insert(
-        "bond_asset_id".to_string(),
-        norito::json::Value::String(xor_asset_id().to_string()),
-    );
-    policy.insert(
-        "uptime_floor_per_mille".to_string(),
-        norito::json::Value::Number(900u64.into()),
-    );
-    policy.insert(
-        "slash_penalty_basis_points".to_string(),
-        norito::json::Value::Number(250u64.into()),
-    );
-    policy.insert(
-        "activation_grace_epochs".to_string(),
-        norito::json::Value::Number(0u64.into()),
-    );
-    let mut root = norito::json::Map::new();
-    root.insert("policy".to_string(), norito::json::Value::Object(policy));
-    root.insert(
-        "base_reward".to_string(),
-        norito::json::Value::String("100".to_string()),
-    );
-    root.insert(
-        "uptime_weight_per_mille".to_string(),
-        norito::json::Value::Number(500u64.into()),
-    );
-    root.insert(
-        "bandwidth_weight_per_mille".to_string(),
-        norito::json::Value::Number(500u64.into()),
-    );
-    root.insert(
-        "compliance_penalty_basis_points".to_string(),
-        norito::json::Value::Number(0u64.into()),
-    );
-    root.insert(
-        "bandwidth_target_bytes".to_string(),
-        norito::json::Value::Number(1_000u64.into()),
-    );
-    root.insert(
-        "budget_approval_id".to_string(),
-        norito::json::Value::String(sample_budget_id_hex()),
-    );
-    root.insert("metrics_log_path".to_string(), norito::json::Value::Null);
-    norito::json::Value::Object(root)
+pub(super) fn sample_reward_config() -> RewardConfig {
+    let routes = [
+        (0x21, 5_000, "relay-a"),
+        (0x43, 7_500, "relay-b"),
+        (0xab, 2_000, "beneficiary"),
+    ]
+    .into_iter()
+    .map(|(id, amount, account)| RelayPayoutRouteV1 {
+        first_epoch: 1,
+        last_epoch: 10,
+        bond: RelayBondLedgerEntryV1 {
+            relay_id: [id; 32],
+            ..sample_bond_entry(amount)
+        },
+        beneficiary: sample_account_id(account),
+    })
+    .collect();
+    reward_epoch_fixtures::reward_config(sample_account_id("treasury"), routes)
 }
-fn sample_bond_entry(amount: u32) -> RelayBondLedgerEntryV1 {
+fn sample_reward_config_json() -> norito::json::Value {
+    norito::json::to_value(&RewardConfigState::from(&sample_reward_config())).unwrap()
+}
+pub(super) fn sample_bond_entry(amount: u32) -> RelayBondLedgerEntryV1 {
     RelayBondLedgerEntryV1 {
         relay_id: [0xAB; 32],
         bonded_amount: Quantity::from(amount),
@@ -1045,7 +1068,7 @@ fn sample_bond_entry(amount: u32) -> RelayBondLedgerEntryV1 {
         exit_capable: true,
     }
 }
-fn sample_metrics() -> RelayEpochMetricsV1 {
+pub(super) fn sample_metrics() -> RelayEpochMetricsV1 {
     RelayEpochMetricsV1 {
         relay_id: [0xAB; 32],
         epoch: 7,
@@ -1087,7 +1110,6 @@ use std::os::unix::fs::MetadataExt as _;
     let output_dir = TempDir::new().expect("token output directory");
     let output_path = output_dir.path().join("admission.token");
     let args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret_file.path().to_path_buf(),
         issuer_public_key: None,
         issuer_public_hex: Some(public_hex.clone()),
@@ -1171,7 +1193,6 @@ fn handshake_token_issue_rejects_explicit_subsecond_timestamps() {
         .expect("write secret key");
     let output_dir = TempDir::new().expect("token output directory");
     let mut args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret_file.path().to_path_buf(),
         issuer_public_key: None,
         issuer_public_hex: Some(hex::encode(keypair.public_key())),
@@ -1210,7 +1231,6 @@ fn handshake_token_issue_floors_only_default_wall_clock_time() {
         .expect("write secret key");
     let output_dir = TempDir::new().expect("token output directory");
     let args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret_file.path().to_path_buf(),
         issuer_public_key: None,
         issuer_public_hex: Some(hex::encode(keypair.public_key())),
@@ -1248,7 +1268,6 @@ fn handshake_token_id_reports_expected_digest() {
     let public_hex = hex::encode(keypair.public_key());
     let output_dir = TempDir::new().expect("token output directory");
     let args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret_file.path().to_path_buf(),
         issuer_public_key: None,
         issuer_public_hex: Some(public_hex),
@@ -1321,6 +1340,10 @@ fn handshake_token_cli_rejects_secret_and_bearer_argv_inputs() {
     ])
     .expect_err("inline issuer secret must be unknown");
     assert_eq!(issue_error.kind(), clap::error::ErrorKind::UnknownArgument);
+    // Relays refuse every suite but ML-DSA-44, so there is nothing to choose.
+    let suite_error = Parser::try_parse_from(["token-test", "issue", "--suite", "mldsa65"])
+        .expect_err("a suite must be unknown");
+    assert_eq!(suite_error.kind(), clap::error::ErrorKind::UnknownArgument);
     let id_error = Parser::try_parse_from(["token-test", "id", "--token-hex", "00"])
         .expect_err("inline bearer token must be unknown");
     assert_eq!(id_error.kind(), clap::error::ErrorKind::UnknownArgument);

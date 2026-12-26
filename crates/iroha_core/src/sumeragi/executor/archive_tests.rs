@@ -1,12 +1,12 @@
 //! Current archive ownership after State publication, using genuine four-validator certificates.
 //!
-//! Archive failure retains an already committed decision; retry may capture it, but cannot execute or notify it twice.
+//! Authentication failures retain the committed decision. Provider capacity failures suspend only ingestion.
 use super::*;
 use crate::{
     query::{
         provider_ingest_finalized::{
-            ProviderIngestFinalizedArchiveBoundsV1, ProviderIngestFinalizedArchiveErrorV1,
-            ProviderIngestFinalizedArchiveInsertOutcomeV1,
+            ProviderIngestArchiveRecoveryV1, ProviderIngestFinalizedArchiveBoundsV1,
+            ProviderIngestFinalizedArchiveErrorV1, ProviderIngestFinalizedArchiveInsertOutcomeV1,
             ProviderIngestFinalizedArchiveRetentionApprovalRecordV1,
             ProviderIngestFinalizedArchiveRetentionAuthorityBindingV1,
             ProviderIngestFinalizedArchiveRetentionAuthorityExternalErrorV1,
@@ -296,16 +296,8 @@ fn hold_archive_completion(worker: &mut Worker<'_>, block: &AvailableBody, qc: &
         .unwrap()
         .root()
         .to_owned();
-    #[cfg(not(windows))]
-    let hidden = root.with_extension("temporarily-unavailable");
-    #[cfg(not(windows))]
-    std::fs::rename(&root, &hidden).unwrap();
-    #[cfg(windows)]
-    let unavailable = NativeArchiveUnavailable::new(&root);
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&root);
     let error = worker.commit(block, qc).unwrap_err();
-    #[cfg(not(windows))]
-    std::fs::rename(&hidden, &root).unwrap();
-    #[cfg(windows)]
     unavailable.restore();
     assert!(
         error
@@ -343,7 +335,7 @@ fn assert_pending_archive_owner(
     events: &mut tokio::sync::broadcast::Receiver<EventBox>,
 ) -> usize {
     let pending = worker.pending_commit.as_ref().unwrap();
-    let event_count = pending.events.len();
+    let event_count = pending.event_count();
     assert!(event_count > 0);
     assert_eq!(
         pending.native_contexts.canonical_bytes().as_ptr() as usize,
@@ -623,9 +615,17 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     )
     .unwrap();
     queue.push(accepted, chain.state().view()).unwrap();
+    assert!(worker.live.as_ref().unwrap().publication_queue.is_none());
     worker.queue = Some(Clone::clone(&queue));
     assert!(queue.contains_entrypoint_hash(entry_hash));
     let original_contexts = prepare_and_append(&mut worker, &block, &qc);
+    let live = worker.live.as_ref().unwrap();
+    let PublicationPhase::Prepared { hashes, .. } = &live.phase else {
+        panic!("the queued input must have an admitted publication journal");
+    };
+    assert!(hashes.belongs_to(&worker.state.ivm_execution_budget()));
+    let original_hashes = hashes.as_slice().as_ptr();
+    let original_events = live.events.as_ptr();
     let staged = context.staging.get(&qc.block_hash).unwrap();
     assert!(
         staged
@@ -647,15 +647,27 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
         .map(TransactionEntrypoint::hash)
         .collect();
     assert!(!input_hashes.is_empty());
+    let refusal = chain
+        .state()
+        .with_publication_blocked_for_test(|| worker.commit(&block, &qc));
+    assert!(matches!(
+        refusal,
+        Err(PublicationError::Deferred(
+            PublicationDeferral::PublicationBusy(_)
+        ))
+    ));
+    assert!(queue.contains_entrypoint_hash(entry_hash));
+    assert_eq!(chain.state().committed_height(), 1);
+    let captured = &worker.live.as_ref().unwrap().publication_queue;
+    assert!(Arc::ptr_eq(captured.as_ref().unwrap(), &queue));
+    worker.queue = Some(Arc::new(Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time,
+    )));
     assert_eq!(provider.health_generation().unwrap(), provider_before);
     assert_eq!(reputation.health_generation().unwrap(), reputation_before);
     let root = reputation.root().to_owned();
-    #[cfg(not(windows))]
-    let hidden = root.with_extension("temporarily-unavailable");
-    #[cfg(not(windows))]
-    std::fs::rename(&root, &hidden).unwrap();
-    #[cfg(windows)]
-    let unavailable = NativeArchiveUnavailable::new(&root);
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&root);
     let error = worker.commit(&block, &qc).unwrap_err();
     assert!(
         error
@@ -663,7 +675,14 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
             .contains("reputation archive capture failed"),
         "{error}"
     );
-    let retained_events = worker.pending_commit.as_ref().unwrap().events.len();
+    let pending = worker.pending_commit.as_ref().unwrap();
+    let retained_events = pending.event_count();
+    assert_eq!(pending.events.as_ptr(), original_events);
+    assert_eq!(pending.hashes.as_slice().as_ptr(), original_hashes);
+    assert!(
+        Arc::ptr_eq(pending.queue.as_ref().unwrap(), &queue),
+        "State refusal must retain the original Queue for fee release and cleanup"
+    );
     assert!(retained_events > 0);
     assert_eq!(
         worker
@@ -685,7 +704,7 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     assert_eq!(worker.applied.0, 1);
     assert_eq!(worker.state.view().height(), 2);
     assert_eq!(worker.state.view().latest_block_hash(), Some(hash));
-    assert_eq!(worker.pending_commit.as_ref().unwrap().hashes, input_hashes);
+    assert_eq!(pending.hashes.as_slice(), input_hashes);
     assert!(
         queue.contains_entrypoint_hash(entry_hash),
         "archive failure cannot clean committed queue work"
@@ -703,11 +722,10 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
         worker.live.as_ref().unwrap().overlay.is_none(),
         "retry must not acquire another State overlay"
     );
-    #[cfg(not(windows))]
-    std::fs::rename(&hidden, &root).unwrap();
-    #[cfg(windows)]
     unavailable.restore();
     assert_eq!(reputation.health_generation().unwrap(), reputation_before);
+    // A new attachment cannot take over the old Queue's committed cleanup.
+    worker.queue = None;
     let completed = worker.commit(&block, &qc).unwrap();
     assert_eq!(worker.applied, (2, qc.block_hash));
     assert!(worker.pending_commit.is_none());
@@ -826,12 +844,7 @@ fn archive_attachment_captures_exact_tip_once_before_executor_work_and_survives_
     let executor = StateExecutor::spawn(context).unwrap();
     let reputation_root = reputation.root().to_owned();
     let reputation_bounds = reputation.bounds();
-    #[cfg(not(windows))]
-    let hidden_root = reputation_root.with_extension("temporarily-unavailable");
-    #[cfg(not(windows))]
-    std::fs::rename(&reputation_root, &hidden_root).unwrap();
-    #[cfg(windows)]
-    let unavailable = NativeArchiveUnavailable::new(&reputation_root);
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&reputation_root);
     assert!(
         executor
             .attach_finalized_archives(archives.clone())
@@ -840,9 +853,6 @@ fn archive_attachment_captures_exact_tip_once_before_executor_work_and_survives_
     let provider_generation = provider.health_generation().unwrap();
     assert_eq!(provider_generation, 1);
     assert_eq!(chain.state().view().height(), 1);
-    #[cfg(not(windows))]
-    std::fs::rename(&hidden_root, &reputation_root).unwrap();
-    #[cfg(windows)]
     unavailable.restore();
     executor
         .attach_finalized_archives(archives.clone())
@@ -1109,15 +1119,14 @@ fn provider_only_archives(
     (directory, provider, archives)
 }
 
-/// The full bound failure through the production commit path: at the bound the commit stays
-/// pending and this node cannot advance, until the retention worker's step frees capacity and the
-/// same retained commit completes without executing or notifying twice.
+/// The signed decision is acknowledged once, even before the retention worker
+/// frees room. No provider assignment is served across the gap.
 #[test]
-fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity() {
-    run(provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case);
+fn provider_archive_bound_suspends_ingest_without_holding_commit() {
+    run(provider_archive_bound_suspends_ingest_without_holding_commit_case);
 }
 
-fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case() {
+fn provider_archive_bound_suspends_ingest_without_holding_commit_case() {
     let mut chain = chain();
     let (_directory, provider, archives) = provider_only_archives(4);
     archives.capture(&chain.state().view()).unwrap();
@@ -1133,38 +1142,28 @@ fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case()
     context.applied_watch = Arc::new(crate::sumeragi::lanes::global::AppliedWatch::new(4, None));
     let mut worker = worker(&context, archives);
     let (block, qc) = super::publication_tests::executed(&chain, &mut worker);
-    let original = prepare_and_append(&mut worker, &block, &qc);
-
-    for _ in 0..2 {
-        let PublicationError::Retryable(reason) = worker.commit(&block, &qc).unwrap_err() else {
-            panic!("a full archive is a retained commit refusal, not a resource deferral");
-        };
-        assert!(
-            reason.contains("provider-ingest archive capture failed"),
-            "{reason}"
-        );
-        assert_eq!(
-            worker.applied.0, 4,
-            "this node cannot advance past the bound"
-        );
-        assert_eq!(worker.state.view().height(), 5);
-        assert_eq!(
-            worker
-                .pending_commit
-                .as_ref()
-                .unwrap()
-                .native_contexts
-                .canonical_bytes()
-                .as_ptr() as usize,
-            original
-        );
-        assert!(events.try_recv().is_err());
-    }
-
-    // What the worker's reader does on every tick. The archive is one behind the held commit.
-    let _ = provider
+    prepare_and_append(&mut worker, &block, &qc);
+    let completed = worker.commit(&block, &qc).unwrap();
+    assert!(worker.pending_commit.is_none());
+    assert_eq!(worker.applied, (5, qc.block_hash));
+    assert!(provider.capture_suspended());
+    let qualification = provider
         .qualify_against_certified_tip(&chain.state().view(), chain.kura(), 1)
         .unwrap();
+    assert_eq!(qualification.archive_tip().height, 4);
+    let provider_id = iroha_data_model::sorafs::capacity::ProviderId::new([0x11; 32]);
+    assert!(matches!(
+        provider.read_provider_page(qualification.archive_tip(), provider_id, None, 1),
+        Err(ProviderIngestFinalizedArchiveErrorV1::ArchiveUnavailable { .. })
+    ));
+    let mut recovery = ProviderIngestArchiveRecoveryV1::default();
+    assert!(recovery.retry(&provider, chain.state()).is_err());
+    assert!(provider.capture_suspended());
+    assert!(
+        events.try_recv().is_ok(),
+        "notifications precede archive recovery"
+    );
+    while events.try_recv().is_ok() {}
     let authority = SealedRetentionAuthority::default();
     let step = provider
         .reconcile_retention_once(
@@ -1183,14 +1182,11 @@ fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case()
         "the bound was reached, so the worker's step must free capacity: {step:?}"
     );
 
-    let completed = worker.commit(&block, &qc).unwrap();
-    assert!(worker.pending_commit.is_none());
-    assert_eq!(worker.applied, (5, qc.block_hash));
-    let mut emitted = 0;
-    while events.try_recv().is_ok() {
-        emitted += 1;
-    }
-    assert!(emitted > 0, "the retained notifications are published");
+    recovery.retry(&provider, chain.state()).unwrap();
+    assert!(!provider.capture_suspended());
+    provider
+        .read_provider_page(qualification.archive_tip(), provider_id, None, 1)
+        .unwrap();
     assert_eq!(
         worker.commit(&block, &qc).unwrap(),
         completed,
@@ -1205,7 +1201,7 @@ fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case()
 }
 
 /// A retention step and commit capture overlap at every height through several bound crossings,
-/// as they do in a node. Capture only ever sees a brief busy index, and no commit is lost.
+/// as they do in a node. Provider capture catches up after every compaction.
 #[test]
 fn provider_archive_retention_runs_beside_commit_capture_across_many_bounds() {
     run(provider_archive_retention_runs_beside_commit_capture_across_many_bounds_case);
@@ -1248,22 +1244,23 @@ fn provider_archive_retention_runs_beside_commit_capture_across_many_bounds_case
             let mut extra_steps = 0_u32;
             loop {
                 match archives.capture(&state.view()) {
-                    Ok(()) => break,
-                    // The driver retries these with the same retained commit.
-                    Err(PublicationError::Deferred(_)) => {}
-                    Err(PublicationError::Retryable(reason))
-                        if reason.contains("provider-ingest archive capture failed") =>
-                    {
-                        // At the bound with this height's step already over, the next step frees it.
-                        if retention.is_finished() && retention_step() {
-                            extra_steps += 1;
+                    Ok(()) if !provider.capture_suspended() => break,
+                    Ok(()) => {
+                        if retention.is_finished() {
+                            extra_steps += u32::from(retention_step());
+                            ProviderIngestArchiveRecoveryV1::default()
+                                .retry(&provider, &state)
+                                .unwrap();
+                            assert!(!provider.capture_suspended());
+                            break;
                         }
                     }
+                    Err(PublicationError::Deferred(_)) => {}
                     Err(error) => panic!("unexpected capture refusal: {error}"),
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "a retention step must free capacity for the retained commit"
+                    "a retention step must free capacity for provider capture"
                 );
                 std::thread::yield_now();
             }
@@ -1441,95 +1438,6 @@ fn binding_refuses_unpublished_execution_and_captures_the_published_tip_case() {
 }
 
 #[cfg(windows)]
-struct NativeArchiveUnavailable {
-    path: std::path::PathBuf,
-    identity: iroha_fs::FileIdentity,
-    original_acl: Vec<u8>,
-    restored: bool,
-}
-
-#[cfg(windows)]
-impl NativeArchiveUnavailable {
-    fn new(path: &std::path::Path) -> Self {
-        let identity = iroha_fs::FileMetadata::symlink_metadata(path)
-            .unwrap()
-            .identity();
-        let original_acl = native_archive_acl_snapshot(path);
-        let result = std::process::Command::new("icacls.exe")
-            .arg(path)
-            .args(["/grant", "*S-1-1-0:(W)"])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let guard = Self {
-            path: path.to_owned(),
-            identity,
-            original_acl,
-            restored: false,
-        };
-        assert_eq!(
-            iroha_fs::FileMetadata::symlink_metadata(path)
-                .unwrap()
-                .identity(),
-            identity
-        );
-        assert!(
-            iroha_fs::OwnerDirectory::open(path).is_err(),
-            "native fixture must actually revoke safe custody"
-        );
-        guard
-    }
-    fn restore(mut self) {
-        self.restore_inner();
-    }
-    fn restore_inner(&mut self) {
-        if self.restored {
-            return;
-        }
-        let result = std::process::Command::new("icacls.exe")
-            .arg(&self.path)
-            .args(["/remove:g", "*S-1-1-0"])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(
-            iroha_fs::FileMetadata::symlink_metadata(&self.path)
-                .unwrap()
-                .identity(),
-            self.identity
-        );
-        iroha_fs::OwnerDirectory::open(&self.path)
-            .unwrap()
-            .revalidate()
-            .unwrap();
-        assert_eq!(native_archive_acl_snapshot(&self.path), self.original_acl);
-        self.restored = true;
-    }
-}
-
-#[cfg(windows)]
-impl Drop for NativeArchiveUnavailable {
-    fn drop(&mut self) {
-        if !self.restored {
-            // Best-effort fixture restoration also runs when an assertion unwinds. Explicit
-            // restore above remains the asserted success path and checks original identity.
-            let _ = std::process::Command::new("icacls.exe")
-                .arg(&self.path)
-                .args(["/remove:g", "*S-1-1-0"])
-                .output();
-        }
-    }
-}
-
-#[cfg(windows)]
 fn native_archive_snapshot_bytes(path: &std::path::Path) -> Vec<u8> {
     use std::{
         io::Read as _,
@@ -1576,24 +1484,4 @@ fn native_archive_snapshot_bytes(path: &std::path::Path) -> Vec<u8> {
     );
     parent.revalidate().unwrap();
     bytes
-}
-
-#[cfg(windows)]
-fn native_archive_acl_snapshot(path: &std::path::Path) -> Vec<u8> {
-    let temporary = tempfile::tempdir().unwrap();
-    let output = temporary.path().join("directory-acl.txt");
-    let result = std::process::Command::new("icacls.exe")
-        .arg(path)
-        .arg("/save")
-        .arg(&output)
-        .arg("/q")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(std::fs::metadata(&output).unwrap().len() <= 65536);
-    std::fs::read(output).unwrap()
 }

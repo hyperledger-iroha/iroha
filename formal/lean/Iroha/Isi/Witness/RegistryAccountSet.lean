@@ -12,12 +12,13 @@ def noTreeCodec : TreeCodec :=
   ⟨0, fun _ _ => 0, fun _ => 0, fun _ => none, fun _ => false, fun _ => false⟩
 
 def retailCodec : Codec :=
-  ⟨⟨fun _ => alice, fun _ => none, fun _ => none⟩, noTreeCodec, fun _ _ => none, fun _ => none,
+  ⟨⟨fun _ => alice, fun _ => none⟩, noTreeCodec, fun _ _ => none, fun _ => none,
    fun _ => none, fun _ => 0, false, fun _ => false, fun _ => false⟩
 
 def retailTables : Tables :=
   ⟨0, 0, retailCodec, fun _ => none, fun _ => none, none, fun _ => false, fun _ => .absent, .absent,
-   fun _ => .absent, fun _ => .absent, fun _ => .absent, ⟨.absent, fun _ => .absent⟩⟩
+   fun _ => .absent, fun _ => .absent, fun _ => .absent, ⟨.absent, fun _ => .absent⟩,
+   ⟨none, fun _ => false, fun _ => 0⟩⟩
 
 def retailAcctWorld : World Retail.State :=
   ⟨aliceLedger, emptyAuthz, ⟨⟨⟨5, 3, none⟩, fun _ _ => none⟩, retailTables⟩⟩

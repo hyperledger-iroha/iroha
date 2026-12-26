@@ -4,22 +4,23 @@ use super::super::ivm_private_note::{
     IvmPrivateNoteInputWitnessV1, IvmPrivateNoteOutputWitnessV1, IvmPrivateNoteWitnessV1,
     PRIVATE_NOTE_TREE_DEPTH_V1, PRIVATE_PROGRAM_INSTRUCTION_COUNT_V1, PrivateInstructionV1,
     PrivateNotePlaintextV1, PrivateNoteRelationProfileV1, PrivateOpcodeV1, PrivateProgramV1,
-    derive_ivm_private_recipient_id_v1, derive_note_authority_v1,
+    derive_ivm_private_hybrid_recipient_id_v1, derive_note_authority_v1,
     derive_private_note_input_openings_commitment_v1, derive_private_program_id_v1,
     derive_profiled_input_commitment_v1, derive_profiled_output_commitment_v1,
     preflight_private_note_relation_with_profile_v1,
-    validate_ivm_private_wallet_encryption_opening_v1,
+    validate_ivm_private_hybrid_encryption_opening_v1,
 };
-use iroha_crypto::{Hash, HashOf};
+use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_data_model::{
     NetworkId,
-    account::AccountController,
+    account::{AccountId, MultisigPolicy, SignerPolicyError},
     asset::{AssetBalanceScope, AssetDefinitionId},
     block::BlockHeader,
     nexus::{
         PRIVATE_SETTLEMENT_INPUT_SLOTS_V1, PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1,
-        PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1, PrivateSettlementAuditNoteOpeningV1,
-        PrivateSettlementAuditPlaintextV1, PrivateSettlementProofIntentV1,
+        PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1, PricedSettlementIntentV1,
+        PrivateSettlementAuditNoteOpeningV1, PrivateSettlementAuditPlaintextV1,
+        PrivateSettlementBundleIdMaterialV1, PrivateSettlementProofIntentV1,
         PrivateSettlementProofStatementV1,
     },
     privacy::{
@@ -48,7 +49,18 @@ const SETTLEMENT_DUMMY_INPUT_MEMO_DOMAIN_V1: &[u8] =
     b"iroha.atomic-private-settlement.input.dummy.v1";
 
 /// Semantic descriptor for the settlement-only IVM relation binding.
-pub const ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-relation-v1:separate-from-transparent-amx:ivm-private-note-fixed-2-input-3-output:balanced-only:positive-input-membership-only:zero-valued-virtual-dummies-with-nonzero-authority-rho-blinding-and-path:input-openings=public-air-sha256-binding-of-exact-ordered-value-authority-rho-blinding-memo:payer=purpose-separated-fixed-input-controller-authorization:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms:reimbursement-success-fee-carriers=2:asset=salted-auditor-approved-pool-binding:public=canonical-manifest-intent-proof-binding+statement+genesis:post-proof-artifacts=manifest+committee-qc+carrier:successor=proof-statement-bound-root+epoch:successor-correctness=validator-derived-frontier";
+pub const ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-relation-v1:separate-from-transparent-amx:ivm-private-note-fixed-2-input-3-output:balanced-only:positive-input-membership-only:zero-valued-virtual-dummies-with-nonzero-authority-rho-blinding-and-path:input-openings=public-air-sha256-binding-of-exact-ordered-value-authority-rho-blinding-memo:payer=purpose-separated-fixed-input-controller-authorization:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms:reimbursement-success-fee-carriers=2:asset=salted-auditor-approved-pool-binding:public=canonical-manifest-intent-proof-binding+statement+genesis:post-proof-artifacts=manifest+committee-qc+carrier:anchor=retained-pool-root+epoch:successor=validator-appended-at-finalization";
+
+/// Semantic descriptor for the account-bridge variant of the settlement relation.
+///
+/// A leg whose statement carries `account_funding` is proved against the funding root,
+/// with its first input fixed to the funded commitment and its first output retiring
+/// that input's entire value to a verifier-derived authority. This descriptor replaces
+/// [`ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1`] in that leg's parameter and
+/// verifier digests; the proof-profile, schema and engine digests are shared. The
+/// statement content selects the relation deterministically: `account_funding` is a
+/// required field of every statement and binds the transaction intent.
+pub const ATOMIC_PRIVATE_SETTLEMENT_ACCOUNT_RELATION_DESCRIPTOR_V1: &[u8] = b"iroha.atomic-private-settlement.account-cohort.v1:fixed-unordered-global-assets:temporary-funded-input-sha256:full-128-bit-principal-copy:retirement-authority-sha256";
 
 /// Public, redacted failure at the settlement proof relation boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -218,33 +230,92 @@ fn synthetic_asset_v1() -> Result<AssetDefinitionId, AtomicPrivateSettlementRela
     Ok(AssetDefinitionId::derive_from_components(domain, name))
 }
 
-pub fn validate_public_binding_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+/// Closed set of pre-proof intents. Both the internal action and the outer
+/// transcript derive their binding from the same typed object. A caller cannot
+/// supply a digest, a projected ordinary identifier or post-proof artifacts.
+#[derive(Clone, Copy)]
+pub(super) enum LegIntentV1<'a> {
+    Ordinary(&'a PrivateSettlementProofIntentV1),
+    Priced(&'a PricedSettlementIntentV1),
+}
+
+impl<'a> From<&'a PrivateSettlementProofIntentV1> for LegIntentV1<'a> {
+    fn from(intent: &'a PrivateSettlementProofIntentV1) -> Self {
+        Self::Ordinary(intent)
+    }
+}
+
+impl<'a> LegIntentV1<'a> {
+    pub(super) fn validate(self) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+        let invalid = AtomicPrivateSettlementRelationErrorV1::InvalidManifest;
+        match self {
+            Self::Ordinary(intent) => intent.validate().map_err(|_| invalid),
+            Self::Priced(intent) => intent.validate().map_err(|_| invalid),
+        }
+    }
+
+    pub(super) fn material(self) -> &'a PrivateSettlementBundleIdMaterialV1 {
+        match self {
+            Self::Ordinary(intent) => &intent.material,
+            Self::Priced(intent) => &intent.material,
+        }
+    }
+
+    fn bundle_id(self) -> Hash {
+        match self {
+            Self::Ordinary(intent) => intent.bundle_id,
+            Self::Priced(intent) => intent.bundle_id.0,
+        }
+    }
+
+    pub(super) fn proof_binding_digest(self) -> Result<Hash, norito::Error> {
+        match self {
+            Self::Ordinary(intent) => intent.proof_binding_digest(),
+            Self::Priced(intent) => intent.proof_binding_digest(),
+        }
+    }
+}
+
+pub(super) fn validate_public_binding_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     canonical_genesis_hash: [u8; 32],
     current_height: u64,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    manifest
-        .validate()
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
+    let manifest = manifest.into();
+    manifest.validate()?;
     statement
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
     if canonical_genesis_hash.iter().all(|byte| *byte == 0)
-        || network_from_genesis_v1(canonical_genesis_hash) != manifest.network_id
-        || statement.network_id != manifest.network_id
+        || network_from_genesis_v1(canonical_genesis_hash) != manifest.material().network_id
+        || statement.network_id != manifest.material().network_id
     {
         return Err(AtomicPrivateSettlementRelationErrorV1::InvalidNetworkBinding);
     }
-    if current_height < manifest.authority_context_height || current_height > manifest.expiry_height
+    if current_height < manifest.material().authority_context_height
+        || current_height > manifest.material().expiry_height
     {
         return Err(AtomicPrivateSettlementRelationErrorV1::NotLive);
     }
+    validate_leg_terms_v1(manifest, statement)
+}
+
+/// The exact public terms shared by preparation and final verification.
+/// Preparation has no outputs or capsule yet. Verification also
+/// requires an independently valid statement and a live, trusted network.
+pub(super) fn validate_leg_terms_v1(
+    intent: LegIntentV1<'_>,
+    statement: &PrivateSettlementProofStatementV1,
+) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = intent.material();
     let leg = manifest
         .legs
         .get(usize::from(statement.leg_ordinal))
         .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
-    if statement.bundle_id != manifest.bundle_id
+    if (matches!(intent, LegIntentV1::Priced(_)) && statement.account_funding.is_some())
+        || statement.network_id != manifest.network_id
+        || statement.bundle_id != intent.bundle_id()
         || statement.route != leg.route
         || statement.authority_context_height != manifest.authority_context_height
         || statement.pool_id != leg.pool_id
@@ -266,13 +337,11 @@ pub fn validate_public_binding_v1(
 /// payer-change role to the exact leg, and slot two binds the private sponsor
 /// reimbursement terms selected by the public bundle.
 pub(super) fn atomic_private_settlement_output_memo_digests_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<[[u8; 32]; PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1], AtomicPrivateSettlementRelationErrorV1>
 {
-    manifest
-        .validate()
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
+    manifest.validate()?;
     statement
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
@@ -284,7 +353,7 @@ pub(super) fn atomic_private_settlement_output_memo_digests_v1_for_intent(
 /// The digest commits the bundle, leg, fixed slot index, and auditor-visible
 /// nonzero dummy domain without exposing that domain on the public plane.
 pub(super) fn atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     input_index: usize,
     dummy_domain: Hash,
@@ -293,7 +362,7 @@ pub(super) fn atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
 }
 
 pub(super) fn dummy_input_memo_from_bound_leg_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     leg_ordinal: u8,
     input_index: usize,
     dummy_domain: Hash,
@@ -301,7 +370,7 @@ pub(super) fn dummy_input_memo_from_bound_leg_v1(
     framed_digest_v1(
         SETTLEMENT_DUMMY_INPUT_MEMO_DOMAIN_V1,
         &[
-            manifest.bundle_id.as_ref(),
+            manifest.bundle_id().as_ref(),
             &[leg_ordinal],
             &u64::try_from(input_index)
                 .map_err(|_| AtomicPrivateSettlementRelationErrorV1::Invariant)?
@@ -322,10 +391,11 @@ fn context_digest_v1(
     Ok(digest)
 }
 
-pub fn internal_statement_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn internal_statement_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<IrohaIvmPrivateNoteStarkStatementV1, AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = manifest.into();
     let proof_binding_digest = manifest
         .proof_binding_digest()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::CanonicalEncoding)?;
@@ -339,17 +409,19 @@ pub fn internal_statement_v1(
         SETTLEMENT_PARAMETER_ID_DOMAIN_V1,
         &[PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1],
     )?;
+    let relation_descriptor = if statement.account_funding.is_some() {
+        ATOMIC_PRIVATE_SETTLEMENT_ACCOUNT_RELATION_DESCRIPTOR_V1
+    } else {
+        ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1
+    };
     let parameter_digest = context_digest_v1(
         SETTLEMENT_PARAMETER_DOMAIN_V1,
         &[
             PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1,
-            ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1,
+            relation_descriptor,
         ],
     )?;
-    let verifier_digest = context_digest_v1(
-        SETTLEMENT_VERIFIER_DOMAIN_V1,
-        &[ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1],
-    )?;
+    let verifier_digest = context_digest_v1(SETTLEMENT_VERIFIER_DOMAIN_V1, &[relation_descriptor])?;
     let schema_digest = context_digest_v1(
         SETTLEMENT_SCHEMA_DOMAIN_V1,
         &[PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1],
@@ -374,13 +446,15 @@ pub fn internal_statement_v1(
         pool_id: statement.pool_id,
         program_id: atomic_private_settlement_program_id_v1()?,
         action_digest: PrivacyActionDigestV1::new([0; 32]),
-        state_root: statement.old_root,
-        root_epoch: statement.old_epoch,
+        state_root: statement
+            .account_funding
+            .map_or(statement.anchor_root, |funding| funding.root),
+        root_epoch: statement.anchor_epoch,
         nullifiers: statement.nullifiers.clone(),
         output_commitments: statement.output_commitments.clone(),
         encrypted_outputs: statement.encrypted_outputs.clone(),
         value_balance: PrivacyValueBalanceV1::balanced(),
-        execution_epoch: statement.old_epoch,
+        execution_epoch: statement.anchor_epoch,
     };
     internal.action_digest = internal
         .computed_action_digest()
@@ -388,14 +462,28 @@ pub fn internal_statement_v1(
     Ok(internal)
 }
 
-pub fn relation_profile_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn relation_profile_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<PrivateNoteRelationProfileV1, AtomicPrivateSettlementRelationErrorV1> {
-    Ok(PrivateNoteRelationProfileV1::exact_three_output_balanced(
+    let manifest = manifest.into();
+    let profile = PrivateNoteRelationProfileV1::exact_three_output_balanced(
         atomic_private_settlement_output_memo_digests_v1_for_intent(manifest, statement)?,
         statement.audit_input_commitment,
-    ))
+    );
+    match statement.account_funding {
+        None => Ok(profile),
+        // The three-output profile always binds a principal; a refusal is a broken invariant.
+        Some(funding) => profile
+            .for_account_principal(
+                *funding.commitment.as_bytes(),
+                iroha_data_model::nexus::account_bridge::private_settlement_retired_authority_v1(
+                    statement.network_id,
+                    funding.retirement_nonce,
+                ),
+            )
+            .ok_or(AtomicPrivateSettlementRelationErrorV1::Invariant),
+    }
 }
 
 /// Commit the exact two auditor-visible input openings used by the proof.
@@ -456,14 +544,53 @@ pub fn atomic_private_settlement_audit_input_commitment_v1(
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
 }
 
-fn validate_audit_plaintext_against_statement_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn validate_audit_plaintext_against_statement_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     plaintext: &PrivateSettlementAuditPlaintextV1,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    plaintext
-        .validate_against_proof_intent(manifest)
+    let manifest = manifest.into();
+    match manifest {
+        LegIntentV1::Ordinary(intent) => plaintext.validate_against_proof_intent(intent),
+        LegIntentV1::Priced(intent) => {
+            // The priced identifier cannot be projected onto an ordinary intent.
+            // Bind the entire public statement to the validated priced terms,
+            // then use the same opening, authorization, asset, fee and
+            // reimbursement checks below. Only the sponsor is absent from the
+            // statement and must be compared directly with the intent.
+            manifest.validate()?;
+            validate_leg_terms_v1(manifest, statement)?;
+            if plaintext.account_batch.is_some()
+                || plaintext.network_id != statement.network_id
+                || plaintext.bundle_id != statement.bundle_id
+                || &plaintext.sponsor != intent.material.sponsor()
+            {
+                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
+            }
+            plaintext.validate()
+        }
+    }
+    .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+    let account_batch = plaintext
+        .account_batch
+        .as_ref()
+        .map(|batch| {
+            batch
+                .verify_principal(plaintext, manifest.material().legs.len())
+                .map(iroha_crypto::Hash::new)
+        })
+        .transpose()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+    if account_batch
+        != statement
+            .account_funding
+            .map(|funding| funding.batch_digest)
+        || statement.account_funding.is_some_and(|funding| {
+            plaintext.inputs.first().map(|note| note.commitment) != Some(funding.commitment)
+        })
+    {
+        return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
+    }
     let commitment = plaintext
         .commitment()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::CanonicalEncoding)?;
@@ -493,115 +620,150 @@ fn validate_audit_plaintext_against_statement_v1(
     Ok(())
 }
 
+/// Stage at which an audit account authorization is refused.
+///
+/// The stages follow `specs/account_id_commitment.md` section 6.2 (rows
+/// `PrivateSettlementAuditPayerAuthorizationV1` and
+/// `PrivateSettlementAuditViewKeyAuthorizationV1`). Every stage maps to
+/// [`AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial`]; the stage
+/// only lets tests prove that no signature is read before the account is bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuditAccountRefusalV1 {
+    /// The authorization body (or output role) is not the exact one the
+    /// plaintext requires.
+    Body,
+    /// The carried policy does not bind the account (protocol account, policy
+    /// presence or policy mismatch), or the single named key does not bind it.
+    Binding,
+    /// A single-key authorization does not carry exactly one entry, or multisig
+    /// entries are empty, unsorted or duplicated.
+    Shape,
+    /// A multisig entry names a key that is no member of the bound policy.
+    Membership,
+    /// A signature does not verify under its bound key.
+    Signature,
+    /// The approved multisig weight stays below the bound policy's threshold.
+    Weight,
+}
+
+/// Check one audit account authorization in the section 6.2 order.
+///
+/// `account_policy` is the authorization's `account_policy()` accessor, which
+/// binds the carried policy to `account`. The order is: binding; then for a
+/// single-key account exactly one entry whose key binds the account, then its
+/// signature; for a multisig account strictly sorted entries, every signer a
+/// member of the bound policy before any signature is verified, then every
+/// signature, then the weight threshold.
+fn check_audit_account_authorization_v1<E>(
+    account: &AccountId,
+    account_policy: Result<Option<&MultisigPolicy>, SignerPolicyError>,
+    entries: &[E],
+    signer: impl Fn(&E) -> &PublicKey,
+    signature_verifies: impl Fn(&E, &PublicKey) -> bool,
+) -> Result<(), AuditAccountRefusalV1> {
+    let Some(policy) = account_policy.map_err(|_| AuditAccountRefusalV1::Binding)? else {
+        let [entry] = entries else {
+            return Err(AuditAccountRefusalV1::Shape);
+        };
+        let key = account
+            .bind_signer_key(signer(entry))
+            .map_err(|_| AuditAccountRefusalV1::Binding)?;
+        return if signature_verifies(entry, key) {
+            Ok(())
+        } else {
+            Err(AuditAccountRefusalV1::Signature)
+        };
+    };
+    if entries.is_empty()
+        || entries
+            .windows(2)
+            .any(|pair| signer(&pair[0]) >= signer(&pair[1]))
+    {
+        return Err(AuditAccountRefusalV1::Shape);
+    }
+    let weights = entries
+        .iter()
+        .map(|entry| {
+            policy
+                .members()
+                .iter()
+                .find(|member| member.public_key() == signer(entry))
+                .map(|member| u32::from(member.weight()))
+                .ok_or(AuditAccountRefusalV1::Membership)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut approved_weight = 0_u32;
+    for (entry, weight) in entries.iter().zip(weights) {
+        if !signature_verifies(entry, signer(entry)) {
+            return Err(AuditAccountRefusalV1::Signature);
+        }
+        approved_weight = approved_weight
+            .checked_add(weight)
+            .ok_or(AuditAccountRefusalV1::Weight)?;
+    }
+    if approved_weight < u32::from(policy.threshold()) {
+        return Err(AuditAccountRefusalV1::Weight);
+    }
+    Ok(())
+}
+
+fn check_output_view_key_authorization_v1(
+    plaintext: &PrivateSettlementAuditPlaintextV1,
+    index: usize,
+) -> Result<(), AuditAccountRefusalV1> {
+    let output = &plaintext.outputs[index];
+    let expected_body = plaintext
+        .output_view_key_authorization_body(index)
+        .map_err(|_| AuditAccountRefusalV1::Body)?;
+    let authorization = &output.view_key_authorization;
+    if output.role != expected_body.role || authorization.body != expected_body {
+        return Err(AuditAccountRefusalV1::Body);
+    }
+    check_audit_account_authorization_v1(
+        &expected_body.authorized_account,
+        authorization.account_policy(),
+        &authorization.signatures,
+        |entry| &entry.signer,
+        |entry, key| entry.signature.verify(key, &expected_body).is_ok(),
+    )
+}
+
 fn validate_output_view_key_authorizations_v1(
     plaintext: &PrivateSettlementAuditPlaintextV1,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    for (index, output) in plaintext.outputs.iter().enumerate() {
-        let expected_body = plaintext
-            .output_view_key_authorization_body(index)
+    for index in 0..plaintext.outputs.len() {
+        check_output_view_key_authorization_v1(plaintext, index)
             .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-        let authorization = &output.view_key_authorization;
-        if output.role != expected_body.role || authorization.body != expected_body {
-            return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-        }
-        match expected_body.authorized_account.controller() {
-            AccountController::Single(signatory) => {
-                let [entry] = authorization.signatures.as_slice() else {
-                    return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-                };
-                if &entry.signer != signatory
-                    || entry.signature.verify(signatory, &expected_body).is_err()
-                {
-                    return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-                }
-            }
-            AccountController::Multisig(policy) => {
-                if authorization.signatures.is_empty()
-                    || authorization
-                        .signatures
-                        .windows(2)
-                        .any(|pair| pair[0].signer >= pair[1].signer)
-                {
-                    return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-                }
-                let mut approved_weight = 0_u32;
-                for entry in &authorization.signatures {
-                    let member = policy
-                        .members()
-                        .iter()
-                        .find(|member| member.public_key() == &entry.signer)
-                        .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                    entry
-                        .signature
-                        .verify(&entry.signer, &expected_body)
-                        .map_err(|_| {
-                            AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial
-                        })?;
-                    approved_weight = approved_weight
-                        .checked_add(u32::from(member.weight()))
-                        .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                }
-                if approved_weight < u32::from(policy.threshold()) {
-                    return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-                }
-            }
-        }
     }
     Ok(())
+}
+
+fn check_payer_input_authorization_v1(
+    plaintext: &PrivateSettlementAuditPlaintextV1,
+    nullifiers: &[PrivacyNullifierV1],
+) -> Result<(), AuditAccountRefusalV1> {
+    let expected_body = plaintext
+        .payer_authorization_body(nullifiers)
+        .map_err(|_| AuditAccountRefusalV1::Body)?;
+    let authorization = &plaintext.payer_authorization;
+    if authorization.body != expected_body {
+        return Err(AuditAccountRefusalV1::Body);
+    }
+    check_audit_account_authorization_v1(
+        &expected_body.payer,
+        authorization.account_policy(),
+        &authorization.signatures,
+        |entry| &entry.signer,
+        |entry, key| entry.signature.verify(key, &expected_body).is_ok(),
+    )
 }
 
 fn validate_payer_input_authorization_v1(
     plaintext: &PrivateSettlementAuditPlaintextV1,
     nullifiers: &[PrivacyNullifierV1],
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    let expected_body = plaintext
-        .payer_authorization_body(nullifiers)
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-    let authorization = &plaintext.payer_authorization;
-    if authorization.body != expected_body {
-        return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-    }
-    match expected_body.payer.controller() {
-        AccountController::Single(signatory) => {
-            let [entry] = authorization.signatures.as_slice() else {
-                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-            };
-            if &entry.signer != signatory
-                || entry.signature.verify(signatory, &expected_body).is_err()
-            {
-                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-            }
-        }
-        AccountController::Multisig(policy) => {
-            if authorization.signatures.is_empty()
-                || authorization
-                    .signatures
-                    .windows(2)
-                    .any(|pair| pair[0].signer >= pair[1].signer)
-            {
-                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-            }
-            let mut approved_weight = 0_u32;
-            for entry in &authorization.signatures {
-                let member = policy
-                    .members()
-                    .iter()
-                    .find(|member| member.public_key() == &entry.signer)
-                    .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                entry
-                    .signature
-                    .verify(&entry.signer, &expected_body)
-                    .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                approved_weight = approved_weight
-                    .checked_add(u32::from(member.weight()))
-                    .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-            }
-            if approved_weight < u32::from(policy.threshold()) {
-                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-            }
-        }
-    }
-    Ok(())
+    check_payer_input_authorization_v1(plaintext, nullifiers)
+        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
 }
 
 // The existing payer/view signature owners serve both pre-proof custody and the final relation.
@@ -622,7 +784,7 @@ pub(super) fn validate_wallet_authorizations_v1(
 /// without revealing a spending secret to ordinary committee validators.
 #[doc(hidden)]
 pub(super) fn validate_audit_openings_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     plaintext: &PrivateSettlementAuditPlaintextV1,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
@@ -669,7 +831,7 @@ pub(super) fn validate_audit_openings_v1_for_intent(
     let program_id = atomic_private_settlement_program_id_v1()?;
     for (index, (output, expected_memo)) in plaintext.outputs.iter().zip(fixed_memos).enumerate() {
         if output.note.memo_digest != expected_memo
-            || derive_ivm_private_recipient_id_v1(output.recipient_view_key)
+            || derive_ivm_private_hybrid_recipient_id_v1(&output.recipient_view_key)
                 .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?
                 != statement.encrypted_outputs[index].recipient
         {
@@ -692,14 +854,15 @@ pub(super) fn validate_audit_openings_v1_for_intent(
         {
             return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
         }
-        validate_ivm_private_wallet_encryption_opening_v1(
+        validate_ivm_private_hybrid_encryption_opening_v1(
             statement.pool_id,
             program_id,
             &note,
             output.note.commitment,
             &statement.encrypted_outputs[index],
-            output.recipient_view_key,
+            &output.recipient_view_key,
             &output.encryption_opening.ephemeral_secret,
+            &output.encryption_opening.ml_kem_seed,
         )
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
     }
@@ -712,11 +875,12 @@ pub struct CompiledAtomicPrivateSettlementRelationV1 {
     pub(crate) profile: PrivateNoteRelationProfileV1,
 }
 
-pub fn compile_witness_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn compile_witness_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     witness: &AtomicPrivateSettlementProverWitnessV1,
 ) -> Result<CompiledAtomicPrivateSettlementRelationV1, AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = manifest.into();
     validate_audit_openings_v1_for_intent(manifest, statement, &witness.audit_plaintext)?;
     let internal_statement = internal_statement_v1(manifest, statement)?;
     let profile = relation_profile_v1(manifest, statement)?;
@@ -792,7 +956,7 @@ pub fn compile_witness_v1(
         .enumerate()
     {
         if output.note.memo_digest != expected_memo
-            || derive_ivm_private_recipient_id_v1(output.recipient_view_key)
+            || derive_ivm_private_hybrid_recipient_id_v1(&output.recipient_view_key)
                 .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?
                 != statement.encrypted_outputs[index].recipient
         {
@@ -847,8 +1011,27 @@ pub fn validate_audit_openings_v1(
     manifest
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
-    validate_audit_openings_v1_for_intent(&manifest.proof_intent(), statement, plaintext)
+    validate_audit_openings_v1_for_intent((&manifest.proof_intent()).into(), statement, plaintext)
 }
+
+/// Verify the auditor's note openings, authorizations and ciphertexts for a priced leg.
+///
+/// The caller checks the complete manifest, governance and authority. The same priced
+/// intent used by the APZ1 prover binds the opened notes to the swap and its terms.
+///
+/// # Errors
+/// Rejects malformed statement slots, account funding, or any mismatched opening.
+pub fn validate_priced_audit_openings_v1(
+    intent: &PricedSettlementIntentV1,
+    statement: &PrivateSettlementProofStatementV1,
+    plaintext: &PrivateSettlementAuditPlaintextV1,
+) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+    statement
+        .validate()
+        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
+    validate_audit_openings_v1_for_intent(LegIntentV1::Priced(intent), statement, plaintext)
+}
+
 /// Derive fixed output memos from a fully validated complete manifest.
 /// # Errors
 /// Invalid manifest or statement.
@@ -860,7 +1043,10 @@ pub fn atomic_private_settlement_output_memo_digests_v1(
     manifest
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
-    atomic_private_settlement_output_memo_digests_v1_for_intent(&manifest.proof_intent(), statement)
+    atomic_private_settlement_output_memo_digests_v1_for_intent(
+        (&manifest.proof_intent()).into(),
+        statement,
+    )
 }
 /// Derive an input cover memo from a fully validated complete manifest.
 /// # Errors
@@ -875,7 +1061,7 @@ pub fn atomic_private_settlement_dummy_input_memo_digest_v1(
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
     atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
-        &manifest.proof_intent(),
+        (&manifest.proof_intent()).into(),
         statement,
         input_index,
         dummy_domain,
@@ -938,7 +1124,7 @@ mod tests {
         },
         ivm_private_note::{
             accumulator_leaf_digest_for_testing_v1, accumulator_node_digest_for_testing_v1,
-            ivm_private_recipient_public_key_v1,
+            ivm_private_hybrid_recipient_public_key_v1,
         },
         proof_managed_accumulator::{
             append_proof_managed_commitments_v1, build_proof_managed_frontier_v1,
@@ -1037,6 +1223,114 @@ mod tests {
     }
 
     #[test]
+    fn account_relation_descriptor_selects_its_own_parameter_and_verifier_digests() {
+        let fixture = sidecar_fixture();
+        let intent = fixture.sidecar.manifest.proof_intent();
+        let plain = fixture.sidecar.payload.statement;
+        let mut account = plain.clone();
+        account.account_funding = Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1 {
+                batch_digest: iroha_crypto::Hash::new([0x41]),
+                commitment: PrivacyCommitmentV1::new([0x42; 32]),
+                retirement_nonce: [0x43; 32],
+                root: PrivacyRootV1::new([0x44; 32]),
+                position: 0,
+                path: [[0; 32]; 32],
+            },
+        );
+        let plain_internal = internal_statement_v1(&intent, &plain).expect("plain statement");
+        let account_internal = internal_statement_v1(&intent, &account).expect("account statement");
+        let known = |hex_digest: &str| -> [u8; 32] {
+            hex::decode(hex_digest)
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes")
+        };
+        // Known answers: SHA-256 over the domain, the field count and each length-prefixed
+        // descriptor, recomputed outside Rust from the source constants.
+        assert_eq!(
+            <Sha256 as sha2::Digest>::digest(
+                ATOMIC_PRIVATE_SETTLEMENT_ACCOUNT_RELATION_DESCRIPTOR_V1
+            )
+            .as_slice(),
+            known("1d2a278fd5af43d1d23cc515655ba35aabea2fef2aa926d7a49082917fc940a5"),
+        );
+        for (internal, parameter, verifier) in [
+            (
+                &plain_internal,
+                "65228565ba345bbf32aebce4cae35928d610b5e3e8517d64cfab5cbe091ec8dc",
+                "780a2e12845f2750ab0b20b904a51d9c03d89661af7241187f16caa7d424d7a0",
+            ),
+            (
+                &account_internal,
+                "e541825eeec8eb70fa198f81867aca3d3cde8bf059da0a94719bbf8a72647a3d",
+                "e9609845cb4b20568880197d234d2c1cdc73891661417e53753d6a5e25467b14",
+            ),
+        ] {
+            assert_eq!(
+                internal.context.parameter_digest,
+                PrivacyParameterDigestV1::new(known(parameter))
+            );
+            assert_eq!(
+                internal.context.verifier_digest,
+                PrivacyVerifierDigestV1::new(known(verifier))
+            );
+        }
+        // Only the relation-specific digests and the membership root differ.
+        assert_eq!(
+            plain_internal.context.parameter_id,
+            account_internal.context.parameter_id
+        );
+        assert_eq!(
+            plain_internal.context.statement_schema_digest,
+            account_internal.context.statement_schema_digest
+        );
+        assert_eq!(
+            plain_internal.context.engine_manifest_digest,
+            account_internal.context.engine_manifest_digest
+        );
+        assert_ne!(
+            plain_internal.context.transaction_intent_digest,
+            account_internal.context.transaction_intent_digest,
+            "the funding root is part of the statement bytes"
+        );
+        assert_eq!(plain_internal.state_root, plain.anchor_root);
+        assert_eq!(account_internal.state_root, PrivacyRootV1::new([0x44; 32]));
+        assert_eq!(account_internal.root_epoch, account.anchor_epoch);
+        assert_eq!(account_internal.execution_epoch, account.anchor_epoch);
+        // Temporary funding binds both the retained anchor and the append witness,
+        // even with the same temporary membership root.
+        let mut changed_anchor = account.clone();
+        changed_anchor.anchor_root = PrivacyRootV1::new([0x45; 32]);
+        let mut changed_path = account.clone();
+        changed_path.account_funding.as_mut().unwrap().path[31][0] ^= 1;
+        let mut changed_position = account.clone();
+        changed_position.account_funding.as_mut().unwrap().position = 1;
+        for statement in [changed_anchor, changed_path, changed_position] {
+            let changed = internal_statement_v1(&intent, &statement).expect("changed statement");
+            assert_eq!(changed.state_root, account_internal.state_root);
+            assert_ne!(
+                changed.context.transaction_intent_digest,
+                account_internal.context.transaction_intent_digest
+            );
+        }
+        let profile = relation_profile_v1(&intent, &account).expect("account profile");
+        assert_eq!(
+            profile,
+            relation_profile_v1(&intent, &plain)
+                .expect("plain profile")
+                .for_account_principal(
+                    [0x42; 32],
+                    iroha_data_model::nexus::account_bridge::private_settlement_retired_authority_v1(
+                        account.network_id,
+                        [0x43; 32],
+                    ),
+                )
+                .expect("the three-output profile binds a principal")
+        );
+    }
+
+    #[test]
     fn wallet_continues_settlement_with_fresh_virtual_dummy_without_bootstrap() {
         let fixture = sidecar_fixture();
         let mut manifest = fixture.sidecar.manifest;
@@ -1070,11 +1364,8 @@ mod tests {
             manifest.bundle_id = manifest.computed_bundle_id().expect("fresh bundle");
             statement.bundle_id = manifest.bundle_id;
             statement.authority_context_height = manifest.authority_context_height;
-            statement.old_root = frontier.root;
-            statement.old_epoch = 1 + u64::from(settlement);
-            statement.new_epoch = statement.old_epoch + 1;
-            // Output preparation precedes the deterministic frontier append.
-            statement.new_root = PrivacyRootV1::new([0xE0 + settlement; 32]);
+            statement.anchor_root = frontier.root;
+            statement.anchor_epoch = 1 + u64::from(settlement);
             plaintext.bundle_id = manifest.bundle_id;
             plaintext.payer = AccountId::new(payer.public_key().clone());
             plaintext.amount = plaintext.inputs[0].value - 5;
@@ -1113,12 +1404,14 @@ mod tests {
             plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
                 payer_body.clone(),
                 vec![payer_signature_entry(&payer, &payer_body)],
+                None,
             );
             for (index, key) in [&recipient, &payer, &sponsor].into_iter().enumerate() {
-                plaintext.outputs[index].recipient_view_key = ivm_private_recipient_public_key_v1(
-                    &[0xA1 + u8::try_from(index).unwrap() + settlement * 3; 32],
-                )
-                .expect("fresh output view key");
+                plaintext.outputs[index].recipient_view_key =
+                    ivm_private_hybrid_recipient_public_key_v1(
+                        &[0xA1 + u8::try_from(index).unwrap() + settlement * 3; 64],
+                    )
+                    .expect("fresh output view key");
                 plaintext.outputs[index].note.rho[0] ^= settlement;
                 let body = plaintext
                     .output_view_key_authorization_body(index)
@@ -1127,6 +1420,7 @@ mod tests {
                     PrivateSettlementAuditViewKeyAuthorizationV1::new(
                         body.clone(),
                         vec![signature_entry(key, &body)],
+                        None,
                     );
             }
             statement.audit_plaintext_commitment =
@@ -1155,7 +1449,6 @@ mod tests {
                 &statement.output_commitments,
             )
             .expect("append outputs to the existing frontier");
-            statement.new_root = next_frontier.root;
             let active_position = historical_commitments
                 .iter()
                 .position(|commitment| *commitment == plaintext.inputs[0].commitment)
@@ -1310,6 +1603,7 @@ mod tests {
         plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             body.clone(),
             vec![payer_signature_entry(&payer, &body)],
+            None,
         );
         statement.audit_plaintext_commitment =
             plaintext.commitment().expect("refreshed capsule hash");
@@ -1330,6 +1624,44 @@ mod tests {
             validate_audit_openings_v1(&fixture.sidecar.manifest, &statement, &plaintext),
             Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial),
             "the auditor must match the capsule openings to the AIR input binding"
+        );
+    }
+
+    #[test]
+    fn audit_plaintext_and_statement_must_agree_on_the_account_plan() {
+        let fixture = sidecar_fixture();
+        let intent = fixture.sidecar.manifest.proof_intent();
+        let statement = fixture.sidecar.payload.statement;
+        validate_audit_plaintext_against_statement_v1(&intent, &statement, &fixture.plaintext)
+            .expect("note-funded fixture: no plan on either side");
+        // A funded statement whose capsule carries no ordinary-account plan.
+        let mut funded = statement.clone();
+        funded.account_funding = Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1 {
+                batch_digest: iroha_crypto::Hash::new([0x41]),
+                commitment: fixture.plaintext.inputs[0].commitment,
+                retirement_nonce: [0x43; 32],
+                root: PrivacyRootV1::new([0x44; 32]),
+                position: 0,
+                path: [[0; 32]; 32],
+            },
+        );
+        assert_eq!(
+            validate_audit_plaintext_against_statement_v1(&intent, &funded, &fixture.plaintext),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+        );
+        // A capsule plan that the note-funded statement does not carry.
+        let mut planned = fixture.plaintext.clone();
+        planned.account_batch = Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1 {
+                network_id: planned.network_id,
+                debits: Vec::new(),
+                credits: Vec::new(),
+            },
+        );
+        assert_eq!(
+            validate_audit_plaintext_against_statement_v1(&intent, &statement, &planned),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
         );
     }
 
@@ -1376,7 +1708,7 @@ mod tests {
 
         let mut substituted_recipient = fixture.plaintext.clone();
         substituted_recipient.outputs[0].recipient_view_key =
-            ivm_private_recipient_public_key_v1(&[0xE1; 32]).expect("alternate view key");
+            ivm_private_hybrid_recipient_public_key_v1(&[0xE1; 64]).expect("alternate view key");
         assert_eq!(
             validate_output_view_key_authorizations_v1(&substituted_recipient),
             Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
@@ -1392,6 +1724,7 @@ mod tests {
             PrivateSettlementAuditViewKeyAuthorizationV1::new(
                 sponsor_body.clone(),
                 vec![signature_entry(&wrong_sponsor, &sponsor_body)],
+                None,
             );
         assert_eq!(
             validate_output_view_key_authorizations_v1(&substituted_sponsor),
@@ -1404,6 +1737,73 @@ mod tests {
             validate_output_view_key_authorizations_v1(&wrong_role),
             Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
         );
+    }
+
+    #[test]
+    fn single_key_authorizations_are_signed_by_the_bound_key_of_their_account() {
+        let fixture = sidecar_fixture();
+        let statement = &fixture.sidecar.payload.statement;
+        let payer = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
+        let attacker = KeyPair::from_seed(vec![0xE9; 32], Algorithm::Ed25519);
+        assert_eq!(
+            fixture.plaintext.payer_authorization.account_policy(),
+            Ok(None)
+        );
+        let body = fixture.plaintext.payer_authorization.body.clone();
+        assert_eq!(body.payer, AccountId::new(payer.public_key().clone()));
+        for (entry, stage) in [
+            // Another key signs the exact body: its key does not bind the payer,
+            // so its genuine signature is never read.
+            (
+                payer_signature_entry(&attacker, &body),
+                AuditAccountRefusalV1::Binding,
+            ),
+            // The payer's key is named, but another key signed.
+            (
+                PrivateSettlementAuditPayerSignatureV1::new(
+                    payer.public_key().clone(),
+                    payer_signature_entry(&attacker, &body).signature.clone(),
+                ),
+                AuditAccountRefusalV1::Signature,
+            ),
+        ] {
+            let mut substituted = fixture.plaintext.clone();
+            substituted.payer_authorization =
+                PrivateSettlementAuditPayerAuthorizationV1::new(body.clone(), vec![entry], None);
+            assert_eq!(
+                check_payer_input_authorization_v1(&substituted, &statement.nullifiers),
+                Err(stage)
+            );
+            assert_eq!(
+                validate_payer_input_authorization_v1(&substituted, &statement.nullifiers),
+                Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+            );
+        }
+
+        let authorization = &fixture.plaintext.outputs[0].view_key_authorization;
+        assert_eq!(authorization.account_policy(), Ok(None));
+        let body = authorization.body.clone();
+        let named = signature_entry(&attacker, &body);
+        let named_key = authorization.signatures[0].signer.clone();
+        for (entry, stage) in [
+            (named.clone(), AuditAccountRefusalV1::Binding),
+            (
+                PrivateSettlementAuditViewKeySignatureV1::new(named_key, named.signature.clone()),
+                AuditAccountRefusalV1::Signature,
+            ),
+        ] {
+            let mut substituted = fixture.plaintext.clone();
+            substituted.outputs[0].view_key_authorization =
+                PrivateSettlementAuditViewKeyAuthorizationV1::new(body.clone(), vec![entry], None);
+            assert_eq!(
+                check_output_view_key_authorization_v1(&substituted, 0),
+                Err(stage)
+            );
+            assert_eq!(
+                validate_output_view_key_authorizations_v1(&substituted),
+                Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+            );
+        }
     }
 
     #[test]
@@ -1429,6 +1829,7 @@ mod tests {
         wrong_payer.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             wrong_payer_body.clone(),
             vec![payer_signature_entry(&attacker, &wrong_payer_body)],
+            None,
         );
         assert_eq!(
             validate_audit_openings_v1(manifest, statement, &wrong_payer),
@@ -1449,6 +1850,7 @@ mod tests {
         substituted_ordinal.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             ordinal_body.clone(),
             vec![payer_signature_entry(&payer, &ordinal_body)],
+            None,
         );
         assert_eq!(
             validate_payer_input_authorization_v1(&substituted_ordinal, &statement.nullifiers),
@@ -1485,6 +1887,7 @@ mod tests {
         substituted_expiry.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             expiry_body.clone(),
             vec![payer_signature_entry(&payer, &expiry_body)],
+            None,
         );
         assert_eq!(
             validate_payer_input_authorization_v1(&substituted_expiry, &statement.nullifiers),
@@ -1509,13 +1912,14 @@ mod tests {
         )
         .expect("weighted threshold controller");
         let mut plaintext = fixture.plaintext;
-        plaintext.payer = AccountId::new_multisig(policy);
+        plaintext.payer = AccountId::new_multisig(policy.clone());
         let body = plaintext
             .payer_authorization_body(&statement.nullifiers)
             .expect("multisig payer authorization body");
         plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             body.clone(),
             vec![payer_signature_entry(&first, &body)],
+            Some(policy.clone()),
         );
         assert_eq!(
             validate_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
@@ -1528,6 +1932,7 @@ mod tests {
                 payer_signature_entry(&first, &body),
                 payer_signature_entry(&second, &body),
             ],
+            Some(policy.clone()),
         );
         validate_payer_input_authorization_v1(&plaintext, &statement.nullifiers)
             .expect("weighted payer authorization reaches threshold");
@@ -1549,7 +1954,7 @@ mod tests {
         )
         .expect("weighted threshold controller");
         let mut plaintext = fixture.plaintext;
-        plaintext.recipient = AccountId::new_multisig(policy);
+        plaintext.recipient = AccountId::new_multisig(policy.clone());
         let body = plaintext
             .output_view_key_authorization_body(0)
             .expect("multisig authorization body");
@@ -1557,6 +1962,7 @@ mod tests {
             PrivateSettlementAuditViewKeyAuthorizationV1::new(
                 body.clone(),
                 vec![signature_entry(&first, &body)],
+                Some(policy.clone()),
             );
         assert_eq!(
             validate_output_view_key_authorizations_v1(&plaintext),
@@ -1570,9 +1976,344 @@ mod tests {
                     signature_entry(&first, &body),
                     signature_entry(&second, &body),
                 ],
+                Some(policy.clone()),
             );
         validate_output_view_key_authorizations_v1(&plaintext)
             .expect("weighted authorization reaches threshold");
+    }
+
+    fn weighted_policy(keys: &[&KeyPair], threshold: u16) -> MultisigPolicy {
+        MultisigPolicy::new(
+            threshold,
+            keys.iter()
+                .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+                .collect(),
+        )
+        .expect("policy")
+    }
+
+    /// One probe entry: its named key and whether its signature verifies.
+    struct ProbeEntry {
+        key: PublicKey,
+        valid: bool,
+    }
+
+    /// Run the section 6.2 check over probe entries, counting signature reads.
+    fn probe(
+        account: &AccountId,
+        carried: Option<&MultisigPolicy>,
+        entries: &[ProbeEntry],
+    ) -> (Result<(), AuditAccountRefusalV1>, usize) {
+        let verified = std::cell::Cell::new(0_usize);
+        let result = check_audit_account_authorization_v1(
+            account,
+            account.bind_signer_policy(carried),
+            entries,
+            |entry| &entry.key,
+            |entry, _| {
+                verified.set(verified.get() + 1);
+                entry.valid
+            },
+        );
+        (result, verified.get())
+    }
+
+    fn probe_entries(entries: &[(&PublicKey, bool)]) -> Vec<ProbeEntry> {
+        let mut entries: Vec<_> = entries
+            .iter()
+            .map(|(key, valid)| ProbeEntry {
+                key: (*key).clone(),
+                valid: *valid,
+            })
+            .collect();
+        entries.sort_by(|left, right| left.key.cmp(&right.key));
+        entries
+    }
+
+    #[test]
+    fn audit_account_authorization_binds_the_account_before_any_signature() {
+        let mut keys: Vec<_> = (0xA0..0xA4_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+        let forgers: Vec<_> = (0xB0..0xB2_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        let policy = weighted_policy(&[&keys[0], &keys[1], &keys[2]], 2);
+        let forged = weighted_policy(&[&forgers[0], &forgers[1]], 1);
+        let multisig = AccountId::new_multisig(policy.clone());
+        let single = AccountId::new(keys[0].public_key().clone());
+        let forged_entries = probe_entries(&[
+            (forgers[0].public_key(), true),
+            (forgers[1].public_key(), true),
+        ]);
+
+        // A protocol account binds neither a single signer nor a supplied policy.
+        let protocol = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::BOND_VAULT,
+            &[b"vault"],
+        );
+        for carried in [None, Some(&forged)] {
+            assert_eq!(
+                probe(&protocol, carried, &forged_entries[..1]),
+                (Err(AuditAccountRefusalV1::Binding), 0)
+            );
+        }
+
+        // Binding: a forged policy with genuine signatures meeting its own
+        // threshold, a missing policy, and a policy for a single-key account.
+        assert_eq!(
+            probe(&multisig, Some(&forged), &forged_entries),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+        assert_eq!(
+            probe(
+                &AccountId::new_multisig(forged.clone()),
+                Some(&forged),
+                &forged_entries
+            ),
+            (Ok(()), 2)
+        );
+        assert_eq!(
+            probe(
+                &multisig,
+                None,
+                &probe_entries(&[(keys[0].public_key(), true)])
+            ),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+        assert_eq!(
+            probe(
+                &single,
+                Some(&policy),
+                &probe_entries(&[(keys[0].public_key(), true)])
+            ),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+        // A forged policy is refused even when its signatures are invalid.
+        assert_eq!(
+            probe(
+                &multisig,
+                Some(&forged),
+                &probe_entries(&[(forgers[0].public_key(), false)])
+            ),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+
+        // Single key: exactly one entry, whose key binds the account, then its signature.
+        assert_eq!(
+            probe(&single, None, &forged_entries[..1]),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+        assert_eq!(
+            probe(
+                &single,
+                None,
+                &probe_entries(&[(keys[0].public_key(), true), (keys[1].public_key(), true)])
+            ),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        assert_eq!(
+            probe(&single, None, &[]),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        assert_eq!(
+            probe(
+                &single,
+                None,
+                &probe_entries(&[(keys[0].public_key(), false)])
+            ),
+            (Err(AuditAccountRefusalV1::Signature), 1)
+        );
+        assert_eq!(
+            probe(
+                &single,
+                None,
+                &probe_entries(&[(keys[0].public_key(), true)])
+            ),
+            (Ok(()), 1)
+        );
+    }
+
+    #[test]
+    fn multisig_audit_authorization_checks_shape_and_membership_before_signatures() {
+        let mut keys: Vec<_> = (0xC0..0xC4_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+        // The smallest three keys are members, so a member entry sorts before
+        // the non-member `keys[3]`.
+        let policy = weighted_policy(&[&keys[0], &keys[1], &keys[2]], 2);
+        let account = AccountId::new_multisig(policy.clone());
+        let entry = |key: &KeyPair, valid| ProbeEntry {
+            key: key.public_key().clone(),
+            valid,
+        };
+
+        // Shape: empty, unsorted and duplicated entries.
+        assert_eq!(
+            probe(&account, Some(&policy), &[]),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[1], true), entry(&keys[0], true)]
+            ),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[0], true), entry(&keys[0], true)]
+            ),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        // Membership of every entry precedes every signature: the first entry is
+        // a member with an invalid signature, and no signature is read.
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[0], false), entry(&keys[3], true)]
+            ),
+            (Err(AuditAccountRefusalV1::Membership), 0)
+        );
+        // Signatures precede the weight.
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[0], true), entry(&keys[1], false)]
+            ),
+            (Err(AuditAccountRefusalV1::Signature), 2)
+        );
+        assert_eq!(
+            probe(&account, Some(&policy), &[entry(&keys[0], true)]),
+            (Err(AuditAccountRefusalV1::Weight), 1)
+        );
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[0], true), entry(&keys[2], true)]
+            ),
+            (Ok(()), 2)
+        );
+    }
+
+    #[test]
+    fn forged_policies_are_refused_by_binding_in_both_audit_authorizations() {
+        let fixture = sidecar_fixture();
+        let statement = fixture.sidecar.payload.statement.clone();
+        let owners: Vec<_> = (0xD0..0xD2_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        let forgers: Vec<_> = (0xD8..0xDA_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        let policy = weighted_policy(&[&owners[0], &owners[1]], 2);
+        let forged = weighted_policy(&[&forgers[0], &forgers[1]], 1);
+
+        let mut plaintext = fixture.plaintext.clone();
+        plaintext.payer = AccountId::new_multisig(policy.clone());
+        let body = plaintext
+            .payer_authorization_body(&statement.nullifiers)
+            .expect("multisig payer authorization body");
+        let forged_entries: Vec<_> = forgers
+            .iter()
+            .map(|forger| payer_signature_entry(forger, &body))
+            .collect();
+        // The forgers genuinely signed the exact body.
+        for entry in &forged_entries {
+            entry
+                .signature
+                .verify(&entry.signer, &body)
+                .expect("forged entry signs the exact body");
+        }
+        plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
+            body.clone(),
+            forged_entries,
+            Some(forged.clone()),
+        );
+        assert_eq!(
+            check_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
+            Err(AuditAccountRefusalV1::Binding)
+        );
+        assert_eq!(
+            validate_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+        );
+        // A multisig payer without its policy is refused by binding too.
+        plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
+            body.clone(),
+            vec![payer_signature_entry(&owners[0], &body)],
+            None,
+        );
+        assert_eq!(
+            check_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
+            Err(AuditAccountRefusalV1::Binding)
+        );
+        plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
+            body.clone(),
+            owners
+                .iter()
+                .map(|owner| payer_signature_entry(owner, &body))
+                .collect(),
+            Some(policy.clone()),
+        );
+        assert_eq!(
+            check_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
+            Ok(())
+        );
+
+        let mut plaintext = fixture.plaintext;
+        plaintext.recipient = AccountId::new_multisig(policy.clone());
+        let body = plaintext
+            .output_view_key_authorization_body(0)
+            .expect("multisig view-key authorization body");
+        plaintext.outputs[0].view_key_authorization =
+            PrivateSettlementAuditViewKeyAuthorizationV1::new(
+                body.clone(),
+                forgers
+                    .iter()
+                    .map(|forger| signature_entry(forger, &body))
+                    .collect(),
+                Some(forged),
+            );
+        assert_eq!(
+            check_output_view_key_authorization_v1(&plaintext, 0),
+            Err(AuditAccountRefusalV1::Binding)
+        );
+        assert_eq!(
+            validate_output_view_key_authorizations_v1(&plaintext),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+        );
+        plaintext.outputs[0].view_key_authorization =
+            PrivateSettlementAuditViewKeyAuthorizationV1::new(
+                body.clone(),
+                vec![signature_entry(&owners[0], &body)],
+                None,
+            );
+        assert_eq!(
+            check_output_view_key_authorization_v1(&plaintext, 0),
+            Err(AuditAccountRefusalV1::Binding)
+        );
+        plaintext.outputs[0].view_key_authorization =
+            PrivateSettlementAuditViewKeyAuthorizationV1::new(
+                body.clone(),
+                owners
+                    .iter()
+                    .map(|owner| signature_entry(owner, &body))
+                    .collect(),
+                Some(policy),
+            );
+        assert_eq!(
+            check_output_view_key_authorization_v1(&plaintext, 0),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1598,8 +2339,9 @@ mod tests {
         let mut unusable = statement.clone();
         unusable.encrypted_outputs[2].ephemeral_public_key =
             iroha_data_model::privacy::PrivacyEncryptionKeyV1::new(
-                ivm_private_recipient_public_key_v1(&[0xE6; 32])
-                    .expect("alternate ephemeral public key"),
+                ivm_private_hybrid_recipient_public_key_v1(&[0xE6; 64])
+                    .expect("alternate ephemeral public key")
+                    .x25519,
             );
         assert_eq!(
             validate_audit_openings_v1(manifest, &unusable, &fixture.plaintext),

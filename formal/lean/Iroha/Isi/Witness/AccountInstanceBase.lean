@@ -28,12 +28,12 @@ def instContent (hash : Nat) : Code.Content := ⟨some hash, some 1, 0⟩
 
 def verifyByte (b : Code.Bytes) : Option Code.Verified :=
   match b with
-  | [h] => some ⟨10, false, h.toNat, instContent h.toNat, false⟩
+  | [h] => some ⟨0, false, h.toNat, instContent h.toNat, false⟩
   | _ => none
 
 def instArtifacts : Code.State :=
   {codeState with
-    verify := ⟨fun _ => none, fun _ _ b => verifyByte b, fun _ _ _ => true⟩,
+    verify := ⟨fun _ => some 1, fun _ _ b => verifyByte b, fun _ _ _ => true⟩,
     code := fun k => if k = ⟨5, 6⟩ then some [6] else if k = ⟨5, 7⟩ then some [7] else none,
     manifests := fun k =>
       if k.space = 5 ∧ (k.hash = 6 ∨ k.hash = 7) then some ⟨instContent k.hash, some (11, 12)⟩ else none,
@@ -84,7 +84,7 @@ def instAliases : ContractAlias.State :=
 
 def instContext : Context :=
   ⟨instCore, instAliases, fun a => if a = instSubject then some 100 else none, fun _ => none, 0, 1,
-   fun _ _ _ _ _ => 60, fun _ _ => some (true, 1, 1), fun _ => instInterface⟩
+   fun _ _ _ _ _ => 60, fun _ => instInterface⟩
 
 def instCodecs : Codecs :=
   ⟨fun _ => none, fun _ => none, fun _ _ => none, id, some, fun _ => "addr", fun _ => "hash",

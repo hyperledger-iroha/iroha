@@ -69,7 +69,7 @@ fn complete_committee_graph_prepaid_once_and_verification_allocates_nothing() {
         .credentials
         .as_slice()
         .iter()
-        .map(|key| key.verified.payload().as_ptr())
+        .map(|key| key.verified.bls().expect("BLS fixture").payload().as_ptr())
         .collect();
     let keys: Vec<_> = signers.iter().map(Signer::public_key).collect();
     let preimage = message(1);
@@ -89,7 +89,15 @@ fn complete_committee_graph_prepaid_once_and_verification_allocates_nothing() {
     assert_eq!(verification_allocations, 0);
     assert_eq!(budget.reserved_bytes(), demand);
     for (credential, original) in owned.credentials.as_slice().iter().zip(pointers) {
-        assert_eq!(credential.verified.payload().as_ptr(), original);
+        assert_eq!(
+            credential
+                .verified
+                .bls()
+                .expect("BLS fixture")
+                .payload()
+                .as_ptr(),
+            original
+        );
         assert!(credential.charge.belongs_to(&budget));
     }
     drop(owned);
@@ -470,6 +478,110 @@ fn physical_credential_backing_refusal_refunds_pairing_and_keeps_original_pool()
 }
 
 #[test]
+fn funded_parent_workers_borrow_exact_committee_and_join_before_return() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (members, signers) = fixture();
+    let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
+    let budget = AllocationBudget::new(demand);
+    let mut funded = FundedBlsCommittee::admit(&members, &budget).unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    assert!(funded.availability_workers().is_none());
+    let data = message(1);
+    let other = message(2);
+    let signature = signers[0].sign(&data).unwrap();
+    let proposer = signers[0].public_key();
+    let original = std::ptr::from_ref(funded.lookup(proposer).unwrap());
+    funded.set_availability_pool(Some(Arc::clone(&pool)));
+    budget.set_limit_bytes(0);
+    let workers = funded.availability_workers().unwrap();
+    let verifier: &dyn Crypto = &funded;
+    assert!(std::ptr::addr_eq(verifier, workers));
+    let seen = [const { AtomicUsize::new(0) }; 65];
+    workers.for_each_row(seen.len(), &|index| {
+        assert!(pool.current_thread_index().is_some());
+        assert!(workers.availability_workers().is_none());
+        let valid = index % 9 != 3;
+        let bytes = if valid { &data } else { &other };
+        assert_eq!(workers.verify(proposer, bytes, &signature), valid);
+        seen[index].fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+    assert_eq!(budget.reserved_bytes(), demand);
+    assert!(funded.belongs_to(&budget));
+    assert_eq!(
+        original,
+        std::ptr::from_ref(funded.lookup(proposer).unwrap())
+    );
+    funded.set_availability_pool(None);
+    assert!(funded.availability_workers().is_none());
+    assert!(funded.verify(proposer, &data, &signature));
+    drop(funded);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn funded_individual_verification_matches_fresh_key_parsing_without_allocating() {
+    let (members, signers) = fixture();
+    let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
+    let budget = AllocationBudget::new(demand);
+    let funded = FundedBlsCommittee::admit(&members, &budget).unwrap();
+    drop(members);
+    budget.set_limit_bytes(0);
+    let parser = BlsCrypto::new();
+    let message_a = message(11);
+    let message_b = message(12);
+    let outsider =
+        KeyPairSigner::new(&KeyPair::from_seed(vec![93; 32], Algorithm::BlsNormal)).unwrap();
+    let invalid = PublicKey::new(vec![0; 48]).unwrap();
+    let malformed = Signature([0xff; iroha_sumeragi::types::SIGNATURE_LEN]);
+    for signer in signers.iter().chain([&outsider]) {
+        let key = signer.public_key();
+        let signature = signer.sign(&message_a).unwrap();
+        let other = if key == signers[0].public_key() {
+            signers[1].public_key()
+        } else {
+            signers[0].public_key()
+        };
+        assert_eq!(funded.lookup(key).is_some(), key != outsider.public_key());
+        for (candidate, bytes, share, expected) in [
+            (key, message_a.as_slice(), &signature, true),
+            (key, message_b.as_slice(), &signature, false),
+            (key, &[][..], &signature, false),
+            (key, message_a.as_slice(), &malformed, false),
+            (other, message_a.as_slice(), &signature, false),
+            (&invalid, message_a.as_slice(), &signature, false),
+        ] {
+            assert_eq!(parser.verify(candidate, bytes, share), expected);
+            assert_eq!(
+                observed(|| funded.verify(candidate, bytes, share)),
+                (expected, 0)
+            );
+        }
+        // A mismatched point cannot authenticate a statement for a different key.
+        assert!(!verify_individual(
+            other,
+            &message_a,
+            &signature,
+            funded.lookup(key)
+        ));
+        assert!(verify_individual(
+            key,
+            &message_a,
+            &signature,
+            funded.lookup(other)
+        ));
+        assert_eq!(budget.reserved_bytes(), demand);
+    }
+    drop(funded);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn shared_node_and_funded_kernels_preserve_grouped_and_invalid_verdicts() {
     let (members, signers) = fixture();
     let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
@@ -545,15 +657,16 @@ fn shared_aggregation_refuses_invalid_shares_without_allocating_or_consuming_inp
         .map(|signer| signer.sign(&preimage).unwrap())
         .collect();
     let original = shares.clone();
-    let expected =
-        AggregateSignature(consensus::aggregate(shares.iter().map(|sig| &sig.0)).unwrap());
+    let expected = AggregateSignature(
+        consensus::aggregate(shares.iter().map(|sig| sig.bls().unwrap())).unwrap(),
+    );
     let keys: Vec<_> = signers.iter().map(Signer::public_key).collect();
     let mut identity = [0; iroha_sumeragi::types::SIGNATURE_LEN];
     identity[0] = 0xc0;
     let zero = [Signature([0; iroha_sumeragi::types::SIGNATURE_LEN])];
     let identity = [Signature(identity)];
     let malformed = [Signature([0xff; iroha_sumeragi::types::SIGNATURE_LEN])];
-    let invalid_tail = [shares[0], malformed[0]];
+    let invalid_tail = [shares[0].clone(), malformed[0].clone()];
 
     // The original credentials stay funded even when new pool admissions are disabled.
     budget.set_limit_bytes(0);
@@ -572,12 +685,77 @@ fn shared_aggregation_refuses_invalid_shares_without_allocating_or_consuming_inp
             assert_eq!(budget.reserved_bytes(), demand);
         }
         let (result, allocations) = observed(|| crypto.aggregate(&shares));
-        assert_eq!(result, Ok(expected));
+        assert_eq!(result, Ok(expected.clone()));
         assert_eq!(allocations, 0);
         assert_eq!(shares, original);
         assert!(funded.verify_aggregate(&keys, &preimage, &result.unwrap()));
         assert_eq!(budget.reserved_bytes(), demand);
     }
     drop(funded);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn mldsa_commit_is_independently_checked_by_live_query_and_funded_readers() {
+    let mut pairs = (1..=4)
+        .map(|n| KeyPair::try_from_seed(vec![n; 32], Algorithm::MlDsa).unwrap())
+        .collect::<Vec<_>>();
+    pairs.sort_by_key(|key| core_key(key.public_key()).unwrap());
+    let members = pairs
+        .iter()
+        .map(|pair| ValidatorCommitteeMemberV1 {
+            validator: PeerId::new(pair.public_key().clone()),
+            proof_of_possession: iroha_crypto::consensus_pop_prove(pair.private_key()).unwrap(),
+        })
+        .collect::<Vec<_>>();
+    let node = BlsCrypto::new();
+    let roster = node
+        .admit_committee(members.iter().map(|member| {
+            (
+                member.validator.public_key(),
+                member.proof_of_possession.as_slice(),
+            )
+        }))
+        .unwrap();
+    let query = BlsCrypto::for_query_committee(&members, &mut |_| Ok(())).unwrap();
+    assert!(query.aggregate_scratch.is_none());
+    let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
+    let budget = AllocationBudget::new(demand);
+    let reader = FundedBlsCommittee::admit(&members, &budget).unwrap();
+    assert!(reader.scratch.is_none());
+    assert_eq!(budget.reserved_bytes(), demand);
+
+    let preimage = message(7);
+    let signatures = pairs[..3]
+        .iter()
+        .map(|pair| {
+            let signer = KeyPairSigner::new(pair).unwrap();
+            let original = signer.sign(&preimage).unwrap();
+            assert_eq!(signer.sign(&preimage).unwrap(), original);
+            assert_eq!(iroha_key(signer.public_key()).unwrap(), *pair.public_key());
+            original
+        })
+        .collect::<Vec<_>>();
+    let bundle = node.aggregate(&signatures).unwrap();
+    let keys = roster[..3].iter().collect::<Vec<_>>();
+    let mut forged = bundle.clone();
+    forged.0[iroha_crypto::ML_DSA_65_SIGNATURE_BYTES] ^= 1;
+    let wrong = roster[1..].iter().collect::<Vec<_>>();
+    let owners: [&dyn Crypto; 3] = [&node, &query, &reader];
+    for owner in owners {
+        assert!(owner.verify(keys[0], &preimage, &signatures[0]));
+        assert!(!owner.verify(keys[0], &preimage, &signatures[1]));
+        assert!(owner.verify_aggregate(&keys, &preimage, &bundle));
+        assert!(!owner.verify_aggregate(&keys, &preimage, &forged));
+        assert!(!owner.verify_aggregate(&wrong, &preimage, &bundle));
+        assert!(!owner.verify_aggregate(&keys, &message(8), &bundle));
+        assert!(!owner.verify_aggregate(&keys, &preimage, &AggregateSignature([0; 96])));
+    }
+    assert!(!BlsCrypto::new().verify_aggregate(&keys, &preimage, &bundle));
+    drop(reader);
+    assert_eq!(budget.reserved_bytes(), 0);
+    let mut wrong_proof = members;
+    wrong_proof[0].proof_of_possession[0] ^= 1;
+    assert!(FundedBlsCommittee::admit(&wrong_proof, &budget).is_err());
     assert_eq!(budget.reserved_bytes(), 0);
 }

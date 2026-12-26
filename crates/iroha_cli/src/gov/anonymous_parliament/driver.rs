@@ -1,6 +1,7 @@
 //! Drive an attempt from its committed reducer and the public casting board.
 
 mod decision;
+pub(crate) use decision::sortition_intent;
 mod plan;
 mod policy_votes;
 pub use plan::Plan;
@@ -12,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use decision::{Action, next_actions};
+use decision::{Action, draw_ballot_order, next_actions};
 use eyre::{Result, WrapErr, bail, ensure};
 use iroha::{blocking::Client as BlockingClient, client::Client, config::Config};
 use iroha_core::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1 as Attempt;
@@ -31,7 +32,7 @@ use super::{actions, journal, keepalive, wallet};
 use crate::{Run, RunContext};
 
 /// Read and validate the node's complete committed record against the selected network.
-pub(super) fn read_attempt(client: &Client, id: &GovernanceAttemptId) -> Result<Attempt> {
+pub(crate) fn read_attempt(client: &Client, id: &GovernanceAttemptId) -> Result<Attempt> {
     let bytes = client.anonymous_parliament_attempt(id)?;
     let state: Attempt =
         norito::decode_from_bytes(&bytes).wrap_err("invalid Parliament attempt frame")?;
@@ -210,6 +211,31 @@ fn closing_time(board: &ParliamentBallotBoardRecordV1) -> Option<u64> {
         .checked_add(board.context.policy.binding.casting_window_ms)
 }
 
+/// A status read can race State publication immediately after a committed action.
+/// Retry only that read. Never replay an action or use a cached governance clock.
+fn drive_status(
+    mut read: impl FnMut() -> iroha::Result<iroha_torii_shared::status::Status>,
+) -> iroha::Result<iroha_torii_shared::status::Status> {
+    for delay in [50, 100, 200] {
+        match read() {
+            Err(
+                error @ iroha::Error::StatusUnavailable {
+                    reason: Some(iroha::StatusFailureReason::StateBusy),
+                    retry_after,
+                },
+            ) => {
+                let pause = Duration::from_millis(delay).max(retry_after.unwrap_or_default());
+                if pause > Duration::from_secs(1) {
+                    return Err(error);
+                }
+                thread::sleep(pause);
+            }
+            other => return other,
+        }
+    }
+    read()
+}
+
 impl Run for Drive {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         ensure!(
@@ -284,12 +310,14 @@ impl Run for Drive {
                 );
             }
 
-            let node = payer.status().get()?;
+            let node = drive_status(|| payer.status().get())?;
             let board = ballot_board(public, &state)?;
             let now = node.observed_at_ms;
             let mut sent_signed = false;
             let mut sent_ballot = false;
-            for action in next_actions(&state, board.as_ref(), now, self.finding_root)? {
+            let mut round = next_actions(&state, board.as_ref(), now, self.finding_root)?;
+            draw_ballot_order(&mut round, &mut rand::rng());
+            for action in round {
                 let account = action
                     .account()
                     .unwrap_or_else(|| citizens.first_key_value().expect("nonempty citizen map").0);
@@ -412,6 +440,64 @@ mod tests {
     use super::*;
     use clap::Parser as _;
 
+    #[test]
+    fn drive_retries_only_bounded_status_publication_contention() {
+        use iroha::{Error::StatusUnavailable, StatusFailureReason as Reason};
+
+        let busy = || StatusUnavailable {
+            reason: Some(Reason::StateBusy),
+            retry_after: None,
+        };
+        let mut reads = 0;
+        let status = drive_status(|| {
+            reads += 1;
+            if reads == 1 {
+                return Err(busy());
+            }
+            Ok(iroha_torii_shared::status::Status {
+                blocks: 442,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!((reads, status.blocks), (2, 442));
+
+        reads = 0;
+        assert!(matches!(
+            drive_status(|| {
+                reads += 1;
+                Err(busy())
+            }),
+            Err(StatusUnavailable {
+                reason: Some(Reason::StateBusy),
+                ..
+            })
+        ));
+        assert_eq!(reads, 4);
+
+        for (reason, retry_after) in [
+            (None, None),
+            (Some(Reason::JournalMismatch), None),
+            (Some(Reason::DeadlineElapsed), None),
+            (Some(Reason::StateBusy), Some(Duration::from_secs(2))),
+        ] {
+            reads = 0;
+            let result = drive_status(|| {
+                reads += 1;
+                Err(StatusUnavailable {
+                    reason,
+                    retry_after,
+                })
+            });
+            assert!(matches!(
+                result,
+                Err(StatusUnavailable { reason: actual, retry_after: hint })
+                    if actual == reason && hint == retry_after
+            ));
+            assert_eq!(reads, 1);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn driver_rejects_a_nonprivate_citizen_config_before_parsing_it() -> Result<()> {
@@ -453,7 +539,22 @@ mod tests {
                 "--finding-root",
                 &id,
                 "--vote",
-                "aye"
+                "aye",
+                "--ballot-peer",
+                "http://remote.example/",
+            ]))
+            .is_err()
+        );
+        assert!(
+            crate::Args::try_parse_from(args.into_iter().chain([
+                "--finding-root",
+                &id,
+                "--vote",
+                "aye",
+                "--ballot-peer",
+                "https://peer.example/",
+                "--ballot-peer",
+                "http://127.0.0.1:8080/",
             ]))
             .is_ok()
         );

@@ -25,7 +25,7 @@ TEST_OUTPUT = "KAGEMUSHA_SPARTAN_TEST_OUTPUT"
 
 
 def test_case(crate, name, env):
-    cmd = ["cargo", "iroha-fast", "--", "test", "--manifest-path", str(crate / "Cargo.toml"),
+    cmd = [str(REPO / "scripts/cargo_fast.sh"), "--", "test", "--manifest-path", str(crate / "Cargo.toml"),
            "--target-dir", str(crate / "target"), "--release", "--locked", "--offline",
            "--lib", name, "--", "--exact", "--ignored", "--nocapture"]
     print(f"Running {name}", flush=True)
@@ -40,28 +40,29 @@ def test_case(crate, name, env):
             raise ValueError(f"expected one passing test for {name}")
 
 
-def demo_paths(work, env, public_bundle):
+def demo_paths(work, env, public_bundle, *, run=None):
+    run = run or test_case
     if public_bundle is None:
         old = work / "four-programs"
-        test_case(EXP, "full::backend_chain_tests::compile_wallet_program_bundle",
-                  {**env, TEST_OUTPUT: str(old), "KAGEMUSHA_SPARTAN_TEST_LAYOUT": "p18-s17"})
+        run(EXP, "full::backend_chain_tests::compile_wallet_program_bundle",
+            {**env, TEST_OUTPUT: str(old), "KAGEMUSHA_SPARTAN_TEST_LAYOUT": "p18-s17"})
         public_bundle = old / "program-bundle.norito"
     if not public_bundle.is_file():
         raise ValueError(f"missing four-kind public program bundle {public_bundle}")
     artifacts, wallet, originals, seeds = (work / path for path in (
         "software-device", "wallet", "originals", "archive-seeds"))
     selected = dict(zip(INPUTS, map(str, (artifacts, wallet, originals, seeds)), strict=True))
-    test_case(EXP, COMPILER + "issue_software_device_fixture_from_public_bundle",
-              {**env, FOUR_BUNDLE: str(public_bundle), TEST_OUTPUT: str(artifacts)})
+    run(EXP, COMPILER + "issue_software_device_fixture_from_public_bundle",
+        {**env, FOUR_BUNDLE: str(public_bundle), TEST_OUTPUT: str(artifacts)})
     for file in ("program-bundle.norito", "parameter-manifest.norito", "parameter-signature.bin"):
         if not (artifacts / file).is_file():
             raise ValueError(f"software fixture issuer did not produce {file}")
     wallet.mkdir(mode=0o700)
-    test_case(EXP / "device/runtime", "host_tests::two_wallet_device_flow_on_host",
-              {**env, INPUTS[0]: str(artifacts), INPUTS[1]: str(wallet)})
+    run(EXP / "device/runtime", "host_tests::two_wallet_device_flow_on_host",
+        {**env, INPUTS[0]: str(artifacts), INPUTS[1]: str(wallet)})
     export(wallet, originals)
-    test_case(EXP, COMPILER + "compile_completed_archive_programs_group_four",
-              {**env, **selected, TEST_OUTPUT: str(seeds)})
+    run(EXP, COMPILER + "compile_completed_archive_programs_group_four",
+        {**env, **selected, TEST_OUTPUT: str(seeds)})
     return selected
 
 
@@ -80,7 +81,8 @@ def check_final(directory):
             raise ValueError(f"incomplete {side} program pins in the compared compiler profile")
 
 
-def recheck_fixed_point(final, env):
+def recheck_fixed_point(final, env, *, run=None):
+    run = run or test_case
     # Each native compiler invocation owns this new temporary directory.
     # Read the *last* complete round, including rounds 10–12 in numeric order.
     rounds = [round_no for round_no in range(1, 13)
@@ -99,9 +101,9 @@ def recheck_fixed_point(final, env):
     if prior.samefile(bundle):
         raise ValueError("the prior compiler round aliases the final output")
     profile = final.parent / "independent-profile.json"
-    test_case(EXP, COMPILER + "fixed_point::rederive_four_variable_fixed_point_public_profile",
-              {**env, INPUTS[3]: str(prior), "KAGEMUSHA_SPARTAN_ARCHIVE_FINAL": str(bundle),
-               TEST_OUTPUT: str(profile)})
+    run(EXP, COMPILER + "fixed_point::rederive_four_variable_fixed_point_public_profile",
+        {**env, INPUTS[3]: str(prior), "KAGEMUSHA_SPARTAN_ARCHIVE_FINAL": str(bundle),
+         TEST_OUTPUT: str(profile)})
     if read_bounded(profile, 16 * 1024) != read_bounded(final / "public-program-profile.json", 16 * 1024):
         raise ValueError("independently derived program profile differs")
 
