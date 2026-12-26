@@ -565,6 +565,9 @@ fn original_paid_prepared_witness_survives_same_block_pruning_before_intent_comm
 #[test]
 fn original_paid_intent_historical_replay_preserves_exact_record_and_repetition_identity() {
     use std::os::unix::fs::MetadataExt as _;
+    // Pin before the worker builds the chain so deferred State reclamation
+    // cannot refund older generations between the two replay measurements.
+    let _state_retirement = crossbeam_epoch::pin();
     with_paid_worker(|chain, instruction, customer, worker, blocks| {
         let (block, qc) = paid_block(chain, worker, instruction, &customer, false);
         let source = worker
