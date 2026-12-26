@@ -244,6 +244,20 @@ fn ensure_private_instruction(
     dataspace: iroha_model_base::topology::DataSpaceId,
     depth: usize,
 ) -> Result<(), ValidationFail> {
+    review_private_instruction(instruction, authority, state, scope, dataspace, depth, None)
+}
+
+// Only the immediate proposal body can give a by-call trigger an address during review.
+// Never carry that context into a nested proposal or a VM-produced instruction.
+fn review_private_instruction(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+    scope: SumeragiRootScope,
+    dataspace: iroha_model_base::topology::DataSpaceId,
+    depth: usize,
+    proposal_body: Option<&[InstructionBox]>,
+) -> Result<(), ValidationFail> {
     if depth >= 64 {
         return Err(denied(
             "private instruction nesting exceeds the bounded scope review",
@@ -314,13 +328,14 @@ fn ensure_private_instruction(
         match multisig {
             MultisigInstructionBox::Propose(propose) => {
                 for nested in &propose.instructions {
-                    ensure_private_instruction(
+                    review_private_instruction(
                         nested,
                         &propose.account,
                         state,
                         scope,
                         dataspace,
                         depth + 1,
+                        Some(&propose.instructions),
                     )?;
                 }
             }
@@ -332,13 +347,14 @@ fn ensure_private_instruction(
                     .map_err(|error| state.attempt_error_to_validation_fail(error))?
                 {
                     for nested in &instructions {
-                        ensure_private_instruction(
+                        review_private_instruction(
                             nested,
                             &account,
                             state,
                             scope,
                             dataspace,
                             depth + 1,
+                            Some(&instructions),
                         )?;
                     }
                 }
@@ -355,12 +371,82 @@ fn ensure_private_instruction(
     {
         return Ok(());
     }
+    if let Some(execute) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
+        && private_multisig_call_scope(execute, authority, state, scope, proposal_body)?
+    {
+        return Ok(());
+    }
     // TODO: Extend this typed private-root profile only with an explicit scope owner
     // and execution tests. Opaque Custom/native operations, governance and beacon
     // controls must not acquire local authority merely because routing returns None.
     Err(denied(
         "instruction has no reviewed private-root scope owner",
     ))
+}
+
+/// Bind the otherwise unscoped ExecuteTrigger to the exact single-use contract call
+/// approved by the multisig. This only classifies scope. The trigger and contract
+/// executors still check deployment, current code, authority, permissions and arguments.
+fn private_multisig_call_scope(
+    execute: &iroha_data_model::isi::ExecuteTrigger,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+    scope: SumeragiRootScope,
+    proposal_body: Option<&[InstructionBox]>,
+) -> Result<bool, ValidationFail> {
+    use crate::smartcontracts::isi::multisig::{
+        executing_proposal_instructions, multisig_instruction_decode_attempt,
+    };
+    use iroha_data_model::smart_contract::multisig_call::{
+        MultisigContractCallRecognitionError, recognize_multisig_contract_call,
+    };
+
+    let retained;
+    let body = if let Some(body) = proposal_body {
+        body
+    } else {
+        // execute_approve has already removed the pending row at the actual ISI boundary.
+        // Neither a standalone trigger nor a historical receipt confers an execution scope.
+        let Some(instructions) = executing_proposal_instructions(state, authority)
+            .map_err(|error| state.attempt_error_to_validation_fail(error))?
+        else {
+            return Ok(false);
+        };
+        retained = instructions;
+        &retained
+    };
+    let [_, approved] = body else {
+        return Ok(false);
+    };
+    if approved
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
+        != Some(execute)
+    {
+        return Ok(false);
+    }
+    let call = recognize_multisig_contract_call(authority, body).map_err(|error| {
+        let failure = match error {
+            MultisigContractCallRecognitionError::Json(error) => {
+                crate::execution_attempt::json_decode_attempt_error(error, |_| {
+                    denied("invalid private multisig contract payload")
+                })
+            }
+            MultisigContractCallRecognitionError::Encoding(error) => {
+                multisig_instruction_decode_attempt(error, |_| {
+                    denied("invalid private multisig contract envelope")
+                })
+            }
+        };
+        state.attempt_error_to_validation_fail(failure)
+    })?;
+    let Some(call) = call else {
+        return Ok(false);
+    };
+    ensure_address_scope(scope, &call.invocation.contract_address)?;
+    Ok(true)
 }
 
 // Only the canonical direct account wrappers can convey a debit owner's consent.

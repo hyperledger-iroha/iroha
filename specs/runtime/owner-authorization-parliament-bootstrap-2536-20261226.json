@@ -1,0 +1,28 @@
+{
+  "scope": "Single Parliament bootstrap on public Taira 2536",
+  "owner_confirmation": "I authorize the limited Parliament bootstrap for Taira 2536 as proposed.",
+  "date_utc": "2026-12-26",
+  "chain_id": "fc56984b-2be7-431d-840e-21514d1883f0",
+  "genesis": "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5",
+  "predecessor": "65da3500a8b7d850c0f6b302c592c29ae86e731cd244356bbacf5261539af291",
+  "root": "Universal",
+  "module": "iroha.governance.parliament.anonymous.v1",
+  "runtime_proposer": {
+    "block": 1860,
+    "block_hash": "hash:CAB90835138F88E95B9BB7E62898A14D28E8C08823B0D0D7BE060BFE2F7F529B#0F41",
+    "transaction": "hash:8578867D45F41FAEBF86DFA727EC4DB4057A535638983E488AE54E9D81804C9D#4787",
+    "account_id_bytes_sha256": "4318b72a8f67e4d2f8c470ef98272e6e54800fd1b985914ef10e163275cd843a",
+    "permission": "CreateAnonymousRuntimeUpgradeAttemptV1 only"
+  },
+  "notice": {
+    "approval_cushion_ms": 3600000,
+    "blocks": 100,
+    "ms": 86400000
+  },
+  "requirements": [
+    "Only the exact release catalog activation of the named module and its mandatory dependencies.",
+    "All four scheduled validators must sign one plan including expiry, qualification, source closure and release digests.",
+    "Consume the decision on first committed schedule, including a later lapse.",
+    "Retain the ledger and its genesis. No election, stake transfer or other governance decision is approved by this certificate."
+  ]
+}

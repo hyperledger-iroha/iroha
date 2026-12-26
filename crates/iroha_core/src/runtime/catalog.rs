@@ -39,9 +39,10 @@ pub(crate) use global_foundation::{
     GlobalFoundation, has_foundation_form, names_global_foundation,
 };
 pub use global_foundation::{
-    citizen_referenda_genesis_parameter_v1, npos_election_genesis_parameter_v1,
-    private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
-    sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
+    citizen_referenda_genesis_parameter_v1, commission_only_genesis_parameter,
+    npos_election_genesis_parameter_v1, private_swap_genesis_parameter_v1,
+    sccp_citizen_referenda_genesis_parameter_v1, sccp_genesis_parameter_v1,
+    sorafs_reliability_genesis_parameter_v1,
 };
 pub(crate) mod ivm_c10;
 mod kagemusha_spartan;
@@ -931,6 +932,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::KAIGI_SESSIONS.module
                 || addition.module == additions::NPOS_ELECTION.module
                 || addition.module == additions::INROU_WATERMARKS.module
+                || addition.module == additions::STAKING_COMMISSION.module
                 || addition.module == additions::CITIZEN_REFERENDA.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
@@ -1014,6 +1016,7 @@ impl ReleaseCatalog {
         catalog.compile_kaigi_sessions()?;
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
+        catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
@@ -1073,6 +1076,7 @@ impl ReleaseCatalog {
         catalog.compile_kaigi_sessions()?;
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
+        catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         // A signed child starts with its own administrator service. Index AMX
@@ -1710,6 +1714,8 @@ impl ReleaseCatalog {
             self.single_rebind_for(current, additions::NPOS_ELECTION)?
         } else if module == additions::INROU_WATERMARKS.module {
             self.single_rebind_for(current, additions::INROU_WATERMARKS)?
+        } else if module == additions::STAKING_COMMISSION.module {
+            self.single_rebind_for(current, additions::STAKING_COMMISSION)?
         } else if module == additions::CITIZEN_REFERENDA.module {
             self.citizen_referenda_for(current)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
@@ -1794,6 +1800,8 @@ impl ReleaseCatalog {
             Some(additions::NPOS_ELECTION.rebinds[0])
         } else if module == additions::INROU_WATERMARKS.module {
             Some(additions::INROU_WATERMARKS.rebinds[0])
+        } else if module == additions::STAKING_COMMISSION.module {
+            Some(additions::STAKING_COMMISSION.rebinds[0])
         } else if module == additions::CITIZEN_REFERENDA.module {
             Some(additions::CITIZEN_REFERENDA.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {

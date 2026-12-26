@@ -384,7 +384,6 @@ impl BoundSource {
             scratch: Some(scratch),
             retention: GrantRetention {
                 class,
-                _pool: Arc::clone(&self.pool),
                 _credits: self.credits.clone(), // strong registry owner survives all tenures
                 _partition: Arc::clone(&self.partition),
                 _credit: credit,
@@ -403,7 +402,6 @@ impl BoundSource {
 #[derive(Debug)]
 pub(super) struct GrantRetention {
     pub(super) class: Class,
-    _pool: Arc<Pool>,
     _credits: AuthenticatedSourceCredits,
     _partition: Arc<SourcePartition>,
     _credit: AuthenticatedSourceCreditGuard,
@@ -419,6 +417,7 @@ pub(super) struct GrantRetention {
     _source: SharedByteLease,
     _private: Option<SharedByteLease>,
     _dispatch: SharedByteLease,
+    // Owns the pool through the release of every sublease above.
     _released: ReleaseNotify,
 }
 #[derive(Debug)]

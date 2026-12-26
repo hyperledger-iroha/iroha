@@ -293,6 +293,8 @@ def test_source_drift_and_missing_inputs_fail_closed(monkeypatch, tmp_path):
     assert len(inventory) == 92 and "Cargo.lock" not in inventory
     assert source["locked_packages"] == MODULE.model.reviewed_source_inventory(ROOT)["locked_packages"]
     assert "crates/iroha_zkp_vole/src/field/accel.rs" in inventory
+    assert "crates/iroha_zkp_vole/src/prg/accel.rs" in inventory
+    assert source["locked_packages"]["packages"] == 211
     with pytest.raises(ValueError, match="missing"):
         MODULE.source_inventory(tmp_path)
     monkeypatch.setattr(MODULE, "REVIEWED_SOURCE_SHA256", "0" * 64)

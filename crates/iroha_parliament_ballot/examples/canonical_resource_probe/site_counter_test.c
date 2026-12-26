@@ -14,6 +14,10 @@ __asm__(".text\n.p2align 2\n.globl _counted\n_counted:\n"
         "add w0, w0, #1\n"
         "add w0, w0, #1\n"
         "add w0, w0, #1\n"
+        /* The seventh site is used only by the non-fall-through control. */
+        "b 1f\n"
+        "nop\n"
+        "1:\n"
         "ret\n");
 
 static void *exercise(void *unused) {

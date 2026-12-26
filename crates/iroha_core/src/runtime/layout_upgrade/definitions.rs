@@ -233,6 +233,21 @@ fn cutover(
     Ok(())
 }
 
+// Neither a staging cursor nor a completed record releases a live settlement
+// claim or supplies the missing generation of a replica observation. Both
+// tables must actually be empty in the same view used to draft the transition.
+fn require_drained_obligations(world: &impl WorldReadOnly) -> Result<(), CatalogError> {
+    if !world.private_settlement_staged_locks().is_empty() {
+        return Err(fail("installed private settlement locks have not drained"));
+    }
+    if !world.soracloud_inrou_replica_runtime().is_empty() {
+        return Err(fail(
+            "installed SoraCloud replica observations have not drained",
+        ));
+    }
+    Ok(())
+}
+
 /// Draft a single root-bound migration step. This reads the same committed
 /// selection, migration records and authority scope as other governed changes.
 /// The caller supplies the qualification digest, never a proposed authority.
@@ -250,6 +265,9 @@ pub fn draft(
     let current = world.runtime_selection();
     if !migration::lifecycle_installed(current) {
         return Err(fail("migration lifecycle is not installed"));
+    }
+    if step != MigrationStep::Start {
+        require_drained_obligations(world)?;
     }
     let change = build(
         release_catalog()?,
@@ -629,5 +647,55 @@ mod tests {
         assert_eq!(change.root, RootScopeV1::Universal);
         assert_eq!(change.qualification, [4; 32]);
         assert_eq!(change.publish.len(), 54);
+    }
+
+    #[test]
+    fn completed_copy_cannot_discharge_retained_locks_or_replica_observations() {
+        use crate::{
+            private_settlement::global_state::tests::prepared_world_fixture, state::World,
+        };
+        use iroha_crypto::{Algorithm, Hash, KeyPair};
+        use iroha_data_model::{account::AccountId, soracloud};
+        use iroha_model_base::peer::PeerId;
+
+        let locks = prepared_world_fixture();
+        assert!(matches!(
+            require_drained_obligations(&locks.view()),
+            Err(CatalogError::Addition { reason, .. }) if reason.contains("settlement locks")
+        ));
+        let mut world = World::default();
+        require_drained_obligations(&world.view()).unwrap();
+        let validator = KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone();
+        let report = soracloud::SoraInrouReplicaRuntimeStateV1 {
+            schema_version: soracloud::SORA_INROU_REPLICA_RUNTIME_STATE_VERSION_V1,
+            service_name: "portal".parse().unwrap(),
+            service_version: "1.0.0".into(),
+            replica_slot: 1,
+            placement_incarnation: Hash::new(b"original placement"),
+            validator_account_id: AccountId::new(validator.clone()),
+            peer_id: PeerId::from(validator).to_string(),
+            selected_guest_isa: soracloud::SoraInrouGuestIsaV1::Aarch64,
+            health_status: soracloud::SoraServiceHealthStatusV1::Healthy,
+            load_factor_bps: 250,
+            materialized_bundle_hash: Hash::new(b"deployed bundle"),
+            process_generation: 1,
+            config_generation: 0,
+            reporting_epoch: 1,
+            accounted_egress_bytes: 0,
+            updated_at_ms: 1_000,
+            last_error: None,
+        };
+        let key = (
+            report.service_name.to_string(),
+            report.service_version.clone(),
+            report.replica_slot.to_string(),
+        );
+        world.soracloud_inrou_replica_runtime.insert(key, report);
+        assert!(matches!(
+            require_drained_obligations(&world.view()),
+            Err(CatalogError::Addition { reason, .. }) if reason.contains("replica observations")
+        ));
     }
 }

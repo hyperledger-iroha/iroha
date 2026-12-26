@@ -93,19 +93,16 @@ Admission and block checks must not turn a local decode shortage into malformed
 ballot evidence or consume a nullifier. Independent replay applies the same rule
 to sealed-list decoding. No wire representation or proof rule changes.
 
-The six [wire-size tests](../crates/iroha_data_model/src/governance/anonymous_ballot/context_wire_size_tests.rs)
+The [wire-size tests](../crates/iroha_data_model/src/governance/anonymous_ballot/context_wire_size_tests.rs)
 cover the formula, prefix transitions, body subsets, bond widths, maximal
-context roundtrip and fixed envelope size. Nine [context decoder controls](../crates/iroha_data_model/src/governance/anonymous_ballot/context_decode_tests.rs)
+context roundtrip and fixed envelope size. The [context decoder controls](../crates/iroha_data_model/src/governance/anonymous_ballot/context_decode_tests.rs)
 cover valid-header malicious counts, combined limits, early refusal and nested
-carrier budgets. Nine [envelope controls](../crates/iroha_data_model/src/governance/anonymous_ballot/envelope_decode_tests.rs)
+carrier budgets. The [envelope controls](../crates/iroha_data_model/src/governance/anonymous_ballot/envelope_decode_tests.rs)
 cover exact proof charges, malformed fields, late failure and nested binary/JSON
-refusal provenance. The [current receipt](../docs/validation/parliament_ballot_canonical_resources/envelope-refusal-receipt.json)
-records 107 model tests, 79 protocol tests (two fixture helpers ignored) and
-25 example tests. Fresh portable and accelerated workers each pass 55 campaign
-cases with identical inputs, full reports and debits. All 114 scoped inputs were
-unchanged around each successful build/test. This is ordinary live-checkout
-validation, not a complete frozen compiler-input inventory. The initial failed
-test assertions and earlier campaigns retain their own scope.
+refusal provenance. The [envelope-refusal receipt](../docs/validation/parliament_ballot_canonical_resources/envelope-refusal-receipt.json)
+records the earlier 55-case campaigns on its own inputs and executables.
+It supplies historical boundary evidence. The current worker requires
+fresh build, allocation, site and refusal evidence.
 
 The earlier [in-memory worker](../crates/iroha_parliament_ballot_proof/examples/memory_entry/README.md)
 accepts one bounded standalone `TEST_RECORD`, with trusted row and role.
@@ -151,18 +148,21 @@ verification and leave both remaining budgets unchanged.
 ## Workspace and failure boundary
 
 The proposed 64 MiB scope is **one serialized cold verifier invocation**.
-Its owned input, decoding/list/transcript buffers, backend/relation scratch,
-AES provider boxes, allocator bookkeeping/alignment/fragmentation and cleanup
-belong inside the scope. Native stack, guard pages and control/result storage
-are separately reserved and counted. Caller spare capacity does not cross the
-boundary: only bounded input bytes are copied.
+Its owned inputs, decoding, list and transcript buffers, backend scratch,
+allocator bookkeeping, alignment, fragmentation and cleanup belong inside
+the scope. Native stack, guard pages and control storage are counted
+separately. Cipher schedules and scratch that the compiler places on the
+stack consume its reservation. Only bounded input bytes cross from the
+caller.
 
 The diagnostic worker reserves a 32 MiB reclaiming heap, 1 MiB of allocator
 metadata, an 8 MiB native stack, two OS-page guards and 64 KiB of control
-storage, plus one native shared fatal-control page. On the observed Mac these
-reservations total 43,106,304 bytes (41.109375 MiB). Their exact mapping sizes
-and sum are emitted by the worker. No arena
-allocation falls back to the system allocator. Unsupported native targets or
+storage, plus one native shared fatal-control page. At 16,384 bytes per
+native page the reservation is 43,106,304 bytes, leaving 24,002,560 bytes
+of the 64 MiB budget. At the supported 65,536-byte page ceiling it is
+43,253,760 bytes, leaving 23,855,104 bytes. The worker reports its actual
+partition sizes and sum. No arena request falls back to System.
+Unsupported native targets or
 mapping/stack setup failures refuse the invocation. The supplied stack must be
 the actual worker stack; a thread-builder request alone is insufficient.
 Verifier-owned heap values are freed before reporting. The one-shot child
@@ -202,139 +202,114 @@ bound concurrency and add its own queue/cache/shared runtime overhead; multiplyi
 [The executable inventory](../scripts/check_parliament_ballot_resource_accounting.py)
 joins the canonical envelope, network, window and stamp, signed registration,
 seal, logical verifier operations and workspace. The standalone proof uses a
-different input representation. The [source record](../docs/validation/parliament_ballot_resource_bindings_20261221/README.md)
-identifies the assumptions for each calculation. A direct registration uses
+different input representation. The [earlier source record](../docs/validation/parliament_ballot_resource_bindings_20261221/README.md)
+describes its own snapshot. The live checker derives the current inventory
+from the reviewed sources and resolved packages. A direct registration uses
 a 160,469-byte framed instruction. The outer transaction still requires
 ordinary signature, size and admission checks. The work stamp commits to the
 233,418-byte authorization and canonical context. The window is a board
 decision. It adds no field to the signerless envelope.
 
+### Verifier work
+
 The [verification schedule](../scripts/parliament_ballot_verifier_schedule.py)
-charges five codec refusals through the last reachable operation and
-separates 26 typed worker outcomes. An admitted vote keeps its whole
-debit, even on a late proof rejection. A maximum candidate vote still has
-2,750,672 AES input blocks. Of 356,584 calls, 337,451 encrypt eight blocks
-directly in the output and 19,133 use scratch for a short tail. The latter
-copy at most 778,822 output bytes. The lift transposes 214,016 eight-by-eight
-bit tiles. Counter order and transcript inputs stay unchanged.
+separates five proof codec refusal prefixes and 26 typed worker outcomes.
+Each codec prefix covers the checks reached in `decode_as`. The outcome
+bounds count scheduled hashes through the relevant stage. Every admitted
+vote retains its full debit, including a late proof failure. The maximum
+canonical candidate vote schedule allows 26,021 Keccak-f[1600] permutations.
+Counting every outer schema identity as a cache miss adds 20 SHA-256
+inputs of 1,711 bytes total for voting, and 16 inputs of 1,180 bytes for
+registration. Separate padding gives 40 and 32 compression blocks respectively.
+Runtime hook costs and serializer internals require separate treatment.
 
-The schedule counts each key expansion once per provider construction.
-For the candidate vote the 19,133 hardware constructors include 248,729
-inverse column mixes. ARM generates 994,916 new words. x86 issues
-248,729 key generation assists in either AES or VAES mode. The portable
-64-bit provider builds one 960-byte schedule per constructor and reuses
-it for all slices under that key. These are cumulative source operations.
-They do not multiply the peak number of simultaneous schedules.
-The [compiled constructor audit](../scripts/parliament_ballot_worker_expansion.py)
-checks the ordinary 32-byte paths against the four retained ARM64 images.
-It separates expansion loops and helpers from length dispatch, allocation
-arguments, the schedule copy, provider pointer publication and return.
-Each successful constructor requests one 960-byte box and copies 960 bytes
-to it. That request is already in the backend allocation schedule. Count
-native zeroing and copying by bytes only. The [dispatch audit](../scripts/parliament_ballot_worker_dispatch.py)
-checks the ordinary movement of the provider pair from the constructor
-through each of the five direct fill calls to the two encryption call
-sites in each rebuilt image. This assumes the selected constructor
-path, correct relocation, ABI preservation and no unmodeled entry.
-The [drop audit](../scripts/parliament_ballot_worker_drop.py) checks the
-exception tables for all five calls. The cleanup paths converge on three
-calls to the provider drop wrapper. A fourth call handles an ordinary
-leaf drop. For an intact provider pair with nonzero size, either ordinary
-return or cleanup after the indirect drop reaches one deallocation of the
-same 960-byte box. The wrapper executes 18 instructions on the ordinary
-path. On unwind it executes ten through the drop call and eight from the
-cleanup entry through the call to resume unwinding. These counts exclude
-the bodies reached by the calls.
+The [standalone model](parliament_ballot_b6_standalone_resources.md#arithmetic-hashing-and-bounded-loops)
+details the common backend. The candidate vote allows 19,133 AES-256 keys
+and 2,750,672 logical blocks if all internal nodes are charged. Excluding
+the hidden root gives the tighter site ceilings of 19,132 keys and
+2,750,668 blocks. Per-proof counts depend on the skipped ancestors.
+The instruction path expands only encryption round keys. The portable
+fixsliced path uses a local schedule. Neither requests a provider box.
+The historical 960-byte box, dispatch and drop counts do not apply.
+At 1,000 seats the alternative scalar and vector bounds are 12,259,988
+and 13,909,439 carry-less word products respectively. Each includes its
+own reduction schedule. Only the vector kernel's PMULL operations are
+directly countable on Apple silicon.
 
-With one consuming drop per constructed box, 19,133 candidate constructions
-allow at most 344,394 ordinary wrapper instructions. Inlined drops do not
-enter the wrapper. The 18,367,680 cumulative bytes released refer to the
-boxes already charged above. The check assumes register restoration and
-ordinary completion of scratch cleanup and deallocation. It leaves actual
-runtime selection, inlined release paths, the unwinder and allocator bodies
-open. A separate capture needs fresh stack and component reports and
-`--recompute`. The reference measurement keeps its own timing verdict.
+Applying G to the gate heads takes 2,824,992 byte XORs at the fixed
+table weight. The [CRT lift](../crates/iroha_zkp_vole/src/crt/matrix.rs)
+uses subset tables and 64-byte strips and transposes 214,016 eight-by-eight
+bit tiles directly into 1,712,128 row bytes. The original columns remain
+live alongside the rows and 24,576 bytes of scratch. No extra lifted
+column buffer is charged.
 
-Charging every outer schema request as a cache miss gives 1,180 bytes
-across 16 SHA-256 inputs for registration and 1,711 bytes across 20
-inputs for voting. Padding each input separately gives 32 and 40
-compression blocks respectively. The root names are literals. A memo
-lookup uses fixed thread-local storage already included in the native
-image inventory. Nested serializer costs remain separate.
+### Allocation quantities and sufficient conditions
 
-The backend makes at most 19,237 allocation attempts. The bounds for the
-buddy tree are 1,460,392 byte reads and 614,936 byte writes. The smallest
-seat count bounds the tree depth and the largest bounds product storage.
-Charging the full trace covers each prefix through first refusal. Fatal
-publication is separate. The acquisition count places no bound on lock retries.
+The [typed request model](../scripts/parliament_ballot_worker_allocations.py)
+follows the canonical vote from the two copies through the boxed result.
+At 1,000 seats, ten required bodies and a 17-byte bond with two native
+limbs, the complete modeled trace has 126 requests. Cumulatively these
+request 7,769,565 bytes and occupy 9,276,096 rounded buddy bytes. The
+journal's `arena_total_block_bytes` counts the latter, even when a later
+request reuses an address. `arena_peak_requested_bytes` and
+`arena_peak_block_bytes` count simultaneous live bytes before and after
+rounding. `arena_max_block_end` records the greatest occupied end offset,
+including gaps. It includes the backend and cannot establish the placement
+of the frontend alone.
 
-For each live buddy block retain an upper bound on its end. Let H be the
-maximum of those ends and a fixed bound on all live frontend allocations.
-A request rounded to B bytes has a free aligned block by offset
-`ceil(H/B)*B` if that block fits. Eager coalescing and leftmost placement
-bound its end by `ceil(H/B)*B+B`. Releasing an owner removes its bound.
-A provider loop can reuse one allocation when each iteration restores the
-free-block topology and live owners. Peak and allocation counters remain
-cumulative. The [workspace model](../scripts/parliament_ballot_workspace_accounting.py)
-checks these conditions for the normal backend. The candidate vote needs
-at most 31,768,576 bytes of heap address space under the 20 MiB retained
-prefix premise, including alignment and holes. The end recurrence is monotone
-in the retained prefix. Searching in 64-byte increments gives a largest
-sufficient prefix of 22,001,664 bytes for the candidate and 12,449,792 bytes
-for the comparator. One additional block exhausts this proof in either case.
-The roster regression checks all 998 vote sizes. Only the product vector
-changes size. Its ten rounded block sizes yield the same sufficient prefix
-for each row. The 65,536-byte block first appears at 820 seats and raises
-the maximum end bound by 65,536 bytes at the stated retained prefixes.
+For a request let `B` be the next power of two covering its size, alignment
+and the 64-byte minimum. Start with an empty heap and `H=0`. An aligned
+block beyond all earlier ends fits by `H' = ceil(H/B)*B + B` if that end
+is within the heap. Eager coalescing and leftmost placement can only improve
+on that bound. Giving no credit for releases yields **12,994,048 bytes**
+as the maximum prefix bound over all 998 roster lengths at the widest
+policy. Narrower policies are dominated at each length. This sufficient
+condition assumes full quota and the source sequence and layouts. Matching
+an observed trace does not establish the same sequence for every compiled
+path, malformed input, omitted owner or exceptional exit.
 
-The model also charges named owners at 20 stages before and after proof
-verification. Each of the two frozen policy checks can materialize the bond
-ceiling as two 64-bit limbs in a 16-byte vector. The limit drops before the
-next stage. The signed decoder can materialize 512 bytes of native digits.
-The decimal width check reduces that limit to 64 bytes before the first
-policy check. At that comparison the two vectors need at most 80 requested
-bytes, rounded to 128 bytes. Once the policy accepts a positive integral
-bond, at most 16 bytes remain. Both comparisons have scale zero and use
-two ten-limb inputs and two eleven-limb products inline. These widths
-do not establish native stack depth.
-The model enumerates frame growth at all 998 roster sizes, allowing
-the old and new buffers to overlap. Under the stated layout and allocation
-assumptions, these owners use at most 1,756,080 requested bytes and
-1,839,424 rounded bytes outside the backend on the canonical path.
-During verification the named owners, three hook allocations and backend
-use at most 5,544,832 rounded bytes together. The following are separate
-sufficient conditions under full quota and no interleaved allocations
-from outside the backend during its trace.
+The [workspace model](../scripts/parliament_ballot_workspace_accounting.py)
+also analyzes the normal backend independently. The candidate vote trace
+allows 43 allocation attempts, 3,048 buddy tree byte reads, 1,288 writes
+and 129 lock acquisitions. Candidate registration allows 40 attempts.
+The smallest roster bounds tree depth. One prefix covers a failed request
+through refusal. Fatal publication is separate and lock retries remain
+unbounded. The isolated candidate vote trace peaks at 3,423,050 requested
+bytes and 4,255,360 rounded bytes. Adding 1,314,048 rounded bytes for
+named entry owners including hooks gives 5,569,408 rounded bytes.
 
-- If excluded frontend blocks end by byte 17,751,552 throughout a normal
-  canonical call, the accounted owners keep backend entry within 20 MiB.
-- For the wider prevalidation inputs, divide the initially empty heap into
-  256 KiB bins. Allow 29 named and 51 additional live blocks including a
-  new request. Each must fit one bin including alignment. At least one of
-  the first 80 bins is vacant before each frontend allocation. Leftmost
-  placement keeps the owners within 20 MiB. Reallocations, diagnostics
-  and cleanup must satisfy the same premise.
-- For the backend alone, three free aligned 2 MiB regions anywhere in the
-  arena suffice. Within each interval between whole-region releases, project
-  onto the initially vacant regions in address order. Remove any region
-  used by a whole request. Removing a vacant region preserves alignment
-  and only lowers projected addresses. The end recurrence on all smaller
-  requests bounds their projected ends by 1,687,552 bytes. At most one
-  projected region can therefore hold small blocks in that interval.
-  Reserve one such region and two for columns and lifted columns. Releasing
-  columns supplies a region for the row buffer before another small request.
-  Releasing lifted columns then supplies another region for scratch. Neither
-  step depends on recovering the first scratch region. Eleven typed owners
-  occupy at most eleven regions. Other owners, including hooks, may occupy
-  at most two additional regions under this sufficient condition.
-- The same bin argument can reserve the final three regions by keeping
-  frontend owners within the first 26 MiB. This allows 104 bins. Replaying
-  profile lifetimes gives four simultaneous scratch owners. Frame growth
-  retains the list concatenation, the previous frame and its replacement
-  together. Under those lifetimes the maximum simultaneous named count is
-  17, allowing 87 other live blocks of at most one bin each, including
-  overlap during growth and errors. Byte totals still charge all scratch
-  allocations in each stage together.
+Across 20 stages outside the backend, the named owners use at most
+1,756,080 requested bytes and 1,839,424 rounded bytes. This includes
+frame growth with overlapping allocations. Each policy comparison can
+materialize a two-limb 16-byte ceiling. Decoding can reserve 512 bytes of
+bond digits, reduced to 64 by the decimal width check and at most 16
+after policy acceptance. Inline comparison scratch still requires stack
+analysis.
+
+The following placement arguments are conditional alternatives. Each
+assumes a full quota and no interleaved outside allocations during the
+normal backend trace.
+
+- Retain the upper end of each live backend owner, removing it on release.
+  At each step take `H` as the larger of those ends and a fixed bound on
+  live frontend ends. A 20 MiB frontend bound gives a candidate vote end
+  of at most 29,769,728 bytes. An 8 MiB bound gives a comparator vote end
+  of at most 27,672,576 bytes. In 64-byte steps the largest sufficient
+  frontend bounds are 24,098,816 and 16,644,096 bytes respectively.
+  Exceeding one only exhausts that argument.
+- If excluded frontend owners end by byte 17,751,552 during the normal
+  canonical call, named owners keep backend entry within 20 MiB. Another
+  sufficient premise uses the first 80 aligned 256 KiB bins of an
+  initially empty heap. Allow 29 named and 51 additional simultaneous
+  blocks, including the next request. If each fits one bin with alignment,
+  a vacant bin is available before each frontend allocation. Count growth
+  overlap, decoder diagnostics and cleanup.
+- Three initially vacant aligned 2 MiB regions also suffice for the
+  candidate backend. The columns and rows each require a whole region.
+  Projecting smaller requests onto vacant regions in address order gives
+  an end bound of 1,785,856 bytes within one region. The model charges
+  scratch again after a whole region is released. This argument allows
+  eleven typed regions and at most two other occupied regions at entry.
 
 The [context owner calculation](../scripts/parliament_ballot_context_owners.py)
 refines the ordinary decode stage. Each list has at most 1,000 elements
@@ -367,59 +342,54 @@ other live blocks in the first 80 bins under the same placement assumptions.
 This requires the pinned string growth policy and ordinary serial decoding.
 Other errors, formatting internals, preparation and unwind remain open.
 
-The actual excluded allocations still require evidence. The
-[worker measurements](../docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
-separate executable TLS from loader, destructor registration and runtime
-storage. On the two retained canonical images the
-[registration audit](../scripts/parliament_ballot_worker_registration.py)
-checks the four calls that register the same Norito observer destructor.
-On a fresh thread with an empty list, ordinary success and no interference
-or reentry, the list requests at most 64 bytes from System. The guard may
-also call the native TLS registration routine once. With no competing,
-recursive or already running initialization, neither wait path runs.
-The 64 bytes exclude native TLS, loader and allocator overhead. They give
-no bound on those components or on alternate exits.
-The [exception audit](../scripts/parliament_ballot_worker_exceptions.py)
-adds the landing pads of reached functions and checks direct branch
-destinations against the four ARM64 images. The analysis leaves indirect
-calls, unwind state, stack depth and native costs open. None of the
-subtotals proves whole-call completion.
+### Compiled evidence and timing
 
-On the rebuilt canonical images the [free argument audit](../scripts/parliament_ballot_worker_release.py)
-checks 14 guarded native release sites, including both cleanup sites
-introduced by seeding landing pads. The unsigned difference test
-avoids forming a potentially overflowing end address. It excludes
-arena arguments under the recorded publication, layout and control-flow
-assumptions. The [integrated replay](../scripts/parliament_ballot_worker_replay.py)
-checks the offset of the relocated observer, the destructor callback
-and the runtime call destinations. On these two canonical images the
-[thread object checks](../scripts/parliament_ballot_worker_thread.py)
-give one 56-byte System request per constructor reaching the allocation.
-The two System drops each free the object at most once per slow
-drop entry. Actual call counts, pointer provenance, thread names,
-semaphore storage and allocator overhead still need evidence.
-The [relocation comparison](../scripts/parliament_ballot_worker_relocation.py)
-replays those original checks and recomputes routing on a separate
-capture. For each canonical mode it checks 310 instruction words across
-nine windows. It accepts precisely the reviewed moves of 11 calls,
-two branches and one callback address calculation. Each must still
-resolve to the same named destination, including the unwind resume
-stub. All other words must match. These conditional TLS and thread
-costs apply only to images whose comparison succeeds.
-The [codec inventory](../docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope.json)
-tracks subsequent source changes separately from the measured images.
+The [compiled worker ledger](../scripts/parliament_ballot_worker_obligations.py)
+requires the current portable and accelerated release images, source and
+feature records, raw campaigns, shape journals and instrumented site
+counts. It evaluates 13 rows across two terms. Both require executable
+identity. The schedule also requires kernel inventory, measured counts,
+maxima and exceptional control flow. Canonical envelope site counts cover
+votes. Registration and portable scalar work still need independent compiled
+evidence. The control-flow audit checks direct entries, address references,
+thread creation and cleanup. Unresolved entries into a kernel path prevent
+closure. Workspace requires system-interface
+review, native storage, heap and stack containment, refusal coverage,
+ordered request correspondence and the largest ballot. Run the
+[preparation driver](../crates/iroha_parliament_ballot/examples/canonical_resource_probe/README.md#compiled-worker-evidence-on-apple-silicon)
+on the candidate, then inspect every row.
 
-The worker records the greatest routed buddy-block end over the charged
-interval. That includes backend allocations. A larger observed end alone
-cannot identify frontend use, and finite observations cannot establish the
-premise for all typed inputs or native runtime paths.
+```sh
+python3.12 -B scripts/check_parliament_ballot_resource_accounting.py --workers "$WORKERS" --require-complete
+```
 
-The [cold runner](../scripts/check_parliament_ballot_cold.py) preserves first
-launches and reports both verification and supervised elapsed times. A fresh
-process uses no retained verifier state. The host OS may cache executable
-and data pages. The diagnostic applies the requested strict sub-250 ms
-threshold to every accelerated verification. The baseline and production
-qualification conditions in the design remain unchanged.
+Missing evidence or an open term prevents strict success. A source-only
+run may succeed while both terms remain open. The earlier [binary
+measurements](../docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
+and [codec inventory](../docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope.json)
+retain their own source and executable identities. Their TLS, thread,
+registration, relocation and release conclusions require fresh verification
+on changed images.
+
+The worker journals allocator transitions in existing control storage and
+samples stack depth at those events. Matching layouts, replaying every
+buddy transition and checking guard pages do not bound recursion, indirect
+calls or native frames. The [Darwin observer](../crates/iroha_parliament_ballot/examples/canonical_resource_probe/workspace/native_requests.rs)
+runs only during journal collection on Apple silicon macOS. It checks
+both callbacks, then counts malloc, new realloc sizes and mapping bytes
+from before worker creation through join without credit for releases.
+Exceeding the remaining 64 MiB allowance fails the observation. These
+callbacks run **after acquisition**. They cannot enforce the limit before
+acquisition or account for unreported TLS and runtime storage. The ledger
+keeps that obligation open and `native_storage_enforced` remains false.
+
+The [cold runner](../scripts/check_parliament_ballot_cold.py) uses fresh
+processes with no journal, native hooks or injected site counter. It keeps
+the first launch. The OS may cache executable and data pages. Any accelerated
+`cold_verification_ns` at or above 250,000,000 fails the diagnostic.
+Supervised launch through exit and portable timing are reported separately.
+The six cases cover canonical vote validity. Registration, worst-case
+coverage and baseline qualification need separate evidence.
 
 ## What this implementation can establish
 
@@ -428,13 +398,30 @@ same-length reservation enforcement, bounded copy-in, arena alignment and
 non-overlap, reallocation/copy behavior, reclamation/coalescing, exhaustion,
 native stack placement, and outcome/charge parity across feature modes. The
 standalone campaign uses eight independent ballot fixtures and their controls.
-The separate [canonical campaign](../docs/validation/parliament_ballot_canonical_resources/README.md)
-retains 55 cases per mode over genuine 3-, 500- and 1,000-seat votes, a separately
-stamped late-invalid vote, malformed inputs, insufficient budgets and exhaustion.
-Its earlier frozen captures precede the typed decoder limits described above;
-the separately retained context-boundary and envelope-refusal runs each repeat
-all 55 cases per mode on their changed workers, with full report and input parity
-checked from raw evidence.
+The [canonical campaign](../scripts/check_parliament_ballot_canonical_resources.py)
+uses six public fixtures shared by both modes. Each 3-, 500- and
+1,000-seat valid vote has 17 controls. Each seat count also has one
+separately stamped late-invalid vote. Both largest contexts exercise the
+maximum policy. This gives **57 cases per mode**. The separate
+[boundary checks](../scripts/parliament_ballot_worker_refusals.py) add nine
+calls per accepted fixture, or 27 per mode. Three calls reserve one byte
+less than the rounded envelope copy, both live input copies and the
+observed live heap peak, respectively. Each must exhaust the arena with
+the debit intact. At the peak the accepted result and complete journal
+must repeat. Three calls reframe a changed network, unknown
+profile and incorrect derived list digest with valid checksums and must
+reach their distinct refusal stages. Two more calls encode a proof one
+byte short or long with consistent enclosing lengths and checksums.
+Both must fail envelope decoding before any stamp or proof check.
+For every charged journal the original nonempty input copies must
+remain live until the final drops in reverse order. Freeing an input
+and reusing its address for an identical layout fails this check.
+The separate shape
+campaign uses 1,320 derived contexts through stamp refusal. These checks
+do not exercise proof execution on every shape. The
+[historical 55-case campaigns](../docs/validation/parliament_ballot_canonical_resources/README.md)
+used their own workers and inputs.
+
 Every case records its input identity, executable/source identity, result,
 debit and enforced mapping sizes. Interrupted or source-drifted campaigns must
 retain completed cases while refusing a successful final publication.
@@ -445,7 +432,7 @@ arena/stack containment, complete workspace coverage, physical-cost calibration
 and profile qualification. The latter three remain false until supported by
 their own evidence.
 
-The separate [native endpoint experiment](../docs/validation/parliament_ballot_native_probe/README.md)
+The historical [native endpoint experiment](../docs/validation/parliament_ballot_native_probe/README.md)
 derives a diagnostic worker without modifying the frozen resource worker. It
 counts 21 named process-wide allocation/mapping endpoints across setup, charged
 verification and teardown, with fresh-process routed/System/thread/TLS/panic
@@ -456,7 +443,7 @@ bytes are not unique live bytes, and installed runtime UUIDs do not authenticate
 source correspondence. Hidden calls and other coverage gaps remain explicit;
 this instrument does not discharge the complete workspace requirement.
 
-The separately derived [allocation-stream worker](../docs/validation/parliament_ballot_allocation_trace/README.md)
+The historical [allocation-stream worker](../docs/validation/parliament_ballot_allocation_trace/README.md)
 also compares real verifier allocation/free order, layouts and offsets against
 the source grammar. Its 132 corpus observations and 14 controls pass, including
 charged read errors and invalid recorder/terminal controls. The recorder adds

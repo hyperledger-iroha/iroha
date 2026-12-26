@@ -22,7 +22,8 @@
 //! storage definition and interface of the baseline and of the additions before it. Additions are
 //! therefore activated in declaration order, except the explicitly independent additions (the
 //! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle, multisig
-//! registration, Kaigi session, NPoS election, Inrou watermark and citizen referendum additions)
+//! registration, Kaigi session, NPoS election, Inrou watermark, citizen referendum and
+//! staking commission additions)
 //! whose dependencies are exactly the baseline. Published dependency
 //! descriptors never change after a selection contains them.
 
@@ -120,7 +121,17 @@ pub const ADDITIONS: &[Addition] = &[
     NPOS_ELECTION,
     INROU_WATERMARKS,
     CITIZEN_REFERENDA,
+    STAKING_COMMISSION,
 ];
+
+/// The selected validator registration owner sets the terms for new direct
+/// and candidate registrations. Existing signed delegation limits remain binding.
+pub const STAKING_COMMISSION: Addition = Addition {
+    module: "iroha.staking.commission.v1",
+    instructions: &[],
+    rebinds: &["iroha.instruction.v1::staking::RegisterPublicLaneValidator"],
+    storage: &[],
+};
 
 /// Preserve the latest Inrou advert time beyond expiry so delayed adverts
 /// cannot replace newer ones. The original binding prunes stale capabilities.

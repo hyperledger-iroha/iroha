@@ -497,7 +497,7 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
 }
 
 /// Every optional universal foundation, by the marker its release tool signs.
-fn markers() -> [CustomParameter; 6] {
+fn markers() -> [CustomParameter; 7] {
     [
         crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
@@ -505,6 +505,7 @@ fn markers() -> [CustomParameter; 6] {
         crate::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::npos_election_genesis_parameter_v1().unwrap(),
+        crate::runtime::commission_only_genesis_parameter().unwrap(),
     ]
 }
 
@@ -740,11 +741,22 @@ fn an_sccp_network_can_also_be_founded_with_citizen_referenda() {
 
 #[test]
 fn npos_election_installation_is_pristine_scoped_and_rollback_safe() {
-    let [.., parameter] = markers();
+    let [.., parameter, _] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     assert!(!crate::runtime::nomination_weighted_election(&catalog.baseline).unwrap());
     assert!(crate::runtime::nomination_weighted_election(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn commission_only_installation_is_pristine_scoped_and_rollback_safe() {
+    let [.., parameter] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    assert!(!crate::runtime::commission_only_registration(&catalog.baseline).unwrap());
+    assert!(crate::runtime::commission_only_registration(&found.selection).unwrap());
+    assert!(!crate::runtime::nomination_weighted_election(&found.selection).unwrap());
     global_installation_is_pristine_scoped_and_rollback_safe(parameter);
 }
 

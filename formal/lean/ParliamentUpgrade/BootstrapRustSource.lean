@@ -17,7 +17,9 @@ at the signature/key slot of this plan's four-entry roster. -/
 -- Rust: crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn check_input_size(
 -- Rust: crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::impl TairaParliamentBootstrapCertificateV1
 -- Rust: crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::impl TairaParliamentBootstrapPlanV1
--- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs::pub const fn taira_v1(
+-- Rust: crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn is_deployment(
+-- Rust: crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_taira_2536_parliament_deployment(
+-- Rust: crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_2536_decision(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/parliament_anonymous/runtime_upgrade.rs::impl Execute for CreateAnonymousRuntimeUpgradeAttemptV1
 -- Rust: crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn has_exact_permission(
 
@@ -28,7 +30,9 @@ inductive Fault | invalid | unavailable deriving DecidableEq
 abbrev Read := Except Fault
 
 /-- `input` is the entry at the fixed bootstrap certificate State path. The deployment
-identifiers are the production constants in `runtime/sorafs_repair.rs`. Encoded identities
+identifiers and ownerAuthorization parameterize one of the two approved deployments.
+Successful signed-plan encoding includes validation of that deployment's digest. On
+2536 it also checks the fixed predecessor, proposer commitment and notice. Encoded identities
 on successful reads are represented by the identity fields of the argument itself. -/
 structure Host where
   input : Option Nat

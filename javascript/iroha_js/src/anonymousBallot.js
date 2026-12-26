@@ -65,7 +65,7 @@ export class AnonymousBallotClientV1 {
     const url = new URL(baseUrl);
     const local = /^(localhost|\[::1\]|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(url.hostname);
     if (url.username || url.password || url.href.includes("?") || url.href.includes("#") ||
-        (url.protocol !== "https:" && !(allowLocalHttp && local && url.protocol === "http:"))) {
+        (url.protocol !== "https:" && !(allowLocalHttp === true && local && url.protocol === "http:"))) {
       throw new TypeError("Invalid anonymous ballot Torii base URL");
     }
     this.#base = url.href.replace(/\/+$/, "") + route;
@@ -103,7 +103,7 @@ export class AnonymousBallotClientV1 {
       try {
         const bytes = await boundedBody(response, 65536);
         if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "application/json") {
-          code = JSON.parse(new TextDecoder().decode(bytes)).code;
+          code = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)).code;
         }
       } catch {
         if (signal?.aborted) throw signal.reason;

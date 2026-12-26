@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3967,
+  "proved": 3969,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -14247,7 +14247,8 @@
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn registered_terms(",
-    "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_capacity(",
+    "crates/iroha_data_model/src/nexus/staking/delegation.rs::impl DelegationContract {",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn deposit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::fn compact_mature_lots(",
     "crates/iroha_core/src/sumeragi/lanes/custody.rs::pub(crate) fn retained_stake_cuts(",
@@ -14584,7 +14585,11 @@
     "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub fn ensure_current_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_registration_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admission_policy(",
-    "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
+    "crates/iroha_data_model/src/nexus/staking/delegation.rs::impl DelegationContract {",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const STAKING_COMMISSION: Addition",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn commission_only_registration(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn selected(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn checked_binding<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_peer_binding_authority(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn scheduled_validator_eligibility_height(",
     "crates/iroha_core/src/validation_fee_rewards/exposure.rs::pub fn ensure_validator_capacity(",
@@ -16344,7 +16349,7 @@
      "id": "Iroha.Isi.Witness.Staking.rebind_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, commissionBps := __src.commissionBps,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
+     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, terms := __src.terms, commissionOnly := __src.commissionOnly,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -24319,14 +24324,21 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    InitializeSccpV1 => init::execute_initialize,",
     "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn execute_initialize(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn check_parameters(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn create_route_escrows("
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn is_sccp_foundation(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const BASELINE_ROUTES:",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const FOUNDATION_ROUTES:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_NETWORKS_V1:",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn domain_id(self) -> u32 {",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn create_route_escrows(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn create_escrows_for(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn escrow_account("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Governance.Sccp.Initialize.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {P : Type} (nets : List (Nat × Iroha.AccountId)) (p : Iroha.Isi.Governance.Sccp.Params) (nonce : Nat)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)),\n  (Iroha.Isi.Governance.Sccp.Initialize.exec nets p nonce).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Sccp.Initialize.checks nets p nonce w → g.fst = true) ∧\n      w' =\n        { ledger := Iroha.Isi.Governance.Sccp.withAccounts w.ledger (List.map (fun x ↦ x.snd) nets), authz := w.authz,\n          fam := Iroha.Isi.Governance.Sccp.Initialize.after nets p nonce w.fam }",
+     "title": "∀ {P : Type} (p : Iroha.Isi.Governance.Sccp.Params) (nonce : Nat)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)),\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈\n            Iroha.Isi.Governance.Sccp.Initialize.checks (Iroha.Isi.Governance.Sccp.Initialize.inventory w.fam) p nonce\n              w →\n          g.fst = true) ∧\n      w' =\n        {\n          ledger :=\n            Iroha.Isi.Governance.Sccp.withAccounts w.ledger\n              (List.map (fun x ↦ x.snd) (Iroha.Isi.Governance.Sccp.Initialize.inventory w.fam)),\n          authz := w.authz,\n          fam :=\n            Iroha.Isi.Governance.Sccp.Initialize.after (Iroha.Isi.Governance.Sccp.Initialize.inventory w.fam) p nonce\n              w.fam }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24339,7 +24351,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Initialize.within",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ {P : Type} (nets : List (Nat × Iroha.AccountId)) (p : Iroha.Isi.Governance.Sccp.Params) (nonce : Nat),\n  Iroha.Prog.Within { fam := true, registers := true } (Iroha.Isi.Governance.Sccp.Initialize.exec nets p nonce)",
+     "title": "∀ {P : Type} (p : Iroha.Isi.Governance.Sccp.Params) (nonce : Nat),\n  Iroha.Prog.Within { fam := true, registers := true } (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce)",
      "location": null,
      "axioms": [],
      "counterexample": null,
@@ -24349,7 +24361,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Initialize.genesis_once",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {P : Type} {nets : List (Nat × Iroha.AccountId)} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec nets p nonce).run w = Except.ok ((), w') →\n    w.fam.genesis = true ∧\n      w.fam.base.params = none ∧\n        w'.fam.base.params = some p ∧\n          ∀ (nets' : List (Nat × Iroha.AccountId)) (p' : Iroha.Isi.Governance.Sccp.Params) (nonce' : Nat)\n            (v : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)),\n            (Iroha.Isi.Governance.Sccp.Initialize.exec nets' p' nonce').run w' ≠ Except.ok ((), v)",
+     "title": "∀ {P : Type} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') →\n    w.fam.genesis = true ∧\n      w.fam.base.params = none ∧\n        w'.fam.base.params = some p ∧\n          ∀ (p' : Iroha.Isi.Governance.Sccp.Params) (nonce' : Nat)\n            (v : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)),\n            (Iroha.Isi.Governance.Sccp.Initialize.exec p' nonce').run w' ≠ Except.ok ((), v)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24362,7 +24374,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Initialize.no_value",
      "kind": "conservation",
      "status": "proved",
-     "title": "∀ {P : Type} {nets : List (Nat × Iroha.AccountId)} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec nets p nonce).run w = Except.ok ((), w') →\n    w'.ledger.bal = w.ledger.bal ∧ w'.ledger.supply = w.ledger.supply",
+     "title": "∀ {P : Type} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') →\n    w'.ledger.bal = w.ledger.bal ∧ w'.ledger.supply = w.ledger.supply",
      "location": null,
      "axioms": [
       "propext"
@@ -24374,7 +24386,20 @@
      "id": "Iroha.Isi.Governance.Sccp.Initialize.genesis_once",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {P : Type} {nets : List (Nat × Iroha.AccountId)} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec nets p nonce).run w = Except.ok ((), w') →\n    w.fam.genesis = true ∧\n      w.fam.base.params = none ∧\n        w'.fam.base.params = some p ∧\n          ∀ (nets' : List (Nat × Iroha.AccountId)) (p' : Iroha.Isi.Governance.Sccp.Params) (nonce' : Nat)\n            (v : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)),\n            (Iroha.Isi.Governance.Sccp.Initialize.exec nets' p' nonce').run w' ≠ Except.ok ((), v)",
+     "title": "∀ {P : Type} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') →\n    w.fam.genesis = true ∧\n      w.fam.base.params = none ∧\n        w'.fam.base.params = some p ∧\n          ∀ (p' : Iroha.Isi.Governance.Sccp.Params) (nonce' : Nat)\n            (v : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)),\n            (Iroha.Isi.Governance.Sccp.Initialize.exec p' nonce').run w' ≠ Except.ok ((), v)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Initialize.selected_inventory",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') →\n    ∃ f,\n      w.fam.founding = some f ∧\n        w'.ledger =\n            Iroha.Isi.Governance.Sccp.withAccounts w.ledger\n              (List.map w.fam.escrow (Iroha.Isi.Governance.Sccp.Initialize.domains f)) ∧\n          w'.fam.base.routes =\n            Iroha.Isi.Governance.Sccp.Initialize.routes\n              (List.map (fun n ↦ (n, w.fam.escrow n)) (Iroha.Isi.Governance.Sccp.Initialize.domains f))\n              w.fam.base.routes",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24387,7 +24412,7 @@
      "id": "Iroha.Isi.Witness.SccpEvidence.initialize_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Sccp.Initialize.exec [(1, { id := 100 })]\n        { enabled := true, minOutbound := 1, ttl := 100, selfClaimFee := 0 } 5).succeeds\n    { ledger := Iroha.Isi.Witness.SccpEvidence.emptyLedger, authz := Iroha.Isi.Witness.SccpEvidence.noAuthz,\n      fam :=\n        { base := Iroha.Isi.Witness.SccpEvidence.base, genesis := true, maxValidators := some 4,\n          paramsOk := fun x ↦ true, epochOk := true, generationOk := fun x ↦ true, resetNonce := none,\n          generation := none } } =\n  true",
+     "title": "(Iroha.Isi.Governance.Sccp.Initialize.exec { enabled := true, minOutbound := 1, ttl := 100, selfClaimFee := 0 }\n        5).succeeds\n    (Iroha.Isi.Witness.SccpEvidence.genesis (some Iroha.Isi.Governance.Sccp.FoundingSelection.other)) =\n  true",
      "location": null,
      "axioms": [],
      "counterexample": null,
@@ -47544,6 +47569,9 @@
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn plan_record_matches(",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn verify(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn is_deployment(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_taira_2536_parliament_deployment(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_2536_decision(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
     "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
@@ -49222,6 +49250,8 @@
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SORAFS_RELIABILITY: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const NPOS_ELECTION: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const STAKING_COMMISSION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const RECIPES",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(super) fn compile_global_foundations(",
     "crates/iroha_core/src/runtime/lifecycle_activation.rs::pub(crate) fn owns_global_foundation(",
@@ -50082,6 +50112,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_host_capability(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_newer_live_inrou_host_advert(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn inrou_host_heartbeat_only(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {"
    ],
@@ -50674,6 +50705,7 @@
     "crates/iroha_data_model/src/soracloud/schema.rs::fn validate_execution_plane_requirements(",
     "crates/iroha_data_model/src/soracloud/schema.rs::fn validate_inrou_material_delivery(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_volume_states(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
@@ -51365,6 +51397,11 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ReconcileSoracloudInrouPlacements {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_service_placement(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const INROU_WATERMARKS:",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn checked_binding<'a>(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn selected(",
+    "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn retain_inrou_replica_placement_for_lease(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
@@ -51420,6 +51457,20 @@
      "title": "∀ {a : Iroha.AccountId} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Reconcile.exec a).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.PlacementsCurrent w'.fam ∧ w'.fam.svc = w.fam.svc ∧ w'.fam.seq = w.fam.seq",
      "location": null,
      "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.InrouHost.Reconcile.retention",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Reconcile.exec a).run w = Except.ok ((), w') →\n    (w.fam.env.inrouWatermarks = some false →\n        ∀ (x : Iroha.Isi.Soracloud.Host),\n          x ∈ w'.fam.inrou.hosts →\n            x.withdrawn = false → x.canHost w.fam.env.nowMs = true ∧ w.fam.env.peerBound x.validator x.peer = true) ∧\n      ∀ (x : Iroha.Isi.Soracloud.Host),\n        x ∈ w.fam.inrou.hosts →\n          x.lapsed w.fam.env.nowMs = false →\n            w.fam.env.inrouWatermarks = some true ∨ x.withdrawn = true →\n              ∃ y, y ∈ w'.fam.inrou.hosts ∧ y.validator = x.validator ∧ y.advertisedAt = x.advertisedAt",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
       "Quot.sound",
       "propext"
      ],
@@ -53052,6 +53103,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_soracloud_service_revision_identity("
    ],
@@ -53747,6 +53799,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_rollout_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
@@ -53896,6 +53949,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::WithdrawSoracloudInrouHost {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_inrou_host_withdraw_provenance(",
     "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements("
    ],
    "obligations": [

@@ -99,8 +99,19 @@ def test_backend_switch_census_tracks_canonical_pipa_r_readers(tree_scan) -> Non
     """A backend rename cannot hide retained switches or revive retired readers."""
     expected = {
         key: count for key, count in tree_scan.rows.items()
-        if key[1:] == ("config_switch", "enabled")
-        and key[0] not in {"crates/irohad/src/main.rs", "crates/iroha_cli/src/taira_join.rs"}
+        if key[1] == "config_switch"
+    }
+    # The join CLI checks the same confidential-verification policy as the daemon.
+    # Both use the name 'enabled', which the PIPA-R switches also use.
+    confidential = {
+        tuple(row[:3]): row[3]
+        for row in entry(CENSUS, "cfg.confidential.node_switches")["sites"]
+        if row[1] == "config_switch"
+    }
+    assert confidential == {
+        (path, "config_switch", switch): count
+        for path, count in (("crates/irohad/src/main.rs", 2), ("crates/iroha_cli/src/taira_join.rs", 1))
+        for switch in ("enabled", "assume_valid")
     }
     recorded = {
         tuple(row[:3]): row[3]
@@ -108,7 +119,9 @@ def test_backend_switch_census_tracks_canonical_pipa_r_readers(tree_scan) -> Non
         for row in entry(CENSUS, identifier)["sites"]
         if row[1] == "config_switch"
     }
-    assert recorded == expected
+    assert recorded.keys().isdisjoint(confidential)
+    assert all(key[2] == "enabled" for key in recorded)
+    assert recorded | confidential == expected
     backend = entry(CENSUS, "switch.zk.backend_enabled")
     assert backend["status"] == "open"
     assert "pipa_r.enabled" in backend["gates"]

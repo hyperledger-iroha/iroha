@@ -33,7 +33,7 @@ impl GossipPath {
         if length < 16 * 1024 && self != Self::Delayed {
             None
         } else if length >= 128 * 1024 || (length >= 64 * 1024 && self == Self::Short) {
-            Some(-1)
+            Some(-7)
         } else {
             Some(1)
         }
@@ -816,9 +816,9 @@ mod gossip_tests {
         let cipher = crypto();
         for (size, path, level) in [
             (4096, GossipPath::Delayed, 1),
-            (64 * 1024, GossipPath::Short, -1),
-            (128 * 1024, GossipPath::Delayed, -1),
-            (256 * 1024, GossipPath::Unknown, -1),
+            (64 * 1024, GossipPath::Short, -7),
+            (128 * 1024, GossipPath::Delayed, -7),
+            (256 * 1024, GossipPath::Unknown, -7),
         ] {
             // A partly opaque frame exercises both the output bound and a
             // nontrivial compressed body behind the fixed header.
@@ -937,10 +937,10 @@ mod gossip_tests {
         let threshold = 128 * 1024;
         for path in [GossipPath::Unknown, GossipPath::Delayed] {
             assert_eq!(path.level(threshold - 1), Some(1));
-            assert_eq!(path.level(threshold), Some(-1));
-            assert_eq!(path.level(1024 * 1024), Some(-1));
+            assert_eq!(path.level(threshold), Some(-7));
+            assert_eq!(path.level(1024 * 1024), Some(-7));
         }
-        assert_eq!(GossipPath::Short.level(threshold), Some(-1));
+        assert_eq!(GossipPath::Short.level(threshold), Some(-7));
     }
 
     #[test]
@@ -948,7 +948,7 @@ mod gossip_tests {
         let large = 64 * 1024;
         assert_eq!(GossipPath::Short.level(4096), None);
         assert_eq!(GossipPath::Short.level(large - 1), Some(1));
-        assert_eq!(GossipPath::Short.level(large), Some(-1));
+        assert_eq!(GossipPath::Short.level(large), Some(-7));
         assert_eq!(GossipPath::Unknown.level(large), Some(1));
         assert_eq!(GossipPath::Delayed.level(large), Some(1));
         let payload = (0..=u8::MAX).cycle().take(large).collect();
@@ -959,7 +959,7 @@ mod gossip_tests {
         let mut wire = record.seal(&cipher).unwrap();
         let start = 4 + header_len_prefix(&wire).unwrap();
         let packed = open(&cipher, &data.bytes().unwrap(), &mut wire[start..]).unwrap();
-        assert_eq!(packed, zstd::bulk::compress(&canonical, -1).unwrap());
+        assert_eq!(packed, zstd::bulk::compress(&canonical, -7).unwrap());
         let mut scratch = Vec::new();
         assert_eq!(
             expand_gossip(packed, canonical.len(), 8, &mut scratch).unwrap(),

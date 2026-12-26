@@ -84,10 +84,15 @@ def Host.supports (h : Host) (b : Bundle) (u : Usage) (now : Nat) : Option (Opti
 
 def Bundle.allows (b : Bundle) (a : AccountId) (peer : Nat) : Bool := b.targets.contains (a, peer)
 
-/-- The stored adverts after the sweep. An ended advert stays as the watermark that refuses delayed
-adverts until every one of them has expired. A host without its peer binding must advertise again. -/
+/-- Explicit withdrawals retain their signing time under either owner. For all other adverts the
+original owner prunes expired and unbound hosts. The adopted owner retains their signing time. -/
+def Env.keepAdvert (e : Env) (h : Host) : Bool :=
+  if e.inrouWatermarks == some true || h.withdrawn then !h.lapsed e.nowMs
+  else h.canHost e.nowMs && e.peerBound h.validator h.peer
+
+/-- Retained unbound hosts are withdrawn. Withdrawing an already ended row is idempotent. -/
 def State.sweptHosts (s : State) : List Host :=
-  (s.inrou.hosts.filter fun h => !h.lapsed s.env.nowMs).map fun h =>
+  (s.inrou.hosts.filter s.env.keepAdvert).map fun h =>
     if s.env.peerBound h.validator h.peer = true then h else h.withdraw
 
 /-- The swept adverts that may host replicas. -/
@@ -266,13 +271,14 @@ def keepRuntime (rs : List PlacementRecord) (old : Nat × Nat × Nat → Option 
         r.peer == p.peer && r.isa == p.isa
 
 /-- `reconcile_inrou_service_placements`. -/
-def State.reconcile (s : State) : Option State := do
-  let cs ← s.contexts
-  let reserved ← reserveAll cs (fun _ => {})
-  let rs ← s.placeAll reserved cs reserved
-  if rs.all (·.valid) then
-    some { s with inrou := { hosts := s.sweptHosts, placements := lookupRecord rs
-                             runtime := keepRuntime rs s.inrou.runtime } }
-  else none
+def State.reconcile (s : State) : Option State :=
+  if s.env.inrouWatermarks.isNone then none else do
+    let cs ← s.contexts
+    let reserved ← reserveAll cs (fun _ => {})
+    let rs ← s.placeAll reserved cs reserved
+    if rs.all (·.valid) then
+      some { s with inrou := { hosts := s.sweptHosts, placements := lookupRecord rs
+                               runtime := keepRuntime rs s.inrou.runtime } }
+    else none
 
 end Iroha.Isi.Soracloud

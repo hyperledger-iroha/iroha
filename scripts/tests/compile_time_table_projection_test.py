@@ -18,7 +18,7 @@ KOTODAMA_MANIFEST = (
 )
 ISO_MANIFEST = ROOT / "crates/ivm/src/assets/iso20022_schema_v1/manifest.json"
 REGISTRY_PROVIDER_SHA256 = (
-    "9afbbff79901306fd7df6b3c439787454044ec9837106aa72b1ee4abf198f49f"
+    "2b6516d2978ce2d5d6bb051699672120cb3228bc5f603c253b08464cd6f2b120"
 )
 
 
@@ -445,13 +445,13 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             len(rows),
             inventory.count("built_in_wire_id!(") + inventory.count("governance_wire_id!("),
         )
-        self.assertEqual(len(rows), 473)
+        self.assertEqual(len(rows), 474)
         self.assertEqual(len({row[1] for row in rows}), len(rows))
         self.assertEqual(len({row[3] for row in rows}), len(rows))
         self.assertEqual(
             collections.Counter(row[2] for row in rows),
             {
-                "register_slice": 373,
+                "register_slice": 374,
                 "register": 36,
                 "register_tolerant": 55,
                 "register_slice_tolerant": 9,
@@ -488,10 +488,14 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             "ProposeKagemushaVerifierReleaseInstallV1",
             "ProposeKagemushaVerifierReleaseActivateV1",
             "ProposeKagemushaVerifierReleaseRetireV1",
-            "SetSoracloudRuntimeState",
         ):
             self.assertFalse(any(retired in row[1] for row in rows), retired)
-        # The additions retain the registration mode and order of the preceding 448 rows.
+        self.assertIn(
+            ("base", "soracloud::SetSoracloudRuntimeState",
+             "register_slice", "soracloud::SetSoracloudRuntimeState"),
+            rows,
+        )
+        # The additions retain the registration mode and order of the preceding 449 rows.
         additions = {
             ("base", "crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1",
              "register_tolerant", "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1"),
@@ -550,7 +554,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
         preceding = "".join("\t".join(row) + "\n" for row in rows if row not in additions)
         self.assertEqual(
             hashlib.sha256(preceding.encode()).hexdigest(),
-            "c943a189494403cc71f67062ca37ce645a4f721766db17937a04af1e0937f93f",
+            "70afb35bbfb24e318f28e0015d7ea2de705aa2e5298190ae6ae5e5b0356bec1e",
         )
         canonical = "".join("\t".join(row) + "\n" for row in rows).encode()
         self.assertEqual(hashlib.sha256(canonical).hexdigest(), REGISTRY_PROVIDER_SHA256)

@@ -153,7 +153,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--load-runs",
         type=int,
         default=DEFAULT_LOAD_RUNS,
-        help="Number of tx_load.py runs to execute against the same localnet process lifetime.",
+        help="Number of tx_load.py runs on one localnet. Logs start at <out-dir>/tx_load_run_1.log.",
     )
     parser.add_argument(
         "--no-status-snapshots",
@@ -685,10 +685,8 @@ def write_report(
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def tx_load_log_path(out_dir: Path, run_index: int, load_runs: int) -> Path:
-    """Return the tx_load log path for a guarded load run."""
-    if load_runs == 1:
-        return out_dir / "tx_load.log"
+def tx_load_log_path(out_dir: Path, run_index: int) -> Path:
+    """Return the numbered tx_load log path for a guarded load run."""
     return out_dir / f"tx_load_run_{run_index}.log"
 
 
@@ -781,7 +779,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         final_returncode = 0
         for run_index in range(1, args.load_runs + 1):
-            tx_log = tx_load_log_path(args.out_dir, run_index, args.load_runs)
+            tx_log = tx_load_log_path(args.out_dir, run_index)
             tx_env = os.environ.copy()
             tx_env["PYTHONUNBUFFERED"] = "1"
             with tx_log.open("w", encoding="utf-8") as log:
