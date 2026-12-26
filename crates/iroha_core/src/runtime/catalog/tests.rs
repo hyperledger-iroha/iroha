@@ -610,6 +610,10 @@ mod addition_tests {
         {
             expected.extend(composition.definitions());
         }
+        for projection in catalog.axt_receipt_compositions.values() {
+            expected.insert(projection.services);
+            expected.extend(projection.replacements.values().copied());
+        }
         for composition in catalog.contract_lifecycle_compositions.values() {
             expected.extend([composition.host, composition.registry]);
             expected.extend(composition.addition.definitions());

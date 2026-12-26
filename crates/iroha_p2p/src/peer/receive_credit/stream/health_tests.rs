@@ -266,17 +266,13 @@ async fn full_window_can_train_on_a_new_exchange_but_not_overlapping_waits() {
     for request in requests {
         let grant = request.with_kind(Kind::Grant);
         let (header, mut body) = record::seal(&f.stream.crypto, &grant, &[]).unwrap();
-        f.stream
-            .receive_sealed(grant, None, &header, &mut body)
-            .unwrap();
+        f.stream.receive_sealed(grant, &header, &mut body).unwrap();
     }
     assert_eq!(f.stream.path_delay.path(), record::GossipPath::Unknown);
     tokio::time::advance(Duration::from_millis(80)).await;
     let grant = next.with_kind(Kind::Grant);
     let (header, mut body) = record::seal(&f.stream.crypto, &grant, &[]).unwrap();
-    f.stream
-        .receive_sealed(grant, None, &header, &mut body)
-        .unwrap();
+    f.stream.receive_sealed(grant, &header, &mut body).unwrap();
     assert_eq!(f.stream.path_delay.path(), record::GossipPath::Delayed);
     assert!(!f.stream.can_enqueue(Class::Low));
 }
@@ -317,7 +313,7 @@ async fn one_writer_partition_serves_a_window_in_order_and_acks_only_after_flush
         assert_eq!(grant, request.with_kind(Kind::Grant));
         let (encoded, mut ciphertext) = record::seal(&f.stream.crypto, &grant, &[]).unwrap();
         f.stream
-            .receive_sealed(grant, None, &encoded, &mut ciphertext)
+            .receive_sealed(grant, &encoded, &mut ciphertext)
             .unwrap();
     }
     let mut allocation = None;
@@ -1248,6 +1244,131 @@ async fn compressed_successors_reuse_storage_only_with_the_matching_charge() {
     assert_eq!(step(&mut link.receiver).await, None);
     link.grant(1).await;
     link.data(third, last_ack).await;
+    assert_eq!(used(&link.sender.send_bytes[low]), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_wire_storage_follows_only_the_next_matching_grant() {
+    let pool = super::super::tests::pool_with_sources(16, 20 * 1024, 1);
+    let (mut remote, socket) = tokio::io::duplex(24 * 1024);
+    let mut receiver = Fixture::endpoint::<LargeGossip>(&pool, socket, 81, 80);
+    let low = Class::Low.index();
+    let mut records = Vec::new();
+    for (n, size) in [17, 17, 18].into_iter().enumerate() {
+        let value = LargeGossip(vec![n as u8; size * 1024]);
+        let canonical = norito::encode_canonical(&value).unwrap();
+        let request = Header::request(
+            receiver.binding.incoming,
+            Class::Low,
+            n as u64 + 1,
+            canonical.len(),
+        )
+        .unwrap();
+        receiver.ledger.request(request).unwrap();
+        let data = receiver
+            .ledger
+            .next_grant()
+            .unwrap()
+            .unwrap()
+            .with_kind(Kind::Data);
+        let wire = record::seal_record(&receiver.crypto, &data, &canonical).unwrap();
+        records.push((value, wire));
+    }
+    let mut first = None;
+    for (i, (value, wire)) in records.into_iter().enumerate() {
+        remote.write_all(&wire).await.unwrap();
+        assert!(
+            receiver
+                .reading
+                .advance::<ChaCha20Poly1305>(
+                    &mut *receiver.read,
+                    &mut receiver.ledger,
+                    &receiver.binding,
+                    false,
+                )
+                .await
+                .unwrap()
+        );
+        let ptr = receiver.reading.body.as_ptr();
+        if i < 2 {
+            assert_eq!(*first.get_or_insert(ptr), ptr);
+        }
+        assert_eq!(receiver.receive().unwrap().unwrap().payload, value);
+        assert_eq!(receiver.reading.body.capacity(), 0);
+        if let Some(next) = receiver.ledger.requests[low].front() {
+            let storage = &next.reservation.as_ref().unwrap().wire_buffer;
+            assert!(storage.is_empty());
+            if i == 0 {
+                assert_eq!(storage.as_ptr(), ptr);
+            } else {
+                assert_eq!(storage.capacity(), 0, "size change must drop the buffer");
+            }
+        }
+    }
+    assert_eq!(used(&pool.frames.low), 0);
+    assert_eq!(used(&pool.frames.low_decode_scratch), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compressed_queue_reuses_both_buffers_until_raw_fallback_or_resize() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let mut link = GossipLink::warm(16).await;
+    let low = Class::Low.index();
+    let mut opaque = large(6);
+    StdRng::from_seed([57; 32]).fill_bytes(&mut opaque.0);
+    let posts = [
+        large(3),
+        large(4),
+        large(5),
+        opaque,
+        large(7),
+        LargeGossip(vec![8; 5120]),
+    ]
+    .map(|payload| (link.enqueue(payload.clone()), payload));
+
+    // Queue the complete window before spending any grant. The first head
+    // was prepared immediately, before a successor was known to exist.
+    for _ in &posts {
+        assert_eq!(step(&mut link.sender).await, None);
+    }
+    while link.receiver.ledger.granted[low] < posts.len() {
+        assert_eq!(step(&mut link.receiver).await, None);
+    }
+    tokio::time::advance(Duration::from_millis(80)).await;
+
+    let mut raw = None;
+    let mut packed = None;
+    for (i, (ack, payload)) in posts.into_iter().enumerate() {
+        let length = norito::encode_canonical(&payload).unwrap().len();
+        assert_eq!(step(&mut link.sender).await, None);
+        link.sender.schedule(false).unwrap();
+        let write = link.sender.writing.as_ref().unwrap();
+        let charge = 2 * length + ENVELOPE_BYTES;
+        assert_eq!(used(&link.sender.send_bytes[low]), charge);
+        assert!(write.record.capacity() + write.spare_raw.capacity() <= charge);
+        assert!(write.spare_raw.is_empty());
+        if i < 3 {
+            assert!(write.record.len() < length);
+            let ptr = write.record.as_ptr();
+            assert_eq!(*packed.get_or_insert(ptr), ptr);
+        }
+        if matches!(i, 1 | 2) {
+            assert!(write.spare_raw.capacity() > length);
+            let ptr = write.spare_raw.as_ptr();
+            assert_eq!(*raw.get_or_insert(ptr), ptr);
+        } else {
+            assert_eq!(write.spare_raw.capacity(), 0);
+        }
+        if i == 3 {
+            // The incompressible post uses the cleared canonical allocation
+            // as its actual wire record and drops the packed allocation.
+            assert!(write.record.len() > length);
+            assert_eq!(Some(write.record.as_ptr()), raw);
+        }
+        link.data(payload, ack).await;
+    }
+    assert!(link.sender.writing.is_none());
     assert_eq!(used(&link.sender.send_bytes[low]), 0);
 }
 

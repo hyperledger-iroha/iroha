@@ -6243,7 +6243,13 @@ impl Queue {
         let queued_tx_count = self.ordinary_queued_len();
         let retained_bytes = self.ordinary_retained_bytes();
         let max_retained_bytes = self.max_retained_bytes;
-        let oldest_queued_tx_age_ms = self.oldest_queued_tx_age_ms();
+        // An empty ordinary queue has no age, even if ballots still occupy the FIFO.
+        // Avoid waiting on a writer and reporting the age of a later enqueue.
+        let oldest_queued_tx_age_ms = if queued_tx_count == 0 {
+            0
+        } else {
+            self.oldest_queued_tx_age_ms()
+        };
         let (saturated_by_count, saturated_by_bytes) =
             self.ordinary_capacity_saturation(tracked_tx_count, retained_bytes, NonZeroUsize::MIN);
         let age_budget_ms = self.pressure_age_budget_ms.load(Ordering::Relaxed);

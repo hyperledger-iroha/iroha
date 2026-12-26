@@ -76,6 +76,8 @@ def simulate(monkeypatch, first_ns=249_999_999, action=None):
 
 
 def test_exact_statistics_and_empty_failures():
+    assert cold.progress({"fixture": "s3-valid", "sample": 1}, 31) == "s3-valid 1/31  FAIL"
+    assert cold.progress({"fixture": "s3-valid", "sample": 2, "cold_verification_ns": 42}, 31) == "s3-valid 2/31  42"
     assert cold.distribution([100, 50, 30, 10]) == {
         "count": 4, "first": 100, "min": 10, "median": 40, "p95": 100, "max": 100, "misses": 0,
     }
@@ -284,7 +286,7 @@ def test_retained_standalone_timings_keep_the_release_failures_and_deploy_maxima
 
 @pytest.mark.parametrize("problem", [
     "features-digest", "sources-digest", "missing", "duplicate", "parent", "changed",
-    "wrong-mode", "mixed", "omitted", "wrong-type", "wrong-shape",
+    "wrong-mode", "mixed", "omitted", "wrong-type", "wrong-shape", "duplicate-target", "extra-feature",
 ])
 def test_refuse_build_or_source_mismatch_before_launch(tmp_path, monkeypatch, problem):
     args = arguments(tmp_path)
@@ -304,6 +306,10 @@ def test_refuse_build_or_source_mismatch_before_launch(tmp_path, monkeypatch, pr
         lines[0] = "0" * 64 + lines[0][64:]
     elif problem == "mixed":
         rows.append({**rows[0], "features": []})
+    elif problem == "duplicate-target":
+        rows.append(rows[0])
+    elif problem == "extra-feature":
+        rows[-1]["features"].append("diagnostics")
     elif problem == "wrong-mode":
         metadata["mode"] = "portable"
     elif problem == "omitted":
@@ -321,6 +327,15 @@ def test_refuse_build_or_source_mismatch_before_launch(tmp_path, monkeypatch, pr
     if problem == "sources-digest":
         metadata["source_manifest_sha256"] = "0" * 64
     build.write_text(json.dumps(metadata))
+    calls = simulate(monkeypatch)
+    assert cold.main(args) == 1 and not calls and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("name", ["worker", "features.json", "s3-valid/context.norito"])
+def test_linked_bytes_refused_before_execution(tmp_path, monkeypatch, name):
+    args = arguments(tmp_path)
+    path = tmp_path / name
+    path.symlink_to(path.rename(tmp_path / "alias"))
     calls = simulate(monkeypatch)
     assert cold.main(args) == 1 and not calls and not (tmp_path / "out").exists()
 

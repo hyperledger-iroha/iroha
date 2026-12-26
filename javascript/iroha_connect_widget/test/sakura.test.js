@@ -127,6 +127,61 @@ test("a field sizes its canvas to the viewport and stops cleanly", async () => {
   canvas.remove();
 });
 
+test("the field schedules one loop and keeps still redraws off the animation clock", () => {
+  const motion = new window.EventTarget();
+  let pending;
+  const view = Object.assign(new window.EventTarget(), {
+    innerWidth: 800,
+    innerHeight: 600,
+    navigator: { hardwareConcurrency: 2 },
+    matchMedia: () => motion,
+    requestAnimationFrame(callback) {
+      assert.equal(pending, undefined, "only one frame can be queued");
+      pending = callback;
+      return 1;
+    },
+    cancelAnimationFrame() { pending = undefined; },
+  });
+  const doc = Object.assign(new window.EventTarget(), { defaultView: view });
+  const frames = [];
+  const context = new Proxy({
+    clearRect() { frames.push([]); },
+    rotate(angle) { frames.at(-1).push(angle); },
+  }, { get: (target, key) => target[key] ?? (() => {}) });
+  const canvas = { ownerDocument: doc, style: {}, dataset: {}, getContext: () => context };
+  const field = new SakuraField(canvas, { random: () => 0.25 }).start();
+  function tick(time) {
+    const render = pending;
+    pending = undefined;
+    render(time);
+  }
+
+  tick(100);
+  tick(116);
+  assert.equal(frames.length, 1, "low power skips a short interval");
+  tick(134);
+  assert.equal(frames.length, 2);
+  assert.notDeepEqual(frames[0], frames[1]);
+  field.burst({ count: 3 });
+  motion.dispatchEvent(Object.assign(new window.Event("change"), { matches: true }));
+  assert.equal(pending, undefined);
+  assert.equal(field.burstCount, 0);
+  const still = frames.at(-1);
+  assert.equal(still.length, SAKURA_LIMITS.reducedMotionPetals);
+  field.setTheme("light");
+  assert.deepEqual(frames.at(-1), still);
+  motion.dispatchEvent(Object.assign(new window.Event("change"), { matches: false }));
+  doc.hidden = true;
+  doc.dispatchEvent(new window.Event("visibilitychange"));
+  assert.equal(pending, undefined);
+  doc.hidden = false;
+  doc.dispatchEvent(new window.Event("visibilitychange"));
+  tick(150);
+  assert.equal(frames.length, 5, "resuming starts a new clock");
+  field.destroy();
+  assert.equal(pending, undefined);
+});
+
 test("reduced motion keeps a still field and releases no bursts", () => {
   stubMatchMedia((query) => query.includes("reduced-motion"));
   try {

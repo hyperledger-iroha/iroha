@@ -204,8 +204,17 @@ The release compiles each closed recipe from the baseline and these additions al
 | `runtime_citizen_referenda_foundation_v1` | `iroha.governance.referenda.v1` | one binding, two rebindings and two empty tables | `citizen_referenda_genesis_parameter_v1` |
 | `runtime_sccp_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.governance.referenda.v1` | three bindings, seven rebindings, four empty tables and one verifier hook | `sccp_citizen_referenda_genesis_parameter_v1` |
 | `runtime_npos_election_foundation_v1` | `iroha.npos.election.v1` | one candidate registration binding selects [weighted elections](npos_election.md) | `npos_election_genesis_parameter_v1` |
+| `runtime_commission_only_foundation_v1` | `iroha.staking.commission.v1` | one validator registration binding permits commission-only terms | `commission_only_genesis_parameter` |
+| `runtime_axt_source_receipts_foundation_v1` | `iroha.runtime.lifecycle.v1`, `iroha.runtime.native_amx_capture.v1`, `iroha.runtime.axt.source_receipts.v1` | keyed State with lifecycle and native AMX capture projected onto the receipt service | `axt_source_receipts_genesis_parameter_v1` |
 
-A recipe grants no child administrator authority and changes no service profile.
+A recipe grants no child administrator authority. Only the AXT recipe adopts keyed
+State and changes the services profile. The receipt service itself adds no instruction
+or storage table. Its marker requires original publication of both projected native
+owners. The catalog rejects duplicate names, selections or owner sets and verifies
+that the owners published by each recipe match its declaration, including intermediate
+publications. A strict subset remains valid for compositions such as SCCP with
+citizen referenda.
+
 Omitting every recipe preserves ordinary global genesis. A published recipe is
 frozen, since every replay of a founded network recompiles it. Another composition
 is another recipe under its own identity.

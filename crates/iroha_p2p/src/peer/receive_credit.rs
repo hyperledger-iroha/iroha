@@ -381,6 +381,7 @@ impl BoundSource {
             class,
             plaintext,
             scope: GrantScope::Class,
+            wire_buffer: Vec::new(),
             decode_buffer: Vec::new(),
             scratch,
             retention: GrantRetention {
@@ -470,7 +471,8 @@ struct Reservation {
     class: Class,
     plaintext: usize,
     scope: GrantScope,
-    // Drop any reused storage before the scratch lease, including on teardown.
+    // Drop reused storage before its source and scratch leases, including on teardown.
+    wire_buffer: Vec<u8>,
     decode_buffer: Vec<u8>,
     scratch: SharedByteLease,
     retention: GrantRetention,

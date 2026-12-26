@@ -105,9 +105,7 @@
    "PrivacyZkX509RecordLifecycleV1",
    "SoracloudFhePolicyVersionLifecycleV1"
   ],
-  "true_constants": [
-   "RNS_NATIVE_TAIL_LIFECYCLE_CONTRACT_IMPLEMENTED_V2"
-  ]
+  "true_constants": []
  },
  "entries": [
   {
@@ -2442,12 +2440,13 @@
    "attribution": "read",
    "sites": [
     ["crates/iroha_core/src/block.rs", "node_policy_read", "axt.*", 1],
+    ["crates/iroha_core/src/block/valid/axt_spend.rs", "node_policy_read", "axt.*", 2],
+    ["crates/iroha_core/src/block/valid/axt_spend.rs", "node_policy_read", "axt.replay_retention_slots", 1],
     ["crates/iroha_core/src/smartcontracts/ivm/host.rs", "node_policy_read", "axt.*", 1],
     ["crates/iroha_core/src/smartcontracts/ivm/host.rs", "node_policy_read", "axt.slot_length_ms", 1],
     ["crates/iroha_core/src/state.rs", "node_policy_read", "axt.replay_retention_slots", 1],
-    ["crates/iroha_core/src/state.rs", "node_policy_read", "axt.slot_length_ms", 4],
+    ["crates/iroha_core/src/state.rs", "node_policy_read", "axt.slot_length_ms", 5],
     ["crates/iroha_core/src/state/axt_spend_issuer.rs", "node_policy_read", "axt.*", 1],
-    ["crates/iroha_core/src/state/carrier_metadata_preparation.rs", "node_policy_read", "axt.slot_length_ms", 1],
     ["crates/iroha_core/src/state/output_publication.rs", "node_policy_read", "axt.replay_retention_slots", 1],
     ["crates/iroha_core/src/state/output_publication.rs", "node_policy_read", "axt.slot_length_ms", 1],
     ["crates/iroha_core/src/state/publication.rs", "node_policy_read", "axt.replay_retention_slots", 1],
@@ -2797,8 +2796,9 @@
    "gates": "anchored AXT: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`AuthenticatedLedgerTimeUnavailable` (crates/iroha_data_model/src/nexus/axt.rs): committed non-genesis State exposes no consensus-authenticated time. A condition of committed State, the same on every validator; no operation is unfinished and nothing is switched.",
+   "note": "`UnsupportedServices` rejects a service profile that cannot resolve the selected AXT source receipts definition. `AuthenticatedLedgerTimeUnavailable` (crates/iroha_data_model/src/nexus/axt.rs): committed non-genesis State exposes no consensus-authenticated time. A condition of committed State, the same on every validator; no operation is unfinished and nothing is switched.",
    "sites": [
+    ["crates/iroha_core/src/runtime/catalog/axt_source_receipts.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/nexus/axt.rs", "unavailable", "unavailable", 1]
    ]
   },
@@ -2809,7 +2809,7 @@
    "owner": "A.3",
    "path": "crates/fastpq_prover/src/axt_binding/source_occurrence.rs",
    "symbol": "LocalAllocationUnavailable",
-   "gates": "anchored AXT: typed failures of this node's own entropy source, allocator, storage, accelerator, host or platform (RandomnessUnavailable, EntropyUnavailable, AllocationUnavailable, UnsupportedPlatform and the like).",
+   "gates": "Anchored AXT defers on local allocation failure or when the node cannot obtain its certified history for the source transfer.",
    "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
    "attribution": "path_rule",
    "tests": [
@@ -2827,7 +2827,11 @@
     }
    ],
    "sites": [
-    ["crates/fastpq_prover/src/axt_binding/source_occurrence.rs", "unavailable", "local_resource", 3]
+    ["crates/fastpq_prover/src/axt_binding/source_occurrence.rs", "unavailable", "local_resource", 3],
+    ["crates/iroha_core/src/block/valid/axt_spend.rs", "unavailable", "local_resource", 1],
+    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 3],
+    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "unavailable", 1],
+    ["crates/iroha_core/src/state/axt_spend_issuer.rs", "unavailable", "local_resource", 1]
    ]
   },
   {
@@ -3114,7 +3118,6 @@
     ["crates/iroha_core/src/fastpq/lane/producer.rs", "unavailable", "local_resource", 2],
     ["crates/iroha_core/src/fastpq/source_reservation/admission.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/kura/fastpq_artifact_store.rs", "unavailable", "unsupported", 1],
-    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 2],
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "local_resource", 3],
@@ -5649,21 +5652,6 @@
    ]
   },
   {
-   "id": "zk_ams.constant_true",
-   "kind": "activation_lifecycle",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs",
-   "symbol": "RNS_NATIVE_TAIL_LIFECYCLE_CONTRACT_IMPLEMENTED_V2",
-   "gates": "ZK-AMS and MKHE: a `const NAME: bool = true` whose name a detector matches.",
-   "decided_by": "Committed State already decides it.",
-   "attribution": "read",
-   "note": "A compile-time constant that is `true` in every build (census `scan.true_constants`): it records a finished step and refuses nothing. The checker derives the class from the definition, so setting the constant to `false` moves its sites to an unlisted class and fails the check until the entry is read again.",
-   "sites": [
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs", "activation", "constant_true", 2]
-   ]
-  },
-  {
    "id": "zk_ams.digest_identity",
    "kind": "digest",
    "status": "open",
@@ -5709,12 +5697,10 @@
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "qualification", "readiness", 3],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_radix_range_v2.rs", "qualification", "qualification", 2],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1.rs", "qualification", "qualification", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs", "qualification", "qualification", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs", "qualification", "readiness", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/numeric_opening_handoff_v2.rs", "qualification", "qualification", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/numeric_opening_handoff_v2.rs", "qualification", "readiness", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2.rs", "qualification", "qualification", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2.rs", "qualification", "readiness", 2],
+    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs", "qualification", "qualification", 2],
+    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs", "qualification", "readiness", 2],
+    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs", "qualification", "qualification", 4],
+    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs", "qualification", "readiness", 2],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1.rs", "qualification", "qualification", 2],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs", "qualification", "readiness", 21],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory.rs", "qualification", "qualification", 4],
@@ -5779,9 +5765,8 @@
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1.rs", "unfinished_constant", "false", 3],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1.rs", "unfinished_constant", "false", 3],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1.rs", "unfinished_constant", "false", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs", "unfinished_constant", "false", 10],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/numeric_opening_handoff_v2.rs", "unfinished_constant", "false", 6],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2.rs", "unfinished_constant", "false", 4],
+    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs", "unfinished_constant", "false", 6],
+    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs", "unfinished_constant", "false", 4],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1.rs", "unfinished_constant", "false", 5],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_external_source.rs", "unfinished_constant", "false", 4],
     ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_centering_subtraction_relation.rs", "unfinished_constant", "false", 8],
@@ -7203,11 +7188,12 @@
    "owner": null,
    "path": "crates/iroha_core/src/runtime/soracloud_service_permission.rs",
    "symbol": "pub fn activation(",
-   "gates": "Drafting a governed service permission or matching the exact candidate Parliament addition.",
+   "gates": "Drafting a governed service permission or AXT source receipts definition, or matching the exact candidate Parliament addition.",
    "decided_by": "The change set carries its qualification field and the execution root selects the addition.",
    "attribution": "read",
    "note": "The service draft carries the proposed qualification field. Candidate activation verifies the certificate and reproduces the exact addition using that field. Neither reads a node-local release verdict.",
    "sites": [
+    ["crates/iroha_core/src/runtime/catalog/axt_source_receipts.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/runtime/parliament_candidate_activation.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "qualification", "qualification", 2]
    ]
@@ -7894,9 +7880,9 @@
   }
  },
  "summary": {
-  "entries": 254,
-  "sites": 1695,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 39, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 253,
+  "sites": 1697,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 39, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

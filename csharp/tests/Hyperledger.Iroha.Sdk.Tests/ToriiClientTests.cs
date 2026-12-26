@@ -9212,7 +9212,6 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         Assert.Equal(1710003600000L, resolved.ExpiresAtMilliseconds);
         Assert.Equal("bfv-programmed-v1", resolved.Backend);
         Assert.Equal("ABCD", resolved.Signature);
-        Assert.Equal(string.Empty, resolved.SignaturePayloadHex);
         Assert.Equal(
             "identifier_lookup_retail",
             resolved.SignaturePayload!["payload"]!["execution"]!["program_id"]!.GetValue<string>());
@@ -9225,7 +9224,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         using var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(IdentifierResolveEnvelopeJson(
-                IdentifierResolvePayloadJson(),
+                IdentifierResolvePayloadJson(verificationMode: "proof"),
                 """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""")),
         });
 
@@ -9239,7 +9238,6 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
 
         Assert.Equal("phone#retail", resolved.PolicyId);
         Assert.Equal(string.Empty, resolved.Signature);
-        Assert.Equal(string.Empty, resolved.SignaturePayloadHex);
         Assert.Equal("proof", resolved.SignaturePayload!["attestation"]!["kind"]!.GetValue<string>());
     }
 
@@ -9513,7 +9511,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         using var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(IdentifierResolveEnvelopeJson(
-                IdentifierResolvePayloadJson(),
+                IdentifierResolvePayloadJson(verificationMode: "proof"),
                 """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""")),
         });
 
@@ -27907,7 +27905,8 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         string policyId = "phone#retail",
         string backend = "bfv-programmed-v1",
         string executedAtJson = "1710000000000",
-        string expiresAtJson = "1710003600000")
+        string expiresAtJson = "1710003600000",
+        string verificationMode = "signed")
     {
         return $$"""
             {
@@ -27920,7 +27919,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 "program_id": "identifier_lookup_retail",
                 "program_digest": "program-digest",
                 "backend": {{JsonSerializer.Serialize(backend)}},
-                "verification_mode": "signed",
+                "verification_mode": {{JsonSerializer.Serialize(verificationMode)}},
                 "input_ciphertext_hash": "input-hash",
                 "output_ciphertext_hash": "output-hash",
                 "parameter_digest": "parameter-digest",

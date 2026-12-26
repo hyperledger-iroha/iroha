@@ -619,27 +619,80 @@ where
         AsyncWrite::poll_write_vectored(std::pin::Pin::new(&mut self.0), cx, bufs)
     }
 }
-struct ToriiTokioSleep(std::pin::Pin<Box<Sleep>>);
+/// Hyper drops its header timeout after every complete HTTP/1 head. Keep one
+/// timer per connection so extending the next deadline can use Tokio's in-place
+/// reset instead of cancelling and registering on the shared timer driver.
+#[derive(Clone, Default)]
+struct ToriiTokioTimer {
+    idle: Arc<parking_lot::Mutex<Option<HeaderTimer>>>,
+}
+struct HeaderTimer {
+    sleep: std::pin::Pin<Box<Sleep>>,
+    wake: Arc<HeaderTimerWake>,
+}
+/// A timer left on the wheel between requests must not retain or wake the
+/// connection task. Only an actively polled timeout has a registered waiter.
+#[derive(Default)]
+struct HeaderTimerWake(futures::task::AtomicWaker);
+impl futures::task::ArcWake for HeaderTimerWake {
+    fn wake_by_ref(wake: &Arc<Self>) {
+        wake.0.wake();
+    }
+}
+struct ToriiTokioSleep {
+    owner: ToriiTokioTimer,
+    deadline: tokio::time::Instant,
+    active: Option<HeaderTimer>,
+}
 impl core::future::Future for ToriiTokioSleep {
     type Output = ();
     fn poll(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        self.0.as_mut().poll(cx)
+        let this = self.get_mut();
+        // Already buffered headers never poll their timeout. Overlapping
+        // sleeps get independent timers and never share a deadline or waker.
+        let active = this.active.get_or_insert_with(|| {
+            let idle = this.owner.idle.lock().take();
+            if let Some(mut timer) = idle {
+                timer.sleep.as_mut().reset(this.deadline);
+                timer
+            } else {
+                HeaderTimer {
+                    sleep: Box::pin(tokio::time::sleep_until(this.deadline)),
+                    wake: Arc::default(),
+                }
+            }
+        });
+        active.wake.0.register(cx.waker());
+        let wake = futures::task::waker_ref(&active.wake);
+        active
+            .sleep
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&wake))
+    }
+}
+impl Drop for ToriiTokioSleep {
+    fn drop(&mut self) {
+        if let Some(timer) = self.active.take() {
+            drop(timer.wake.0.take());
+            let _previous = self.owner.idle.lock().replace(timer);
+        }
     }
 }
 impl hyper::rt::Sleep for ToriiTokioSleep {}
-#[derive(Clone, Copy, Debug)]
-struct ToriiTokioTimer;
 impl hyper::rt::Timer for ToriiTokioTimer {
     fn sleep(&self, duration: Duration) -> std::pin::Pin<Box<dyn hyper::rt::Sleep>> {
-        Box::pin(ToriiTokioSleep(Box::pin(tokio::time::sleep(duration))))
+        // Preserve Tokio's overflow handling. An unpolled Sleep never registers.
+        self.sleep_until(tokio::time::sleep(duration).deadline().into())
     }
     fn sleep_until(&self, deadline: Instant) -> std::pin::Pin<Box<dyn hyper::rt::Sleep>> {
-        Box::pin(ToriiTokioSleep(Box::pin(tokio::time::sleep_until(
-            deadline.into(),
-        ))))
+        Box::pin(ToriiTokioSleep {
+            owner: self.clone(),
+            deadline: deadline.into(),
+            active: None,
+        })
     }
     fn now(&self) -> Instant {
         tokio::time::Instant::now().into()
@@ -853,7 +906,7 @@ where
         }
     });
     let mut http = hyper::server::conn::http1::Builder::new();
-    http.timer(ToriiTokioTimer)
+    http.timer(ToriiTokioTimer::default())
         .header_read_timeout(config.header_read_timeout)
         .max_headers(config.max_headers.get())
         .max_buf_size(max_header_bytes);
@@ -34317,7 +34370,6 @@ async fn handler_ram_lfe_receipt_verify(
         &receipt,
         &program_policy,
         now_ms,
-        iroha_core::zk_guardrails::guardrails_from_config(&app.state.zk_snapshot()),
         app.state.chain_id_ref(),
         app.state.network_id_ref(),
     )

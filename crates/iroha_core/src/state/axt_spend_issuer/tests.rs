@@ -32,15 +32,67 @@ use iroha_primitives::numeric::Quantity;
 use ivm::PreparedContract;
 use std::{num::NonZeroU64, sync::Arc};
 
-struct Fixture {
-    state: State,
+pub(in crate::state) struct Fixture {
+    pub(in crate::state) state: State,
     invocation: PreparedContract,
-    spend: AxtAnchoredSpendV1,
-    issuer: KeyPair,
+    pub(in crate::state) spend: AxtAnchoredSpendV1,
+    pub(in crate::state) issuer: KeyPair,
     issuer_account: AccountId,
 }
 
-fn fixture() -> Fixture {
+/// The certified source fixture registers its own asset through signed genesis.
+pub(in crate::state) fn issuer_world(
+    issuer: &KeyPair,
+    definitions: Vec<AssetDefinition>,
+) -> (World, [u8; 32]) {
+    let issuer_account = AccountId::new(issuer.public_key().clone());
+    let issuer_uaid = UniversalAccountId::from_hash(Hash::new(b"axt-current-issuer"));
+    let dsid = DataSpaceId::UNIVERSAL;
+    let lane = LaneId::new(0);
+    let account = Account::new(issuer_account.clone())
+        .with_uaid(Some(issuer_uaid))
+        .build(&issuer_account);
+    let mut world = World::with([], [account], definitions);
+    world.record_account_controllers_for_tests([AccountController::single(
+        issuer.public_key().clone(),
+    )]);
+    let mut manifest = SpaceDirectoryManifestRecord::new(AssetPermissionManifest {
+        version: ManifestVersion::default(),
+        uaid: issuer_uaid,
+        dataspace: dsid,
+        issued_ms: 1,
+        activation_epoch: 1,
+        expiry_epoch: None,
+        entries: Vec::new(),
+    });
+    manifest.lifecycle.mark_activated(1);
+    let manifest_root = manifest.manifest_hash.into();
+    let mut manifests = SpaceDirectoryManifestSet::default();
+    manifests.upsert(manifest);
+    world
+        .space_directory_manifests
+        .insert(issuer_uaid, manifests);
+    let mut bindings = UaidDataspaceBindings::default();
+    bindings.bind_account(dsid, issuer_account.clone());
+    world.uaid_dataspaces.insert(issuer_uaid, bindings);
+    world
+        .axt_handle_counters
+        .insert(dsid, AxtHandleCounterRecord::initial(1));
+    world.axt_policies.insert(
+        dsid,
+        AxtPolicyEntry {
+            manifest_root,
+            target_lane: lane,
+            // These are projections, not authority; the permanent ratchet wins.
+            active_handle_era: 77,
+            next_handle_counter: 88,
+            current_slot: u64::MAX,
+        },
+    );
+    (world, manifest_root)
+}
+
+pub(in crate::state) fn fixture() -> Fixture {
     let issuer = KeyPair::from_seed(vec![0x33; 32], Algorithm::Ed25519);
     let issuer_account = AccountId::new(issuer.public_key().clone());
     let issuer_uaid = UniversalAccountId::from_hash(Hash::new(b"axt-current-issuer"));
@@ -65,9 +117,6 @@ fn fixture() -> Fixture {
         &Hash::new(b"asset execution"),
         0,
     );
-    let account = Account::new(issuer_account.clone())
-        .with_uaid(Some(issuer_uaid))
-        .build(&issuer_account);
     let definition = AssetDefinition::numeric(
         asset.clone(),
         "issuer-freshness",
@@ -75,46 +124,10 @@ fn fixture() -> Fixture {
         None,
     )
     .build(&issuer_account);
-    let mut world = World::with([], [account], [definition]);
-    world.record_account_controllers_for_tests([AccountController::single(
-        issuer.public_key().clone(),
-    )]);
-    let mut manifest = SpaceDirectoryManifestRecord::new(AssetPermissionManifest {
-        version: ManifestVersion::default(),
-        uaid: issuer_uaid,
-        dataspace: dsid,
-        issued_ms: 1,
-        activation_epoch: 1,
-        expiry_epoch: None,
-        entries: Vec::new(),
-    });
-    manifest.lifecycle.mark_activated(1);
-    let manifest_root = manifest.manifest_hash.into();
-    let mut manifests = SpaceDirectoryManifestSet::default();
-    manifests.upsert(manifest);
-    world
-        .space_directory_manifests
-        .insert(issuer_uaid, manifests);
-    let mut bindings = UaidDataspaceBindings::default();
-    bindings.bind_account(dsid, issuer_account.clone());
-    world.uaid_dataspaces.insert(issuer_uaid, bindings);
+    let (mut world, manifest_root) = issuer_world(&issuer, vec![definition]);
     world
         .axt_asset_incarnations
         .insert(asset.clone(), incarnation);
-    world
-        .axt_handle_counters
-        .insert(dsid, AxtHandleCounterRecord::initial(1));
-    world.axt_policies.insert(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            // These are projections, not authority; the permanent ratchet wins.
-            active_handle_era: 77,
-            next_handle_counter: 88,
-            current_slot: u64::MAX,
-        },
-    );
     let context = AxtHandleIssuerContextV1 {
         network_id,
         asset_dsid: dsid,
@@ -306,7 +319,7 @@ pub(in crate::state) fn sign_public_spend(
         .unwrap()
 }
 
-fn header(slot: u64) -> BlockHeader {
+pub(in crate::state) fn header(slot: u64) -> BlockHeader {
     BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, slot * 10, 0)
 }
 
@@ -314,17 +327,21 @@ fn verify(
     transaction: &StateTransaction<'_, '_>,
     fixture: &Fixture,
 ) -> Result<(), AxtCurrentIssuerErrorV1> {
-    transaction.verify_current_axt_spend_issuer_claims_v1(
-        &fixture.spend,
-        fixture.invocation.code_hash(),
-        fixture.invocation.profile_id(),
-        fixture.spend.draft.handle.axt_binding,
-        &mut AxtSpendProjectionV1::default(),
-    )
+    transaction
+        .verify_current_axt_spend_issuer_claims_v1(
+            &fixture.spend,
+            fixture.invocation.code_hash(),
+            fixture.invocation.profile_id(),
+            fixture.spend.draft.handle.axt_binding,
+            &mut AxtSpendProjectionV1::default(),
+        )
+        .map(drop)
 }
 
-#[test]
-fn current_issuer_requires_the_live_entrypoint_caller_and_abi() {
+pub(in crate::state) fn deploy(
+    tx: &mut StateTransaction<'_, '_>,
+    fixture: &Fixture,
+) -> (ContractEntrypointAuthorizationSnapshot, Permission) {
     use crate::{
         manifest_signing_test_support::ManifestSigningFixture,
         smartcontracts::code::{
@@ -336,21 +353,13 @@ fn current_issuer_requires_the_live_entrypoint_caller_and_abi() {
         CanManageSmartContractCode, CanUseContractPermission,
     };
 
-    let fixture = fixture();
-    let mut block = fixture.state.block(header(100));
-    let mut tx = block.transaction();
     let caller = &fixture.issuer_account;
     let dsid = fixture.spend.draft.intent.asset_dsid;
     let address = ContractAddress::derive(tx.network_id(), caller, 42, dsid).unwrap();
     tx.world
         .add_account_permission(caller, CanManageSmartContractCode.into());
-    let code_hash = register_code_bytes(
-        caller,
-        dsid,
-        fixture.invocation.artifact().to_vec(),
-        &mut tx,
-    )
-    .expect("register the actual invocation");
+    let code_hash = register_code_bytes(caller, dsid, fixture.invocation.artifact().to_vec(), tx)
+        .expect("register the actual invocation");
     let signing = ManifestSigningFixture::new();
     let mut manifest = fixture.invocation.manifest().clone();
     manifest.code_hash = Some(code_hash);
@@ -369,10 +378,10 @@ fn current_issuer_requires_the_live_entrypoint_caller_and_abi() {
         .find(|entry| entry.name == "main")
         .unwrap();
     let declaration = entrypoint.authorization.clone();
-    register_manifest(caller, dsid, manifest, &mut tx).expect("register signed invocation");
+    register_manifest(caller, dsid, manifest, tx).expect("register signed invocation");
     tx.world
         .bind_active_contract_subject_for_testing(address.clone(), code_hash);
-    let identity = fetch_bound_contract_identity(&tx, &address)
+    let identity = fetch_bound_contract_identity(tx, &address)
         .unwrap()
         .unwrap();
     let authorization = ContractEntrypointAuthorizationSnapshot::new(
@@ -382,9 +391,20 @@ fn current_issuer_requires_the_live_entrypoint_caller_and_abi() {
         &identity,
     );
     let grant = Permission::from(CanUseContractPermission {
-        contract: address.clone(),
+        contract: address,
         permission: "issuer_fixture_run".parse().unwrap(),
     });
+    tx.world.add_account_permission(caller, grant.clone());
+    (authorization, grant)
+}
+
+#[test]
+fn current_issuer_requires_the_live_entrypoint_caller_and_abi() {
+    let fixture = fixture();
+    let mut block = fixture.state.block(header(100));
+    let mut tx = block.transaction();
+    let caller = &fixture.issuer_account;
+    let (authorization, grant) = deploy(&mut tx, &fixture);
     let check = |tx: &StateTransaction<'_, '_>, authority: &AccountId| {
         tx.verify_current_axt_spend_authority_v1(
             &fixture.spend,
@@ -394,13 +414,14 @@ fn current_issuer_requires_the_live_entrypoint_caller_and_abi() {
             &mut AxtSpendProjectionV1::default(),
         )
     };
-    tx.world.add_account_permission(caller, grant.clone());
     check(&tx, caller).expect("live caller permission and current issuer");
     assert!(check(&tx, &iroha_test_samples::BOB_ID).is_err());
     assert!(tx.world.remove_account_permission(caller, &grant));
     assert!(check(&tx, caller).is_err());
     tx.world.add_account_permission(caller, grant);
-    let artifact = ContractArtifactId::for_address(&address, code_hash).unwrap();
+    let artifact =
+        ContractArtifactId::for_address(&authorization.contract_address, authorization.code_hash)
+            .unwrap();
     tx.world
         .contract_manifests
         .get_mut(&artifact)
@@ -409,27 +430,251 @@ fn current_issuer_requires_the_live_entrypoint_caller_and_abi() {
     assert!(check(&tx, caller).is_err());
 }
 
+fn signed_use(
+    fixture: &Fixture,
+    sub_nonce: u64,
+    nonce: u8,
+    delta_index: u32,
+) -> AxtAnchoredSpendV1 {
+    let mut draft = fixture.spend.draft.clone();
+    let mut handle = draft.handle.draft();
+    handle.sub_nonce = sub_nonce;
+    draft.handle = handle
+        .sign_by_issuer_v1(draft.handle.issuer_context, fixture.issuer.private_key())
+        .unwrap();
+    draft.source_occurrence.delta_index = delta_index;
+    draft.source_occurrence.pair_ordinal = delta_index;
+    sign_public_spend(
+        draft,
+        fixture.spend.authorization.anchor,
+        AxtSpendNonceV1::try_new([nonce; 32]).unwrap(),
+        &fixture.issuer,
+    )
+}
+
+#[test]
+fn current_issuer_limits_all_spends_in_the_block_including_overflow() {
+    let max = MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1;
+    assert_eq!(checked_spend_count(max - 1, 1).unwrap(), max);
+    assert!(checked_spend_count(max, 1).is_err());
+    assert!(checked_spend_count(usize::MAX, 1).is_err());
+}
+
+#[test]
+fn current_issuer_checks_deployment_target_even_for_an_issuer_signed_proof() {
+    let fixture = fixture();
+    let mut block = fixture.state.block(header(100));
+    let mut tx = block.transaction();
+    let (leaf, _) = deploy(&mut tx, &fixture);
+    let mut draft = fixture.spend.draft.clone();
+    let proof = draft.proof.as_mut().unwrap();
+    let mut envelope = norito::decode_canonical::<AxtProofEnvelope>(&proof.payload).unwrap();
+    envelope.fastpq_binding.as_mut().unwrap().target_dsids = vec![41];
+    proof.payload = norito::to_bytes(&envelope).unwrap();
+    let wrong = sign_public_spend(
+        draft,
+        fixture.spend.authorization.anchor,
+        fixture.spend.authorization.nonce,
+        &fixture.issuer,
+    );
+    // The static issuer checks alone cannot distinguish the two deployments.
+    tx.verify_current_axt_spend_issuer_claims_v1(
+        &wrong,
+        leaf.code_hash,
+        fixture.invocation.profile_id(),
+        wrong.draft.handle.axt_binding,
+        &mut AxtSpendProjectionV1::default(),
+    )
+    .unwrap();
+    let mut projection = AxtSpendProjectionV1::default();
+    assert!(
+        tx.verify_current_axt_spend_authority_v1(
+            &wrong,
+            wrong.draft.handle.axt_binding,
+            &leaf.authority,
+            &leaf,
+            &mut projection,
+        )
+        .is_err()
+    );
+    assert!(projection.ordered.is_empty());
+    assert!(projection.counters.is_empty());
+}
+
+fn project_batch<'a>(
+    tx: &StateTransaction<'_, '_>,
+    leaf: &'a ContractEntrypointAuthorizationSnapshot,
+    spends: &[&AxtAnchoredSpendV1],
+) -> AxtSpendProjectionV1<'a> {
+    let mut projection = AxtSpendProjectionV1::default();
+    for spend in spends {
+        tx.verify_current_axt_spend_authority_v1(
+            spend,
+            spend.draft.handle.axt_binding,
+            &leaf.authority,
+            leaf,
+            &mut projection,
+        )
+        .unwrap();
+    }
+    projection
+}
+
+fn assert_unspent(tx: &StateTransaction<'_, '_>) {
+    assert_eq!(
+        tx.world
+            .axt_handle_counters
+            .get(&DataSpaceId::UNIVERSAL)
+            .unwrap()
+            .next(),
+        1,
+    );
+    assert!(tx.world.axt_handle_budget_ledger.is_empty());
+    assert!(tx.world.axt_spend_nonce_ledger.is_empty());
+    assert!(tx.world.axt_source_transfer_replay_ledger.is_empty());
+    assert!(tx.world.axt_replay_ledger.is_empty());
+}
+
+#[test]
+fn current_issuer_publishes_ordered_pairs_once_and_rolls_back_with_transaction() {
+    let fixture = fixture();
+    let mut block = fixture.state.block(header(100));
+    let mut tx = block.transaction();
+    let (leaf, _) = deploy(&mut tx, &fixture);
+    let second = signed_use(&fixture, 2, 0x78, 1);
+    let spends = [&fixture.spend, &second];
+    let sources = spends.map(VerifiedAxtSourceV1::for_test);
+    let projected = project_batch(&tx, &leaf, &spends);
+    let replay = project_batch(&tx, &leaf, &spends);
+    assert_unspent(&tx);
+    tx.publish_verified_axt_spends_v1(projected, &sources)
+        .unwrap();
+    assert!(tx.publish_verified_axt_spends_v1(replay, &sources).is_err());
+    let dsid = fixture.spend.draft.intent.asset_dsid;
+    let family = AxtHandleBudgetKey::from_handle(&fixture.spend.draft.handle);
+    let budget = tx.world.axt_handle_budget_ledger.get(&family).unwrap();
+    assert_eq!(budget.consumed(), &Quantity::from(10_u64));
+    assert_eq!(budget.retain_until_slot(), 101);
+    assert_eq!(tx.world.axt_handle_counters.get(&dsid).unwrap().next(), 3);
+    for spend in spends {
+        let nonce = spend.replay_key_v1();
+        let transfer = AxtSourceTransferReplayKeyV1::from_spend_v1(spend).unwrap();
+        let handle = AxtHandleReplayKey::from_handle(dsid, &spend.draft.handle);
+        assert_eq!(tx.world.axt_spend_nonce_ledger.get(&nonce), Some(&100));
+        let pair = tx
+            .world
+            .axt_source_transfer_replay_ledger
+            .get(&transfer)
+            .unwrap();
+        assert_eq!(pair.issuer_nonce, nonce);
+        assert_eq!(pair.consumed_slot, 100);
+        let record = tx.world.axt_replay_ledger.get(&handle).unwrap();
+        assert_eq!(record.budget_key, family);
+        assert_eq!((record.used_slot, record.retain_until_slot), (100, 101));
+        record.validate_for_key(&handle).unwrap();
+    }
+    drop(tx);
+    assert_unspent(&block.transaction());
+}
+
+#[test]
+fn current_issuer_publication_requires_exact_ordered_sources_and_live_authority() {
+    let fixture = fixture();
+    let mut block = fixture.state.block(header(100));
+    let mut tx = block.transaction();
+    let (leaf, grant) = deploy(&mut tx, &fixture);
+    let second = signed_use(&fixture, 2, 0x78, 1);
+    let spends = [&fixture.spend, &second];
+    let sources = spends.map(VerifiedAxtSourceV1::for_test);
+    let project = |tx: &StateTransaction<'_, '_>| project_batch(tx, &leaf, &spends);
+    // An earlier invocation already advertised this proof claim. Isolate
+    // that check from the independent replay ledgers and counter.
+    let projection = project(&tx);
+    tx.pending_axt_envelopes
+        .push(iroha_data_model::nexus::AxtEnvelopeRecord {
+            descriptor: iroha_data_model::nexus::AxtDescriptor {
+                dsids: vec![second.draft.intent.asset_dsid],
+                touches: Vec::new(),
+            },
+            binding: second.draft.handle.axt_binding,
+            lane: second.draft.handle.target_lane,
+            commit_height: 1,
+            touches: Vec::new(),
+            proofs: Vec::new(),
+            spends: vec![second.clone()],
+        });
+    assert!(
+        tx.publish_verified_axt_spends_v1(projection, &sources)
+            .is_err()
+    );
+    tx.pending_axt_envelopes.clear();
+    assert_unspent(&tx);
+    // Same replay keys, amount, destination, family and slot. A different
+    // issuer-signed receipt still cannot replace the approved second use.
+    let mut draft = second.draft.clone();
+    draft.source_receipt.effect_set_digest[0] ^= 1;
+    let replacement = sign_public_spend(
+        draft,
+        second.authorization.anchor,
+        second.authorization.nonce,
+        &fixture.issuer,
+    );
+    for batch in [
+        vec![&fixture.spend],
+        vec![&second, &fixture.spend],
+        vec![&fixture.spend, &replacement],
+    ] {
+        let changed = batch
+            .into_iter()
+            .map(VerifiedAxtSourceV1::for_test)
+            .collect::<Vec<_>>();
+        let projection = project(&tx);
+        assert!(
+            tx.publish_verified_axt_spends_v1(projection, &changed)
+                .is_err()
+        );
+        assert_unspent(&tx);
+    }
+    let projection = project(&tx);
+    tx._curr_block = header(101);
+    assert!(
+        tx.publish_verified_axt_spends_v1(projection, &sources)
+            .is_err()
+    );
+    assert_unspent(&tx);
+    tx._curr_block = header(100);
+    let projection = project(&tx);
+    assert!(tx.world.remove_account_permission(&leaf.authority, &grant));
+    assert!(
+        tx.publish_verified_axt_spends_v1(projection, &sources)
+            .is_err()
+    );
+    assert_unspent(&tx);
+    assert!(!tx.world.add_account_permission(&leaf.authority, grant));
+    let projection = project(&tx);
+    tx.world
+        .axt_spend_nonce_ledger
+        .insert(second.replay_key_v1(), 99);
+    assert!(
+        tx.publish_verified_axt_spends_v1(projection, &sources)
+            .is_err()
+    );
+    assert_eq!(
+        tx.world
+            .axt_spend_nonce_ledger
+            .remove(second.replay_key_v1()),
+        Some(99)
+    );
+    assert_unspent(&tx);
+}
+
 #[test]
 fn current_issuer_projects_ordered_nonces_sources_and_family_budget_without_writes() {
     let fixture = fixture();
     let mut block = fixture.state.block(header(100));
     let tx = block.transaction();
-    let signed = |sub_nonce, nonce, delta_index| {
-        let mut draft = fixture.spend.draft.clone();
-        let mut handle = draft.handle.draft();
-        handle.sub_nonce = sub_nonce;
-        draft.handle = handle
-            .sign_by_issuer_v1(draft.handle.issuer_context, fixture.issuer.private_key())
-            .unwrap();
-        draft.source_occurrence.delta_index = delta_index;
-        draft.source_occurrence.pair_ordinal = delta_index;
-        sign_public_spend(
-            draft,
-            fixture.spend.authorization.anchor,
-            AxtSpendNonceV1::try_new([nonce; 32]).unwrap(),
-            &fixture.issuer,
-        )
-    };
+    let signed =
+        |sub_nonce, nonce, delta_index| signed_use(&fixture, sub_nonce, nonce, delta_index);
     let mut projected = AxtSpendProjectionV1::default();
     let mut check = |spend: &AxtAnchoredSpendV1| {
         tx.verify_current_axt_spend_issuer_claims_v1(
@@ -439,6 +684,7 @@ fn current_issuer_projects_ordered_nonces_sources_and_family_budget_without_writ
             fixture.spend.draft.handle.axt_binding,
             &mut projected,
         )
+        .map(drop)
     };
     assert_eq!(check(&fixture.spend), Ok(()));
     assert_eq!(
@@ -464,6 +710,7 @@ fn current_issuer_projects_ordered_nonces_sources_and_family_budget_without_writ
     assert_eq!(projected.counters[&dsid].next(), 3);
     assert_eq!(projected.nonces.len(), 2);
     assert_eq!(projected.transfers.len(), 2);
+    assert_eq!(projected.claims.len(), 2);
     assert_eq!(projected.budgets.len(), 1);
     assert_eq!(tx.world.axt_handle_counters.get(&dsid).unwrap().next(), 1);
     assert!(tx.world.axt_spend_nonce_ledger.is_empty());
@@ -748,7 +995,8 @@ fn current_issuer_checks_signed_clock_skew_before_rounding_to_slots() {
                 fixture.invocation.profile_id(),
                 spend.draft.handle.axt_binding,
                 &mut projected,
-            );
+            )
+            .map(drop);
         assert_eq!(
             result, expected,
             "limit={limit} requested={requested:?} slot={slot}"

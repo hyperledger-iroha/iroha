@@ -725,9 +725,6 @@ mod tests {
             .as_u64()
             .unwrap_or_else(|| panic!("fixture field `{field}` must be an unsigned integer"))
     }
-    fn fixture_optional_u64(value: &norito::json::Value, field: &str) -> Option<u64> {
-        fixture_get(value, field).as_u64()
-    }
     fn receipt_from_fixture(receipt: &norito::json::Value) -> IdentifierResolutionReceipt {
         IdentifierResolutionReceipt {
             payload: payload_from_fixture(fixture_object(receipt, "payload")),
@@ -789,10 +786,10 @@ mod tests {
                     "associated_data_hash",
                 )),
                 executed_at_ms: fixture_u64(fixture_object(payload, "execution"), "executed_at_ms"),
-                expires_at_ms: fixture_optional_u64(
+                expires_at_ms: Some(fixture_u64(
                     fixture_object(payload, "execution"),
                     "expires_at_ms",
-                ),
+                )),
             },
             opening: RamLfeOutputOpening {
                 payload: opening_payload_from_fixture(fixture_object(opening, "payload")),
@@ -817,7 +814,7 @@ mod tests {
             evaluation_key_digest: hash_hex(fixture_str(payload, "evaluation_key_digest")),
             opened_output_hash: hash_hex(fixture_str(payload, "opened_output_hash")),
             opened_at_ms: fixture_u64(payload, "opened_at_ms"),
-            expires_at_ms: fixture_optional_u64(payload, "expires_at_ms"),
+            expires_at_ms: Some(fixture_u64(payload, "expires_at_ms")),
         }
     }
     fn attestation_from_fixture(attestation: &norito::json::Value) -> RamLfeReceiptAttestation {
@@ -845,10 +842,10 @@ mod tests {
         }
     }
     fn public_key_literal(raw: &str) -> PublicKey {
+        assert_eq!(raw.trim(), raw, "padded diagnostic public key");
         let literal = raw
-            .trim()
             .strip_prefix("ed25519:")
-            .unwrap_or_else(|| raw.trim());
+            .expect("diagnostic vector requires its Ed25519 key tag");
         PublicKey::from_str(literal).expect("valid public key literal")
     }
     fn hash_hex(value: &str) -> Hash {

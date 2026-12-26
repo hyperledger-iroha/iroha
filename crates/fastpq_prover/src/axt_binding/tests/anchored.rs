@@ -14,13 +14,15 @@ fn receipt_fixture() -> (
     let mut binding = remote_transfer_binding();
     binding.source_tx_commitment = hex::encode(transactions[0].execution_call_hash().as_ref());
     let mut batch = real_transfer_claim_batch(&binding);
-    let anchor = finalized_test_anchor(batch.public_inputs, &transactions);
+    let mut anchor = finalized_test_anchor(batch.public_inputs, &transactions);
+    anchor.pre_state_root = [0x1a; 32].into();
+    anchor.post_state_root = [0x2b; 32].into();
     batch.public_inputs.tx_set_hash = anchor.transaction_set_digest.into();
     let receipt = AxtSourceSuccessReceiptV1 {
         finalized_anchor_digest: anchor.digest_v1(),
         source_tx_commitment: *transactions[0].execution_call_hash().as_ref(),
         source_tx_index: 0,
-        post_transaction_state_root: batch.public_inputs.new_root,
+        post_transaction_state_root: [0x3c; 32],
         effect_set_digest: Hash::new(b"test source effect set").into(),
     };
     let mut occurrences: Vec<AxtSourceTransferOccurrenceV1> = norito::decode_canonical(
@@ -139,6 +141,7 @@ fn claimed_source_verifier_rejects_receipt_substitution_before_child_verificatio
             &transactions,
             &changed,
             &occurrence,
+            &artifact.statement,
         )
         .unwrap_err();
         assert!(
@@ -153,8 +156,64 @@ fn claimed_source_verifier_rejects_receipt_substitution_before_child_verificatio
             &anchor,
             &transactions,
             &receipt,
-            &occurrence
+            &occurrence,
+            &artifact.statement,
         )
         .is_err()
     );
+}
+
+#[test]
+fn claimed_source_requires_the_independently_reconstructed_statement() {
+    let (batch, binding, anchor, transactions, receipt, occurrence) = receipt_fixture();
+    let artifact = compact::prepare(&batch, &binding).unwrap();
+    let mut envelope = envelope_with_payload(binding, encode_canonical_norito(&artifact).unwrap());
+    envelope.da_commitment = Some(anchor.da_manifest_digest.into());
+    let verify = |expected| {
+        verify_axt_proof_envelope_against_anchor_and_claimed_source_v1(
+            &envelope,
+            Some(100),
+            &anchor,
+            &transactions,
+            &receipt,
+            &occurrence,
+            expected,
+        )
+    };
+    let mut wrong = artifact.statement.clone();
+    wrong.public_inputs.new_root = *anchor.post_state_root.as_ref();
+    assert!(
+        matches!(verify(&wrong), Err(Error::InvalidAxtBinding { details }) if details.contains("new_root"))
+    );
+    let mut wrong = artifact.statement.clone();
+    wrong.ordering_hash[0] ^= 1;
+    assert!(
+        matches!(verify(&wrong), Err(Error::InvalidAxtBinding { details }) if details.contains("ordered transfer statement"))
+    );
+    let mut wrong = artifact.statement.clone();
+    wrong.transcripts.clear();
+    assert!(
+        matches!(verify(&wrong), Err(Error::InvalidAxtBinding { details }) if details.contains("ordered transfer statement"))
+    );
+    for before in [true, false] {
+        let mut changed = anchor;
+        if before {
+            changed.pre_state_root.0[31] ^= 1;
+        } else {
+            changed.post_state_root.0[31] ^= 1;
+        }
+        let error = verify_axt_proof_envelope_against_anchor_and_claimed_source_v1(
+            &envelope,
+            Some(100),
+            &changed,
+            &transactions,
+            &receipt,
+            &occurrence,
+            &artifact.statement,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidAxtBinding { details } if details.contains("claimed AXT source success receipt"))
+        );
+    }
 }

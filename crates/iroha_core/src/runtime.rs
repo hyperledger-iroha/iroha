@@ -329,8 +329,8 @@ pub(crate) fn uninstalled_world_members(
 }
 
 /// Candidate modules for [`draft_addition`]: the additions of this release in activation order,
-/// then the keyed State profile, the typed committed parameters and the content-publishing
-/// permission. Drafting still refuses a candidate whose execution custody is incomplete.
+/// then keyed State, its AXT source receipt service, committed parameters and permissions.
+/// Drafting still refuses a candidate whose execution custody is incomplete.
 ///
 /// # Errors
 /// The catalog cannot be built (a build defect).
@@ -345,6 +345,7 @@ pub fn draftable_modules() -> Result<Vec<&'static str>, CatalogError> {
         .chain(verifiers)
         .chain([
             iroha_data_model::runtime::keyed_state::PROFILE_NAME,
+            iroha_data_model::runtime::axt_source_receipts::MODULE,
             catalog::parameters::MODULE,
             content_publish_permission::MODULE,
             soracloud_service_permission::MODULE,

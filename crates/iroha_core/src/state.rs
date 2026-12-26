@@ -351,6 +351,8 @@ use crate::{
 mod account_key_refusal_tests;
 #[cfg(test)]
 mod acquisition_fixture_tests;
+/// Canonical anchored-spend frame including its inline proof and source evidence.
+pub(crate) const MAX_AXT_SPEND_FRAME_BYTES_V1: usize = 4 * 1024 * 1024;
 mod axt_source_transfer;
 pub use axt_source_transfer::FinalizedAxtSourceTransferErrorV1;
 mod axt_spend_issuer;
@@ -16345,9 +16347,9 @@ pub struct StateTransaction<'block, 'state> {
     pending_axt_envelopes: Vec<AxtEnvelopeRecord>,
     /// Immutable AXT policy/issuer/key context inherited from the parent block.
     axt_block_start_snapshot: &'block AxtBlockStartSnapshot,
-    /// Accepted counters used only to project admission policy. Actual counter
-    /// writes belong to the World journal, never to this block-start projection.
-    axt_next_handle_counters: &'block BTreeMap<DataSpaceId, u64>,
+    /// Accepted counters used to project admission policy. Only a successful
+    /// overlay apply advances this view for the following invocation.
+    axt_next_handle_counters: &'block mut BTreeMap<DataSpaceId, u64>,
     /// Parent block's sticky set of successful authorization transitions.
     block_axt_authorization_transitioned: &'block mut BTreeSet<DataSpaceId>,
     /// Block-level accumulator for durable native independent-batch outcomes.
@@ -16621,6 +16623,30 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
             .expect("block fee amount exceeds supported numeric bounds")
     }
 }
+/// Original reader snapshots after the publication check and runtime validation.
+/// Status needs the World and height but none of the derived execution policies.
+/// Keep a single acquisition path so both consumers observe identical refusals.
+struct ValidatedStateCapture<'state> {
+    generation: u64,
+    world: WorldView<'state>,
+    block_hashes: BlockHashesView<'state>,
+    cached_header: Option<BlockHeader>,
+    canonical_runtime: CellView<'state, SnapshotNexusRuntime>,
+    canonical_runtime_predecessor: CellView<'state, Option<SnapshotNexusRuntime>>,
+    native_execution_tip: CellView<'state, Option<NativeExecutionTip>>,
+    #[expect(
+        clippy::option_option,
+        reason = "The predecessor of an optional native tip distinguishes no undo from an absent tip."
+    )]
+    native_execution_tip_predecessor: CellView<'state, Option<Option<NativeExecutionTip>>>,
+    transactions: TransactionsView<'state>,
+    commit_topology: CellView<'state, Vec<PeerId>>,
+    prev_commit_topology: CellView<'state, Vec<PeerId>>,
+    pipeline_ivm_prepared_cache: PreparedContractCache,
+    crypto: Arc<iroha_config::parameters::actual::Crypto>,
+    projection: canonical_runtime::CanonicalRuntimeProjection,
+}
+
 /// Consistent point in time view of the [`State`].
 ///
 /// [`State::view`] retries if a writer advances the state-view generation while
@@ -34465,10 +34491,10 @@ impl State {
         StateViewReleases::new(self).try_view_once()
     }
     #[track_caller]
-    fn try_view_once_with_index_releases(
+    fn try_capture_view_once(
         &self,
         releases: &mut LaneLifecycleReleases<'_>,
-    ) -> Result<StateView<'_>, StateViewError> {
+    ) -> Result<ValidatedStateCapture<'_>, StateViewError> {
         const STATE_VIEW_LOG_THRESHOLD: Duration = Duration::from_millis(10);
         let caller = core::panic::Location::caller();
         let total_start = Instant::now();
@@ -34483,7 +34509,6 @@ impl State {
             let block_hashes_start = Instant::now();
             let block_hashes = self.block_hashes.try_view_retaining(&mut releases.hashes)?;
             let block_hashes_wait = block_hashes_start.elapsed();
-            let latest_hash = block_hashes.last().copied();
             let cached_header = *releases.header.try_read_or_wait()?;
 
             let nexus_start = Instant::now();
@@ -34517,16 +34542,6 @@ impl State {
             let prev_commit_topology_wait = prev_commit_topology_start.elapsed();
             let pipeline_ivm_prepared_cache = releases.prepared_cache.try_read_or_wait()?.clone();
             let crypto = releases.crypto.try_read_or_wait()?.clone();
-            let query_ledger_time_ms = cached_header
-                .as_ref()
-                .filter(|header| Some(header.hash()) == latest_hash)
-                .map(|header| u64::try_from(header.creation_time().as_millis()).unwrap_or(u64::MAX))
-                .or_else(|| {
-                    let tip = (*native_execution_tip.get())?;
-                    (Some(tip.iroha_hash()) == latest_hash
-                        && usize::try_from(tip.height()).ok() == Some(block_hashes.len()))
-                    .then_some(tip.creation_time_ms())
-                });
             let generation_after = self.state_view_generation();
             if !is_stable_state_view_generation(generation_before, generation_after) {
                 drop(prev_commit_topology);
@@ -34536,15 +34551,7 @@ impl State {
                 return Err(StateViewError::Busy(generation_release));
             }
             let projection = projection?;
-            let canonical_runtime::CanonicalRuntimeProjection {
-                nexus,
-                incarnations: lane_incarnations,
-                activation_heights: lane_incarnation_activation_heights,
-                lineage: _,
-                samples: _,
-                manifests: lane_manifests,
-            } = projection;
-            world.dataspace_catalog = nexus.dataspace_catalog.clone();
+            world.dataspace_catalog = projection.nexus.dataspace_catalog.clone();
             let total_wait = total_start.elapsed();
             let (mut max_component, mut max_wait) = ("block_hashes", block_hashes_wait);
             if world_wait > max_wait {
@@ -34583,67 +34590,137 @@ impl State {
                     "state view acquisition slow or retried"
                 );
             }
-            let zk = crate::zk_validity_policy::effective_zk(self.zk.clone(), world.parameters());
-            let pipeline = crate::pipeline_validity_policy::effective_pipeline(
-                self.pipeline.clone(),
-                world.parameters.get(),
-            );
-            let fraud_monitoring = crate::fraud_admission_policy::effective_fraud(
-                self.fraud_monitoring.clone(),
-                world.parameters.get(),
-            );
-            let content = crate::runtime::committed_policy::effective_content(
-                &self.content,
-                world.runtime_selection.get(),
-                world.parameters.get(),
-            );
-            let settlement = crate::runtime::committed_policy::effective_settlement(
-                &self.settlement,
-                world.runtime_selection.get(),
-                world.parameters.get(),
-            );
-            let settlement_engine = SettlementEngine::from_router_config(&settlement.router);
-            Ok(StateView {
-                publication_generation: generation_after,
+            Ok(ValidatedStateCapture {
+                generation: generation_after,
+                world,
+                block_hashes,
+                cached_header,
                 canonical_runtime,
                 canonical_runtime_predecessor,
                 native_execution_tip,
                 native_execution_tip_predecessor,
-                world,
-                block_hashes,
                 transactions,
                 commit_topology,
                 prev_commit_topology,
-                ivm: &self.ivm,
                 pipeline_ivm_prepared_cache,
-                da_receipt_cursors: &self.da_receipt_cursors,
-                da_shard_cursors: &self.da_shard_cursors,
-                kura: &self.kura,
-                query_handle: &self.query_handle,
-                query_ledger_time_ms,
-                accounts_snapshot_cache: OnceLock::new(),
-                ivm_elections_cache: ivm_elections::SnapshotCache::new(),
-                ivm_zk_roots_cache: ivm_zk_roots::SnapshotCache::new(),
-                #[cfg(feature = "telemetry")]
-                telemetry: &self.telemetry,
-                pipeline,
-                oracle: self.oracle.clone(),
                 crypto,
-                nexus,
-                lane_incarnations,
-                lane_incarnation_activation_heights,
-                lane_manifests,
-                fraud_monitoring,
-                zk,
-                gov: self.gov.clone(),
-                content,
-                settlement,
-                settlement_engine,
-                chain_id: self.chain_id.clone(),
-                network_id: self.network_id,
-                _lifetime_diagnostic: Instant::now().into(),
+                projection,
             })
         }
+    }
+
+    /// Take one original, validated World sample without building a query or execution context.
+    /// No borrower or reader notification survives the caller's synchronous observation.
+    pub(crate) fn try_status_world_once<R>(
+        &self,
+        sample: impl FnOnce(usize, &WorldView<'_>) -> R,
+    ) -> Result<R, StateViewError> {
+        let mut releases = StateViewReleases::new(self);
+        let captured = self.try_capture_view_once(&mut releases.lifecycle)?;
+        drop(releases);
+        Ok(sample(captured.block_hashes.len(), &captured.world))
+    }
+
+    #[track_caller]
+    fn try_view_once_with_index_releases(
+        &self,
+        releases: &mut LaneLifecycleReleases<'_>,
+    ) -> Result<StateView<'_>, StateViewError> {
+        let ValidatedStateCapture {
+            generation: generation_after,
+            world,
+            block_hashes,
+            cached_header,
+            canonical_runtime,
+            canonical_runtime_predecessor,
+            native_execution_tip,
+            native_execution_tip_predecessor,
+            transactions,
+            commit_topology,
+            prev_commit_topology,
+            pipeline_ivm_prepared_cache,
+            crypto,
+            projection,
+        } = self.try_capture_view_once(releases)?;
+        let latest_hash = block_hashes.last().copied();
+        let query_ledger_time_ms = cached_header
+            .as_ref()
+            .filter(|header| Some(header.hash()) == latest_hash)
+            .map(|header| u64::try_from(header.creation_time().as_millis()).unwrap_or(u64::MAX))
+            .or_else(|| {
+                let tip = (*native_execution_tip.get())?;
+                (Some(tip.iroha_hash()) == latest_hash
+                    && usize::try_from(tip.height()).ok() == Some(block_hashes.len()))
+                .then_some(tip.creation_time_ms())
+            });
+        let canonical_runtime::CanonicalRuntimeProjection {
+            nexus,
+            incarnations: lane_incarnations,
+            activation_heights: lane_incarnation_activation_heights,
+            lineage: _,
+            samples: _,
+            manifests: lane_manifests,
+        } = projection;
+        let zk = crate::zk_validity_policy::effective_zk(self.zk.clone(), world.parameters());
+        let pipeline = crate::pipeline_validity_policy::effective_pipeline(
+            self.pipeline.clone(),
+            world.parameters.get(),
+        );
+        let fraud_monitoring = crate::fraud_admission_policy::effective_fraud(
+            self.fraud_monitoring.clone(),
+            world.parameters.get(),
+        );
+        let content = crate::runtime::committed_policy::effective_content(
+            &self.content,
+            world.runtime_selection.get(),
+            world.parameters.get(),
+        );
+        let settlement = crate::runtime::committed_policy::effective_settlement(
+            &self.settlement,
+            world.runtime_selection.get(),
+            world.parameters.get(),
+        );
+        let settlement_engine = SettlementEngine::from_router_config(&settlement.router);
+        Ok(StateView {
+            publication_generation: generation_after,
+            canonical_runtime,
+            canonical_runtime_predecessor,
+            native_execution_tip,
+            native_execution_tip_predecessor,
+            world,
+            block_hashes,
+            transactions,
+            commit_topology,
+            prev_commit_topology,
+            ivm: &self.ivm,
+            pipeline_ivm_prepared_cache,
+            da_receipt_cursors: &self.da_receipt_cursors,
+            da_shard_cursors: &self.da_shard_cursors,
+            kura: &self.kura,
+            query_handle: &self.query_handle,
+            query_ledger_time_ms,
+            accounts_snapshot_cache: OnceLock::new(),
+            ivm_elections_cache: ivm_elections::SnapshotCache::new(),
+            ivm_zk_roots_cache: ivm_zk_roots::SnapshotCache::new(),
+            #[cfg(feature = "telemetry")]
+            telemetry: &self.telemetry,
+            pipeline,
+            oracle: self.oracle.clone(),
+            crypto,
+            nexus,
+            lane_incarnations,
+            lane_incarnation_activation_heights,
+            lane_manifests,
+            fraud_monitoring,
+            zk,
+            gov: self.gov.clone(),
+            content,
+            settlement,
+            settlement_engine,
+            chain_id: self.chain_id.clone(),
+            network_id: self.network_id,
+            _lifetime_diagnostic: Instant::now().into(),
+        })
     }
     fn prune_lane_lifecycle_world_block_state_for_lanes(
         world: &mut WorldBlock<'_>,
@@ -42313,7 +42390,7 @@ impl<'state> StateBlock<'state> {
             block_axt_envelopes: &mut fields.axt_envelopes,
             pending_axt_envelopes: Vec::new(),
             axt_block_start_snapshot,
-            axt_next_handle_counters: &fields.axt_next_handle_counters,
+            axt_next_handle_counters: &mut fields.axt_next_handle_counters,
             block_axt_authorization_transitioned: &mut fields.axt_authorization_transitioned,
             block_batch_transfer_outcomes: &mut fields.batch_transfer_outcomes,
             pending_batch_transfer_outcomes: BTreeMap::new(),
@@ -42511,7 +42588,7 @@ impl<'state> StateBlock<'state> {
         block: &CommittedBlock,
         topology: Vec<PeerId>,
     ) -> Vec<EventBox> {
-        let (events, authorization) = self.apply_without_execution_inner(block, topology);
+        let (events, authorization) = self.apply_without_execution_inner(block, topology, None);
         if let Err(err) = authorization {
             error!(
                 height = block.as_ref().header().height().get(),
@@ -42534,8 +42611,9 @@ impl<'state> StateBlock<'state> {
         certificate: &iroha_data_model::block::CommitCertificate,
         committee: Vec<PeerId>,
     ) -> Result<Vec<EventBox>, MergeLedgerCommitError> {
-        self.finalize_sumeragi_execution_outputs(block, certificate, |state| {
-            let (events, authorization) = state.apply_without_execution_inner(block, committee);
+        self.finalize_sumeragi_execution_outputs(block, certificate, |state, output| {
+            let (events, authorization) =
+                state.apply_without_execution_inner(block, committee, Some(output));
             authorization.map(|()| events)
         })
     }
@@ -42604,10 +42682,13 @@ impl<'state> StateBlock<'state> {
         &mut self,
         block: &CommittedBlock,
         topology: Vec<PeerId>,
+        output: Option<&VerifiedExecutionOutput<'_>>,
     ) -> (Vec<EventBox>, Result<(), MergeLedgerCommitError>) {
         let block_hash = block.as_ref().hash();
         trace!(%block_hash, "Applying block");
-        if let Err(error) = self.prepare_deterministic_carrier_metadata(block.as_ref(), topology) {
+        if let Err(error) =
+            self.prepare_deterministic_carrier_metadata(block.as_ref(), topology, output)
+        {
             return (Vec::new(), Err(error));
         }
         let events = match self.prepare_carrier_publication_events(block.as_ref().header()) {
@@ -42789,21 +42870,41 @@ impl<'state> StateBlock<'state> {
         &mut self,
         envelopes: &[AxtEnvelopeRecord],
     ) -> Result<(), Error> {
-        let current_slot =
-            current_axt_slot_from_block(&self._curr_block, self.nexus.axt.slot_length_ms);
-        self.apply_replayed_axt_envelopes(envelopes, current_slot)
+        self.apply_replayed_axt_envelopes(envelopes, None)
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))
     }
     fn apply_replayed_axt_envelopes(
         &mut self,
         envelopes: &[AxtEnvelopeRecord],
-        current_slot: u64,
-    ) -> Result<(), Error> {
+        output: Option<&VerifiedExecutionOutput<'_>>,
+    ) -> Result<(), MergeLedgerCommitError> {
         if envelopes.iter().any(|envelope| !envelope.spends.is_empty()) {
-            return Err(Error::InvariantViolation(
-                "source-anchored AXT spends are unavailable during finalized replay".into(),
-            ));
+            let output = output
+                .filter(|output| output.block().axt_envelopes() == Some(envelopes))
+                .ok_or_else(|| {
+                    MergeLedgerCommitError::ExecutionBatchInvalid(
+                        "source-anchored AXT spends require the exact finalizing output".into(),
+                    )
+                })?;
+            // Reconcile the original execution. Replay must never charge the
+            // family or insert a nonce or transfer for a second time.
+            crate::block::valid::validate_axt_envelopes_with_output(
+                output.block(),
+                self,
+                Some(output),
+            )
+            .map_err(|error| match error {
+                BlockValidationError::ExecutionDeferred(reason) => {
+                    MergeLedgerCommitError::ExecutionDeferred(reason)
+                }
+                error => MergeLedgerCommitError::ExecutionBatchInvalid(format!(
+                    "AXT replay differs from execution: {error}"
+                )),
+            })?;
         }
         if !envelopes.is_empty() {
+            let current_slot =
+                current_axt_slot_from_block(&self._curr_block, self.nexus.axt.slot_length_ms);
             let retention_slots = self.nexus.axt.replay_retention_slots.get();
             self.prune_axt_replay_ledger(current_slot, retention_slots);
         }
@@ -46407,12 +46508,12 @@ impl StateTransaction<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Remote spends are refused before any policy, budget, replay or pending
-    /// envelope mutation until finalized source execution can be authenticated.
+    /// A detached record cannot exercise spending authority. Signed spends
+    /// require the verified source and issuer projection of the executing host.
     pub fn record_axt_envelope(&mut self, record: AxtEnvelopeRecord) -> Result<(), Error> {
         if !record.spends.is_empty() {
             return Err(Error::InvariantViolation(
-                "source-anchored AXT spends are unavailable until finalized State admission".into(),
+                "source-anchored AXT spends require verified invocation admission".into(),
             ));
         }
         self.pending_axt_envelopes.push(record);
@@ -46420,6 +46521,7 @@ impl StateTransaction<'_, '_> {
     }
     /// Stage an invocation's completions as a unit. Preserve the earlier
     /// invocations in this transaction if a later envelope fails admission.
+    #[cfg(test)]
     pub(crate) fn record_axt_envelopes(
         &mut self,
         records: impl IntoIterator<Item = AxtEnvelopeRecord>,
@@ -46699,6 +46801,7 @@ impl StateTransaction<'_, '_> {
             mut pending_fastpq_source_captures,
             block_axt_envelopes,
             mut pending_axt_envelopes,
+            axt_next_handle_counters,
             block_axt_authorization_transitioned,
             block_batch_transfer_outcomes,
             pending_batch_transfer_outcomes,
@@ -46797,6 +46900,18 @@ impl StateTransaction<'_, '_> {
                         .or_default()
                         .push(transcript);
                 }
+            }
+        }
+        // Keep the block-start authority frozen. Only an existing counter
+        // within that generation may advance the next invocation's view.
+        // A discarded transaction never reaches this point.
+        for change in world.axt_handle_counters.touched_entries() {
+            if let (Some(before), Some(after)) = (change.before, change.after)
+                && before.authorization_generation() == after.authorization_generation()
+                && after.next() > before.next()
+                && let Some(next) = axt_next_handle_counters.get_mut(change.key)
+            {
+                *next = after.next();
             }
         }
         if !pending_axt_envelopes.is_empty() {

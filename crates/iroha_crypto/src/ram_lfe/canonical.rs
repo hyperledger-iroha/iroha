@@ -432,9 +432,9 @@ public_commitment_type!(
     "iroha_crypto::ram_lfe::RamLfeAssociatedDataHashV1"
 );
 
-// TODO(C.3): no encryption profile defines the bytes behind the profile, key and
-// ciphertext commitments below. They commit opaque caller-supplied bytes until C.3
-// selects the profile and fixes each canonical encoding.
+// The local affine evaluator binds the native BGV parameter, key and ciphertext
+// encodings. These digest constructors accept opaque bytes for any profile.
+// TODO(C.3): pin the production encodings when the profile is selected.
 opaque_commitment_type!(
     /// Identity of one complete encryption profile.
     RamLfeProfileIdV1,

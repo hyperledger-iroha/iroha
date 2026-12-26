@@ -66,6 +66,9 @@ const BARE_SEGMENT = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const WHITESPACE_OR_CONTROL = /[\p{White_Space}\p{Cc}]/u;
 const ONLY_WHITESPACE = /^\p{White_Space}*$/u;
 
+// In Unicode mode a valid surrogate pair is a single non-surrogate code point.
+const LONE_SURROGATE = /[\ud800-\udfff]/u;
+
 /** A structural problem in a filter tree (Rust `FilterError`). */
 class FilterTreeError extends Error {}
 
@@ -109,10 +112,6 @@ export function utf8ByteLength(text) {
   return bytes;
 }
 
-function isWellFormedText(text) {
-  return typeof text.isWellFormed === "function" ? text.isWellFormed() : firstLoneSurrogate(text) === -1;
-}
-
 /** Compare two strings by Unicode scalar value (the UTF-8 byte order). */
 export function compareCodePoints(left, right) {
   const leftIterator = left[Symbol.iterator]();
@@ -147,7 +146,7 @@ export function fieldPathProblem(path) {
   if (WHITESPACE_OR_CONTROL.test(path)) {
     return "field paths must not contain whitespace or control characters";
   }
-  if (!isWellFormedText(path)) {
+  if (LONE_SURROGATE.test(path)) {
     return "field paths must contain only Unicode scalar values";
   }
   if (path.split(".").some((segment) => segment.length === 0)) {
@@ -254,7 +253,7 @@ function normalizeScalarLiteral(value, field) {
     case "boolean":
       return value;
     case "string":
-      if (!isWellFormedText(value)) {
+      if (LONE_SURROGATE.test(value)) {
         throw invalidOperand(field, "string literals must contain only Unicode scalar values");
       }
       return value;
@@ -285,7 +284,7 @@ function normalizeStructuredValue(value, field, depth) {
     const keys = Object.keys(value).sort(compareCodePoints);
     const record = {};
     for (const key of keys) {
-      if (!isWellFormedText(key)) {
+      if (LONE_SURROGATE.test(key)) {
         throw invalidOperand(field, "object keys must contain only Unicode scalar values");
       }
       record[key] = normalizeStructuredValue(value[key], field, depth + 1);
@@ -962,18 +961,19 @@ export function parseSort(text) {
 // ---------------------------------------------------------------------------
 
 function positionOf(input, index) {
-  const before = input.slice(0, index);
+  let offset = 0;
   let line = 1;
-  let lineStart = 0;
-  for (let cursor = 0; cursor < before.length; cursor += 1) {
-    if (before.charCodeAt(cursor) === 0x0a) {
+  let column = 1;
+  for (const ch of input.slice(0, index)) {
+    offset += utf8Width(ch.codePointAt(0));
+    if (ch === "\n") {
       line += 1;
-      lineStart = cursor + 1;
+      column = 1;
+    } else {
+      column += 1;
     }
   }
-  let column = 1;
-  for (const _ of input.slice(lineStart, index)) column += 1;
-  return { offset: utf8ByteLength(before), line, column };
+  return { offset, line, column };
 }
 
 function syntaxError(parameter, input, index, reason, multiline = input.includes("\n")) {
@@ -993,21 +993,10 @@ function isWordChar(code) {
   return isAlpha(code) || isDigit(code) || code === 0x5f;
 }
 
-/**
- * Whether a raw code point must be escaped inside a string literal. As in
- * JSON, only U+0000..U+001F must; DEL and C1 characters stay literal, so every
- * rendered literal parses.
- */
-function mustEscapeCodePoint(codePoint) {
-  return codePoint < 0x20;
-}
-
-function hexValue(code) {
-  if (code >= 0x30 && code <= 0x39) return code - 0x30;
-  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
-  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
-  return -1;
-}
+const STRING_ESCAPES = new Map([
+  ['"', '"'], ["'", "'"], ["\\", "\\"], ["/", "/"],
+  ["b", "\b"], ["f", "\f"], ["n", "\n"], ["r", "\r"], ["t", "\t"],
+]);
 
 class Lexer {
   constructor(input, allowMinus) {
@@ -1080,7 +1069,7 @@ class Lexer {
         throw this.error(start, "use the keyword `or` instead of `|` or `||`");
       case '"':
       case "'":
-        return this.string(code);
+        return this.string(ch);
       case "`":
         return this.quotedSegment();
       case "-":
@@ -1148,84 +1137,60 @@ class Lexer {
   }
 
   string(quote) {
-    const { input } = this;
-    const start = this.position;
-    let out = "";
-    let index = start + 1;
-    for (;;) {
-      if (index >= input.length) {
-        throw this.error(start, "unterminated string literal");
+    const { input, position: start } = this;
+    let chunk = start + 1;
+    let value = "";
+    // Only ASCII delimiters and controls need attention. Copy unescaped spans intact.
+    this.position = chunk;
+    while (this.position < input.length) {
+      const ch = input[this.position];
+      if (ch === quote) {
+        value += input.slice(chunk, this.position);
+        this.position += 1;
+        return { kind: "str", value, start };
       }
-      const codePoint = input.codePointAt(index);
-      const width = codePoint > 0xffff ? 2 : 1;
-      if (codePoint === quote) {
-        this.position = index + 1;
-        return { kind: "str", value: out, start };
+      if (ch === "\\") {
+        value += input.slice(chunk, this.position);
+        value += this.escape();
+        chunk = this.position;
+      } else if (ch.charCodeAt(0) < 0x20) {
+        throw this.error(this.position, "control characters must be escaped inside string literals");
+      } else {
+        this.position += 1;
       }
-      if (codePoint === 0x5c) {
-        if (index + 1 >= input.length) {
-          throw this.error(index, "unterminated escape sequence");
-        }
-        const escaped = input.codePointAt(index + 1);
-        let consumed = 2;
-        switch (escaped) {
-          case 0x22: out += "\""; break;
-          case 0x27: out += "'"; break;
-          case 0x5c: out += "\\"; break;
-          case 0x2f: out += "/"; break;
-          case 0x62: out += "\b"; break;
-          case 0x66: out += "\f"; break;
-          case 0x6e: out += "\n"; break;
-          case 0x72: out += "\r"; break;
-          case 0x74: out += "\t"; break;
-          case 0x75: {
-            const decoded = this.unicodeEscape(index);
-            out += decoded.text;
-            consumed = decoded.consumed;
-            break;
-          }
-          default:
-            throw this.error(index, `unknown escape sequence \`\\${String.fromCodePoint(escaped)}\``);
-        }
-        index += consumed;
-        continue;
-      }
-      if (mustEscapeCodePoint(codePoint)) {
-        throw this.error(index, "control characters must be escaped inside string literals");
-      }
-      out += String.fromCodePoint(codePoint);
-      index += width;
     }
+    throw this.error(start, "unterminated string literal");
   }
 
-  unicodeEscape(at) {
-    const { input } = this;
-    const invalid = () =>
-      this.error(at, "invalid `\\u` escape; expected four hexadecimal digits");
-    const unpaired = () => this.error(at, "unpaired UTF-16 surrogate in `\\u` escape");
-    const readUnit = (from) => {
-      let value = 0;
-      for (let offset = 0; offset < 4; offset += 1) {
-        const digit = hexValue(this.code(from + offset));
-        if (digit < 0) return -1;
-        value = value * 16 + digit;
+  escape() {
+    const { input, position: at } = this;
+    const escaped = input[at + 1];
+    if (escaped === undefined) throw this.error(at, "unterminated escape sequence");
+    if (escaped !== "u") {
+      const value = STRING_ESCAPES.get(escaped);
+      if (value === undefined) {
+        const character = String.fromCodePoint(input.codePointAt(at + 1));
+        throw this.error(at, `unknown escape sequence \`\\${character}\``);
       }
+      this.position += 2;
       return value;
-    };
-    const first = readUnit(at + 2);
-    if (first < 0) throw invalid();
-    if (first >= 0xd800 && first < 0xdc00) {
-      if (input.charCodeAt(at + 6) !== 0x5c || input.charCodeAt(at + 7) !== 0x75) {
-        throw unpaired();
-      }
-      const second = readUnit(at + 8);
-      if (second < 0) throw invalid();
-      if (!(second >= 0xdc00 && second < 0xe000)) throw unpaired();
-      const combined = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
-      return { text: String.fromCodePoint(combined), consumed: 12 };
     }
-    if (first >= 0xdc00 && first < 0xe000) throw unpaired();
-    return { text: String.fromCodePoint(first), consumed: 6 };
+
+    const readUnit = () => {
+      const digits = input.slice(this.position + 2, this.position + 6);
+      if (!/^[0-9a-fA-F]{4}$/u.test(digits)) {
+        throw this.error(at, "invalid `\\u` escape; expected four hexadecimal digits");
+      }
+      this.position += 6;
+      return Number.parseInt(digits, 16);
+    };
+    const unpaired = () => this.error(at, "unpaired UTF-16 surrogate in `\\u` escape");
+    const first = readUnit();
+    if (first < 0xd800 || first >= 0xe000) return String.fromCharCode(first);
+    if (first >= 0xdc00 || !input.startsWith("\\u", this.position)) throw unpaired();
+    const second = readUnit();
+    if (second < 0xdc00 || second >= 0xe000) throw unpaired();
+    return String.fromCharCode(first, second);
   }
 
   quotedSegment() {
@@ -1508,30 +1473,11 @@ function indexAtUtf8Offset(text, byteOffset) {
   return text.length;
 }
 
-function firstLoneSurrogate(text) {
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = text.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        index += 1;
-        continue;
-      }
-      return index;
-    }
-    if (unit >= 0xdc00 && unit <= 0xdfff) return index;
-  }
-  return -1;
-}
-
 function requireScalarText(parameter, text) {
-  if (isWellFormedText(text)) return;
-  throw syntaxError(
-    parameter,
-    text,
-    firstLoneSurrogate(text),
-    "text must contain only Unicode scalar values",
-  );
+  const index = text.search(LONE_SURROGATE);
+  if (index !== -1) {
+    throw syntaxError(parameter, text, index, "text must contain only Unicode scalar values");
+  }
 }
 
 function parseFilterText(text) {
@@ -1539,11 +1485,12 @@ function parseFilterText(text) {
     throw new TypeError("filter text must be a string");
   }
   requireScalarText("filter", text);
-  if (utf8ByteLength(text) > FILTER_TEXT_MAX_BYTES) {
+  const limitIndex = indexAtUtf8Offset(text, FILTER_TEXT_MAX_BYTES);
+  if (limitIndex < text.length) {
     throw syntaxError(
       "filter",
       text,
-      indexAtUtf8Offset(text, FILTER_TEXT_MAX_BYTES),
+      limitIndex,
       `filters must not exceed ${FILTER_TEXT_MAX_BYTES} bytes`,
     );
   }

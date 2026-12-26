@@ -36,9 +36,10 @@ decreasing_by
   have := List.length_pos_of_mem hm
   omega
 
-def capture (s : Selection) (db : Published) (wires : List String) (opaqueBody : Bool) :
+def capture (s : Selection) (db : Published) (axt : AxtRequirements)
+    (wires : List String) (opaqueBody : Bool) :
     Option Expectation := do
-  guard (closureOK s db)
+  guard (closureOK s db axt)
   let selected ← wires.mapM (bindFor s)
   let roots := [s.kernel,s.commitment,s.services] ++
     selected.flatMap (fun b => [b.interface,b.implementation])
@@ -71,6 +72,7 @@ structure Context where
   /-- Compiled non-services descriptors, unknown profiles and unavailable catalogs have no row. -/
   compiledServices : Nat → Option (List (String × Nat))
   referenceHash : Nat
+  axt : AxtRequirements
 
 /-- Unknown profiles and mismatched service closures are errors. An absent service in a supported
 profile is a valid disabled selection. -/
@@ -84,7 +86,7 @@ def prepare (c : Context) (wires : List (Option String)) (opaqueBody : Bool) : O
   let active ← enabled c
   if !active then return none
   let ws ← wires.mapM id
-  let exp ← capture c.canonical c.published ws opaqueBody
+  let exp ← capture c.canonical c.published c.axt ws opaqueBody
   if checkAt exp c.canonical c.height && checkAt exp c.executing c.height then return some exp
   else none
 
@@ -105,7 +107,7 @@ theorem prepared_checks_both {c ws opaqueBody e} (ok : prepare c ws opaqueBody =
       cases hw : ws.mapM id with
       | none => simp [prepare,hen,hw] at ok
       | some wires =>
-        cases hc : capture c.canonical c.published wires opaqueBody with
+        cases hc : capture c.canonical c.published c.axt wires opaqueBody with
         | none => simp [prepare,hen,hw,hc] at ok
         | some exp =>
           cases hk : checkAt exp c.canonical c.height <;> cases hx : checkAt exp c.executing c.height <;>

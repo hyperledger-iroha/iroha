@@ -27,11 +27,10 @@ Key guarantees:
 
 - Every AMX submission receives deterministic prepare/commit budgets; overruns abort with documented codes rather than hanging lanes.
 - DA samples that miss the budget are logged as missing availability evidence and the transaction remains queued for the next slot instead of silently stalling throughput.
-- Authenticated AXT proof envelopes bind proof bytes to a dataspace, its active
-  manifest root, and the FastPQ V1 verifier metadata before the host caches the
-  verification result for the configured slot window. Production
-  `AXT_VERIFY_DS_PROOF` rejects every non-null standalone proof until it can bind
-  the source roots and transaction set to authoritative finalized source state.
+- Authenticated AXT proof envelopes bind proof bytes to a data space, its active
+  manifest root and the FASTPQ V1 verifier metadata. Standalone spending uses
+  `AXT_STAGE_ANCHORED_SPEND`. A bare `RemoteSpend` or a non-null unanchored
+  `AXT_VERIFY_DS_PROOF` cannot authorize a payment.
 - IVM hosts derive per-dataspace AXT policy and issuer identity from committed Space Directory state. A handle must carry a valid domain-separated V1 signature from the single-key UAID account bound to the active `(dataspace, manifest root)`, target the catalog lane, use the exact authorization generation and next counter from the permanent per-dataspace ratchet, and satisfy expiry. Missing, ambiguous, multisignature, or inconsistent issuer indexes fail closed before FASTPQ verification.
 - Slot expiry uses `nexus.axt.slot_length_ms` (default `1` ms, validated between `1` ms and `600_000` ms) plus the bounded `nexus.axt.max_clock_skew_ms` (default `0` ms, capped by the slot length and `60_000` ms). Hosts compute `current_slot = block.creation_time_ms / slot_length_ms`, apply the skew allowance to proof and handle expiry checks, and reject handles that advertise a larger skew than the configured limit.
 - Proof cache TTL bounds reuse: `nexus.axt.proof_cache_ttl_slots` (default `1`, validated `1`–`64`) limits how long accepted or rejected proofs stay in the host cache; entries drop once the TTL window or the proof’s `expiry_slot` elapses so replay protection stays bounded.
@@ -123,22 +122,33 @@ Norito fixtures for the descriptor, signed handle, policy snapshot, two-dimensio
 ### Remote spend availability
 
 Native participant transfers use [owner-authorized escrow](native_amx_relay.md).
-Standalone IVM spending has a separate source-proof requirement. The host
-retains the exact deployed entrypoint that staged a spend, including the caller
-chain through nested calls. Both execution paths recheck deployment authority,
-the prior source header and lane incarnation, and both issuer signatures in the
-transaction view. A single ordered projection checks counters, replay keys and
-family budgets across completed envelopes without writing State.
+For the governed retail payment asset the owner approves the exact
+`AmxTransferLegV1.retail_assessment`, including a zero fee. Prepare checks the
+quote against the original parties, policy, billing month, allowance and expiry.
+It reserves principal and fee together. Commit pays the beneficiary and the
+original treasury and records one payment for the reviewed month. Abort refunds
+the full debit. Other assets carry `null`.
 
-`State::verify_finalized_axt_transfer_claim_v1` accepts a separate
-`CommitCertificate` for read-only verification. It authenticates the original
-execution, verifies the submitted quorum and signed availability under the
-parent's schedule, and checks complete block roots, ordered Network inputs,
-successful output, exact transfer and proof against the claimed receipt.
-The spend wire still carries only certificate digests. A valid signature
-cannot supply an absent transaction State root or effect commitment. Block
-admission, State application and replay therefore still refuse remote spends.
-The native network scenarios do not qualify this IVM path.
+Standalone IVM spending requires a prior source execution under the keyed
+`iroha.runtime.axt.source_receipts.v1` service. An original global genesis
+can sign `runtime_axt_source_receipts_foundation_v1` to select keyed State,
+native AMX custody and the source service together. A running root requires a
+governed selection change. Activation cannot create receipts for older inputs.
+
+The transaction carries `AxtAnchoredSpendV1.source_evidence` as canonical
+Norito `AxtSourceEvidenceV1`. Core checks the submitted commit certificate
+and signed RS16 availability against the original execution and its parent's
+committee, the D7 ordinary quantity statement opening and ordered effects,
+and the keyed post-transaction receipt opening. A locally available certificate
+or a detached issuer signature cannot replace missing evidence.
+
+The host retains the deployed entrypoint and caller chain through nested calls.
+Admission checks that authority, the source header and lane incarnation, both
+issuer signatures, and the exact ordered transfer. The destination consumes
+the issuer nonce and physical source occurrence once, alongside the handle
+counter, replay guard and family budget in the same State transaction.
+The read-only `State::verify_finalized_axt_transfer_claim_v1` diagnostic grants
+no spending authority. Native relay tests do not qualify standalone IVM spending.
 
 ## Operator Expectations
 
@@ -257,31 +267,20 @@ exact source claim. Sorting execution hashes or replacing this commitment with
 a transcript-derived set is invalid. Core's two execution pipelines use this
 shared contract, and FASTPQ jobs reject a missing block-owned commitment.
 
-Ordered-wire membership does not establish successful execution or authenticate
-state updates. The immutable source resolver must also verify the finalized
-result and exact transfer facts for the selected entry. Current per-bundle
-transfer trees cover touched balances; they cannot replace authoritative WSV
-roots in an anchor. Anchored admission remains unavailable until the proof
-witnesses establish the required membership and updates against those roots.
+Ordered-wire membership alone cannot establish success. The source resolver
+checks the original successful Network output and exact transfer facts at the
+signed position. The D7 statement authenticates the ordinary quantity effects
+under the certified ordinary-write root. The FASTPQ balance trees cover only
+touched balances. The anchor separately binds both complete block State roots.
 
-`AxtSourceSuccessReceiptV1` gives the finalized State owner a claimed receipt
-preimage: exact anchor digest, source execution commitment and transaction
-index, post-transaction state root, and complete effect-set digest. The
-proof-bound occurrence references its digest and selects one ordered transfer
-delta. Altering its coordinate, claim, or full public transfer facts fails
-FASTPQ verification; changing the receipt digest changes the sealed proof
-trace. These are binding checks only. Neither constructing the receipt value
-nor verifying the FASTPQ transcript proves that the source transaction
-succeeded or that the claimed root and effects belong to authoritative State.
-
-The signed AXT V1 wire carries the claimed receipt and exact occurrence.
-Only `AxtAnchoredSpendV1` values can appear in the spend list. The native
-execution commitment exposes the parent and final World roots for the block.
-It does not expose an intermediate root and complete ordered effects for each
-transaction. TODO: authenticate those facts, carry the certificate witness
-through consensus, prove the complete-root transition and apply the fresh
-nonce, source coordinate, counter, budget and effects atomically during
-execution and replay.
+The governed source service commits the execution-call identity, input index,
+complete keyed State root immediately after the transaction and ordered effect
+digest in one ordinary write. The later `AxtSourceSuccessReceiptV1` binds this
+core to the finalized anchor digest. Its opening supplies 256 siblings in
+leaf-to-root order against the same certified ordinary-write root. The
+proof-bound occurrence identifies that receipt and one ordered transfer delta.
+Changing the position, claim, transfer facts or receipt breaks the binding.
+Only `AxtAnchoredSpendV1` values with the required evidence can be redeemed.
 Core maps local FASTPQ allocation failure to operational deferral in the block,
 Core host, lane relay and fee sponsor vault consumers. The current-source
 tests and a fresh compiler-captured schema baseline remain required for the
@@ -343,8 +342,9 @@ authenticated handle and require exact per-proof set consumption. Duplicate
 use of one claim, a proof claim with no corresponding handle, or replay under a
 different asset incarnation, era, sub-nonce, lane, dataspace, or descriptor
 fails closed. The raw verifier may validate an empty remote-spend claim set, but
-production CoreHost rejects every non-null standalone `VERIFY_DS_PROOF`; an
-empty set cannot authorize a handle. The asset definition must also exist in committed world state, and its
+CoreHost requires a non-null `VERIFY_DS_PROOF` to match a staged spend
+and verifies its complete source evidence against the pinned execution view.
+An empty claim set cannot authorize a handle. The asset definition must also exist in committed world state, and its
 current non-zero `AxtAssetIncarnationV1` must equal the issuer-signed context.
 Core derives the token from a dedicated V1 domain separator, the exact
 `NetworkId`, canonical asset-definition UUID, registration transaction's
@@ -393,9 +393,8 @@ matched proof transcript.
    expiry mirrors; callers cannot attach different values after proof
    generation.
 4. Bind the proof, handle, source receipt and exact occurrence into one signed
-   `AxtAnchoredSpendV1`, then place it in `AxtEnvelopeRecord.spends`. Production
-   admission rejects this spend until the finalized State resolver and atomic
-   nonce/budget/effect owner are available.
+   `AxtAnchoredSpendV1`. Attach the original certificate, D7 opening, ordered
+   effects and receipt path with `with_source_evidence` before staging the spend.
 5. Refresh expired proof blobs or handles. The canonical error catalog retains
    `PVO_MISSING_OR_EXPIRED` as the machine-readable missing/expiry code.
 
@@ -405,7 +404,7 @@ matched proof transcript.
 - Bundle deterministic allowance proofs in the same UAID manifest update when cross-DS transfers touch regulated DSes.
 - Retrying strategy: missing availability evidence → no action (the tx stays in mempool); `AMX_TIMEOUT` or `PVO_MISSING_OR_EXPIRED` → rebuild artefacts and back off exponentially.
 - Tests should include both cache hits and cold starts (forcing the host to verify the proof with the same `max_k`) to guard against determinism regressions.
-- Proof blobs (`ProofBlob`) MUST encode the complete V1 `AxtProofEnvelope { dsid, manifest_root, da_commitment, proof, fastpq_binding, committed_amount, amount_commitment }`; every nullable slot is encoded explicitly. Authenticated specialized consumers bind proofs to the Space Directory manifest root and cache pass/fail results per dataspace/slot with `iroha_axt_proof_cache_events_total{event="hit|miss|expired|reject|cleared"}`. Non-null standalone `AXT_VERIFY_DS_PROOF` fails before proof recording or cache mutation. Expired or manifest-mismatched authenticated artefacts are rejected before commit and subsequent retries in the same slot short-circuit on the cached `reject`.
+- Proof blobs (`ProofBlob`) MUST encode the complete V1 `AxtProofEnvelope { dsid, manifest_root, da_commitment, proof, fastpq_binding, committed_amount, amount_commitment }`; every nullable slot is encoded explicitly. Authenticated specialized consumers bind proofs to the Space Directory manifest root and cache pass/fail results per dataspace/slot with `iroha_axt_proof_cache_events_total{event="hit|miss|expired|reject|cleared"}`. A non-null `VERIFY_DS_PROOF` must match the exact staged proof and pass source verification before cache lookup. The signed spend remains the sole persisted copy. Expired or manifest-mismatched authenticated artefacts are rejected before commit and subsequent retries in the same slot short-circuit on the cached `reject`.
 - Proof cache reuse is bounded by the configured `proof_cache_ttl_slots` and the proof's own expiry: verified proofs may stay hot across envelopes and later slots through that exact deterministic window, then expire automatically.
 
 ### Static read/write analyzer
@@ -455,7 +454,7 @@ a successful commit ends that envelope.
 The host projects each use against the preceding projected counter and
 the normalized V1 issuer-signed family. `AxtHandleBudgetKey` contains every
 `AssetHandleIssuerPayloadV1` field except `next_handle_counter`. Signature bytes
-authenticate the statement and do not identify the family. Future block
+authenticate the statement and do not identify the family. Block
 admission must independently verify the same ordered progression against
 committed pre-state and require exact equality with the advertised post-state,
 with a ceiling of 65,536 authenticated handles per block. Proof expiry must
@@ -467,8 +466,9 @@ block, and later blocks; splitting sequential `sub_nonce` values cannot reset
 the cumulative `remaining` limit. The signed `per_use` limit applies to each
 individual spend. Persisted cumulative records cannot reconstruct individual
 amounts, so completed block admission must check `per_use` for each spend
-before updating the family record. The current fail-closed path writes no
-remote-spend budget or replay record.
+before updating the family record. A rejected spend consumes neither a budget
+nor a replay key. Replay of a committed result must retain one charge and both
+the nonce and source-transfer records.
 V1 does not yet prune this ledger. The permanent dataspace generation and exact
 asset incarnation provide the authority fences needed for a future deterministic
 compactor, but the first-release implementation deliberately retains every

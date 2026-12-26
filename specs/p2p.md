@@ -173,7 +173,10 @@ and signatures are unchanged.
 The sender keeps the raw record intact while compressing into the body slot
 of a second record. The second allocation, including its header, nonce and
 tag, fits in `L` bytes within the existing two-body charge. On success that
-allocation becomes the record for sealing. The native codec uses transient
+allocation becomes the record for sealing. When promoting a queued Low
+post with another equal-length post behind it, the writer can keep the
+cleared canonical buffer under the same charge. Only a successful flush
+allows the next post to reuse both allocations. The native codec uses transient
 workspace during a synchronous one-shot call on the executing worker. No
 codec state survives a call.
 
@@ -246,10 +249,18 @@ checking the declared width as soon as the prefix is complete. It reserves
 space for the sealed body and its alignment padding only after matching the
 Data header to its grant. Reads resume at the last completed offset and stop
 at the current record boundary. A fully buffered record can take two reads
-in one scheduling turn. For a fragmented body the reader can consume up to
-four ready fragments per turn. After the first fragment, a pending read
-immediately returns control to the scheduler. The parser retains at most
-16 KiB of body storage between records.
+in one scheduling turn. The reader consumes up to four ready body fragments
+per turn. Only when there is no scheduled writer can a Low Data record
+with a canonical length of at least 128 KiB use up to eight ready fragments.
+After the first fragment, a pending read immediately returns control to the
+scheduler. The parser retains at most 16 KiB of body storage between records.
+After successful authentication and decoding, a larger cleared buffer can
+pass to the next real Low request only if it already holds an equal-length
+grant. The reader checks the new wire extent and alignment before reuse.
+It drops an undersized buffer before allocating a replacement. For compressed
+bodies above the retention limit it rounds the allocation up to a multiple
+of 1 KiB within the original grant, using part of the required compression
+savings to accommodate small changes in wire length.
 
 When both halves are ready, the stream alternates read and write turns.
 A blocked half lets the other proceed immediately. The writer marks ready

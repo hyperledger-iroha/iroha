@@ -399,6 +399,8 @@ pub(in crate::peer) fn seal<E: Enc>(
 pub(super) struct PreparedRecord {
     bytes: Vec<u8>,
     sealed_start: usize,
+    /// Cleared canonical storage held under this record's two-body charge.
+    pub(super) spare_raw: Vec<u8>,
 }
 impl PreparedRecord {
     /// Encode the requested message behind its Data header before the grant.
@@ -408,7 +410,8 @@ impl PreparedRecord {
         payload: &impl Pload,
         topic: crate::network::message::Topic,
         path: GossipPath,
-        recycled: Vec<u8>,
+        (recycled, spare_raw): (Vec<u8>, Vec<u8>),
+        keep_raw: bool,
     ) -> Result<Self, Error> {
         let mut header = request.with_kind(Kind::Data);
         // A flushed raw allocation includes the envelope. Compressed
@@ -417,7 +420,7 @@ impl PreparedRecord {
         let (raw, mut packed) = if recycled.capacity() > length {
             (recycled, Vec::new())
         } else {
-            (Vec::new(), recycled)
+            (spare_raw, recycled)
         };
         let mut record = Self::new::<E>(&header, length, raw, |out, prefix| {
             run::receive_credit_encode_with_prefix(payload, out, prefix)
@@ -479,6 +482,13 @@ impl PreparedRecord {
             return Err(Error::Format);
         }
         packed.resize(record.sealed_start + encrypted_len::<E>(n)?, 0);
+        // Keep the canonical allocation only if another post of this size
+        // is already waiting. The two allocations stay under the same
+        // writer lease through sealing, any partial writes and the flush.
+        if keep_raw {
+            record.bytes.clear();
+            record.spare_raw = record.bytes;
+        }
         record.bytes = packed;
         Ok(record)
     }
@@ -517,6 +527,7 @@ impl PreparedRecord {
         Ok(Self {
             bytes,
             sealed_start,
+            spare_raw: Vec::new(),
         })
     }
 
@@ -846,7 +857,8 @@ mod gossip_tests {
             payload,
             topic,
             path,
-            Vec::new(),
+            (Vec::new(), Vec::new()),
+            false,
         )
         .unwrap();
         let length = header_len_prefix(record.bytes()).unwrap();

@@ -150,7 +150,11 @@ static void load_page(void) {
 
 __attribute__((constructor)) static void install(void) {
     const char *program = getprogname();
+    /* The separately built charged workers supply the registration path.
+     * Only their dedicated count runs receive an observer and control page. */
     require(program && (!strcmp(program, "canonical_resource_probe") ||
+                        !strcmp(program, "release-accel-resource_contract") ||
+                        !strcmp(program, "release-portable-resource_contract") ||
                         !strcmp(program, "site_counter_test")));
     load_page();
     task_t task = mach_task_self();

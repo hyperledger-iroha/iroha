@@ -128,11 +128,26 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             .into());
         };
         let context = self.verification_context();
+        // The caller already matched a non-genesis height and header
+        // against replicated State. Missing or damaged local history cannot
+        // turn that claim into a permanent transaction failure.
+        let unavailable = || {
+            ExecutionAttemptError::<QueryExecutionFail>::Deferred(
+                ivm::error::ExecutionDeferral::CanonicalHistoryUnavailable.into(),
+            )
+        };
         let (parent, current) =
-            PrefixVerifierContext::execution_receipts::<false>(*view, height, before_read)?;
-        let original = current.block().commit_certificate().ok_or_else(|| {
-            QueryExecutionFail::Conversion("original execution certificate absent".into())
-        })?;
+            PrefixVerifierContext::execution_receipts::<false>(*view, height, before_read)
+                .map_err(|error| match error {
+                    ExecutionAttemptError::Deferred(original) => {
+                        ExecutionAttemptError::Deferred(original)
+                    }
+                    ExecutionAttemptError::Rejected(_) => unavailable(),
+                })?;
+        let original = current
+            .block()
+            .commit_certificate()
+            .ok_or_else(unavailable)?;
         if original.consensus_header() != witness.consensus_header()
             || original.result_preimage() != witness.result_preimage()
             || current.header().is_none()

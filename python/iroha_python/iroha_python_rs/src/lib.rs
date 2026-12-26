@@ -23,6 +23,7 @@ pub mod privacy_wallet_bundle;
 pub mod privacy_wallet_worker;
 mod privacy_x509_transaction;
 mod public_finality_checkpoint;
+mod ram_lfe_statements;
 mod scheduled_contract_trigger;
 mod scheduled_execution_verification;
 mod sorafs_orderbook_submission;
@@ -16611,6 +16612,7 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         contract_arguments::encode_contract_arguments_v1_py,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(ram_lfe_statements::commitments, module)?)?;
     module.add_function(wrap_pyfunction!(verify_py, module)?)?;
     module.add_function(wrap_pyfunction!(public_key_multihash_py, module)?)?;
     module.add_function(wrap_pyfunction!(private_key_multihash_py, module)?)?;

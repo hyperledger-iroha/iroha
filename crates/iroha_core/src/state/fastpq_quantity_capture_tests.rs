@@ -1736,6 +1736,54 @@ fn apply_owned_test_mint(transaction: &mut StateTransaction<'_, '_>, alice: &Ass
 }
 
 #[test]
+fn burn_capture_reads_live_overlay_supply_with_an_existing_definition_alias() {
+    with_signed_quantity_block(|block, alice, _, call| {
+        let mut transaction = block.transaction();
+        let alias = "units#quantity-capture.universal".parse().unwrap();
+        transaction
+            .world
+            .bind_asset_definition_alias(alice.definition(), &alias, None, None, 1)
+            .unwrap();
+        let mint = prepare_owned_test_mint(&mut transaction, alice, call);
+        transaction
+            .apply_with_quantity_candidate(Ok(mint), |transaction| {
+                apply_owned_test_mint(transaction, alice);
+                Ok(())
+            })
+            .unwrap();
+
+        // The mint changed both values in this overlay. The parent still holds
+        // a balance of nine and a supply of ten from the original transfer.
+        let burn = transaction
+            .prepare_quantity_supply_candidate(
+                &ALICE_ID,
+                (call, Hash::new(b"aliased-definition-burn")),
+                alice,
+                &Quantity::one(),
+                false,
+                (&Quantity::from(9_u32), &Quantity::from(10_u32)),
+            )
+            .unwrap();
+        let archive = burn.archive.unwrap();
+        let FastpqExecutionEffectKindV1::Burn(change) = &archive.tape.effects[2].kind else {
+            panic!("expected the burn after the transfer and mint")
+        };
+        assert_eq!(change.balance_before, Quantity::from(10_u32));
+        assert_eq!(change.supply_before, Quantity::from(11_u32));
+        assert_eq!(change.supply_after, Quantity::from(10_u32));
+        assert_eq!(
+            transaction
+                .world
+                .asset_definition(alice.definition())
+                .unwrap()
+                .alias()
+                .as_ref(),
+            Some(&alias)
+        );
+    });
+}
+
+#[test]
 fn original_signed_owner_typed_writes_and_state_application_match_mv_lineage() {
     with_signed_quantity_block(|block, alice, _, call| {
         let original_context = block.fastpq_quantity_candidate.entries[&call].context;

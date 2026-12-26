@@ -252,6 +252,18 @@ def test_message_preallocation_covers_every_forward_growth_sequence(monkeypatch)
         model.message_storage("BadPrefix", envelope=False)
 
 
+def test_sortition_check_must_remain_a_reviewed_diagnostic_owner(monkeypatch):
+    target = model.ROOT / "crates/iroha_data_model/src/parameter/parliament_lifecycle.rs"
+    original = Path.read_bytes
+    source = original(target)
+    field = b'"minimum_citizenship_bond"'
+    assert field in source
+    altered = source.replace(field, b'"invalid bond"')
+    monkeypatch.setattr(Path, "read_bytes", lambda p: altered if p == target else original(p))
+    with pytest.raises(ValueError, match="diagnostic message source changed"):
+        model.source_inventory(model.ROOT)
+
+
 @pytest.mark.parametrize("relative", model.SOURCES + model.MESSAGE_SOURCES
                          + tuple(model.NETWORK_INPUTS) + tuple(model.REFUSAL_INPUTS))
 def test_edited_sources_refuse_before_report(monkeypatch, relative):

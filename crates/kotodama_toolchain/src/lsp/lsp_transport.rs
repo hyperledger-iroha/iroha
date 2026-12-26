@@ -46,68 +46,33 @@ fn request_key(id: &norito::json::Value) -> Option<String> {
 }
 
 fn is_analysis_request(message: &norito::json::Value) -> bool {
-    matches!(
-        message.get("method").and_then(norito::json::Value::as_str),
-        Some(
-            "textDocument/completion"
-                | "textDocument/hover"
-                | "textDocument/signatureHelp"
-                | "textDocument/definition"
-                | "textDocument/references"
-                | "textDocument/documentHighlight"
-                | "textDocument/documentSymbol"
-                | "textDocument/foldingRange"
-                | "textDocument/semanticTokens/full"
-                | "textDocument/codeLens"
-                | "workspace/symbol"
-                | "textDocument/prepareRename"
-                | "textDocument/rename"
-                | "textDocument/codeAction"
-                | "textDocument/formatting"
-        )
-    )
+    match message.get("method").and_then(norito::json::Value::as_str) {
+        Some("workspace/symbol" | "textDocument/formatting") => true,
+        Some(method) => is_project_request(method),
+        None => false,
+    }
 }
 
 impl State {
     fn observe_document_change(&mut self, message: &norito::json::Value) -> Result<bool, String> {
         let method = message.get("method").and_then(norito::json::Value::as_str);
         let changed = match method {
-            Some("textDocument/didOpen" | "textDocument/didChange") => {
-                let Some(uri) = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(norito::json::Value::as_str)
-                    .filter(|uri| uri.len() <= MAX_LSP_URI_BYTES)
+            Some(method @ ("textDocument/didOpen" | "textDocument/didChange")) => {
+                let Some(DocumentEdit { uri, version, .. }) = DocumentEdit::parse(method, message)
                 else {
                     return Ok(true);
                 };
-                let text_path = if method == Some("textDocument/didOpen") {
-                    "/params/textDocument/text"
-                } else {
-                    "/params/contentChanges/0/text"
-                };
-                if message
-                    .pointer(text_path)
-                    .and_then(norito::json::Value::as_str)
-                    .is_none()
-                {
+                if uri.len() > MAX_LSP_URI_BYTES {
                     return Ok(true);
                 }
-                let version = message
-                    .pointer("/params/textDocument/version")
-                    .and_then(norito::json::Value::as_i64);
+                let previous = self.versions.get(uri).copied().flatten();
                 if let Some(version) = version
-                    && self
-                        .versions
-                        .get(uri)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|old| old >= version)
+                    && previous.is_some_and(|old| old >= version)
                 {
                     // Drop non-increasing revisions before they can invalidate a newer result.
                     return Ok(false);
                 }
                 if self.versions.contains_key(uri) || self.versions.len() < MAX_LSP_OPEN_DOCUMENTS {
-                    let previous = self.versions.get(uri).copied().flatten();
                     self.versions.insert(uri.to_owned(), version.or(previous));
                 }
                 true
@@ -358,16 +323,16 @@ mod tests {
     use super::*;
 
     fn request(id: norito::json::Value) -> norito::json::Value {
-        json_object(vec![
+        json_object([
             ("jsonrpc", "2.0".into()),
             ("id", id),
             ("method", "textDocument/hover".into()),
             (
                 "params",
-                json_object(vec![
+                json_object([
                     (
                         "textDocument",
-                        json_object(vec![("uri", "file:///kotodama.ko".into())]),
+                        json_object([("uri", "file:///kotodama.ko".into())]),
                     ),
                     ("position", lsp_position(0_u64, 0_u64)),
                 ]),
@@ -376,28 +341,28 @@ mod tests {
     }
 
     fn cancel(id: norito::json::Value) -> norito::json::Value {
-        json_object(vec![
+        json_object([
             ("method", "$/cancelRequest".into()),
-            ("params", json_object(vec![("id", id)])),
+            ("params", json_object([("id", id)])),
         ])
     }
 
     fn document_change(version: i64, text: &str) -> norito::json::Value {
-        json_object(vec![
+        json_object([
             ("method", "textDocument/didChange".into()),
             (
                 "params",
-                json_object(vec![
+                json_object([
                     (
                         "textDocument",
-                        json_object(vec![
+                        json_object([
                             ("uri", "file:///kotodama.ko".into()),
                             ("version", version.into()),
                         ]),
                     ),
                     (
                         "contentChanges",
-                        norito::json::Value::Array(vec![json_object(vec![("text", text.into())])]),
+                        norito::json::Value::Array(vec![json_object([("text", text.into())])]),
                     ),
                 ]),
             ),
@@ -492,7 +457,7 @@ mod tests {
             "textDocument/semanticTokens/full",
             "workspace/symbol",
         ] {
-            assert!(is_analysis_request(&json_object(vec![(
+            assert!(is_analysis_request(&json_object([(
                 "method",
                 method.into()
             )])));
@@ -533,13 +498,13 @@ mod tests {
     fn wire_dispatch_only_publishes_latest_japanese_document_version() {
         let mut input = Vec::new();
         let latest = "// 日本語🙂\nmodule Editor { fn value() -> int { return 2; } }";
-        let opened = json_object(vec![
+        let opened = json_object([
             ("method", "textDocument/didOpen".into()),
             (
                 "params",
-                json_object(vec![(
+                json_object([(
                     "textDocument",
-                    json_object(vec![
+                    json_object([
                         ("uri", "file:///kotodama.ko".into()),
                         ("version", 1_i64.into()),
                         ("text", "@@".into()),
@@ -756,13 +721,13 @@ mod tests {
             let pending = inbox.next().expect("read").expect("request");
             inbox
                 .push(
-                    json_object(vec![
+                    json_object([
                         ("method", method.into()),
                         (
                             "params",
-                            json_object(vec![(
+                            json_object([(
                                 "textDocument",
-                                json_object(vec![("uri", "file:///kotodama.ko".into())]),
+                                json_object([("uri", "file:///kotodama.ko".into())]),
                             )]),
                         ),
                     ]),

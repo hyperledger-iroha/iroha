@@ -3401,6 +3401,7 @@ pub(crate) mod valid {
     #[cfg(test)]
     #[path = "admission_batching.rs"]
     mod admission_batching_tests;
+    mod axt_spend;
     #[cfg(test)]
     use super::event::{map_block_err_to_reason, map_sig_err_to_reason};
     use super::{event::emit_block_rejection, *};
@@ -3408,6 +3409,7 @@ pub(crate) mod valid {
         StateBlock, WorldStateSnapshot, storage_transactions::TransactionsReadOnly,
     };
     use crate::sumeragi::network_topology::Role;
+    pub(crate) use axt_spend::check_axt_spend_claims;
     use commit::CommittedBlock;
     use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
     use iroha_data_model::events::pipeline::PipelineEventBox;
@@ -3652,14 +3654,28 @@ pub(crate) mod valid {
             }
         }
     }
-    #[allow(clippy::too_many_lines)]
     #[expect(
         clippy::result_large_err,
         reason = "Block validation propagates original resource and execution refusal owners without allocating an error box"
     )]
-    pub fn validate_axt_envelopes<'block>(
+    pub fn validate_axt_envelopes(
+        block: &SignedBlock,
+        state_block: &StateBlock<'_>,
+    ) -> Result<(), BlockValidationError> {
+        validate_axt_envelopes_with_output(block, state_block, None)
+    }
+
+    /// Reconcile the candidate under its original execution seal, or the same
+    /// verified output borrowed from the finality owner during publication.
+    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "Preserve original local refusal owners across revalidation"
+    )]
+    pub(crate) fn validate_axt_envelopes_with_output<'block>(
         block: &'block SignedBlock,
         state_block: &StateBlock<'_>,
+        output: Option<&crate::state::VerifiedExecutionOutput<'_>>,
     ) -> Result<(), BlockValidationError> {
         let advertised_snapshot = block.axt_policy_snapshot().cloned().ok_or_else(|| {
             BlockValidationError::AxtEnvelopeValidationFailed(AxtEnvelopeValidationDetails {
@@ -3735,7 +3751,7 @@ pub(crate) mod valid {
             .iter()
             .map(|binding| (binding.dsid, binding.policy))
             .collect();
-        let next_sub_nonces: BTreeMap<DataSpaceId, u64> = policies
+        let mut next_sub_nonces: BTreeMap<DataSpaceId, u64> = policies
             .iter()
             .map(|(dsid, policy)| (*dsid, policy.next_handle_counter))
             .collect();
@@ -3747,19 +3763,14 @@ pub(crate) mod valid {
             }
             type VerifiedProofBuckets = BTreeMap<(Option<u64>, Hash), Vec<usize>>;
 
-            if let Some(envelope) = envelopes
-                .iter()
-                .find(|envelope| !envelope.spends.is_empty())
-            {
-                return Err(make_axt_error_with(
-                    AxtRejectReason::Proof,
-                    crate::fastpq::AXT_UNANCHORED_REMOTE_SPEND_REJECTION,
-                    Some(envelope.spends[0].draft.intent.asset_dsid),
-                    Some(envelope.lane),
-                    None,
-                    None,
-                ));
-            }
+            axt_spend::validate_executed_spends(
+                block,
+                state_block,
+                output,
+                &policies,
+                &mut next_sub_nonces,
+                snapshot_version,
+            )?;
             let validate_proof_expiry = |proof: &ProofBlob,
                                          dsid: DataSpaceId,
                                          policy: &AxtPolicyEntry,
@@ -4129,7 +4140,7 @@ pub(crate) mod valid {
                         ));
                     }
                 }
-                let mut proofs_by_ds: BTreeMap<DataSpaceId, (&ProofBlob, usize)> = BTreeMap::new();
+                let mut dataspace_proofs_present = BTreeSet::new();
                 if envelope
                     .proofs
                     .windows(2)
@@ -4165,7 +4176,7 @@ pub(crate) mod valid {
                             None,
                         )
                     })?;
-                    let proof_index = validate_proof(
+                    validate_proof(
                         &mut verified_proofs,
                         &mut verified_proof_buckets,
                         &proof.proof,
@@ -4174,10 +4185,7 @@ pub(crate) mod valid {
                         policy.current_slot,
                         None,
                     )?;
-                    if proofs_by_ds
-                        .insert(proof.dsid, (&proof.proof, proof_index))
-                        .is_some()
-                    {
+                    if !dataspace_proofs_present.insert(proof.dsid) {
                         return Err(make_axt_error_with(
                             AxtRejectReason::Proof,
                             "duplicate proof for dataspace",
@@ -4188,14 +4196,14 @@ pub(crate) mod valid {
                         ));
                     }
                 }
-                // No signed spend may consume a claim until finalized source
-                // execution can be authenticated by State.
-                let consumed_by_proof = proofs_by_ds
-                    .iter()
-                    .map(|(dsid, (_, proof_index))| (*proof_index, (*dsid, Vec::new())))
-                    .collect::<BTreeMap<usize, (DataSpaceId, Vec<[u8; 32]>)>>();
-                let dataspace_proofs_present: BTreeSet<DataSpaceId> =
-                    proofs_by_ds.keys().copied().collect();
+                // A signed spend carries its own verified source proof. The
+                // standalone proof list cannot confer spend authority.
+                dataspace_proofs_present.extend(
+                    envelope
+                        .spends
+                        .iter()
+                        .map(|spend| spend.draft.intent.asset_dsid),
+                );
                 for dsid in &expected_dsids {
                     if !dataspace_proofs_present.contains(dsid) {
                         return Err(make_env_error(
@@ -4208,24 +4216,8 @@ pub(crate) mod valid {
                         ));
                     }
                 }
-                for (proof_index, (dsid, consumed)) in consumed_by_proof {
-                    verified_proofs[proof_index]
-                        .facts
-                        .validate_remote_spend_consumption(&consumed)
-                        .map_err(|_| {
-                            make_env_error(
-                                envelope_lane,
-                                AxtRejectReason::Proof,
-                                "FASTPQ remote-spend claims were not consumed exactly once",
-                                Some(dsid),
-                                None,
-                                None,
-                            )
-                        })?;
-                }
             }
-            // Proofs with remote-spend commitments cannot be consumed while
-            // anchored source execution admission is unavailable.
+            // Only the exact signed inline proof can consume remote claims.
             for verified in &verified_proofs {
                 verified
                     .facts
@@ -4233,7 +4225,7 @@ pub(crate) mod valid {
                     .map_err(|_| {
                         make_axt_error_with(
                             AxtRejectReason::Proof,
-                            "FASTPQ remote-spend claims require anchored admission",
+                            "standalone FASTPQ proof carries unconsumed remote-spend claims",
                             Some(verified.dsid),
                             None,
                             None,
@@ -4246,6 +4238,14 @@ pub(crate) mod valid {
             .keys()
             .chain(policies.keys())
             .chain(advertised_transitioned_dataspaces.iter())
+            .chain(
+                state_block
+                    .world
+                    .axt_handle_counters
+                    .touched_entries()
+                    .filter(|change| change.before != change.after)
+                    .map(|change| change.key),
+            )
             .copied()
             .collect();
         for dsid in ratchet_dataspaces {
@@ -10462,7 +10462,7 @@ mod commit {
         }
     }
     #[cfg(all(test, feature = "app_api"))]
-    mod axt_validation_tests {
+    pub(super) mod axt_validation_tests {
         include!("block/axt_anchored_spend_admission_tests.rs");
     }
 }

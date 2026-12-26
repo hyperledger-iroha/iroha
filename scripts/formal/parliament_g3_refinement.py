@@ -391,10 +391,36 @@ rule("field", "runtime_change_sets", "  let world := { world with record := tx.r
 rule("field", "parliament_anonymous_attempts", "  let world := { world with terminal := tx.terminal }\n")
 rule("field", "parliament_anonymous_runtime_enactments", "  let world := { world with receipt := tx.receipt }\n")
 rule("field", "$other:ident", "")
-# Output proof edits publish to the block dedup cache. AXT counter projections
-# only borrow the parent. Neither can write the three Parliament World tables.
+# Proof edits publish to the block dedup cache. The AXT loop reads the child's
+# counter changes and advances existing entries in the block's next-counter map.
+# Match both field bindings and the full loop before erasing that separate effect
+# from the projection of the three Parliament World tables.
 rule("prepared", """#[allow(clippy::too_many_lines, clippy::inline_always)] #[inline(always)] fn apply_prepared(self) {
-    let Self {$($fields:tt)*} = self;
+    let Self {
+        local_storage_refusal: _, canonical_runtime, native_execution_tip: _,
+        sorafs_repair_entrypoint: _, taira_activation_entrypoint: _, taira_keyed_state_entrypoint: _,
+        child_runtime_admin_entrypoint: _, completing_obligation: _, native_execution: _,
+        deferred_expectations: _, committed_fragments, touched_lanes, mut world, block_hashes,
+        commit_topology: committed_topology, prev_commit_topology: prev_committed_topology,
+        nexus, lane_incarnations, lane_incarnation_lineage, lane_incarnation_activation_heights,
+        block_lane_manifests, block_lane_privacy_registry, block_pending_lane_lifecycle,
+        pending_lane_lifecycle, zk, block_privacy_budget, privacy_budget_after_block,
+        block_sccp_verifier_work, sccp_verifier_work_after_block, tx_call_hash,
+        #[cfg(feature = "telemetry")] gas_used_in_block_so_far,
+        #[cfg(not(feature = "telemetry"))] gas_used_in_block_so_far: _,
+        #[cfg(feature = "telemetry")] last_tx_gas_used,
+        #[cfg(not(feature = "telemetry"))] last_tx_gas_used: _,
+        execution_fee_meter: _, execution_effects: _, pending_nexus_fee_event,
+        pending_nexus_fee_receipt: _, block_pending_public_lane_slash_observability,
+        pending_public_lane_slash_observability, #[cfg(feature = "telemetry")] pending_block_fee_amount,
+        fastpq_transcripts, block_fastpq_quantity_candidate, mut pending_fastpq_quantity_candidate,
+        fastpq_source_quota, pending_transfer_transcripts, block_fastpq_source_captures,
+        mut pending_fastpq_source_captures, block_axt_envelopes, mut pending_axt_envelopes,
+        axt_next_handle_counters, block_axt_authorization_transitioned, block_batch_transfer_outcomes,
+        pending_batch_transfer_outcomes, implicit_account_creations_in_block,
+        implicit_account_creations_in_tx, current_lane_id, #[cfg(feature = "telemetry")] telemetry,
+        public_lane_staking_status_overlay, ..
+    } = self;
     #[cfg(feature = "zk-preverify")]
     if let transaction_config::ProofDedup::Output(cache) = self.zk_dedup { cache.apply(); }
     if let Some(pending) = pending_lane_lifecycle {$($lane:tt)*}
@@ -405,6 +431,15 @@ rule("prepared", """#[allow(clippy::too_many_lines, clippy::inline_always)] #[in
     if let Some(event) = pending_nexus_fee_event {$($fees:tt)*}
     #[cfg(feature = "telemetry")] {$($telemetry:tt)*}
     if !pending_transfer_transcripts.is_empty() {$($transcripts:tt)*}
+    for change in world.axt_handle_counters.touched_entries() {
+        if let (Some(before), Some(after)) = (change.before, change.after)
+            && before.authorization_generation() == after.authorization_generation()
+            && after.next() > before.next()
+            && let Some(next) = axt_next_handle_counters.get_mut(change.key)
+        {
+            *next = after.next();
+        }
+    }
     if !pending_axt_envelopes.is_empty() {$($envelopes:tt)*}
     block_axt_authorization_transitioned.append(&mut world.axt_authorization_transitioned);
     for (entrypoint_hash, mut outcomes) in pending_batch_transfer_outcomes {$($batch:tt)*}

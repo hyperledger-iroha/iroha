@@ -12,6 +12,35 @@ source/prover, composite admission or resource qualification ready. Owners
 without a production caller, including the composite verifier, are compiled
 only under `cfg(test)` until one is wired.
 
+## Public polynomial publication
+
+The private native40 source takes both complete coefficient-domain key
+polynomials and an authenticated, repeatable opening snapshot. Before any CAS
+write it validates the full candidate profile and the source receipt. The
+expected owner commitment is Keccak-256 over the domain
+`iroha.zk-ams.v1.mkhe.rns-native.publication.owner`, the BGV profile digest,
+the big-endian u64 epoch, the roster digest, the original two-arena receipt
+digest and the canonical flat A and B encodings in that order. Each flat
+encoding starts with its big-endian u32 coefficient count, followed by
+limb-major big-endian u64 residues. The pin checks input consistency. A live
+ceremony must independently establish the key and its provenance.
+
+For each of the 43 records the publisher reads the original signed ephemeral
+polynomial for each component from the same snapshot. It computes C0 using B,
+the first error and the centered T256 message, and C1 using A and the second
+error. Every limb uses the corresponding native modulus and negacyclic root.
+The single manifest orders A, B, C0 and C1, with ciphertexts in record order
+and limbs 0 through 39 within each polynomial. Each of the 3,520 CAS objects
+contains the big-endian u32 count 131,072 followed by that many canonical
+big-endian u64 residues.
+
+The handoff retains all publication receipts, the provider and the original
+source receipt. The pre-transcript pass derives the public identities from
+this manifest and checks the same snapshot. A single qPCS schedule supplies
+all 200 evaluations. Partial or reordered streams cannot seal a source.
+The bounded component tests do not qualify end-to-end resource use, production
+key ownership, same-opening proofs or release admission.
+
 ## Commitments, fields and identity
 
 Native proof roots, authentication nodes, staged transcript states/seeds and
@@ -121,8 +150,7 @@ mandatory. No point, field, parser branch or proof capability for the retired
 rendezvous and source session: 344 separately bound source commitments, 39,634
 pre-`z` points, and 32,408 shared post-`z` inverse points, totalling 72,386
 persistent openings. This count excludes ephemeral proof points and randomness.
-The source/session context hashes this exact native40 descriptor; removed
-38-limb, dual-`z`, and residual-vector identities are not alternate inputs.
+The source/session context hashes this exact native40 descriptor.
 The native role tags, sole-`z` chronology, multiplicity, and inverse-product mask
 remain unchanged. No second commitment or randomness is assigned to the shared
 D/S inverses.
@@ -201,7 +229,7 @@ identical-output tests before use.
 
 These producers do not establish complete authenticated native40 source,
 packing/governed parameters, same-opening relations or whole-proof admission.
-The existing 38-limb source cannot be relabelled native40. Whole 6,400-ticket
+Whole 6,400-ticket
 complement execution, combined resource/work qualification and the numeric
 handoff's production seal remain open. Bounded first/final commitment fixtures
 with synthetic prior tickets do not discharge those gates.
@@ -242,11 +270,10 @@ preserve snapshots. Repeated reads consume the same cumulative I/O ledger.
 
 Starting this resource session establishes only resource identity. It does not
 account for earlier allocations, mint original-source/key/Phase23 authority,
-or implement the missing native40 source correspondence. No
-`RnsNativeOriginalBudgetedSourceV1` implementation is introduced. The previous unused
-non-consuming provider factory is removed. TODO: eventual source/qPCS
-orchestration must carry its existing ledger pair through this storage owner;
-starting another session mid-proof cannot discharge whole-proof limits. Named
+or establish live native40 source correspondence. The storage session alone
+cannot supply `RnsNativeOriginalBudgetedSourceV1`. Source and qPCS orchestration
+must carry the existing pair of ledgers through this storage owner. Starting
+another session mid-proof cannot discharge whole-proof limits. Named
 payload accounting excludes allocator/control/dependency scratch and RSS;
 AEAD/hash operations have no invented conversion to proof field-work units.
 Read conformance fixtures remain reduced, with conservatively precharged
@@ -281,9 +308,8 @@ now privately prepares its 344 radix-derived D masks and 1,032 signed masks,
 retaining the same inventory and its exact verifier point root without new
 entropy or transcript frames. This bounded preparation adds 44,032 named secret
 payload bytes; it does not inhabit the final authenticated derived-mask provider.
-The native40 source/context join, actual source-to-storage writer/replay and
-production source qualification remain required: the upstream 38-limb lineage
-is not a 40-limb proof. See the
+The governed native40 source/context join, source-to-storage writer and replay,
+and production source qualification remain required. See the
 [derived-opening contract](../../crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1/existing_radix_candidate_v1/prepared_source_packing_openings_v1.md), the
 [source dependency audit](../../crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/canonical_reopen_reconciliation_audit_v1.md)
 and [storage ownership proposal](../../crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/storage_context_schedule_proposal_v1.md).

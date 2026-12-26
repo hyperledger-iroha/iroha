@@ -471,6 +471,9 @@ def test_stopped_peer_timings_emit_only_numeric_observations_and_leave_the_recei
     }))
     gate.print_phase_timings(record, (1, 10), tmp_path)
     assert capsys.readouterr().out == "phases pair 1 four_lane unavailable\n"
+    (tmp_path / "peer3" / "boot0.log").write_text("")
+    gate.print_phase_timings(record, (1, 10), tmp_path)
+    assert capsys.readouterr().out == "phases pair 1 four_lane unavailable\n"
     assert json.dumps(record) == original
 
 

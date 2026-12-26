@@ -202,10 +202,11 @@ and validation-fee indexes. A keyed node restores only snapshots of its own. Res
 on a new node needs pieces that do not exist yet: the bounded publisher capsule (every
 canonical table and cell, the membership companion and certified history), committed root
 history (G1-D6), and policy cells committed in State rather than installed from node
-configuration (G1-D3). Production genesis still founds a World-only root. The release
-catalog can describe a fresh keyed root without the LtHash definition, and a World-only
-audit refuses keyed State before reserving a cold image. Universal genesis does not
-sign the founding selection. The execution policy binds the chain ID, Parliament
+configuration (G1-D3). The default global genesis retains its World-only root.
+A new global genesis can sign `runtime_axt_source_receipts_foundation_v1` to select
+keyed State, native AMX and per-transaction AXT receipts. Existing roots require a
+governed selection. A World-only audit refuses keyed State before reserving a cold
+image. The execution policy binds the chain ID, Parliament
 TLE lifecycle and public provider binding, and the exact ordered governance lists.
 The keyed manifest cell excludes operator annotations. Fresh Taira issuance still
 needs the signed selection and a matching deployment recipe. The previous Taira cutover targets
@@ -543,8 +544,8 @@ signatures. These changes apply only to empty State. Neither the inventory
 nor the [account ID cutover](specs/account_id_commitment.md) authorizes a
 migration. Roots with installed definitions require [governed additions](specs/runtime_upgrades.md#release-additions).
 
-Core’s release, snapshot and trigger checks pin the compiled wire identity
-`21b0c1b5…` and first-release IVM ABI V1 hash `53704f53…`.
+Core’s release identity test expects `acd9edb4…` with keyed AXT spend
+anchor roots and the first-release IVM ABI V1 hash `53704f53…`.
 [Coordinated decoder rollout](specs/ironwood_runtime_transition.md#mandatory-decoder-rollout-gate)
 still requires qualification of the changed signature schemas, availability
 frame bound and certified result bounds. The recorded rollout pin is `89515a0c…`.
